@@ -21,6 +21,75 @@ cd "$work"
 
 fail() { echo "prelude: $1" >&2; exit 1; }
 
+# The extension prelude brings in abla/text and its dependency abla/tuple.
+# Their free names stay in those modules. Exercise both meanings in one program.
+returns42() {
+    local status=0
+    "$compiler" run "$1.ab" --fast --offline > "$1.log" 2>&1 || status=$?
+    [[ $status == 42 ]] || { cat "$1.log" >&2; fail "$1 exited $status"; }
+}
+cat > own-tuples.ab <<'EOS'
+class Pair(val left: int, val right: int)
+class Triple(val left: int, val right: int)
+fun main: int {
+    val p = Pair(40, 0)
+    val t = Triple(2, 0)
+    if ("a".endsWith("a")) p.left + t.left else 0
+}
+EOS
+returns42 own-tuples
+cat > generic-pair.ab <<'EOS'
+class Pair<A, B>(val left: A, val right: B)
+fun main: int {
+    val mine = Pair(40, 1)
+    val split = "xx:y".splitOnce(":") ?? return 0
+    mine.left + split.first.size
+}
+EOS
+returns42 generic-pair
+cat > own-text.ab <<'EOS'
+class Utf8Info(val answer: int)
+fun utf8SequenceLength(lead: int): int = 40
+fun main: int = Utf8Info(utf8SequenceLength(65)).answer + "ab".codePointCount()
+EOS
+returns42 own-text
+cat > own-types.ab <<'EOS'
+type Pair = int
+interface Triple { fun answer(): Pair }
+class Value : Triple { fun answer(): Pair = Pair(42) }
+fun read(t: Triple): int = int(t.answer())
+fun main: int = if ("a".endsWith("a")) read(Value()) else 0
+EOS
+returns42 own-types
+echo 'class Pair(val left: int, val right: int)' > pair-lib.ab
+cat > other-file.ab <<'EOS'
+import "./pair-lib.ab"
+fun main: int = if ("a".endsWith("a")) Pair(42, 0).left else 0
+EOS
+returns42 other-file
+cat > aliased-pair.ab <<'EOS'
+import "./pair-lib.ab" as mine
+fun main: int = if ("a".endsWith("a")) mine.Pair(42, 0).left else 0
+EOS
+returns42 aliased-pair
+{ echo 'import "abla/tuple"'; cat own-tuples.ab; } > explicit-tuple.ab
+returns42 explicit-tuple
+cat > hidden-pair.ab <<'EOS'
+fun main: int = if ("a".endsWith("a")) Pair(42, 0).first else 0
+EOS
+if "$compiler" --emit-llvm hidden-pair.ab > /dev/null 2> hidden-pair.err; then fail "the prelude exposed Pair"; fi
+grep -q E_NAME_NOT_IMPORTED hidden-pair.err || fail "missing import diagnostic for Pair"
+# The hidden Pair must neither supply a field nor leak a module prefix into errors.
+cat > wrong-field.ab <<'EOS'
+class Pair(val left: int, val right: int)
+fun main: int {
+    val p = Pair(40, 2)
+    if ("x".endsWith("x")) p.first else 0
+}
+EOS
+if "$compiler" --emit-llvm wrong-field.ab > /dev/null 2> wrong-field.err; then fail "own Pair acquired the library field"; fi
+grep -Fq '`Pair` has no visible field called `first`' wrong-field.err || fail "the diagnostic lost the name Pair"
+
 # One program: build it, run it, its output must be $3 (the file is the program's $2 lines).
 runs() {
     local name=$1 expected=$2

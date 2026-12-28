@@ -3582,7 +3582,8 @@ private fun bootstrapHiddenTemplate(
 fun bootstrapModuleShadows(
     aliases: array<BootstrapModuleAlias>,
     snapshots: array<BootstrapModuleSnapshot>,
-    var summary: BootstrapAliasSummary
+    var summary: BootstrapAliasSummary,
+    preludeStart: int
 ): array<BootstrapModuleShadow> {
     val shadowModules: array<int> = []
     val shadowNames: array<string> = []
@@ -3665,8 +3666,13 @@ fun bootstrapModuleShadows(
                         val overloads = bootstrapDeclarationsOverload(firstDeclaration, secondDeclaration)
                         val needsName = !overloads ||
                             (!bootstrapStrictImportsEagerAmbiguity && firstDeclaration.typeParameters.size > 0)
-                        // shared[group] heads a chain of at least two. Leave larger groups alone.
-                        if (!needsName && secondDeclaration.typeParameters.size > 0 &&
+                        // The extension prelude is loaded without an import edge from the
+                        // program. Keep its colliding free names (including overloads)
+                        // local to that graph, even when the program is the entry module.
+                        if (entryModules[first] >= preludeStart && entryModules[second] < preludeStart &&
+                            !bootstrapStandardLibraryModuleSource(snapshots[entryModules[second]].path)) {
+                            sibling = true
+                        } else if (!needsName && secondDeclaration.typeParameters.size > 0 &&
                             chains[chains[shared[group]]] < 0 && bootstrapHiddenTemplate(
                                 entryModules[first], firstDeclaration, entryModules[second], secondDeclaration,
                                 aliases, snapshots, summary, edgeImporters, edgeTargets, hiddenBindings
@@ -7695,6 +7701,7 @@ class BootstrapModuleGraph(
         }
         this.loadImplicitTransactions()
         this.loadImplicitLazy()
+        val preludeStart = this.orderedSnapshots.size
         this.loadImplicitPrelude()
         bootstrapFrontendTraceMemory(
             "parse.begin:${this.orderedSnapshots.size}"
@@ -7723,7 +7730,7 @@ class BootstrapModuleGraph(
             this.aliases, this.orderedSnapshots, this.index.fullModules
         )
         val shadows = bootstrapModuleShadows(
-            this.aliases, this.orderedSnapshots, aliasSummary
+            this.aliases, this.orderedSnapshots, aliasSummary, preludeStart
         )
         var preparedIndex = 0
         while (preparedIndex < this.orderedSnapshots.size) {
