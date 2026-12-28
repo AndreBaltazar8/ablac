@@ -147,7 +147,85 @@ private fun headerProbes(): bool {
     true
 }
 
+// Previous segment search, with a slice comparison for literal bytes.
+private fun beforeMatchPath(pattern: string, path: string): HttpPathMatch {
+    if (pattern == path) HttpPathMatch(true, [], [])
+    else {
+        val names: array<string> = []
+        val values: array<string> = []
+        var patternBegin = 0
+        var pathBegin = 0
+        if (pattern.size > 0 && pattern[0] == 47) patternBegin = 1
+        if (path.size > 0 && path[0] == 47) pathBegin = 1
+        var matched = true
+        var more = true
+        while (matched && more) {
+            var patternEnd = textFindByte(
+                pattern, 47, patternBegin, pattern.size
+            )
+            var pathEnd = textFindByte(path, 47, pathBegin, path.size)
+            if (patternEnd < 0) patternEnd = pattern.size
+            if (pathEnd < 0) pathEnd = path.size
+            if (patternBegin < patternEnd &&
+                pattern[patternBegin] == 58) {
+                names.append(pattern.slice(patternBegin + 1, patternEnd))
+                values.append(path.slice(pathBegin, pathEnd))
+            } else {
+                matched = pattern.slice(patternBegin, patternEnd) == path.slice(pathBegin, pathEnd)
+            }
+            val patternDone = patternEnd == pattern.size
+            val pathDone = pathEnd == path.size
+            if (matched && patternDone != pathDone) matched = false
+            more = !patternDone && !pathDone
+            patternBegin = patternEnd + 1
+            pathBegin = pathEnd + 1
+        }
+        HttpPathMatch(matched, names, values)
+    }
+}
+
+private fun sameMatch(pattern: string, path: string): bool {
+    val old = beforeMatchPath(pattern, path)
+    val now = httpMatchPath(pattern, path)
+    if (old.matched != now.matched || old.names.size != now.names.size ||
+        old.values.size != now.values.size) return false
+    for (i in 0 until old.names.size) {
+        if (old.names[i] != now.names[i] || old.values[i] != now.values[i]) return false
+    }
+    true
+}
+
+private fun pathMatches(rounds: int): bool {
+    val parts = ["", "a", "ab", "a:b", "%2F", "á", "abcdefghijklmnopq"]
+    if (!sameMatch("a:b", "a:x") || !sameMatch("/a/:x", "/ab") ||
+        !sameMatch("/:x/:x", "/:x/:x") || !sameMatch("/longer-than-a-word/:p", "/longer-than-a-word/%2F")) return false
+    for (part in parts) {
+        if (!sameMatch(part, part) || !sameMatch("/$part", part) ||
+            !sameMatch("/$part/", "/$part") ||
+            !sameMatch("/:x/:x/end", "/$part/%2F/extra") ||
+            !sameMatch("/:x/:x/", "/$part//") ||
+            !sameMatch("/:/$part/longer-than-a-word", "/x/$part/longer-than-a-word!")) return false
+    }
+    var state = 17
+    for (round in 0 until rounds) {
+        var pattern = if (round % 2 == 0) "/" else ""
+        var path = if (round % 3 == 0) "/" else ""
+        for (i in 0 until (round % 7 + 1)) {
+            state = (state * 251 + 17) % 65521
+            val literal = parts[state % parts.size]
+            val sep = if (i == 0) "" else "/"
+            val segment = if (state % 3 == 0) ":x" else literal
+            pattern = "$pattern$sep$segment"
+            path = "$path$sep$literal"
+        }
+        if (!sameMatch(pattern, path) || !sameMatch(pattern, path + "x") ||
+            !sameMatch(pattern + "/", path)) return false
+    }
+    true
+}
+
 fun check(rounds: int): int {
+    if (!pathMatches(rounds)) return 61
     val inputs = ["", "G", "GET / HTTP/1.1", "GET /?a??b HTTP/1.1\r\n",
         "\r\n", " GET / HTTP/1.1\r\n:bad\r\n\r\nbody",
         "GET / HTTP/1.1\r\nHost:  example\r\nx: one\r\nX: two\r\n\r\nbody",
