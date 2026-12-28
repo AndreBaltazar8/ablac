@@ -93,4 +93,19 @@ status=0
 "$compiler" build example/helper.ab >out 2>err || status=$?
 [[ $status == 1 && ! -s out ]]
 grep -F 'add `fun main`' err >/dev/null
+
+# A package name isn't a positional argument to a project-wide operation.
+for cmd in update install vendor; do
+    status=0
+    "$compiler" package "$cmd" fees --project example >out 2>err || status=$?
+    [[ $status == 2 && ! -s out ]]
+    grep -F "usage: ablac package $cmd " err >/dev/null
+    if grep -F 'usage: ablac build' err; then exit 1; fi
+    if [[ $cmd == update ]]; then grep -F 'tag in the import' err >/dev/null; fi
+done
+status=0
+"$compiler" package update --offline --project example >out 2>err || status=$?
+[[ $status == 2 && ! -s out ]]
+grep -F 'usage: ablac package update ' err >/dev/null
+if grep -F 'tag in the import' err; then exit 1; fi
 echo 'CLI help passed'
