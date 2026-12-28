@@ -663,18 +663,32 @@ class BootstrapContextualLiterals(
 fun bootstrapNoContextualLiterals(): BootstrapContextualLiterals =
     BootstrapContextualLiterals([], [], [], [])
 
+private fun bootstrapLiteralChildren(expression: BootstrapExpression): array<BootstrapExpression> {
+    val copy: array<BootstrapExpression> = []
+    for (child in expression.children) copy.append(child)
+    copy
+}
+
 /** `expression` (in `source`) with the recorded literal types written in. */
 fun bootstrapContextualLiteralsIn(
     expression: BootstrapExpression,
     source: string,
     literals: BootstrapContextualLiterals
 ): BootstrapExpression {
-    var children: array<BootstrapExpression> = []
+    // Most subtrees keep the original node. Copy its children only before
+    // replacing one, including when analysis widens an operand below.
+    var children: array<BootstrapExpression>? = null
     var changed = false
+    var index = 0
     for (child in expression.children) {
         val rewritten = bootstrapContextualLiteralsIn(child, source, literals)
-        if (rewritten != child) changed = true
-        children.append(rewritten)
+        if (rewritten != child) {
+            val copy = children ?? bootstrapLiteralChildren(expression)
+            changed = true
+            copy[index] = rewritten
+            children = copy
+        }
+        index = index + 1
     }
     var text = expression.text
     if (expression.kind == "array" && text == "") {
@@ -682,7 +696,7 @@ fun bootstrapContextualLiteralsIn(
         if (text != "") changed = true
     }
     // `var m = Map()` typed by its first `set` (analysis, typeUntypedMap): `Map<K, V>()`.
-    if (expression.kind == "call" && text == "Map" && children.size == 0) {
+    if (expression.kind == "call" && text == "Map" && expression.children.size == 0) {
         val type = literals.find(source, expression.begin, expression.end)
         if (type.startsWith("Map<")) {
             return BootstrapExpression("call", text, expression.begin, expression.end,
@@ -691,31 +705,36 @@ fun bootstrapContextualLiteralsIn(
     }
     if (expression.kind == "float" &&
         literals.find(source, expression.begin, expression.end) == "f32") {
-        return BootstrapExpression("float32", text, expression.begin, expression.end, children)
+        return BootstrapExpression("float32", text, expression.begin, expression.end,
+            children ?? bootstrapLiteralChildren(expression))
     }
     // An integer literal an operator gives the type of its other operand (analysis, integerLiteralOperand): `u8(1)`.
     if (literals.integerRewrites.size > 0 && (expression.kind == "integer" || expression.kind == "unary-")) {
         val type = literals.find(source, expression.begin, expression.end)
         if (type != "" && bootstrapIsIntegerScalarType(type)) {
             return BootstrapExpression("call", type, expression.begin, expression.end,
-                [BootstrapExpression(expression.kind, text, expression.begin, expression.end, children)])
+                [BootstrapExpression(expression.kind, text, expression.begin, expression.end,
+                    children ?? bootstrapLiteralChildren(expression))])
         }
     }
     // An operand of an operator that analysis widened to `int` (`b + n`, bootstrapIsWidenedToInt): `int(b)`.
-    if (literals.integerRewrites.size > 0 && children.size == 2 && (expression.kind == "+" || expression.kind == "-" || expression.kind == "*" || expression.kind == "/" ||
+    if (literals.integerRewrites.size > 0 && expression.children.size == 2 && (expression.kind == "+" || expression.kind == "-" || expression.kind == "*" || expression.kind == "/" ||
         expression.kind == "%" || expression.kind == "&" || expression.kind == "|" || expression.kind == "^")) {
         var operand = 0
         while (operand < 2) {
             val written = expression.children[operand]
             if (literals.find(source, written.begin, written.end) == "widen") {
-                children[operand] = BootstrapExpression("call", "int", written.begin, written.end, [children[operand]])
+                val copy = children ?? bootstrapLiteralChildren(expression)
+                copy[operand] = BootstrapExpression("call", "int", written.begin, written.end, [copy[operand]])
+                children = copy
                 changed = true
             }
             operand = operand + 1
         }
     }
     if (!changed) return expression
-    BootstrapExpression(expression.kind, text, expression.begin, expression.end, children)
+    BootstrapExpression(expression.kind, text, expression.begin, expression.end,
+        children ?? bootstrapLiteralChildren(expression))
 }
 
 /** `parsed` with the literal types analysis recorded (`literals`) written
@@ -725,20 +744,25 @@ fun bootstrapApplyContextualLiterals(
     literals: BootstrapContextualLiterals
 ): BootstrapParseResult {
     if (literals.begins.size == 0) return parsed
+    // Each walk uses a single source identity. A source with no entries
+    // cannot match a location, even when its methods come from other files.
+    val sources = bootstrapStringSetOf(literals.sources)
     val declarations: array<BootstrapDeclaration> = []
     var changed = false
     for (declaration in parsed.declarations) {
         var rewritten = declaration
-        val body = bootstrapContextualLiteralsIn(declaration.expression, declaration.sourceIdentity,
-            literals)
+        val body = if (sources.contains(declaration.sourceIdentity))
+            bootstrapContextualLiteralsIn(declaration.expression, declaration.sourceIdentity, literals)
+            else declaration.expression
         if (body != declaration.expression) rewritten =
             bootstrapDeclarationWithExpression(declaration, body)
         if (declaration.methods.size > 0) {
             val methods: array<BootstrapDeclaration> = []
             var methodsChanged = false
             for (method in declaration.methods) {
-                val methodBody = bootstrapContextualLiteralsIn(method.expression,
-                    method.sourceIdentity, literals)
+                val methodBody = if (sources.contains(method.sourceIdentity))
+                    bootstrapContextualLiteralsIn(method.expression, method.sourceIdentity, literals)
+                    else method.expression
                 if (methodBody != method.expression) {
                     methodsChanged = true
                     methods.append(bootstrapDeclarationWithExpression(method, methodBody))
