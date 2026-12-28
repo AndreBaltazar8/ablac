@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -56,6 +57,15 @@ static void *broken_reader(void *argument) {
     return NULL;
 }
 
+// Large stacks (ulimit -s) can exhaust the test's address-space limit: say so instead of joining a thread that never started.
+static void start(pthread_t *thread, void *(*body)(void *), long id) {
+    int error = pthread_create(thread, NULL, body, (void *)id);
+    if (error != 0) {
+        fprintf(stderr, "lazy host threads: cannot start thread %ld: %s\n", id, strerror(error));
+        exit(1);
+    }
+}
+
 int main(void) {
     alarm(100);
     for (int index = 0; index < TABLES; index++) {
@@ -63,13 +73,13 @@ int main(void) {
         expected[index] = call(lazy_expected, index, &status);
     }
     pthread_t readers[READERS];
-    for (long id = 0; id < READERS; id++) pthread_create(&readers[id], NULL, reader, (void *)id);
+    for (long id = 0; id < READERS; id++) start(&readers[id], reader, id);
     for (int id = 0; id < READERS; id++) pthread_join(readers[id], NULL);
     int32_t status = -1;
     expect(call(lazy_runs, 0, &status) == TABLES && status == 0, "a body ran more than once, or not at all");
 
     pthread_t brokens[3];
-    for (long id = 0; id < 3; id++) pthread_create(&brokens[id], NULL, broken_reader, (void *)id);
+    for (long id = 0; id < 3; id++) start(&brokens[id], broken_reader, id);
     for (int id = 0; id < 3; id++) pthread_join(brokens[id], NULL);
     expect(broken_status[0] == 1, "the first reader did not get the body's panic");
     expect(broken_status[1] == 1 && broken_status[2] == 1, "a reader that waited for the failed body did not get a panic");
