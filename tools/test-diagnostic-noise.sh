@@ -27,7 +27,7 @@ check() { # file count expected… (count = number of `error[` lines)
     fi
 }
 
-check subparser-unknown 1 "subparser.unknown:nothing" "abla/json"
+check subparser-unknown 1 'No subparser named `$nothing` is available here.' "subparser.unknown:nothing" "abla/json"
 check overload-ambiguous-single 1 "call.overload-ambiguous:pick"
 check named-argument-required 1 "E_NAMED_ARGUMENT_REQUIRED" "source[named-argument]:$project_root/tests/cases/modules/named-argument-required.ab:"
 # `m["a"]` on a Map is one error that names `get`; a fractional index one that names the conversion.
