@@ -560,3 +560,17 @@ fun jsonArray(n: int): int = n
 fun main { val items = jsonArray() }
 AB
 if grep -F 'array<Json>' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/csv"
+fun find(table: CsvTable) { val units = table.header.indexOf("units") }
+fun main {}
+AB
+has 'Use `csvColumnIndex(table.header, "units")`'
+reject 1 <<'AB'
+import "abla/csv"
+class Other(val header: array<string>?)
+fun find(table: Other) { val units = table.header.indexOf("units") }
+fun main {}
+AB
+if grep -F 'csvColumnIndex' "$tmp/errors"; then exit 1; fi
