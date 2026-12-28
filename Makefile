@@ -236,6 +236,7 @@ test-serial: ablac
 	tools/test-value-arguments.sh $(COMPILER)
 	tools/test-slot-alias.sh $(COMPILER)
 	tools/test-recursive-argument.sh $(COMPILER)
+	tools/test-register-values.sh $(COMPILER)
 	bash tools/test-scalar-default-unboxing.sh $(COMPILER)
 	tools/test-unsafe-static-memory.sh $(COMPILER)
 	tools/test-kernels.sh $(COMPILER)
