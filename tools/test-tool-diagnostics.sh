@@ -545,3 +545,18 @@ class CsvTable(val id: int)
 fun main { val units = CsvTable(0).columnIndex("units") }
 AB
 if grep -F 'csvColumnIndex' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/json"
+fun main { val items = jsonArray() }
+AB
+has 'For an empty JSON array use `jsonArray([])`'
+accept <<'AB'
+import "abla/json"
+fun main { val items = jsonArray([]) }
+AB
+reject 1 <<'AB'
+fun jsonArray(n: int): int = n
+fun main { val items = jsonArray() }
+AB
+if grep -F 'array<Json>' "$tmp/errors"; then exit 1; fi
