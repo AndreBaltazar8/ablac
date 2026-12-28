@@ -78,3 +78,70 @@ if ((${#missing[@]})); then
     exit 1
 fi
 echo "debug variables ($debugger): parameters, locals, an instance, a string, an array and the backtrace read as written"
+
+# Stop at one non-inlined call per iteration and inspect the caller. The
+# marker calls after the loops must see none of the loop bindings.
+if [[ $debugger == gdb ]]; then
+    "$compiler" build "$project_root/tests/cases/debug-variables/loops.ab" --fast -g --no-cache -o "$out/loops"
+    cat > "$out/loops.gdb" <<'GDB'
+set pagination off
+set $hit = 0
+break loops.show
+commands
+silent
+set $hit = $hit + 1
+up-silently
+if $hit == 3 || $hit == 6 || $hit == 9 || $hit == 18 || $hit == 21
+  echo after\n
+  info locals
+else
+  if $hit == 4 || $hit == 5
+    printf "array %ld\n", item
+  else
+    if $hit == 7 || $hit == 8
+      printf "map %ld %ld\n", key, value
+    else
+      if $hit == 19 || $hit == 20
+        printf "indexed %ld %ld\n", pos, element
+      else
+        printf "range or nested %ld\n", i
+      end
+    end
+  end
+end
+continue
+end
+run
+GDB
+    limited gdb -nx -batch -x "$out/loops.gdb" "$out/loops" >"$out/loops.session" 2>&1 ||
+        { cat "$out/loops.session" >&2; exit 1; }
+    if grep -E '^(i|item|key|value|pos|element|abla .*) = ' "$out/loops.session"; then
+        echo 'debug variables: loop name outside its scope or generated name visible' >&2
+        exit 1
+    fi
+    grep -E '^(range or nested |array |map [0-9]|indexed |after$)' "$out/loops.session" >"$out/seen"
+    diff -u - "$out/seen" <<'EXPECTED'
+range or nested 7
+range or nested 8
+after
+array 11
+array 12
+after
+map 3 31
+map 4 41
+after
+range or nested 1
+range or nested 11
+range or nested 12
+range or nested 1
+range or nested 2
+range or nested 11
+range or nested 12
+range or nested 2
+after
+indexed 0 11
+indexed 1 12
+after
+EXPECTED
+    echo 'debug variables (gdb): loop bindings, shadowing and scope passed'
+fi

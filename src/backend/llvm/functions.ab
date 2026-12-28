@@ -8255,16 +8255,16 @@ val BOOTSTRAP_LLVM_INITIALIZER_CHUNKED_FROM = 10000
 
 // A name a debugger shows: one the source wrote, not one lowering made up (`__`, `$`, `#` or `.` in it).
 fun bootstrapLlvmDebugShownName(name: string): bool =
-    name != "" && !name.startsWith("__") && !bootstrapTextContains(name, "$") &&
+    name != "" && !name.startsWith("__") && !bootstrapTextContains(name, " ") && !bootstrapTextContains(name, "$") &&
         !bootstrapTextContains(name, "#") && !bootstrapTextContains(name, ".")
 
-// A local's name as the source wrote it: lowering stores one as `local_<n>_<name>` (ir.ab); "" for any other
-// (a join's result, a temporary), which a debugger does not show.
+// Lowering stores source names as local_<n>_<name> and for_value_<n>_<name>.
+// Parser-generated bindings such as "abla index 0" contain a space.
 fun bootstrapLlvmDebugLocalName(storage: string): string {
-    if (!storage.startsWith("local_")) return ""
-    var at = 6
+    val prefix = if (storage.startsWith("local_")) 6 else if (storage.startsWith("for_value_")) 10 else return ""
+    var at = prefix
     while (at < storage.size && storage[at] >= 48 && storage[at] <= 57) at = at + 1
-    if (at == 6 || at >= storage.size || storage[at] != 95) return ""
+    if (at == prefix || at >= storage.size || storage[at] != 95) return ""
     val name = storage.slice(at + 1, storage.size)
     if (bootstrapLlvmDebugShownName(name)) name else ""
 }
@@ -8294,10 +8294,10 @@ fun bootstrapLlvmDebugDeclareFunctionVariables(
             val slot = if (index < storage.parameters.size) storage.parameters[index] else nativeNullPointer()
             if (scalar != "" && pointerIsNull(slot) && index < direct) {
                 bootstrapLlvmDebugDeclareVariable(debug, backend, program, functionId, name, type, scalar,
-                    LLVMGetParam(llvmFunction, i32(index + begin)), true, index + 1, -1, block)
+                    LLVMGetParam(llvmFunction, i32(index + begin)), true, index + 1, -1, block, -1)
             } else {
                 bootstrapLlvmDebugDeclareVariable(debug, backend, program, functionId, name, type, "", slot, false,
-                    index + 1, -1, block)
+                    index + 1, -1, block, -1)
             }
         }
     }
@@ -8313,10 +8313,10 @@ fun bootstrapLlvmDebugDeclareFunctionVariables(
                 function.instructions[declaration].position else -1
             if (!pointerIsNull(native) && scalar != "") {
                 bootstrapLlvmDebugDeclareVariable(debug, backend, program, functionId, name, type, scalar,
-                    native, false, 0, position, block)
+                    native, false, 0, position, block, declaration)
             } else {
                 bootstrapLlvmDebugDeclareVariable(debug, backend, program, functionId, name, type, "",
-                    storage.locals[declaration], false, 0, position, block)
+                    storage.locals[declaration], false, 0, position, block, declaration)
             }
         }
     }
@@ -8392,7 +8392,7 @@ fun bootstrapLlvmEmitFunction(
         backend.context, llvmFunction, "entry"
     )
     LLVMPositionBuilderAtEnd(backend.builder, entry)
-    bootstrapLlvmDebugLocate(debug, backend, functionId, -1)
+    bootstrapLlvmDebugLocate(debug, backend, functionId, -1, -1)
     if (function.name == "ablaRuntimeFloatReflectionEnabled") {
         LLVMBuildRet(backend.builder, LLVMBuildLoad2(backend.builder, backend.i1Type,
             bootstrapLlvmFloatReflectionFlag(backend), "float.reflection.enabled"))
@@ -8676,7 +8676,7 @@ fun bootstrapLlvmEmitFunction(
         val opcode = instruction.opcode
         val opcodeHead = if (opcode.size > 0) opcode[0] else -1
         bootstrapLlvmDebugLocate(
-            debug, backend, functionId, instruction.position
+            debug, backend, functionId, instruction.position, instructionIndex
         )
         if (chunk > 0 && !terminated && instructionIndex > 0 &&
             instructionIndex % chunk == 0 && opcode != "label") {

@@ -120,6 +120,9 @@ noescape extern:"c" fun LLVMDIBuilderCreateFunction(
 ): i64*
 noescape extern:"c" fun LLVMSetSubprogram(function: i64*, subprogram: i64*): void
 noescape extern:"c" fun LLVMGetSubprogram(function: i64*): i64*
+noescape extern:"c" fun LLVMDIBuilderCreateLexicalBlock(
+    builder: i64*, scope: i64*, file: i64*, line: i32, column: i32
+): i64*
 noescape extern:"c" fun LLVMDIBuilderCreateDebugLocation(
     context: i64*,
     line: i32,
@@ -221,7 +224,10 @@ class BootstrapLlvmDebug(
     val types: Map<string, i64*> = Map(),
     // Set once bootstrapLlvmDebugBegin has made every type the program's variables have: a function's emission
     // frees what it allocated (its memory checkpoint), so the cache must not grow then.
-    var typesSealed: bool = false
+    var typesSealed: bool = false,
+    // Empty for functions without a for loop. Built outside emission checkpoints.
+    val loopScopes: array<array<i64*>> = [],
+    val loopOwners: Map<int, int> = Map()
 )
 
 fun bootstrapLlvmDebugDisabled(): BootstrapLlvmDebug =
@@ -530,7 +536,9 @@ fun bootstrapLlvmDebugBegin(
             bootstrapLlvmDebugScalarType(debug, code)
         }
         bootstrapLlvmDebugValueType(debug)
+        val emptyScopes: array<i64*> = []
         for (lowered in program.functions) {
+            debug.loopScopes.append(emptyScopes)
             for (type in lowered.parameterTypes) bootstrapLlvmDebugValuePlace(debug, program, type)
             for (type in lowered.localTypes) bootstrapLlvmDebugValuePlace(debug, program, type)
         }
@@ -718,24 +726,79 @@ fun bootstrapLlvmDebugValuePlace(var debug: BootstrapLlvmDebug, program: Bootstr
     BootstrapLlvmDebugPlace(bootstrapLlvmDebugNamedValueType(debug, type), [])
 }
 
-// A variable of function `functionId` named `name`, of Abla type `type`, at `storage`: the address of a native
-// scalar (`scalar` its code) or of a universal value, or (`value`) a native scalar's value itself. A parameter has
-// its number from 1, a local 0. Its record goes at the end of `block` (the entry block, after the allocas).
-trusted fun bootstrapLlvmDebugDeclareVariable(var debug: BootstrapLlvmDebug, backend: BootstrapLlvmBackend,
-    program: BootstrapIrProgram, functionId: int, name: string, type: string, scalar: string, storage: i64*,
-    value: bool, argument: int, position: int, block: i64*): void {
-    if (!debug.enabled || !debug.variables || pointerIsNull(storage)) return
-    val subprogram = debug.subprograms[functionId]
-    if (pointerIsNull(subprogram)) return
-    val place = if (scalar != "") BootstrapLlvmDebugPlace(bootstrapLlvmDebugScalarType(debug, scalar), [])
-        else bootstrapLlvmDebugValuePlace(debug, program, type)
-    if (pointerIsNull(place.type)) return
+private fun bootstrapLlvmDebugDeclarationLine(debug: BootstrapLlvmDebug, functionId: int, position: int): int {
     val file = debug.functionFiles[functionId]
     var line = debug.functionLines[functionId]
     if (position >= 0 && file >= 0 && bootstrapIrSourcePositionFile(position) == file) {
         line = bootstrapLlvmDebugLine(debug.lineStarts[file],
             debug.rewrites[file].original(bootstrapIrSourcePositionOffset(position)))
     }
+    line
+}
+
+// bootstrapLowerFor allocates the body, increment and exit labels in order.
+// Literal selection and ownership checks can put blocks between the header
+// and the iterator declaration. Ignore their diamonds, which rejoin before it.
+private fun bootstrapLlvmLoopLimit(function: BootstrapIrFunction, local: BootstrapIrLocal): int {
+    val blocks = function.blocks
+    var b = local.block
+    while (b > 0) {
+        b -= 1
+        val header = blocks[b]
+        if (header.end <= header.begin) continue
+        val test = function.instructions[header.end - 1]
+        if (test.opcode != "branch" || test.target != blocks[b + 1].label ||
+            test.target != header.label + 1 || test.alternate != test.target + 2) continue
+        for (next in local.block + 1 until blocks.size) {
+            val label = blocks[next].label
+            if (label == test.target + 1 || label == test.alternate) return blocks[next].begin
+        }
+    }
+    -1
+}
+
+private fun bootstrapLlvmDebugLoops(var debug: BootstrapLlvmDebug, function: BootstrapIrFunction,
+    id: int, scopeFile: i64*): void {
+    val parent = debug.subprograms[id]
+    // Locals are in declaration order. Inner loops replace only their own
+    // body, so the outer binding becomes visible again after the loop.
+    for (local in function.locals) {
+        if (local.declaration < 0 || !local.name.startsWith("for_value_")) continue
+        val limit = bootstrapLlvmLoopLimit(function, local)
+        if (limit <= local.declaration) continue
+        if (debug.loopScopes[id].size == 0) {
+            val scopes: array<i64*> = []
+            for (i in 0 until function.instructions.size) scopes.append(parent)
+            debug.loopScopes[id] = scopes
+        }
+        val line = bootstrapLlvmDebugDeclarationLine(debug, id, function.instructions[local.declaration].position)
+        val scope = LLVMDIBuilderCreateLexicalBlock(debug.builder, debug.loopScopes[id][local.declaration],
+            scopeFile, i32(line), i32(0))
+        debug.loopOwners.set(bootstrapLlvmDebugAddress(scope), bootstrapLlvmDebugAddress(parent))
+        for (i in local.declaration until limit) debug.loopScopes[id][i] = scope
+    }
+}
+
+private fun bootstrapLlvmDebugScope(debug: BootstrapLlvmDebug, id: int, index: int): i64* {
+    if (debug.variables && index >= 0 && index < debug.loopScopes[id].size)
+        return debug.loopScopes[id][index]
+    debug.subprograms[id]
+}
+
+// A variable of function `functionId` named `name`, of Abla type `type`, at `storage`: the address of a native
+// scalar (`scalar` its code) or of a universal value, or (`value`) a native scalar's value itself. A parameter has
+// its number from 1, a local 0. Its record goes at the end of `block` (the entry block, after the allocas).
+trusted fun bootstrapLlvmDebugDeclareVariable(var debug: BootstrapLlvmDebug, backend: BootstrapLlvmBackend,
+    program: BootstrapIrProgram, functionId: int, name: string, type: string, scalar: string, storage: i64*,
+    value: bool, argument: int, position: int, block: i64*, declaration: int): void {
+    if (!debug.enabled || !debug.variables || pointerIsNull(storage)) return
+    val subprogram = bootstrapLlvmDebugScope(debug, functionId, declaration)
+    if (pointerIsNull(subprogram)) return
+    val place = if (scalar != "") BootstrapLlvmDebugPlace(bootstrapLlvmDebugScalarType(debug, scalar), [])
+        else bootstrapLlvmDebugValuePlace(debug, program, type)
+    if (pointerIsNull(place.type)) return
+    val file = debug.functionFiles[functionId]
+    val line = bootstrapLlvmDebugDeclarationLine(debug, functionId, position)
     val scopeFile = if (file >= 0 && file < debug.files.size) debug.files[file] else debug.unitFile
     val variable = if (argument > 0)
         LLVMDIBuilderCreateParameterVariable(debug.builder, subprogram, name, name.size, i32(argument), scopeFile,
@@ -803,6 +866,7 @@ fun bootstrapLlvmDebugDeclareFunction(
     )
     LLVMSetSubprogram(llvmFunction, subprogram)
     debug.subprograms[functionId] = subprogram
+    if (debug.variables) bootstrapLlvmDebugLoops(debug, function, functionId, scopeFile)
     return
 }
 
@@ -813,10 +877,10 @@ fun bootstrapLlvmDebugLocate(
     var debug: BootstrapLlvmDebug,
     backend: BootstrapLlvmBackend,
     functionId: int,
-    position: int
+    position: int, index: int
 ): void {
     if (!debug.enabled) return
-    val subprogram = debug.subprograms[functionId]
+    val subprogram = bootstrapLlvmDebugScope(debug, functionId, index)
     if (pointerIsNull(subprogram)) return
     val file = debug.functionFiles[functionId]
     var line = debug.currentLine
@@ -965,9 +1029,13 @@ fun bootstrapLlvmDebugFinish(
                 var instruction = LLVMGetFirstInstruction(block)
                 while (!pointerIsNull(instruction)) {
                     val location = LLVMInstructionGetDebugLoc(instruction)
-                    if (pointerIsNull(location) || !bootstrapLlvmDebugSame(
-                        LLVMDILocationGetScope(location), subprogram
-                    )) LLVMInstructionSetDebugLoc(instruction, fallback)
+                    if (pointerIsNull(location)) LLVMInstructionSetDebugLoc(instruction, fallback)
+                    else {
+                        val scope = LLVMDILocationGetScope(location)
+                        if (!bootstrapLlvmDebugSame(scope, subprogram) && (!debug.variables ||
+                            debug.loopOwners.get(bootstrapLlvmDebugAddress(scope)) != bootstrapLlvmDebugAddress(subprogram)))
+                            LLVMInstructionSetDebugLoc(instruction, fallback)
+                    }
                     instruction = LLVMGetNextInstruction(instruction)
                 }
                 block = LLVMGetNextBasicBlock(block)
