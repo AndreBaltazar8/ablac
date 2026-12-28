@@ -115,4 +115,9 @@ for flag in -w --write; do
     [[ $status == 2 && ! -s out ]]
     grep -F 'formats files in place' err >/dev/null
 done
+
+status=0
+"$compiler" test --project . >out 2>err || status=$?
+[[ $status == 2 && ! -s out ]]
+grep -F 'ablac test tests' err >/dev/null
 echo 'CLI help passed'
