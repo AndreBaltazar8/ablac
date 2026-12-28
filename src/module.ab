@@ -5406,7 +5406,6 @@ fun bootstrapValidateStrictImports(
     // The names some module declares as a type, which a type annotation can
     // name (`: never` is the built-in type, whatever values are called).
     val typeNames = bootstrapStringSet()
-    val prefixedDeclaring: Map<string, array<int>> = Map()
     var module = 0
     while (module < snapshots.size) {
         val prefixed = strictSummary.targetPrefix(snapshots[module].path) != ""
@@ -5414,12 +5413,6 @@ fun bootstrapValidateStrictImports(
             if ((declaration.kind == "class" || declaration.kind == "interface" ||
                 declaration.kind == "type") && !bootstrapIsMachineValueType(declaration.name)) {
                 typeNames.add(declaration.name)
-            }
-            if (prefixed && !declaration.isPrivate && declaration.name != "" &&
-                bootstrapDeclarationNamesModuleMember(declaration)) {
-                val holders = prefixedDeclaring.get(declaration.name)
-                if (holders == null) prefixedDeclaring.set(declaration.name, [module])
-                else if (holders[holders.size - 1] != module) holders.append(module)
             }
             if (!prefixed && declaration.extensionOwner == "" &&
                 !declaration.isPrivate && declaration.name != "" &&
@@ -5503,7 +5496,7 @@ fun bootstrapValidateStrictImports(
             val findings = bootstrapStrictImportFindings(
                 snapshot, names, declaring, functionsOnly, classes, classMembers, visible, typeNames,
                 !fullModules.has(snapshot.path), !contractRoots.has(snapshot.path),
-                independent, uses, aliases, strictSummary, prefixedDeclaring
+                independent, uses, aliases, strictSummary, snapshots
             )
             if (checkUses) {
                 // A plain import of a module whose names carry an alias prefix (from an alias of it, or of a module that
@@ -6161,6 +6154,19 @@ fun bootstrapStrictReceiverAhead(tokens: array<BootstrapToken>, index: int): boo
     at < tokens.size && tokens[at].kind() == BOOTSTRAP_TOKEN_DOT
 }
 
+/** Whether a visible module that is imported under an alias somewhere declares `name`. */
+fun bootstrapStrictPrefixedDeclares(name: string, visible: array<bool>, snapshots: array<BootstrapModuleSnapshot>,
+    summary: BootstrapAliasSummary): bool {
+    for (module in 0 until snapshots.size) {
+        if (!visible[module] || summary.targetPrefix(snapshots[module].path) == "") continue
+        for (declaration in snapshots[module].discovery.declarations) {
+            if (declaration.name == name && !declaration.isPrivate &&
+                bootstrapDeclarationNamesModuleMember(declaration)) return true
+        }
+    }
+    false
+}
+
 fun bootstrapStrictImportFindings(
     snapshot: BootstrapModuleSnapshot,
     names: BootstrapStringSet,
@@ -6178,8 +6184,7 @@ fun bootstrapStrictImportFindings(
     var uses: array<bool>,
     aliases: array<BootstrapModuleAlias>,
     summary: BootstrapAliasSummary,
-    // The modules that declare each name under a prefix (imported under an alias somewhere), by the name as written.
-    prefixedDeclaring: Map<string, array<int>>
+    snapshots: array<BootstrapModuleSnapshot>
 ): array<BootstrapStrictImportFinding> {
     val result: array<BootstrapStrictImportFinding> = []
     val source = snapshot.source
@@ -6300,12 +6305,8 @@ fun bootstrapStrictImportFindings(
                     }
                     if (other) seen = true
                 }
-                if (!seen) {
-                    val prefixed = prefixedDeclaring.get(text)
-                    if (prefixed != null) {
-                        for (candidate in prefixed) if (visible[candidate]) seen = true
-                    }
-                }
+                // (`declaring` leaves out the modules imported under an alias somewhere.)
+                if (!seen) seen = bootstrapStrictPrefixedDeclares(text, visible, snapshots, summary)
                 var enclosing = -1
                 if (!seen) {
                     if (ordered) {
