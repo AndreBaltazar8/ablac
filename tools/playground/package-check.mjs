@@ -61,6 +61,17 @@ try {
     const boundedModule = await host.boundedCompiler(wasm);
     const boundedRun = await host.run(boundedModule, base, new Map([["main.ab", source]]));
     if (!boundedRun.ok || boundedRun.stdout !== "package ok\n" || boundedRun.status !== 7) fail(`the bounded module ran as ${JSON.stringify({ ok: boundedRun.ok, status: boundedRun.status, stdout: boundedRun.stdout })}`);
+    // A build function queues work. It must not report a successful run
+    // when no native driver will produce the requested file.
+    const build = new Map([
+        ["main.ab", 'import "abla/wasm/build"\nval built = #wasmBuildModule("split", "share.ab", "split.wasm", fast = true, cache = false)\nfun main: int = if (built) 0 else 1\n'],
+        ["share.ab", '@export("share")\nfun share(n: int): int = n\n'],
+    ]);
+    for (const result of [await host.run(boundedModule, base, build), await host.compileGuest(boundedModule, base, build)]) {
+        const text = result.diagnostics ?? result.stderr;
+        if (result.ok || !result.status || !text.includes("E_BUILD_COMMAND_UNSUPPORTED") ||
+            !text.includes("ablac build main.ab")) fail("unsupported build: " + text);
+    }
     // The evaluator aliases main.ab. The direct emitter doesn't. Two errors
     // with the same code and name still need their own types and UTF-16 ranges.
     const syntax = new Map([["main.ab", "fun main: int = 2 +\n"]]);
