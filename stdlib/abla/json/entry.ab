@@ -3504,6 +3504,34 @@ fun JsonObjectReader.readString(): string {
     jsonObjectStringFallback(this)
 }
 
+// The opening quote is already in bounds. Each group consumes at most
+// four bytes. Resume at the first unconsumed byte, including escapes.
+private @inline trusted fun jsonShortPlainEnd(
+    source: string, data: int, begin: int, size: int
+): int {
+    var end = begin
+    val stop = if (size - begin > 16) begin + 16 else size
+    while (end <= stop - 4) {
+        val b0 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
+        if (b0 == 34) return end
+        if (b0 < 32 || b0 >= 128 || b0 == 92) break
+        end += 1
+        val b1 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
+        if (b1 == 34) return end
+        if (b1 < 32 || b1 >= 128 || b1 == 92) break
+        end += 1
+        val b2 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
+        if (b2 == 34) return end
+        if (b2 < 32 || b2 >= 128 || b2 == 92) break
+        end += 1
+        val b3 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
+        if (b3 == 34) return end
+        if (b3 < 32 || b3 >= 128 || b3 == 92) break
+        end += 1
+    }
+    return jsonPlainStringEnd(source, end, size)
+}
+
 // Scan a bounded ASCII prefix without allocating. Resume at the first
 // unconsumed byte so the full scanner sees any escape or UTF-8 lead.
 // Keep the original quote and content offsets for limits and errors.
@@ -3516,21 +3544,7 @@ private trusted fun jsonObjectReadCompact(var reader: JsonObjectReader): string 
         if (ablaUnsafeLoadU8(nativePointerFromAddress(data + quote)) == 34) {
             reader.expectingValue = false
             val begin = quote + 1
-            var end = begin
-            var closed = false
-            val stop = if (size - begin > 16) begin + 16 else size
-            while (end < stop) {
-                val byte = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
-                if (byte == 34) {
-                    closed = true
-                    break
-                }
-                if (byte < 32 || byte >= 128 || byte == 92) break
-                end += 1
-            }
-            if (!closed) {
-                end = jsonPlainStringEnd(source, end, size)
-            }
+            val end = jsonShortPlainEnd(source, data, begin, size)
             if (end >= begin && end - begin <= reader.state.limits.maximumStringBytes) {
                 reader.state.offset = end + 1
                 return source.slice(begin, end)
