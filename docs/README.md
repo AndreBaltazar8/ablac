@@ -7,6 +7,27 @@ New to Abla? Start with [the learning path](tour/README.md): install the
 compiler, then work through short chapters with runnable, output-checked
 examples. The [compact guide](guide.md) is a single-page refresher.
 
+## Find an example by task
+
+Know the name already? [Generate the library reference](standard-library.md)
+with `ablac doc` to look up a signature. Otherwise start here.
+
+| Task | Examples |
+|---|---|
+| Files | [Read a file line by line](stdlib/system.md#buffered-lines) · [Write a file atomically](stdlib/system.md#files-ablafs) · [Rename a file](stdlib/system.md#rename-a-file) · [Get a file extension](stdlib/system.md#files-ablafs) · [Walk a directory recursively](stdlib/system.md#walking-a-directory-tree) |
+| Commands | [Parse command line arguments](stdlib/args.md) · [Read environment variables](stdlib/system.md#processes-ablaprocess) · [Run a command and get its output](stdlib/system.md#check-a-commands-result) |
+| Terminal | [Print to stderr](stdlib/system.md#console-ablaio) · [Read a password without echo](stdlib/system.md#prompts-colour-and-hidden-input) · [Get terminal width](stdlib/system.md#prompts-colour-and-hidden-input) |
+| Text | [Split a string by comma](stdlib/text.md#ablatext-string-helpers) · [Replace all matches](stdlib/regex.md) · [Count characters in a string](stdlib/text.md#ablatext-unicode) |
+| Numbers | [Convert string to number](stdlib/numbers.md#ablainteger) · [Parse a decimal](stdlib/text.md#finite-readings) · [Format money](stdlib/numbers.md#money-in-cents) · [Round a number](stdlib/numbers.md#ablamath) · [Random number](stdlib/numbers.md#ablarandom) |
+| Dates | [Current time](stdlib/system.md#time-ablaprocesstime) · [Parse a date with timezone offset](stdlib/security-and-dates.md#log-timestamps-with-offsets) · [Add a month to a date](stdlib/security-and-dates.md#a-due-date-one-month-later) · [Days between dates](stdlib/security-and-dates.md#days-between-dates) |
+| Collections | [Sort by two fields](stdlib/arrays.md#sort-by-two-fields) · [Remove duplicates from an array](stdlib/arrays.md#hash-sets) · [Group by key](coming-from-python.md#group-values-under-a-key) · [Check if a map contains a key](language.md#maps) |
+| CSV and JSON | [Read CSV with quoted fields](stdlib/csv.md) · [Write CSV](stdlib/csv.md#write-one-record) · [Read a JSON file](json.md#serve-a-count-from-a-json-file) · [Parse JSON arrays](json.md#read-an-array-of-records) · [Convert to JSON](json.md#pretty-print-an-object) |
+| HTTP clients | [Make an HTTP GET request](networking.md#check-a-json-response-before-reading-it) · [Post JSON](networking.md#send-file-names-to-a-json-api) · [Request timeout](networking.md#request-timeouts) · [Retry a request](networking.md#limit-concurrent-gets-and-retry-once) |
+| Servers | [Serve static files](networking.md#serve-one-small-text-file) · [Read a cookie](networking.md#reading-and-setting-a-session-cookie) · [Handle form data](networking.md#reading-a-submitted-html-form) · [Connect to PostgreSQL](networking.md#share-one-postgresql-connection) |
+| Binary data | [Hash a file](stdlib/system.md#hash-a-file-in-chunks) · [Encode Base64](stdlib/security-and-dates.md#ablacrypto) · [Gzip a string](standard-library.md#gzip-a-string) |
+| Concurrency | [Split work across threads](concurrency.md#two-workers-ordered-results) · [Wait for all tasks](concurrency.md#tasks) · [Stop on Ctrl-C](concurrency.md#ctrl-c-while-waiting-for-input) |
+| Tests and debugging | [Run one test](stdlib/testing.md) · [Repeat a flaky test](stdlib/testing.md#reproduce-an-intermittent-failure) · [Debug a panic](debugging.md#where-to-start) · [Measure memory usage](stdlib/system.md#resource-use-ablaprocessmetrics) |
+
 ## Writing Abla
 
 | Document | What it covers |
