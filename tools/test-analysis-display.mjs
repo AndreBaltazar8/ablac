@@ -38,6 +38,9 @@ const [[fileRead]] = snapshots([['import "abla/io"\nfun main { val text = readFi
 assert.match(fileRead[0].display.help[0], /Path\("notes"\)/)
 assert.ok(!fileRead[0].fixes?.some(f => f.title.includes('readLine')))
 
+const [[calendar]] = snapshots([['import "abla/date"\nfun main { val y = utcIso8601Parse("2026-03-04").year }\n']])
+assert.match(calendar[0].display.help[0], /pass the time to `utcDate`/)
+
 const main = 'import "other.ab"\nfun main { val text: int = "1" }\n'
 const lib = '// same spelling!\nfun away { val text: int = true }\n'
 const changed = main.replace('"1"', 'false')

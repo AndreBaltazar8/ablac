@@ -382,3 +382,33 @@ accept <<'AB'
 import "abla/test"
 fun main: int { expectEqual(1 + 2, 3); expect(true, "works"); testsPassed() }
 AB
+
+reject 3 <<'AB'
+fun main {
+    val a = Date.now()
+    val b = LocalDate.parse("2026-03-04")
+    val c = now()
+}
+AB
+has 'Use `realtimeMilliseconds()`'
+has 'For YYYY-MM-DD, use `utcIso8601Parse`'
+has 'Use `utcNow()`'
+reject 1 <<'AB'
+import "abla/date"
+fun main { val y = utcIso8601Parse("2026-03-04").year }
+AB
+has 'pass the time to `utcDate` before reading `.year`'
+reject 1 <<'AB'
+fun main { val a = Date.now(1) }
+AB
+if grep -F realtimeMilliseconds "$tmp/errors"; then exit 1; fi
+accept <<'AB'
+import "abla/date"
+import "abla/process/time"
+fun main {
+    val ms = utcIso8601Parse("2026-03-04") ?? return
+    val year = utcDate(ms).year
+    val now = realtimeMilliseconds()
+    val today = utcNow()
+}
+AB

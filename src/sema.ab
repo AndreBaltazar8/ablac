@@ -23505,6 +23505,10 @@ fun bootstrapInferMember(
             if (bootstrapPendingTypedHelp == "" && privateField == "" &&
                 (bootstrapCollectSentences || analyzer.display != null)) {
                 bootstrapPendingTypedHelp = bootstrapWrappedMember(analyzer, receiver, expression, false)
+                if (receiver == "nullable:i64" && (expression.text == "year" || expression.text == "month" || expression.text == "day") &&
+                    expression.children[0].kind == "call" && expression.children[0].text == "utcIso8601Parse" &&
+                    !analyzer.hasVisibleLocal("utcIso8601Parse") && bootstrapFunctionFrom(analyzer, "utcIso8601Parse", "date"))
+                    bootstrapPendingTypedHelp = "`utcIso8601Parse` returns UTC milliseconds or `null`. Check for null, then pass the time to `utcDate` before reading `.${expression.text}`."
                 if (expression.text == "suffix" && receiver == "Path" && bootstrapCliTypeFrom(analyzer, receiver, "sys/linux/fs"))
                     bootstrapPendingTypedHelp = "Call `${bootstrapRepairReceiver(analyzer, expression.children[0])}.extension()` for the extension without the dot, or an empty string if absent."
                 if (expression.text == "ok" && receiver == "HttpClientResult" && bootstrapCliTypeFrom(analyzer, receiver, "http"))
@@ -25829,10 +25833,10 @@ fun bootstrapHandleMemberHeadline(var analyzer: BootstrapAnalyzer, receiver: str
     if ((bootstrapCollectSentences || analyzer.display != null) && bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = repair
 }
 
-private fun bootstrapStaticCall(tree: BootstrapExpression, receiver: BootstrapExpression): BootstrapExpression? {
-    if (tree.kind == "member.call" && tree.children.size == 2 && tree.children[0] == receiver) return tree
+private fun bootstrapStaticCall(tree: BootstrapExpression, receiver: BootstrapExpression, arity: int = 1): BootstrapExpression? {
+    if (tree.kind == "member.call" && tree.children.size == arity + 1 && tree.children[0] == receiver) return tree
     for (child in tree.children) {
-        val found = bootstrapStaticCall(child, receiver)
+        val found = bootstrapStaticCall(child, receiver, arity)
         if (found != null) return found
     }
     null
@@ -25841,13 +25845,17 @@ private fun bootstrapStaticCall(tree: BootstrapExpression, receiver: BootstrapEx
 private fun bootstrapIdentifierRepair(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
     val name = expression.text
     if (name == "undefined") return "Use `null` with a nullable type for a missing value."
+    if (name == "Date" && bootstrapStaticCall(analyzer.currentBody, expression, 0)?.text == "now")
+        return "Use `realtimeMilliseconds()` from `abla/process/time` for milliseconds since the Unix epoch."
     if (name == "Task" || name == "File" || name == "Int32" || name == "int" ||
-        name == "Promise" || name == "Date" || name == "JSON") {
+        name == "Promise" || name == "Date" || name == "LocalDate" || name == "JSON") {
         val call = bootstrapStaticCall(analyzer.currentBody, expression) ?? return "Check its spelling or declare it before use."
         val method = call.text
         val arg = call.children[1]
         if (name == "Promise" && method == "all")
             return "Awaiting tasks one at a time runs them sequentially. For parallel blocking work, start each `thread { … }` before awaiting any of them."
+        if (name == "LocalDate" && method == "parse")
+            return "For YYYY-MM-DD, use `utcIso8601Parse` from `abla/date`. It returns UTC milliseconds or `null`. After checking for null, pass the time to `utcDate`."
         if (name == "Date" && method == "parse")
             return "For RFC 3339 timestamps, use `rfc3339Parse` from `abla/date/rfc3339`. It returns UTC milliseconds or `null` for invalid input."
         if (name == "JSON" && method == "stringify")
@@ -25930,6 +25938,7 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
     if (name == "match" && call.children.size == 2 && call.children[1].kind == "lambda")
         return "Use `when (n) { 1 -> … else -> … }` to match a value."
     if (arguments.size == 0) {
+        if (name == "now") return "Import `abla/process/time`. Use `utcNow()` for a UTC date or `realtimeMilliseconds()` for milliseconds since the Unix epoch."
         if (name == "Dictionary" || name.startsWith("Dictionary<") || name == "HashMap" || name.startsWith("HashMap<"))
             return "Use `Map` for a hash map, for example `val counts = Map<string, int>()`."
         if (name == "List" || name.startsWith("List<") || name == "Vec" || name.startsWith("Vec<"))
