@@ -170,6 +170,42 @@ grep -q 'compile.effect-denied:filesystem.read' "$output_directory/fs-read-denie
 grep -q 'printed at compile time: 42' "$output_directory/print-only.compile.out"
 expect_42 "$cases/print-only" "$output_directory/print-only"
 
+# A second spelling must not turn a print into a native syscall or let
+# readLine bypass process.io. Force the evaluator even on a JIT host.
+(
+    cd "$output_directory"
+    export ABLA_COMPILE_EVAL=interp
+    cat > print.ab <<'AB'
+import "abla/io" as io
+fun value: int {
+    io.print("out")
+    io.println("put")
+    io.eprint("err")
+    io.eprintln("or")
+    42
+}
+fun main: int = #value()
+AB
+    "$compiler" build print.ab -o printed --no-cache >printed.out 2>printed.err
+    printf 'output\n' | cmp - printed.out
+    printf 'error\n' | cmp - printed.err
+    for alias in plain qualified; do
+        suffix='' prefix=''
+        if [[ $alias == qualified ]]; then suffix=' as io' prefix='io.'; fi
+        cat > read.ab <<AB
+import "abla/io"$suffix
+fun value: int = ${prefix}readLine().size
+fun main: int = #value()
+AB
+        if "$compiler" --emit-llvm read.ab </dev/null >read.ll 2>read.err; then
+            echo "compile-time $alias readLine ran without process.io" >&2
+            exit 1
+        fi
+        grep -Fxq 'error[E_SEMANTIC]: compile.effect-denied:process.io:value->readLine' read.err
+        ! grep -q 'trusted.native' read.err || exit 1
+    done
+)
+
 # A failed read is journaled: the cached build is not reused once the file exists.
 rm -rf "$cases/fs-cache/build" "$cases/fs-cache/late.txt"
 (cd "$cases/fs-cache" && "$compiler" build main.ab -o "$output_directory/fs-cache" >/dev/null)

@@ -61,6 +61,41 @@ try {
     const boundedModule = await host.boundedCompiler(wasm);
     const boundedRun = await host.run(boundedModule, base, new Map([["main.ab", source]]));
     if (!boundedRun.ok || boundedRun.stdout !== "package ok\n" || boundedRun.status !== 7) fail(`the bounded module ran as ${JSON.stringify({ ok: boundedRun.ok, status: boundedRun.status, stdout: boundedRun.stdout })}`);
+    // abla/text/render imports abla/io under an alias. Even the wrapper's
+    // own eprintln must still reach the provider, never the native body.
+    const point = await run(`import "abla/io"
+import "abla/text/render"
+class Point(val x: int, val y: int) : Text {
+    fun text(): string = "(\${x}, \${y})"
+}
+fun main {
+    val point = Point(3, 4)
+    println("start at $point")
+}
+`);
+    if (!point.ok || point.stdout !== "start at (3, 4)\n") fail("Point: " + point.diagnostics);
+    const streams = await host.run(boundedModule, base, new Map([
+        ["main.ab", `import "abla/io" as io
+import "./other.ab"
+fun main: int {
+    io.print("Hello ")
+    io.println(io.readLine())
+    io.eprint("error ")
+    io.eprintln("stream")
+    other()
+    42
+}
+`],
+        ["other.ab", 'import "abla/io" as console\nfun other { console.println("other") }\n'],
+    ]), { stdin: "Ada\n" });
+    if (!streams.ok || streams.status !== 42 || streams.stdout !== "Hello Ada\nother\n" ||
+        streams.diagnostics !== "error stream") fail("aliased streams: " + JSON.stringify(streams).slice(0, 800));
+    for (const path of ["io.ab", "local/abla/io/entry.ab"]) {
+        const local = await run(`import "./${path}" as io
+fun main: int = io.println("local")
+`, [[path, 'fun println(value: string): int = if (value == "local") 37 else 1\n']]);
+        if (!local.ok || local.status !== 37 || local.stdout !== "") fail(`user ${path}: ${JSON.stringify(local).slice(0, 600)}`);
+    }
     // A build function queues work. It must not report a successful run
     // when no native driver will produce the requested file.
     const build = new Map([
