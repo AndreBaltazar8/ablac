@@ -33,6 +33,17 @@ clang "$project_root/tests/cases/program-build/export-caller.c" \
 "$output_directory/foreign-caller"
 echo "foreign export: owned bytes survive GC, concatenation, callbacks, and checked results"
 
+# A string parameter is the export's own copy: the library keeps it while the caller reuses its buffer.
+for mode in "" --fast; do
+    kept_library=$output_directory/libretained$mode.so
+    if [[ $(uname -s) == Darwin ]]; then kept_library=$output_directory/libretained$mode.dylib; fi
+    "$compiler" build "$cases/retained.ab" $mode --emit shared-library -o "$kept_library"
+    clang "$cases/retained-caller.c" "$kept_library" -Wl,-rpath,"$output_directory" \
+        -o "$output_directory/retained-caller$mode"
+    "$output_directory/retained-caller$mode" || { echo "foreign export: a kept string parameter changed (${mode:-release})" >&2; exit 1; }
+done
+echo "foreign export: kept string parameters survive the caller's buffer"
+
 # A `by lazy` body that panics while the reader's region is left, contained by a checked export.
 lazy_library=$output_directory/liblazychecked.so
 if [[ $(uname -s) == Darwin ]]; then lazy_library=$output_directory/liblazychecked.dylib; fi

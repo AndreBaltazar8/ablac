@@ -133,7 +133,7 @@ grep -q '"name":"value","abi":"bytes","lowering":\["pointer","u64"\],"ownership"
     "$output_directory/libabla_app.so.abi.json"
 grep -q '^define i64 @abla_app_bytes_score(ptr' \
     "$output_directory/libabla_app.so.ll"
-grep -q 'call void @abla_string_static' \
+grep -q 'call void @abla_string_from_foreign' \
     "$output_directory/libabla_app.so.ll"
 grep -q '"abi":"owned-bytes-handle","ownership":"owned"' \
     "$output_directory/libabla_app.so.abi.json"
