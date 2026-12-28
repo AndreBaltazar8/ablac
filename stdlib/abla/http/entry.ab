@@ -5,6 +5,7 @@ import "abla/net"
 import "abla/sys/linux/process"
 import "abla/sys/linux/io"
 import "abla/text"
+import "abla/simd/target"
 import "abla/bytes"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
@@ -1063,6 +1064,10 @@ fun httpParseRequestFrom(input: string, peer: SocketPeerAddress?): HttpRequest =
     else if (ablaAtCompileTime()) httpParseRequestChecked(input, peer)
     else httpParseRequestNative(input, peer)
 
+private @inline fun httpWordReads(): bool =
+    simdTargetArch() == SIMD_ARCH_X86_64 || simdTargetArch() == SIMD_ARCH_AARCH64 ||
+        simdTargetArch() == SIMD_ARCH_WASM
+
 private trusted fun httpParseRequestNative(input: string, peer: SocketPeerAddress?): HttpRequest {
     val sourceSize = input.size
     // No call or allocation occurs between this acquisition and the first
@@ -1103,6 +1108,18 @@ private trusted fun httpParseRequestNative(input: string, peer: SocketPeerAddres
         scan = scan + 1
     }
     if (firstSpace >= 0) {
+        // A whole word of ordinary target bytes needs no per-byte tests.
+        // Fall back at the start of the group on a space, control, '?'
+        // or non-ASCII byte. A borrow can only cause an earlier fallback.
+        if (httpWordReads()) {
+            while (scan <= sourceSize - 8) {
+                val word = ablaUnsafeLoadI64(nativePointerFromAddress(sourceData + scan))
+                val question = word ^ 0x3f3f3f3f3f3f3f3f
+                if (((word | (word - 0x2121212121212121) |
+                    (question - 0x0101010101010101)) & -9187201950435737472) != 0) break
+                scan = scan + 8
+            }
+        }
         while (scan < last) {
             val byte = ablaUnsafeLoadU8(nativePointerFromAddress(sourceData + scan))
             if (byte < 33) {
@@ -1155,6 +1172,12 @@ private trusted fun httpParseRequestNative(input: string, peer: SocketPeerAddres
     }
     if (secondSpace >= 0) {
         // Version contents remain ignored, exactly as in the checked parser; a control byte in them is flagged.
+        // Skip eight non-control bytes only. The same loop still
+        // recognizes CRLF and the separate version check stays in place.
+        if (httpWordReads() && scan <= sourceSize - 8) {
+            val word = ablaUnsafeLoadI64(nativePointerFromAddress(sourceData + scan))
+            if (((word | (word - 0x2020202020202020)) & -9187201950435737472) == 0) scan = scan + 8
+        }
         while (scan < last) {
             val byte = ablaUnsafeLoadU8(nativePointerFromAddress(sourceData + scan))
             if (byte < 32) {
