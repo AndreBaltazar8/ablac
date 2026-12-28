@@ -11,7 +11,58 @@ dependency.
 
 ## Read an array of records
 
-If you want one class instance per row, start with `jsonArrayReader`.
+For a class per row, import `abla/json/records` and name the result you
+want. The decoder reads the fields directly from the text. A single
+object takes `jsonDecodeAs<Order>(text)`.
+
+```abla
+import "abla/io"
+import "abla/json/records"
+import "abla/result"
+
+class Order(val id: int, val name: string, val price: int)
+
+fun orders(text: string): Result<array<Order>> =
+    jsonDecodeAs<array<Order>>(text)
+
+fun main {
+    val result = orders("[{\"price\":250,\"id\":1,\"name\":\"tea\",\"stock\":3}]")
+    if (result is Err) {
+        println(result.error.message)
+        return
+    }
+    for (row in result.value) println("${row.name} ${row.price}")
+}
+// output:
+// tea 250
+```
+
+Fields can come in any order. Keys match the constructor field names
+exactly after JSON escapes are decoded. Extra fields are ignored, including
+`stock` above. Repeated keys are errors, even in an ignored object.
+An absent field takes its literal default, then `null` if nullable.
+Otherwise it is required. An explicit `null` needs a nullable field even
+when a default exists.
+
+Use plain classes with `val` or `var` constructor fields, strings, booleans,
+`int`, finite `f64`, arrays and nullable values. Classes can nest but cannot
+refer back to themselves or own resources. An `int` needs an integer token
+in range. The decoder refuses `"3"`, `3.0` and `3e0` for it.
+
+An `Err` gives the field path and the zero-based byte offset. A missing
+field points at the closing brace. The decoder never returns part of the
+array. Pass [limits](#strict-parsing) as the second argument to
+`jsonDecodeAs`, for example `jsonDecodeAs<array<Order>>(text, limits)`.
+The duplicate check stays on even if the limits allow repeated keys.
+
+Use `error.code` to distinguish `json.missing`, `json.duplicate`,
+`json.null`, `json.type`, `json.range` and `json.syntax`. Limit failures
+keep the parser codes `input_limit`, `depth_limit`, `node_limit` and
+`string_limit`.
+
+### Read only the fields you need
+
+For a running total or a custom conversion, use `jsonArrayReader`.
 It reads directly from the input string without building a tree of
 `Json` values. Use `nextExpectedRaw` only when the producer guarantees
 the field order and unescaped names. For other objects, read each key

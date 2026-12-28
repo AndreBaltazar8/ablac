@@ -1,0 +1,155 @@
+// Decode directly into ordinary constructor fields. The compiler specializes
+// this template for the requested shape. There is no runtime type lookup.
+import "abla/json"
+import "abla/result"
+import "abla/text"
+
+/** Decode a JSON value, ignoring unknown fields and rejecting repeated keys.
+ *  See docs/json.md for supported types and how errors identify a field. */
+@__abla_json_records
+fun <T> jsonDecodeAs(source: string, limits: JsonLimits = jsonDefaultLimits()): Result<T> =
+    failed<T>("json.schema", "A concrete JSON record type is required.")
+
+private fun recordState(source: string, limits: JsonLimits): JsonParserState {
+    val strict = if (limits.rejectDuplicateKeys) limits else JsonLimits(
+        limits.maximumBytes, limits.maximumDepth, limits.maximumNodes,
+        limits.maximumStringBytes, limits.maximumObjectMembers, true
+    )
+    val state = JsonParserState(source, strict, 0, 0, "", "", 0)
+    if (limits.maximumBytes <= 0 || limits.maximumDepth <= 0 || limits.maximumDepth > 256 ||
+        limits.maximumNodes <= 0 || limits.maximumStringBytes <= 0 || limits.maximumObjectMembers <= 0) {
+        state.fail("input_limit", "invalid JSON parser limits", 0)
+    } else if (source.size > limits.maximumBytes) {
+        state.fail("input_limit", "input exceeds byte limit", limits.maximumBytes)
+    } else if (!source.isValidUtf8()) {
+        state.fail("invalid_unicode", "invalid UTF-8", utf8Info(source).errorOffset)
+    }
+    state
+}
+
+private @inline fun recordCount(var state: JsonParserState, depth: int): bool {
+    state.nodes += 1
+    if (depth > state.limits.maximumDepth || state.nodes > state.limits.maximumNodes) {
+        jsonSkipWhitespace(state)
+        if (depth > state.limits.maximumDepth) state.fail("depth_limit", "nesting limit exceeded", state.offset)
+        else state.fail("node_limit", "node limit exceeded", state.offset)
+        return false
+    }
+    true
+}
+
+private fun recordRoot(): string = "$"
+private fun recordIndex(index: int): string = "[$index]"
+private fun recordIssue(path: string, offset: int, reason: string): string =
+    "$path at byte $offset $reason"
+
+private fun recordKey(name: string): string {
+    if (name.size > 0) {
+        for (i in 0 until name.size) {
+            val b = name[i]
+            if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 ||
+                (i != 0 && b >= 48 && b <= 57)) continue
+            return "[${jsonStringify(jsonString(name))}]"
+        }
+        return ".$name"
+    }
+    "[\"\"]"
+}
+
+private fun recordBegin(text: string, offset: int): int {
+    var i = offset
+    while (i < text.size) {
+        val b = text[i]
+        if (b != 32 && b != 9 && b != 13 && b != 10 && b != 44) break
+        i += 1
+    }
+    i
+}
+
+private fun recordRange(state: JsonParserState, path: string, start: int): Failure =
+    Failure("json.range", recordIssue(path, recordBegin(state.source, start), "number out of range"))
+
+private fun recordProblem(state: JsonParserState, path: string, start: int, expected: string): Failure {
+    if (state.errorCode.endsWith("_limit") || state.errorCode == "invalid_unicode" || expected == "") {
+        val code = if (state.errorCode.endsWith("_limit")) state.errorCode else "json.syntax"
+        return Failure(code, recordIssue(path, state.errorOffset, state.errorMessage))
+    }
+    // A typed read may reject valid JSON. Distinguish that from a broken
+    // token without rescanning any successful input.
+    val at = recordBegin(state.source, start)
+    val validation = jsonValidate(state.source, state.limits)
+    if (!validation.succeeded) {
+        val problem = validation.error
+        return Failure("json.syntax", recordIssue(path, problem.byteOffset, problem.message))
+    }
+    if (at < state.source.size && state.source[at] == 110) {
+        return Failure("json.null", recordIssue(path, at, "expected $expected"))
+    }
+    if (expected == "int" && at < state.source.size) {
+        var i = at
+        if (state.source[i] == 45) i += 1
+        while (i < state.source.size && state.source[i] >= 48 && state.source[i] <= 57) i += 1
+        if (i > at && (i == state.source.size ||
+            (state.source[i] != 46 && state.source[i] != 101 && state.source[i] != 69))) {
+            return recordRange(state, path, start)
+        }
+    }
+    Failure("json.type", recordIssue(path, at, "expected $expected"))
+}
+
+private fun recordKeyError(state: JsonParserState, path: string, start: int, key: string): Failure {
+    if (state.errorCode == "duplicate_key") {
+        return Failure("json.duplicate", recordIssue(path + recordKey(key),
+            recordBegin(state.source, start), "duplicate key"))
+    }
+    recordProblem(state, path, start, "")
+}
+
+// The skip operation doesn't allocate a path. On failure alone, descend
+// through the child containing the bad byte to recover its name or index.
+private fun recordSkipped(state: JsonParserState, path: string, key: string, start: int): Failure {
+    var location = path + recordKey(key)
+    var begin = start
+    val end = state.errorOffset
+    for (depth in 0 until state.limits.maximumDepth) {
+        val probe = JsonParserState(state.source, state.limits, begin, 0, "", "", 0)
+        jsonSkipWhitespace(probe)
+        if (probe.offset >= end || probe.offset >= state.source.size) break
+        val root = JsonArrayReader(probe, false, false, true)
+        val before = begin
+        if (root.peek() == 5) {
+            val object = root.readObject()
+            while (probe.errorCode == "" && probe.offset <= end) {
+                val pos = probe.offset
+                val name = object.next()
+                if (object.done) break
+                if (probe.errorCode != "") {
+                    if (probe.errorCode == "duplicate_key") return recordKeyError(probe, location, pos, name)
+                    break
+                }
+                val at = probe.offset
+                object.skip()
+                if (probe.errorCode != "" || probe.offset > end) {
+                    begin = at
+                    location += recordKey(name)
+                    break
+                }
+            }
+        } else if (root.peek() == 4) {
+            val items = root.readArray()
+            var index = 0
+            while (probe.offset <= end && items.next()) {
+                val at = probe.offset
+                items.skip()
+                if (probe.errorCode != "" || probe.offset > end) {
+                    begin = at
+                    location += recordIndex(index)
+                    break
+                }
+                index += 1
+            }
+        }
+        if (begin == before) break
+    }
+    recordProblem(state, location, start, "")
+}

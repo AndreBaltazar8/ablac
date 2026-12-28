@@ -1,0 +1,256 @@
+// Specialize the internal abla/json/records template before the normal
+// generic rewrite. The result is checked and lowered like a written body.
+import "parser.ab"
+import "generic_types.ab"
+import "sema.ab"
+import "abla/text"
+
+class BootstrapJsonBody(val expression: BootstrapExpression, val diagnostics: string)
+
+private class RecordWriter(
+    val rootType: string,
+    val declarations: array<BootstrapDeclaration>,
+    val lines: array<string>,
+    val defaults: Map<string, BootstrapExpression>,
+    var diagnostics: string = "",
+    var count: int = 0
+) {
+    // The ordered, flat array has a fixed number of nodes per row.
+    // On mismatch the decoded key loop owns validation and diagnostics,
+    // including duplicates across the matched prefix and the rest.
+    fun compact(type: BootstrapGenericType): void {
+        if (type.head != "array" || type.arguments.size != 1) return
+        val row = this.schema(type.arguments[0].head) ?? return
+        val width = row.parameters.size
+        if (width == 0 || width > 512) return
+        val args: array<string> = []
+        val body: array<string> = []
+        var longest = 0
+        for (i in 0 until width) {
+            val name = row.parameters[i]
+            val kind = bootstrapNormalizeType(row.parameterTypes[i])
+            if (kind != "string" && kind != "i64" && kind != "bool") return
+            val read = recordScalar(kind)
+            if (name.size > longest) longest = name.size
+            body.append("if (!row.nextExpectedRaw(\"$name\")) break")
+            body.append("val f$i = row.read$read()")
+            args.append("f$i")
+        }
+        this.lines.append("if (limits.maximumDepth >= 3 && limits.maximumStringBytes >= $longest && limits.maximumObjectMembers >= $width) {")
+        this.lines.append("val rows: array<${row.name}> = []")
+        this.lines.append("val input = jsonArrayReader(source, limits)")
+        this.lines.append("val maximum = (limits.maximumNodes - 1) / ${width + 1}")
+        this.lines.append("while (input.next()) {")
+        this.lines.append("if (rows.size >= maximum) break")
+        this.lines.append("val row = input.readObject()")
+        this.lines.append(body.join("\n"))
+        this.lines.append("if (!row.finishNested()) break")
+        this.lines.append("rows.append(${row.name}(${args.join(", ")}))\n}")
+        this.lines.append("if (input.done && input.finish()) return Ok<T>(rows)\n}")
+    }
+
+    fun schema(name: string): BootstrapDeclaration? {
+        for (d in this.declarations) if (d.kind == "class" && d.name == name) return d
+        null
+    }
+
+    fun reject(d: BootstrapDeclaration, field: int, reason: string): void {
+        if (this.diagnostics != "") return
+        if (d.annotations.size > 0 && d.annotations[0] == "__abla_json_records") {
+            for (root in this.declarations) {
+                val call = recordSite(root, d.name, this.rootType)
+                if (call != "") {
+                    this.diagnostics = "error[E_SEMANTIC]: jsonDecodeAs: $reason\n$call"
+                    return
+                }
+            }
+        }
+        val at = if (field >= 0 && field < d.parameterDefaults.size) d.parameterDefaults[field].begin else d.begin
+        this.diagnostics = "error[E_SEMANTIC]: jsonDecodeAs: $reason\nsource[semantic]:${d.sourceIdentity}:$at:${at + 1}\n"
+    }
+
+    fun check(path: string, id: int, want: string): void {
+        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordProblem(state, $path, at$id, \"$want\"))")
+    }
+
+    fun value(type: BootstrapGenericType, input: string, path: string, owner: BootstrapDeclaration,
+        field: int, stack: string, depth: int, counted: bool = false): string {
+        if (this.diagnostics != "") return ""
+        if (depth > 32 || this.count >= 512) {
+            this.reject(owner, field, "the record schema is too large")
+            return ""
+        }
+        val id = this.count
+        this.count += 1
+        val v = "v$id"
+        val kind = type.head
+        val n = "reader$id"
+        if ((kind == "array" || kind == "nullable") && type.arguments.size != 1) {
+            this.reject(owner, field, "supply the element type")
+            return ""
+        }
+        this.lines.append("val at$id = state.offset")
+        if (!counted) this.lines.append("if (!recordCount(state, $depth)) return Err<T>(recordProblem(state, $path, at$id, \"value\"))")
+        if (kind == "nullable") {
+            this.lines.append("val $v: ${bootstrapGenericSourceType(type)} = if ($input.readNull()) {")
+            this.lines.append("null\n} else {")
+            val inner = this.value(type.arguments[0], input, path, owner, field, stack, depth, true)
+            this.lines.append("$inner\n}")
+            return v
+        }
+        val scalar = recordScalar(kind)
+        if (kind == "array") {
+            val inner = type.arguments[0]
+            val element = bootstrapGenericSourceType(inner)
+            this.lines.append("val $n = $input.readArray()")
+            this.check(path, id, "array")
+            this.lines.append("val $v: array<$element> = []\nwhile ($n.next()) {")
+            val sub = this.value(inner, n, "$path + recordIndex($v.size)", owner, field, stack, depth + 1)
+            this.lines.append("$v.append($sub)\n}")
+            this.check("$path + recordIndex($v.size)", id, "array")
+        } else if (scalar != "") {
+            this.lines.append("val $v = $input.read$scalar()")
+            this.check(path, id, if (kind == "i64") "int" else kind)
+            if (kind == "f64") this.lines.append("if ($v - $v != 0.0) return Err<T>(recordRange(state, $path, at$id))")
+        } else {
+            val found = this.schema(kind)
+            if (found == null || type.arguments.size != 0) {
+                this.reject(owner, field, "expected a plain class, array, string, int, f64 or bool")
+                return ""
+            }
+            if (found.isResource || stack.contains("|$kind|")) {
+                this.reject(owner, field, "a record cannot be a resource or contain itself")
+                return ""
+            }
+            this.lines.append("val $n = $input.readObject()")
+            this.check(path, id, "object")
+            this.objectFields(found, id, path, "$stack$kind|", depth)
+        }
+        v
+    }
+
+    // The reader tracks every decoded key, including skipped ones, so it
+    // also catches escaped duplicates. A required field needs no sentinel
+    // value: even zero, false and the empty string are present.
+    fun objectFields(row: BootstrapDeclaration, id: int, path: string, stack: string, depth: int): void {
+        val n = "reader$id"
+        val args: array<string> = []
+        val types: array<BootstrapGenericType> = []
+        for (i in 0 until row.parameters.size) {
+            val key = row.parameters[i]
+            if (row.parameterKinds[i] != "val" && row.parameterKinds[i] != "var") {
+                this.reject(row, i, "declare $key as a val or var field")
+                return
+            }
+            val child = bootstrapGenericParse(bootstrapNormalizeType(row.parameterTypes[i]))
+            types.append(child)
+            val fallback = row.parameterDefaults[i]
+            val local = "member${id}_$i"
+            val target = bootstrapGenericSourceType(child)
+            if (fallback.kind != "missing") {
+                if (!recordLiteral(fallback)) {
+                    this.reject(row, i, "use a literal default for $key")
+                    return
+                }
+                this.defaults.set("default$local", fallback)
+                this.lines.append("var $local: $target = default$local")
+            } else if (child.head == "nullable") this.lines.append("var $local: $target = null")
+            else this.lines.append("var $local: $target? = null")
+        }
+        this.lines.append("while (!$n.done) {\nval pos$id = state.offset\nval key$id = $n.next()")
+        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordKeyError(state, $path, pos$id, key$id))")
+        this.lines.append("if ($n.done) break")
+        for (i in 0 until row.parameters.size) {
+            val key = row.parameters[i]
+            this.lines.append("if (key$id == \"$key\") {")
+            val child = this.value(types[i], n, "$path + \".$key\"", row, i, stack, depth + 1)
+            this.lines.append("member${id}_$i = $child\ncontinue\n}")
+        }
+        this.lines.append("val skip$id = state.offset\nablaJsonSkipAtDepth(state, ${depth + 1})")
+        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordSkipped(state, $path, key$id, skip$id))")
+        this.lines.append("$n.expectingValue = false\n}")
+        for (i in 0 until row.parameters.size) {
+            val local = "member${id}_$i"
+            if (types[i].head != "nullable" && row.parameterDefaults[i].kind == "missing") {
+                this.lines.append("val present$local = $local ?? return failed<T>(\"json.missing\", recordIssue($path + \".${row.parameters[i]}\", state.offset - 1, \"missing required field\"))")
+                args.append("present$local")
+            } else args.append(local)
+        }
+        this.lines.append("val v$id = ${row.name}(${args.join(", ")})")
+    }
+}
+
+private fun recordLiteral(e: BootstrapExpression): bool =
+    e.kind == "integer" || e.kind == "float" || e.kind == "string" ||
+    e.kind == "true" || e.kind == "false" || e.kind == "null" ||
+    (e.kind == "unary-" && e.children.size == 1 &&
+        (e.children[0].kind == "integer" || e.children[0].kind == "float"))
+
+private fun recordScalar(kind: string): string = when (kind) {
+    "i64" -> "Integer"
+    "string" -> "String"
+    "bool" -> "Boolean"
+    "f64" -> "Number"
+    else -> ""
+}
+
+fun bootstrapJsonRecordBody(type: string, declarations: array<BootstrapDeclaration>,
+    template: BootstrapDeclaration): BootstrapJsonBody {
+    val writer = RecordWriter(type, declarations, [], Map<string, BootstrapExpression>())
+    writer.lines.append("fun read {")
+    writer.lines.append("val state = recordState(source, limits)\nif (state.errorCode.size != 0) return Err<T>(recordProblem(state, recordRoot(), 0, \"value\"))")
+    writer.compact(bootstrapGenericParse(type))
+    writer.lines.append("val root = JsonArrayReader(state, false, false, true)")
+    val value = writer.value(bootstrapGenericParse(type), "root", "recordRoot()", template, -1, "|", 1)
+    writer.lines.append("jsonSkipWhitespace(state)\nif (state.offset != source.size) return failed<T>(\"json.syntax\", recordIssue(recordRoot(), state.offset, \"trailing input\"))")
+    if (writer.diagnostics != "") return BootstrapJsonBody(template.expression, writer.diagnostics)
+    writer.lines.append("return Ok<T>($value)\n}")
+    val parsed = bootstrapParseWithIdentity(writer.lines.join("\n"), template.sourceIdentity)
+    if (parsed.errors != 0 || parsed.declarations.size != 1) {
+        writer.reject(template, -1, "cannot generate a reader for this record shape")
+        return BootstrapJsonBody(template.expression, writer.diagnostics)
+    }
+    val body = parsed.declarations[0].expression
+    val names = Map<string, string>()
+    for (d in declarations) if (d.sourceIdentity == template.sourceIdentity && d.isPrivate) {
+        names.set(bootstrapCanonicalDeclarationSourceName(d.name), d.name)
+    }
+
+    BootstrapJsonBody(recordBind(body, writer.defaults, names), "")
+}
+
+// Bind private helper calls to their module-qualified declarations, and
+// literal defaults to their original syntax nodes. Never interpolate a
+// default's contents into parseable text.
+private fun recordBind(e: BootstrapExpression, defaults: Map<string, BootstrapExpression>, names: Map<string, string>): BootstrapExpression {
+    if (e.kind == "identifier") return defaults.get(e.text) ?? e
+    val text = if (e.kind == "call") names.get(e.text) ?? e.text else e.text
+    if (e.children.size == 0 && text == e.text) return e
+    val children: array<BootstrapExpression> = []
+    for (child in e.children) children.append(recordBind(child, defaults, names))
+    BootstrapExpression(e.kind, text, e.begin, e.end, children)
+}
+
+// An unsupported root has no constructor field. Look up the explicit call
+// only on failure, keeping the specialization queue free of source spans.
+private fun recordSite(d: BootstrapDeclaration, name: string, type: string): string {
+    val offset = recordSiteOffset(d.expression, name, type)
+    if (offset >= 0) return "source[semantic]:${d.sourceIdentity}:$offset:${offset + name.size}\n"
+    for (method in d.methods) {
+        val site = recordSite(method, name, type)
+        if (site != "") return site
+    }
+    ""
+}
+
+private fun recordSiteOffset(e: BootstrapExpression, name: string, type: string): int {
+    if (e.kind == "call" && bootstrapGenericCalleeName(e.text) == name) {
+        val args = bootstrapGenericCalleeArguments(e.text)
+        if (args.size == 1 && bootstrapNormalizeType(args[0]) == type) return e.begin
+    }
+    for (child in e.children) {
+        val offset = recordSiteOffset(child, name, type)
+        if (offset >= 0) return offset
+    }
+    -1
+}

@@ -21,3 +21,49 @@ if "$compiler" build tests/cases/json-decode/invalid-missing-case.ab -o "$out/in
 fi
 grep -F 'when.non-exhaustive:JsonDecoded' "$out/invalid.out" > /dev/null || { echo "json-decode: the refusal is not when.non-exhaustive" >&2; cat "$out/invalid.out" >&2; exit 1; }
 echo "ok   jsonDecode: three cases, every code in its case, same answers as jsonParse, a missing case is an error, release and --fast"
+
+# Use the complete guide program unchanged. Check invalid schemas
+# at their declarations, before a reader runs.
+awk '/^## Read an array of records/ { section=1 }
+     section && /^```abla/ { example=1; next }
+     example && /^```/ { exit }
+     example' docs/json.md >"$out/guide.ab"
+[[ $("$compiler" run --fast "$out/guide.ab") == 'tea 250' ]]
+cat >"$out/bad.ab" <<'AB'
+import "abla/json/records"
+import "abla/result"
+class Row(val id: int = newId())
+fun newId(): int = 1
+fun main: int = if (jsonDecodeAs<Row>("{}").isOk()) 0 else 1
+AB
+refuse() {
+    if "$compiler" build --fast "$out/bad.ab" -o "$out/bad" >"$out/log" 2>&1 ||
+        ! grep -Fq "$1" "$out/log" || ! grep -Fq "bad.ab:$2:" "$out/log"; then
+        cat "$out/log" >&2
+        echo "jsonDecodeAs: expected '$1' on line $2" >&2
+        exit 1
+    fi
+}
+refuse "use a literal default for id" 3
+sed 's/val id: int = newId()/val item: Row?/' "$out/bad.ab" >"$out/cycle.ab"
+mv "$out/cycle.ab" "$out/bad.ab"
+refuse "contain itself" 3
+cat >"$out/bad.ab" <<'AB'
+import "abla/json/records"
+import "abla/result"
+class Order(val id: int)
+fun main: int {
+    val a = jsonDecodeAs<Order>("{}")
+    val b = jsonDecodeAs<Map<string,int>>("{}")
+    if (b.isOk() && a.isOk()) return 1
+    0
+}
+AB
+refuse "expected a plain class" 6
+cat >"$out/bad.ab" <<'AB'
+@__abla_json_records
+fun <T> fake(x: T): T = x
+fun main: int = fake(0)
+AB
+refuse "annotation.reserved" 1
+echo 'ok   jsonDecodeAs: guide, field diagnostics, cycles and reserved annotation'

@@ -1,0 +1,57 @@
+import "abla/json"
+import "abla/json/records"
+import "abla/result"
+import "abla/text"
+
+class Order(val id: int, val name: string, val price: int)
+class Page(val rows: array<Order>, val next: string?, val ok: bool = true, val tag: string? = "new", val rate: f64 = 0.5)
+
+fun fails(text: string, code: string, where: string): bool {
+    val result = jsonDecodeAs<Page>(text)
+    if (result is Err) return result.error.code == code && result.error.message.startsWith(where)
+    false
+}
+
+fun depth(text: string, maximum: int): bool {
+    val limits = JsonLimits(1024, maximum, 100, 100, 100, false)
+    val raw = jsonParse(text, limits)
+    val typed = jsonDecodeAs<Page>(text, limits)
+    if (typed is Err) return !raw.succeeded && typed.error.code == "depth_limit" &&
+        raw.error.code == typed.error.code && typed.error.message.contains("at byte ${raw.error.byteOffset} ")
+    raw.succeeded
+}
+
+fun main: int {
+    val rows = jsonDecodeAs<array<Order>>("[{\"id\":1,\"name\":\"tea\",\"price\":20}]")
+    if (rows is Err || rows.value[0].price != 20) return 1
+    val page = jsonDecodeAs<Page>("{\"x\":1,\"rows\":[{\"price\":-1,\"name\":\"é\",\"\\u0069d\":2}]}")
+    if (page is Err) return 2
+    val p = page.value
+    if (p.rows[0].id != 2 || p.next != null || p.tag != "new" || !p.ok || p.rate != 0.5) return 3
+    val empty = jsonDecodeAs<Page>("{\"rows\":[],\"tag\":null,\"rate\":2,\"ok\":false}")
+    if (empty is Err || empty.value.tag != null || empty.value.rate != 2.0 || empty.value.ok) return 4
+    if (!fails("{\"rows\":[{}]}", "json.missing", "$.rows[0].id at byte 10 ")) return 5
+    if (!fails("{\"rows\":[{\"id\":\"42\"}]}", "json.type", "$.rows[0].id at byte 15 ")) return 6
+    if (!fails("{\"rows\":[],\"ok\":null}", "json.null", "$.ok at byte 16 ")) return 7
+    if (!fails("{\"rows\":[],\"\\u0072ows\":[]}", "json.duplicate", "$.rows at byte 11 ")) return 8
+    if (!fails("{\"rows\":[{\"id\":9223372036854775808}]}", "json.range", "$.rows[0].id ")) return 9
+    if (!fails("{\"rows\":[],\"rate\":1e999}", "json.range", "$.rate ")) return 10
+    if (!fails("{\"rows\":[],\"x\":{\"a.b\":0,\"a.b\":1}}", "json.duplicate", "$.x[\"a.b\"] ")) return 11
+    val nested = "{\"rows\":[{\"id\":3,\"price\":4,\"name\":\"n\",\"unknown\":[{\"a\":1}]}]}"
+    if (!depth(nested, 6) || !depth(nested, 5)) return 12
+    if (!depth("{\"rows\":[],\"other\":[[0]]}", 4) || !depth("{\"rows\":[],\"other\":[[0]]}", 3)) return 13
+    if (!fails("{\"rows\":[]}x", "json.syntax", "$ ")) return 14
+    if (!fails("{\"rows\":[{\"id\":1.0}]}", "json.type", "$.rows[0].id ")) return 15
+    val tiny = JsonLimits(1024, 3, 5, 5, 3, false)
+    val one = "[{\"id\":1,\"name\":\"tea\",\"price\":20}]"
+    if (!jsonDecodeAs<array<Order>>(one, tiny).isOk()) return 16
+    val capped = JsonLimits(1024, 3, 4, 5, 3, false)
+    val tooMany = jsonDecodeAs<array<Order>>(one, capped)
+    if (tooMany.failureOrNull()?.code != "node_limit") return 17
+    val duplicate = jsonDecodeAs<array<Order>>("[{\"name\":\"a\",\"name\":\"b\"}]", tiny)
+    if (duplicate.failureOrNull()?.code != "json.duplicate") return 18
+    val surprising = jsonDecodeAs<Page>("{\"rows\":[],\"ok\":\"private\"}")
+    val issue = surprising.failureOrNull() ?? return 19
+    if (issue.message.contains("private")) return 19
+    0
+}
