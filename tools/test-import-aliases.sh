@@ -166,7 +166,7 @@ beside_alias() {
     "$compiler" run --fast "$output/beside/$name/main.ab" > "$output/beside/$name.log" 2>&1 || status=$?
     [[ $status -eq 42 ]] || { echo "import aliases: $name beside an alias exited with $status"; cat "$output/beside/$name.log"; exit 1; }
 }
-rm -rf "$output/beside"; mkdir -p "$output/beside/"{reexport,receiver,carried,overload}
+rm -rf "$output/beside"; mkdir -p "$output/beside/"{reexport,receiver,nested,carried,overload}
 cd "$output/beside"
 printf '%s\n' 'fun answer(): int = 42' > reexport/lib.ab
 printf '%s\n' 'export import "lib.ab"' > reexport/facade.ab
@@ -174,6 +174,9 @@ printf '%s\n' 'import "facade.ab"' 'fun main: int = answer()' > reexport/program
 printf '%s\n' 'class Box<T>(val item: T)' 'fun Box<int>.twice(): int = this.item * 2' > receiver/lib.ab
 printf '%s\n' 'import "lib.ab"' 'fun Box<int>.half(): int = this.item / 2' \
     'fun main: int = Box(20).twice() + Box(4).half()' > receiver/program.ab
+# The lexer gives the receiver's closing >> as a single token.
+printf '%s\n' 'class Box<T>(val item: T)' 'fun Box<Box<string>>.label(): int = 42' > nested/lib.ab
+printf '%s\n' 'import "lib.ab"' 'fun main: int = Box(Box("s")).label()' > nested/program.ab
 printf '%s\n' 'export import "abla/uint256"' 'class Wrap(val n: uint256)' > carried/lib.ab
 printf '%s\n' 'import "lib.ab"' 'fun main: int = if (Wrap(uint256(42)).n.toU64() == u64(42)) 42 else 1' > carried/program.ab
 printf '%s\n' 'fun score(value: any): int = 42' > overload/lib.ab
@@ -181,7 +184,7 @@ printf '%s\n' 'fun score(value: string): int = 7' > overload/hidden.ab
 printf '%s\n' 'import "hidden.ab"' 'fun useful(): int = 3' > overload/other.ab
 printf '%s\n' 'import "lib.ab"' 'import "other.ab"' 'fun main: int = score("text")' > overload/program.ab
 cd "$project_root"
-for name in reexport receiver carried overload; do beside_alias "$name"; done
+for name in reexport receiver nested carried overload; do beside_alias "$name"; done
 
 printf '%s\n' \
     'import aliases: qualified values/calls/types + members named like top-level names + isolation + canonical identities + diagnostics passed'
