@@ -3255,6 +3255,18 @@ trusted fun __ablaRuntimeHostRegionPagesRelease(pageAddress: int): void {
     }
 }
 
+/// Takes the block at `offset` of a region's page, which has room for it, and returns its payload address.
+private @inline trusted fun __ablaRuntimeHostRegionPlace(regionState: int, page: int, offset: int, size: int): int {
+    val header = page + 32 + offset
+    ablaRuntimeStoreI64(page + 16, offset + size + 32)
+    ablaRuntimeStoreI64(header, 0)
+    ablaRuntimeStoreI64(header + 8, regionState)
+    ablaRuntimeStoreI64(header + 16, size)
+    ablaRuntimeStoreI64(header + 24, 63)
+    ablaRuntimeStoreI64(regionState + 16, ablaRuntimeLoadI64(regionState + 16) + size)
+    header + 32
+}
+
 /// Returns a new payload address in the active region, obtaining a page when needed.
 trusted fun __ablaRuntimeHostRegionAllocate(size: int): int {
     val required = size + 32
@@ -3276,17 +3288,7 @@ trusted fun __ablaRuntimeHostRegionAllocate(size: int): int {
         ablaRuntimeStoreI64(regionState + 8, page)
         offset = 0
     }
-    val header = page + 32 + offset
-    ablaRuntimeStoreI64(page + 16, offset + required)
-    ablaRuntimeStoreI64(header, 0)
-    ablaRuntimeStoreI64(header + 8, regionState)
-    ablaRuntimeStoreI64(header + 16, size)
-    ablaRuntimeStoreI64(header + 24, 63)
-    ablaRuntimeStoreI64(
-        regionState + 16,
-        ablaRuntimeLoadI64(regionState + 16) + size
-    )
-    header + 32
+    __ablaRuntimeHostRegionPlace(regionState, page, offset, size)
 }
 
 // Blocks of up to 512 bytes, header included, go on a list by size when freed (8 bytes apart,
@@ -3468,8 +3470,9 @@ trusted fun __ablaRuntimeHostAllocateGeneral(requested: int, layout: int): int {
 }
 
 // Allocation. An object's (layout 5, a constant where this is inlined) common case is
-// straight-line code with no call: one thread (no heap lock), no region, a block of this size
-// waiting on its list, room in the registry and under the memory limit. It does what
+// straight-line code with no call: one thread (no heap lock), under the memory limit, and
+// either room in the active region's page, or no region, a block of this size waiting on its
+// list and room in the registry. It does what __ablaRuntimeHostRegionAllocate or
 // __ablaRuntimeHostTrackedAllocate does for a small block. Any other case, and every other
 // layout (strings and arrays miss the lists often enough that the attempt costs them more
 // than it saves), is the general allocation inline.
@@ -3480,7 +3483,24 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
 ): int {
     if (layout == 5) {
         val size: int = if (requested <= 0) 1 else requested
-        if (__ablaRuntimeHostHeapMutex == 0 && size <= 480) {
+        val region = __ablaRuntimeHostRegionLoad()
+        if (region != 0) {
+            val page = ablaRuntimeLoadI64(region + 8)
+            if (__ablaRuntimeHostHeapMutex == 0 && size <= 480 && page != 0) {
+                val limit: int = if (__ablaRuntimeHostLimit == 0) {
+                    4611686018427387903
+                } else __ablaRuntimeHostLimit
+                val offset = (ablaRuntimeLoadI64(page + 16) + 15) & -16
+                if (size + 32 <= ablaRuntimeLoadI64(page + 8) - offset &&
+                    size <= limit - __ablaRuntimeHostLiveBytes) {
+                    val payload = __ablaRuntimeHostRegionPlace(region, page, offset, size)
+                    __ablaRuntimeHostCountAllocated(size)
+                    __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes + size
+                    __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
+                    return payload
+                }
+            }
+        } else if (__ablaRuntimeHostHeapMutex == 0 && size <= 480) {
             val width = __ablaRuntimeHostSmallClassHeaderWidth
             val total = (size + width + 7) & -8
             val list = __ablaRuntimeHostSmallLists() + total
@@ -3491,8 +3511,7 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
                 4611686018427387903
             } else __ablaRuntimeHostLimit
             if (free != 0 && width != 0 && slots != __ablaRuntimeHostRegistryCapacity &&
-                size <= limit - __ablaRuntimeHostLiveBytes &&
-                __ablaRuntimeHostRegionLoad() == 0) {
+                size <= limit - __ablaRuntimeHostLiveBytes) {
                 ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(free))
                 __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
                 if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeader(free, width)
