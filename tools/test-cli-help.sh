@@ -57,4 +57,40 @@ for args in 'main.ab -o main.ll' '-o main.ll main.ab'; do
     [[ $status == 2 && ! -s out && ! -e main.ll ]]
     grep -F 'ablac --emit-llvm src/main.ab > main.ll' err >/dev/null
 done
+
+# A directory in the source slot and a file in the project slot.
+mkdir example
+printf 'name = "example"\nentry = "main.ab"\n' >example/abla.toml
+echo 'fun main {}' >example/main.ab
+for cmd in build run; do
+    status=0
+    "$compiler" "$cmd" example >out 2>err || status=$?
+    [[ $status == 1 && ! -s out ]]
+    grep -F 'error[E_NO_MAIN]' err >/dev/null
+    grep -F 'ablac build --project .' err >/dev/null
+    if grep -F 'add `fun main`' err; then exit 1; fi
+    status=0
+    "$compiler" "$cmd" example/abla.toml >out 2>err || status=$?
+    [[ $status == 1 && ! -s out ]]
+    grep -F 'project manifest' err >/dev/null
+    if grep -F 'put executable statements' err; then exit 1; fi
+    for file in example/abla.toml example/main.ab; do
+        status=0
+        "$compiler" "$cmd" --project "$file" >out 2>err || status=$?
+        [[ $status == 2 && ! -s out ]]
+        grep -F 'project directory' err >/dev/null
+        if grep -F 'create it' err; then exit 1; fi
+    done
+done
+mkdir empty
+status=0
+"$compiler" build empty >out 2>err || status=$?
+[[ $status == 1 && ! -s out ]]
+grep -F 'source file' err >/dev/null
+if grep -F 'ablac build --project .' err; then exit 1; fi
+echo 'fun helper {}' >example/helper.ab
+status=0
+"$compiler" build example/helper.ab >out 2>err || status=$?
+[[ $status == 1 && ! -s out ]]
+grep -F 'add `fun main`' err >/dev/null
 echo 'CLI help passed'
