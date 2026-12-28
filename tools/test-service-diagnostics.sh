@@ -167,3 +167,29 @@ fun main: int = if (built) 0 else 1
 AB
 (cd "$tmp" && "$compiler" build driver.ab --fast --wasm-imports -o driver 2>errors)
 has 'imports 1 host function:'
+
+# A local taken from a map and checked for expiry is a view. Changing
+# the signature to a non-nullable borrow would lose the missing case.
+reject 1 <<'AB'
+class Visit(var untilMs: int)
+class Board(val sessions: Map<string, Visit>)
+fun session(board: Board, id: string, now: int): Visit? {
+    val visit = board.sessions.get(id) ?? return null
+    if (visit.untilMs <= now) return null
+    visit
+}
+fun main {}
+AB
+has 'the value returned here borrows from `board`'
+has 'return a new value, for example a copy of the fields you need'
+if grep -F 'declare it so' "$tmp/errors"; then exit 1; fi
+accept <<'AB'
+class Visit(var untilMs: int)
+class Board(val sessions: Map<string, Visit>)
+fun session(board: Board, id: string, now: int): Visit? {
+    val visit = board.sessions.get(id) ?? return null
+    if (visit.untilMs <= now) return null
+    Visit(visit.untilMs)
+}
+fun main {}
+AB
