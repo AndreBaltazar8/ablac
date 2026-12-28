@@ -110,3 +110,41 @@ for name in google-chrome google-chrome-stable chromium chromium-browser; do
         break
     fi
 done
+
+# Build the extra exports from the guide, keeping the first page unchanged.
+extra="$out/browser-data"
+rm -rf "$extra"
+mkdir -p "$extra"
+cp "$badge"/{package.json,build.ab} "$extra/"
+{
+    printf 'import "abla/json"\nimport "abla/memory"\n'
+    cat "$badge/badge.ab"
+    awk '/^@export\("(labels|used)"\)/ {copy=1} /^```$/ {copy=0} copy' docs/browser.md
+} >"$extra/badge.ab"
+awk '/^@wasmImport\("page"\)/ {copy=1} /^```$/ {copy=0} copy' docs/browser.md >"$extra/callback.ab"
+(
+    cd "$extra"
+    "$compiler" build build.ab --fast -o driver
+    node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
+import {load} from "./badge.js";
+const guest = await load(await readFile("badge.wasm"));
+for (const names of [[], ["Zoë", "A, B", "🎈", "one\ntwo"]])
+    assert.deepEqual(JSON.parse(guest.labels(JSON.stringify(names))), names.map(n => "Hi " + n));
+assert.equal(guest.labels('[1]'), "null");
+assert.ok(guest.used() >= 0);
+JS
+    mv callback.ab badge.ab
+    sed 's/, javascript = true//' build.ab >raw.ab
+    "$compiler" build raw.ab --fast --wasm-imports -o driver >imports 2>&1
+    grep -F 'page.bonus' imports >/dev/null
+    node --input-type=module <<'JS'
+import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
+const module = await WebAssembly.compile(await readFile("badge.wasm"));
+assert.deepEqual(WebAssembly.Module.imports(module), [{module:"page", name:"bonus", kind:"function"}]);
+const instance = await WebAssembly.instantiate(module, {page: {bonus: n => n + 2n}});
+assert.equal(instance.exports.adjust(39n), 42n);
+JS
+)

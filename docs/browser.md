@@ -29,14 +29,16 @@ val built = #wasmBuildModule(
 fun main: int = if (built) 0 else 1
 ```
 
-Run `ablac build build.ab --fast -o build-badge`. Serve `badge.wasm` and
-`badge.js` together. Keep `badge.d.ts` alongside them for TypeScript.
+Run `ablac build build.ab --fast -o build-badge`. The build
+produces `badge.wasm` and `badge.js` without running the driver. Serve
+them together. Keep `badge.d.ts` alongside them for TypeScript.
 The loader supplies the imports and resolves the Wasm URL relative to
 the JavaScript module. Each `await load()` creates a fresh instance.
 JavaScript bindings are opt-in, single-threaded and support numbers,
-booleans, text and functions returning nothing. Use the
-[raw host interface](toolchain.md#browser-host-imports) for custom
-imports. A guest export called `load` is available as `guest.load`.
+booleans, text and functions returning nothing. Write the return type
+on each export, including `: void` for a function that returns nothing.
+See [lists](#send-a-list) and [custom imports](#call-javascript-from-abla).
+A guest export called `load` is available as `guest.load`.
 Avoid `then`, which would make the guest look like a Promise.
 
 ## Pass text in both directions
@@ -150,6 +152,95 @@ The loader throws an Error with the message
 instance throws the same error. This also applies if a stack overflow
 or a host exception interrupts the Wasm call. Argument checks that fail
 before the call leave the instance usable. Call `load()` again to start fresh.
+
+## Send a list
+
+The generated bindings cannot take or return an Abla array directly.
+For a small list, send JSON text. Add this function to the original
+`badge.ab` and put `import "abla/json"` at the top. Rebuild and reload.
+
+```abla fragment
+@export("labels")
+fun labels(text: string): string {
+    val parsed = jsonParse(text)
+    if (!parsed.succeeded || !parsed.value.isArray()) return "null"
+    val result: array<Json> = []
+    for (i in 0 until parsed.value.size()) {
+        val name = parsed.value.at(i)
+        if (!name.isString()) return "null"
+        result.append(jsonString("Hi ${name.asString()}"))
+    }
+    jsonStringify(jsonArray(result))
+}
+```
+
+In `page.js` after loading the guest, try the round trip. This example
+returns JSON null for invalid input and an empty array for an empty list.
+
+```js
+const names = ["Zoë", "A, B", "🎈"];
+console.log(JSON.parse(guest.labels(JSON.stringify(names))));
+// ["Hi Zoë", "Hi A, B", "Hi 🎈"]
+```
+
+JSON adds parsing and formatting code to the download. If the page only
+needs one label at a time, call `guest.badge` for each item instead.
+
+## Call JavaScript from Abla
+
+To supply your own [host import](toolchain.md#browser-host-imports),
+use a raw module. Copy `build.ab`, `index.html` and `serve.mjs` to an empty
+directory. Remove `, javascript = true` from `build.ab` and save this
+as `badge.ab`. Run the same build command.
+
+```abla fragment
+@wasmImport("page")
+trusted noescape extern:"c" fun bonus(n: int): int
+
+@export("adjust")
+trusted fun adjust(n: int): int = bonus(n) + 1
+```
+
+Save this as `page.js`. Stop the first server, run `node serve.mjs` here
+and reload the page. It logs `42n` on load, without using the button.
+Raw `int` arguments and results are JavaScript bigints in both directions.
+
+```js
+const module = await WebAssembly.compileStreaming(fetch("badge.wasm"));
+console.table(WebAssembly.Module.imports(module));
+const instance = await WebAssembly.instantiate(module, {
+  page: {bonus: n => n + 2n}
+});
+console.log(instance.exports.adjust(39n));
+```
+
+If instantiation fails, match the module **and** name in the table.
+Here the host must provide `page.bonus`. To list imports at build time,
+run `ablac build build.ab --fast --wasm-imports -o build-badge`.
+If a call fails with “is not a function”, inspect `Object.keys(instance.exports)`
+or, with the generated loader, `Object.keys(guest)`. The key is the
+name in `@export("…")`, which can differ from the Abla function name.
+
+## Check a growing heap
+
+A raw instance's `instance.exports.memory.buffer.byteLength` gives the
+current capacity of linear memory. It can stay high after collection.
+To check what Abla still holds, add this export and put
+`import "abla/memory"` at the top of the file.
+
+```abla fragment
+@export("used")
+fun used(): int {
+    memoryCollect()
+    memoryLiveBytes()
+}
+```
+
+Rebuild, then compare `guest.used()` after equal batches of clicks with
+the generated loader, or `instance.exports.used()` with the raw module.
+This forces a collection, so keep it out of the hot path. Also record
+[how many entries the app keeps](debugging.md#when-a-map-keeps-growing).
+Clearing a collection can leave space reserved for its next entries.
 
 ## Call your own HTTP service
 
