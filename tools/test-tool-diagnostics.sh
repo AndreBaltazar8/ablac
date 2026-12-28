@@ -367,3 +367,18 @@ fun main {
     val text = jsonStringify(jsonArray([jsonInteger(1)]))
 }
 AB
+
+reject 2 <<'AB'
+import "abla/test"
+fun main { assertEquals(3, 1 + 2); assertTrue(true, "works") }
+AB
+has 'use `expectEqual` with the actual value first'
+has 'use `expect` with the condition'
+reject 1 <<'AB'
+fun main { assertEquals([1], [1]) }
+AB
+if grep -F 'expectEqual' "$tmp/errors"; then exit 1; fi
+accept <<'AB'
+import "abla/test"
+fun main: int { expectEqual(1 + 2, 3); expect(true, "works"); testsPassed() }
+AB
