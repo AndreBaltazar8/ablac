@@ -108,4 +108,11 @@ status=0
 [[ $status == 2 && ! -s out ]]
 grep -F 'usage: ablac package update ' err >/dev/null
 if grep -F 'tag in the import' err; then exit 1; fi
+
+for flag in -w --write; do
+    status=0
+    "$compiler" fmt "$flag" example >out 2>err || status=$?
+    [[ $status == 2 && ! -s out ]]
+    grep -F 'formats files in place' err >/dev/null
+done
 echo 'CLI help passed'
