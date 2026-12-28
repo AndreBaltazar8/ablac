@@ -228,3 +228,7 @@ ABLA
         exit 1
     fi
 done
+check private-field E_PARSE_PARAMETER_SEPARATOR 1:14 'Remove `private` here' 'private ' '' \
+    $'class Ticket(@val title: string)\nfun main {}'
+check private-mutable E_PARSE_PARAMETER_SEPARATOR 1:24 'Remove `private` here' 'private ' '' \
+    $'class Pair(val x: int, @var y: int)\nfun main {}'

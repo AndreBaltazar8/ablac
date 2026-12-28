@@ -1379,7 +1379,11 @@ fun main {
 ## Classes
 
 A class declares its properties in its primary constructor: `val` for
-read-only, `var` for mutable. Its body holds methods. Inside a method,
+read-only, `var` for mutable. A `val` field is still readable by callers.
+You can mark a top-level class `private` to keep it in its module, but
+you cannot mark an individual constructor field `private`.
+
+The class body holds methods. Inside a method,
 the receiver's properties and methods are in scope by name, and `this` is
 the receiver itself:
 
