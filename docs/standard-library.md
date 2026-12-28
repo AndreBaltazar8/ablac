@@ -53,7 +53,7 @@ adjacent comments, not `@param` tags in a function's comment.
 | [Arrays](stdlib/arrays.md) | `abla/array`, `abla/array/query`, `abla/array/count`, `abla/array/equality`, `abla/array/slice`, `abla/array/sort` |
 | [Double-ended queues](stdlib/arrays.md#double-ended-queues) | `abla/collections` |
 | [Console, files, processes and time](stdlib/system.md) | `abla/io`, `abla/fs`, `abla/process/*` |
-| [Numbers, bits and randomness](stdlib/numbers.md) | `abla/core`, `abla/math`, `abla/math/v8`, `abla/math/fast`, `abla/float`, `abla/bits`, `abla/integer`, `abla/random` |
+| [Numbers, bits and randomness](stdlib/numbers.md) | `abla/core`, `abla/math`, `abla/math/v8`, `abla/math/fast`, `abla/float`, `abla/bits`, `abla/integer`, `abla/random`, `abla/random/integer` |
 | [Vectors](stdlib/simd.md) | `abla/simd`, `abla/simd/target` |
 | [Constant-time primitives](stdlib/ct.md) | `abla/ct` |
 | [256-bit integers](stdlib/uint256.md) | `abla/uint256`, `abla/int256` ([int256](stdlib/int256.md)) |
@@ -143,6 +143,7 @@ fun main {
 | `abla/process/supervisor` | hosted child-process launch, isolated logs, polling, process-tree termination, monotonic timing, and processor discovery |
 | `abla/process/metrics` | the process's CPU time, resident/virtual memory, open descriptors and their limit, start time and tracked heap bytes |
 | `abla/random` | bounded cryptographic entropy (`getrandom`) |
+| `abla/random/integer` | [`secureRandomInt(first, last)`](stdlib/numbers.md#roll-a-die-or-pick-an-array-element) draws uniformly between two inclusive endpoints |
 | `abla/args` | flags, options with values, toggles and positionals read from the arguments, with usage and help text made from them |
 | `abla/uuid` | random UUIDv4, time-ordered UUIDv7, bytes and strict text parsing |
 | `abla/regex` | linear-time regular expressions: find, findAll, replace, groups |

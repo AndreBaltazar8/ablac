@@ -446,22 +446,61 @@ compiles to the processor's instruction.
 
 ## `abla/random`
 
-For a random number from 0 to 255, read one byte. Check for failure
-before indexing the result.
+### Roll a die or pick an array element
+
+Import `abla/random/integer`. A roll of `secureRandomInt(1, 6)` can give
+**both 1 and 6**. Each face is equally likely. Taking a random byte
+modulo 6 would favour four faces because 256 isn't divisible by 6.
 
 ```abla
 import "abla/io"
-import "abla/random"
+import "abla/random/integer"
+import "abla/result"
 
 fun main {
-    val result = secureRandomBytes(1)
-    if (!result.succeeded) return
-    val n = result.bytes[0]
-    println("${n >= 0 && n <= 255}")
+    val die = secureRandomInt(1, 6)
+    when (die) {
+        is Ok<int> -> println("Rolled ${die.value}")
+        is Err<int> -> eprintln(die.error.message)
+    }
 }
-// output:
-// true
 ```
+
+For an array, draw an index from 0 through `size - 1`. On an empty
+array that's 0 through −1, so the call returns `Err` before indexing.
+
+```abla
+import "abla/io"
+import "abla/random/integer"
+import "abla/result"
+
+fun pick(items: array<string>): Result<string> {
+    val index = secureRandomInt(0, items.size - 1) ?? return
+    Ok(items[index])
+}
+
+fun main {
+    val colours = ["red", "green", "blue"]
+    val colour = pick(colours)
+    when (colour) {
+        is Ok<string> -> println(colour.value)
+        is Err<string> -> eprintln(colour.error.message)
+    }
+    println(pick([]).failureOrNull()?.code ?? "unexpected success")
+}
+```
+
+The system's secure random source makes this suitable for secrets such
+as one-time codes. On WebAssembly the host must supply secure random
+bytes. Never substitute a fixed code on failure.
+
+- Equal endpoints return that number without reading random bytes.
+  Reversed endpoints give `random.range`.
+- A failed read gives `random.source` with the system error in `status`.
+- To avoid bias, some ranges require discarding a draw and trying again.
+  After 128 consecutive rejected draws the error is `random.rejected`.
+
+### Random bytes
 
 ```abla
 import "abla/io"

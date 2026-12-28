@@ -1,0 +1,31 @@
+import "abla/random"
+import "abla/result"
+
+/** Draw a uniform random integer from `first` through `last`, both included, using the system's secure random source.
+ *  Equal ends return that value without a draw. Reversed ends give `random.range`, a source failure gives
+ *  `random.source` with the system error in `status`, and 128 rejected draws give `random.rejected`. */
+fun secureRandomInt(first: int, last: int): Result<int> {
+    if (first > last) return failed<int>("random.range", "The first number must not exceed the last.")
+    if (first == last) return Ok(first)
+
+    // Flip the sign bit to put the endpoints in unsigned order. Only the
+    // full domain needs a width that cannot be represented in a u64.
+    val sign = u64(1) << u64(63)
+    val low = u64(first) ^ sign
+    val gap = (u64(last) ^ sign) - low
+    val maximum = u64(-1)
+    val full = gap == maximum
+    val width = if (full) u64(1) else gap + u64(1)
+    // 2^64 mod width without overflow. The remaining words form whole
+    // cycles of residues, so each possible result is equally likely.
+    val discard = ((maximum % width) + u64(1)) % width
+    for (attempt in 0 until 128) {
+        val draw = secureRandomBytes(8)
+        if (!draw.succeeded) return failed<int>("random.source", "Cannot read random bytes.", status = draw.errorCode)
+        var word = u64(0)
+        for (i in 0 until 8) word = (word << u64(8)) | u64(draw.bytes[i])
+        if (full) return Ok(int(word ^ sign))
+        if (word >= discard) return Ok(int((low + word % width) ^ sign))
+    }
+    failed<int>("random.rejected", "The source gave 128 rejected draws.")
+}
