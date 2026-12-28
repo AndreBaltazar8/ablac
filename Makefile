@@ -609,6 +609,7 @@ test-serial: ablac
 	tools/test-native-twins.sh $(COMPILER)
 	tools/test-trusted-raw-addresses.sh
 	tools/test-export-duplicate.sh $(COMPILER)
+	tools/test-release-collector-fold.sh $(COMPILER)
 	tools/test-stdlib-internals.sh $(COMPILER)
 	tools/test-float-integer-saturation.sh $(COMPILER)
 	tools/test-numeric-conversion.sh $(COMPILER)
