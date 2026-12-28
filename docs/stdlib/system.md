@@ -152,6 +152,7 @@ Use `when` and move the reader out of the success arm. Only the subsequent
 reads return ordinary `Result` values.
 Read until `Ok(null)`. A blank line gives `Ok("")`. Check the result of
 each read so an error cannot look like the end of the file.
+For a file that keeps growing, see [Follow an append-only log](#follow-an-append-only-log).
 
 ```text file=items.txt
 one
@@ -670,6 +671,23 @@ the child is absent and `"error"` for an invalid handle, invalid name or
 other lookup failure. The child can change after the check. Open it through
 `dir.openRegularFile(name)` or `dir.openDirectory(name)` and check the new
 handle before using it.
+
+### Follow an append-only log
+
+For a regular file, `file.readChunk(4096)` advances the open handle's
+offset. Check `chunk.error` first. At `chunk.eof`, wait briefly with
+`sleep(50)` from `abla/process/time` and read again on the **same handle**
+to pick up later appends. Reopening on every poll would replay old lines.
+
+Keep the bytes after the last LF for the next chunk, even at EOF. A line
+or a UTF-8 character can span two writes. Bound the partial line and send
+complete lines through a [bounded channel](../concurrency.md#channels).
+Decide whether to emit the final partial line when stopping.
+
+This follows the open file through appends only. Replacing the path leaves
+the handle on the old file, and truncation does not reset its offset.
+For the current size of a [regular file](#files-ablafs), use `p.info().size`
+after a successful lookup. `p.text.size` measures the path itself.
 
 ### Hash a file in chunks
 
