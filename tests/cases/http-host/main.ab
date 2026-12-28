@@ -2,11 +2,48 @@
 // control byte, is refused (-1, a 400 from the servers); a missing, empty, port-only or bracketed IPv6 Host is accepted, as it always was.
 // Prints "http-host ok".
 import "abla/io"
+import "abla/http"
+import "abla/text"
+import "abla/bytes"
 import "abla/http/event"
 
 fun framed(head: string): int = httpEventFrame(head, 65536, 1048576).length
 
+// Feed values directly to framing so the wire parser cannot strip spaces
+// or split lines before the Host check sees them.
+private fun hostAccepted(value: string): bool {
+    val request = HttpRequest("GET", "/", "", [HttpHeader("Host", value)], "", [], [])
+    httpRequestFraming(request, false, 1024) == 0
+}
+
+private fun hostBytes(): bool {
+    for (width in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 97]) {
+        val padding = "a".repeat(width)
+        for (host in ["", "[::1]:8080", "[2001:db8::1]:443", "example.org:8080"]) {
+            val text = (host + padding).slice(0, width)
+            if (!hostAccepted(text)) return false
+            for (index in 0 until width) {
+                val prefix = text.slice(0, index)
+                val suffix = text.slice(index + 1)
+                for (byte in 0 until 256) {
+                    val buffer = byteBuffer()
+                    buffer.appendText(prefix)
+                    buffer.appendByteValue(byte)
+                    buffer.appendText(suffix)
+                    val valid = byte > 32 && byte != 44 && byte != 127
+                    if (hostAccepted(buffer.toText()) != valid) {
+                        println("FAIL Host width $width, byte $byte at $index")
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fun main: int {
+    if (!hostBytes()) return 1
     val refused: array<string> = [
         "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
         "GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n",

@@ -775,6 +775,22 @@ private trusted fun httpHostValueValid(value: string): bool {
     // No call below allocates while the address is held.
     val data = ablaUnsafeStringAddress(value)
     var index = 0
+    // A byte below 33 or a zero after XOR with comma or DEL sets a high
+    // bit. Borrow between lanes can only follow an already bad byte.
+    // Probe the last eight bytes again on a partial tail, within bounds.
+    if (httpWordReads() && size >= 8) {
+        while (true) {
+            val word = ablaUnsafeLoadI64(nativePointerFromAddress(data + index))
+            val comma = word ^ 0x2c2c2c2c2c2c2c2c
+            val del = word ^ 0x7f7f7f7f7f7f7f7f
+            val bad = ((word - 0x2121212121212121) & ~word) |
+                ((comma - 0x0101010101010101) & ~comma) |
+                ((del - 0x0101010101010101) & ~del)
+            if ((bad & -9187201950435737472) != 0) return false
+            if (index == size - 8) return true
+            index = if (index + 8 > size - 8) size - 8 else index + 8
+        }
+    }
     while (index < size) {
         val byte = ablaUnsafeLoadU8(nativePointerFromAddress(data + index))
         if (byte <= 32 || byte == 44 || byte == 127) return false
