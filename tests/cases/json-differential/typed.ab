@@ -76,7 +76,33 @@ fun typedUnread(input: string, limits: JsonLimits): string {
         "${sequence.next()} ${sequence.finishNested()} ${sequence.done} ${typedState(sequence.state)}"
 }
 
+// Raw bytes consumed before resuming the scan still count towards the
+// decoded limit. Check the closing quote on either side of the prefix
+// boundary, both with plain text and with a two-byte escape for one byte.
+fun stringLimits(): bool {
+    val letters = "abcdefghijklmnopq"
+    for (n in 0 until 18) {
+        val prefix = letters.slice(0, n)
+        for (tail in ["x", "\\t"]) {
+            val text = "{\"k\":\"" + prefix + tail + "\"}"
+            val exact = jsonObjectReader(text, JsonLimits(100, 4, 10, n + 1, 2, true))
+            if (!exact.nextExpectedRaw("k")) return false
+            val wanted = prefix + (if (tail == "x") "x" else "\t")
+            if (exact.readString() != wanted || !exact.finish()) return false
+            if (n > 0) {
+                val short = jsonObjectReader(text, JsonLimits(100, 4, 10, n, 2, true))
+                if (!short.nextExpectedRaw("k")) return false
+                short.readString()
+                if (short.state.errorCode != "string_limit" || short.state.errorOffset != 5 ||
+                    short.expectingValue) return false
+            }
+        }
+    }
+    true
+}
+
 fun main: int {
+    if (!stringLimits()) return 1
     val documents = [
         "{\"id\":42,\"customer\":\"Ana\",\"items\":[{\"sku\":\"a-1\",\"quantity\":2},{\"sku\":\"\",\"quantity\":-30}],\"codes\":[0,-7,125]}",
         " { \"id\" : 7 , \"customer\" : \"a\\n\\u00e9\" , \"items\" : [ { \"sku\" : \"b\" , \"quantity\" : 0 } ] , \"codes\" : [ 1 , 22 ] } ",
