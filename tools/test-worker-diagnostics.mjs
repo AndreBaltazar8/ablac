@@ -37,6 +37,23 @@ for (const [name, type, value] of [
   compile(name + '-fixed', prefix + wrapper + '\nfun main { val m = Mutex(Box(' + value + ')) }')
 }
 
+refused('mutex-number', 'fun main { val hits = Mutex(0) }', 'mutex.element-affine:i64', 'val hits = TVar(0)')
+compile('mutex-number-fixed', 'fun main { val hits = TVar(0)\n val job = thread { atomic { hits.setValue(hits.getValue() + 1) } }\n await job }')
+refused('shared-number', 'fun main { val n = Shared(1) }', 'shared.element-affine:i64', 'local `val` of type `int`')
+compile('shared-number-fixed', 'fun main { val n = 1\n val job = thread { n }\n val answer = await job }')
+refused('shared-list', 'fun main { val a = Shared(["Ada"]) }', 'shared.element-affine:array:string',
+  'resource class Box(val data: array<string>)')
+compile('shared-list-fixed', 'resource class Box(val data: array<string>)\nfun main { val a = Shared(Box(["Ada"])) }')
+const locked = 'resource class Count(var n: int)\nresource class Other(var n: int)\nfun main { val m = Mutex(Count(0))\n'
+refused('callback', locked + 'm.with(42) }', 'mutex.with.callback', 'a callback with one `var` parameter')
+refused('reader', locked + 'm.with { c -> c.n } }', 'mutex.with.callback-mode', 'borrow the value held by the mutex')
+refused('wrong-payload', locked + 'm.with { var c: Other -> c.n } }', 'mutex.with.callback-type',
+  'holds `Count`, but the callback takes `Other`')
+compile('reader-fixed', locked + 'm.with { var c -> c.n } }')
+const badCounter = refused('bad-counter', 'fun main { val m = Mutex(0)\n m.with { var n -> n += 1 } }',
+  'ownership.mutable-borrow-type:lambda', 'cannot be borrowed this way', 3)
+assert.doesNotMatch(badCounter, /^error\[E_SEMANTIC\]: (ownership\.|mutex\.)/m)
+
 for (const global of [false, true]) {
   const name = global ? 'global' : 'local'
   const flag = 'var done = false'

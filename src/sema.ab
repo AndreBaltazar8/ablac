@@ -22253,6 +22253,7 @@ fun bootstrapInferLambda(
             // `{ var c: Counter -> … }`: lent for the call and changed in place, as a function's `var` parameter is.
             val mutable = bootstrapLambdaParameterIsVar(found)
             if (mutable && parameterType != "unknown" && !analyzer.typeIsBorrowTracked(parameterType)) {
+                analyzer.headline("A `var` parameter borrows a value for changes. A value of type `${bootstrapShownCodeType(parameterType)}` cannot be borrowed this way.")
                 analyzer.fail("ownership.mutable-borrow-type:lambda")
             }
             if (parameter > 0) parameters = "$parameters,"
@@ -22410,6 +22411,21 @@ fun bootstrapInferCallMove(
     result
 }
 
+private fun bootstrapHandlePayloadError(analyzer: BootstrapAnalyzer, handle: string, element: string): string {
+    val why = "A `$handle` needs a resource it can own."
+    if (bootstrapIsBorrowType(element) || bootstrapTextContains(element, "unknown")) return why
+    val shown = bootstrapShownCodeType(element)
+    if (handle == "Mutex" && element == "i64")
+        return "A mutex cannot own a plain `int`. For a counter, use `val hits = TVar(0)` and increment it in `atomic { hits.setValue(hits.getValue() + 1) }`."
+    if (handle == "Shared" && (element == "i64" || element == "string" || element == "bool"))
+        return "A thread can read a local `val` of type `$shown` directly. `Shared` needs a resource it can own."
+    val index = analyzer.typeDeclarations.find(element)
+    val ordinary = index >= 0 && analyzer.declarations[index].kind == "class"
+    if (ordinary || bootstrapIsMapType(element) || bootstrapIsArrayType(element))
+        return "$why Wrap the data in `resource class Box(val data: $shown)` and pass a fresh Box to `$handle`."
+    "$why Put the value in a resource class first."
+}
+
 @noinline
 fun bootstrapInferCallShared(
     var analyzer: BootstrapAnalyzer,
@@ -22427,6 +22443,7 @@ fun bootstrapInferCallShared(
             analyzer.noteBorrowedValue(expression.children[0])
         }
         if (!analyzer.typeIsAffine(element)) {
+            analyzer.headline(bootstrapHandlePayloadError(analyzer, "Shared", element))
             analyzer.fail("shared.element-affine:$element")
         }
         analyzer.validateOwnershipTransfer(
@@ -22455,13 +22472,7 @@ fun bootstrapInferCallMutex(
             analyzer.fail("ownership.borrow-store:Mutex")
         }
         if (!analyzer.typeIsAffine(element)) {
-            val index = analyzer.typeDeclarations.find(element)
-            val ordinary = index >= 0 && analyzer.declarations[index].kind == "class"
-            if ((ordinary || bootstrapIsMapType(element) || bootstrapIsArrayType(element)) &&
-                !bootstrapTextContains(element, "unknown") && !bootstrapIsBorrowType(element)) {
-                val shown = bootstrapShownCodeType(element)
-                analyzer.headline("A Mutex needs a resource it can own. Wrap `$shown` in `resource class Box(val data: $shown)` and use `Mutex(Box(value))` with a fresh value.")
-            }
+            analyzer.headline(bootstrapHandlePayloadError(analyzer, "Mutex", element))
             analyzer.fail("mutex.element-affine:$element")
         }
         analyzer.validateOwnershipTransfer(
@@ -23986,6 +23997,7 @@ fun bootstrapInferMemberCall(
                 val callback = analyzer.infer(callbackExpression)
                 if (!bootstrapIsFunctionType(callback) || bootstrapIsOnceFunctionType(callback) ||
                     bootstrapFunctionParameterCount(callback) != 1) {
+                    analyzer.headline("`Mutex.with` expects a callback with one `var` parameter, such as `{ var item -> … }`.")
                     analyzer.fail("mutex.with.callback")
                 }
                 if (bootstrapIsFunctionType(callback) &&
@@ -23994,12 +24006,18 @@ fun bootstrapInferMemberCall(
                         "var") {
                         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
                             bootstrapMutexCallbackModeHelp(callbackExpression, bootstrapMutexElementType(receiver))
+                        analyzer.headline("The callback must borrow the value held by the mutex for changes.")
                         analyzer.fail("mutex.with.callback-mode")
                     }
                     if (!bootstrapTypesCompatible(
                         bootstrapMutexElementType(receiver),
                         bootstrapFunctionParameterType(callback, 0)
-                    )) analyzer.fail("mutex.with.callback-type")
+                    )) {
+                        val expected = bootstrapShownCodeType(bootstrapMutexElementType(receiver))
+                        val actual = bootstrapShownCodeType(bootstrapFunctionParameterType(callback, 0))
+                        analyzer.headline("This mutex holds `$expected`, but the callback takes `$actual`.")
+                        analyzer.fail("mutex.with.callback-type")
+                    }
                     result = bootstrapFunctionResultType(callback)
                     if (!bootstrapRegionResultIsIndependent(result)) {
                         if (bootstrapIsNullableType(result) && bootstrapRegionResultIsIndependent(bootstrapNullableElementType(result)))
