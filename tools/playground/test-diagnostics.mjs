@@ -35,6 +35,22 @@ const mangled = "__abla_module_70726f6a6563742f6d61696e2e6162__";
     }
     assert.doesNotMatch(explain("filesystem.readOther:main"), hint);
 
+    const client = explain("environment:evalWrap->main->httpIpv4Client");
+    assert.match(client, /^error\[E_SEMANTIC\]: This operation.*cannot access the network.*ablac run main.ab/);
+    assert.match(client, /Details\ncompile.effect-denied:environment/);
+    const grant = "error[E_COMPILE_NATIVE_DENIED]: request #compilerGrant";
+    const native = locateDiagnostics(grant, files, library, { harness: "/work/eval.ab" });
+    assert.match(native.text, /^error\[E_COMPILE_NATIVE_DENIED\]: .*native operation.*ablac run main.ab/);
+    assert.doesNotMatch(native.text, /#compilerGrant/);
+    assert.equal(locateDiagnostics(grant, files, library).text, grant);
+
+    const missing = 'error[E_NAME_NOT_IMPORTED]: missing import\nhelp: add: import "abla/io"\n' +
+        "help: imports are strict by default, use --flat-imports";
+    const hintOnly = locateDiagnostics(missing, files, library, { harness: "/work/eval.ab" }).text;
+    assert.match(hintOnly, /import "abla\/io"/);
+    assert.doesNotMatch(hintOnly, /--flat-imports/);
+    assert.equal(locateDiagnostics(missing, files, library).text, missing);
+
     // Keep each chain after its own excerpt, even beside an unlocated denial.
     const read = "compile.effect-denied:filesystem.read:" + mangled + "main->read";
     const write = "compile.effect-denied:filesystem.write:main->save";

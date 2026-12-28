@@ -138,7 +138,7 @@ export async function compile(module, base, files, options = {}) {
 
 // The evaluator can report a native effect for a file operation. Check the
 // compiler's module identity before demangling, not a name a program is likely to use.
-function fileHint(message, base) {
+function capabilityHint(message, base) {
     const denial = /^compile\.(?:effect-denied|capability-not-authorized):([^:@]+)(?::(.*)|@\d+)?$/.exec(message);
     if (!denial) return "";
     let file = denial[1] === "filesystem.read" || denial[1] === "filesystem.write";
@@ -159,7 +159,11 @@ function fileHint(message, base) {
         if (path.startsWith("/stdlib/abla/fs/")) file = true;
         if (path.startsWith("/stdlib/abla/csv/file/")) csv = true;
     }
-    if (!file && !csv) return "";
+    if (!file && !csv) {
+        return "This operation is unavailable in the playground. Programs here can read standard input, " +
+            "use clocks and draw random bytes, but cannot access the network, system environment or native calls. " +
+            "Save your files locally and run ablac run main.ab.";
+    }
     return "The playground runs in your browser and has no access to your computer’s file system. " +
         (csv ? "You can paste the CSV into standard input and use readStdin() with csvReader(text). " : "") +
         "Run this program locally with ablac run main.ab.";
@@ -207,18 +211,23 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
         const header = /^(error|warning)\[([A-Z0-9_]+)\]: ?(.*)$/.exec(raw);
         if (header) {
             if (details) out.push(details);
-            const hint = harness && header[1] === "error" && header[2] === "E_SEMANTIC" ? fileHint(header[3], base) : "";
-            details = hint ? `\nDetails\n${header[3]}` : "";
+            const native = harness && header[1] === "error" && header[2] === "E_COMPILE_NATIVE_DENIED";
+            const hint = native ? "This program needs a native operation the browser cannot perform. Save your files locally and run ablac run main.ab."
+                : harness && header[1] === "error" && header[2] === "E_SEMANTIC" ? capabilityHint(header[3], base) : "";
+            details = hint && !native ? `\nDetails\n${header[3]}` : "";
             current = { severity: header[1], code: header[2], message: hint || demangle(header[3]), file: null, line: null, column: null,
                 endLine: null, endColumn: null, start: null, end: null, frames: [] };
             locations.push(current);
-            out.push(hint ? `error[E_SEMANTIC]: ${hint}` : demangle(raw));
+            out.push(hint ? `error[${header[2]}]: ${hint}` : demangle(raw));
             continue;
         }
         const source = /^source\[([^\]]*)\]:(.*):(\d+):(\d+)$/.exec(raw);
         if (!source) {
             // The wrapper's own notes (the time its `#` site took) are not the program's.
             if (harness && raw.includes(harness)) continue;
+            // Preserve the import to paste, but the page has no CLI flags or editable manifest.
+            if (harness && current?.code === "E_NAME_NOT_IMPORTED" &&
+                raw.startsWith("help: imports are strict by default") && raw.includes("--flat-imports")) continue;
             if (details && raw.startsWith("help:")) continue;
             out.push(demangle(raw));
             continue;
@@ -310,9 +319,6 @@ export async function run(module, base, files, { stdin = "", onStdout, depthLimi
     const ok = result.status === 0 && exit !== null;
     if (result.outputTruncated) diagnostics += `\n\nThe program's output passed ${outputLimitBytes} bytes and the run stopped.`;
     if (result.memoryLimit) diagnostics += `\n\nThe program used more than ${compilerMemoryPages / 16} MiB of memory and the run stopped.`;
-    if (!ok && /^error\[E_SEMANTIC\]: compile\.(?:effect-denied|capability-not-authorized):/m.test(diagnostics)) {
-        diagnostics += "\n\nThe browser playground supports standard input, clocks and random bytes. Run this program locally with ablac run main.ab. If it requests a compile-time capability, authorize it in your local project.";
-    }
     if (!ok && /^error\[E_EVAL_STEP_LIMIT\]/m.test(diagnostics)) {
         diagnostics += "\n\nA longer computation runs with no step limit on your machine: save the source as main.ab and run ablac run main.ab.";
     }
