@@ -505,7 +505,8 @@ class BootstrapLlvmConstantTables(
     val table: array<bool>,
     val elided: array<bool>,
     val producer: array<int>,
-    val strings: array<i64*>
+    val strings: array<i64*>,
+    val checkStores: array<int>
 )
 
 fun bootstrapLlvmIsTableConstant(opcode: string): bool =
@@ -564,7 +565,7 @@ fun bootstrapLlvmConstantTables(
     val definitions: array<int> = filledArray(valueCount, 0)
     val uses: array<int> = filledArray(valueCount, 0)
     val tableUses: array<int> = filledArray(valueCount, 0)
-    val receivers: array<int> = []
+    val immediateReads: array<int> = []
     // (filledArray takes no pointer element: the string slots are appended.)
     val strings: array<i64*> = []
     val nullPointer = nativeNullPointer()
@@ -580,11 +581,16 @@ fun bootstrapLlvmConstantTables(
         if (result >= 0 && result < valueCount) {
             definitions[result] = definitions[result] + 1
             if (forwardReads && index + 1 < function.instructions.size &&
-                (instruction.opcode == "place.root" || instruction.opcode == "local.load") &&
+                (instruction.opcode == "place.root" || instruction.opcode == "local.load" ||
+                 instruction.opcode == "const.string") &&
                 result != function.result && (result >= roots.size || !roots[result]) &&
                 result < scalars.size && scalars[result] == "") {
                 val next = function.instructions[index + 1]
-                if (next.left == result && bootstrapLlvmReadsReceiver(next, scalars)) receivers.append(index + 1)
+                if (next.left == result && (next.opcode == "local.declare" ||
+                    next.opcode == "local.assign" || next.opcode == "local.set" ||
+                    (instruction.opcode != "const.string" && bootstrapLlvmReadsReceiver(next, scalars)))) {
+                    immediateReads.append(index + 1)
+                }
             }
             if (bootstrapLlvmIsTableConstant(instruction.opcode)) {
                 producer[result] = index
@@ -652,22 +658,70 @@ fun bootstrapLlvmConstantTables(
         }
         index = index + 1
     }
+    val checkStores: array<int> = []
     index = 0
     while (index < valueCount) {
         if (uses[index] > 0) elided[index] =
             producer[index] >= 0 && uses[index] == tableUses[index]
+        if (forwardReads && !elided[index] && index != function.result &&
+            (index >= roots.size || !roots[index])) {
+            // Pruned instructions can leave holes in the value numbering.
+            if (definitions[index] == 0 && uses[index] == 0) elided[index] = true
+            else if (uses[index] == 0 || (producer[index] >= 0 &&
+                function.instructions[producer[index]].opcode == "const.string")) checkStores.append(index)
+        }
         index = index + 1
     }
     // A snapshot can share its source slot only up to the very next read.
     // Elide it before storage and lifetimes are planned, never the source.
-    for (read in receivers) {
+    for (read in immediateReads) {
         val next = function.instructions[read]
         val receiver = next.left
         // emitIndexed records the same receiver in left and operands[0].
         val references = if (next.operands.size == 1 && next.operands[0] == receiver) 2 else 1
         if (definitions[receiver] == 1 && uses[receiver] == references) elided[receiver] = true
     }
-    BootstrapLlvmConstantTables(table, elided, producer, strings)
+    BootstrapLlvmConstantTables(table, elided, producer, strings, checkStores)
+}
+
+// Some instructions produce an unused void box, and a string passed in
+// registers can leave its original box unread. Inspect only private value
+// slots. A load, an address use or any call except a lifetime marker keeps it.
+private fun bootstrapLlvmDropUnreadSlot(slot: i64*, lifetimes: BootstrapLlvmValueLifetimes): void {
+    if (pointerIsNull(slot) || pointerIsNull(LLVMIsAAllocaInst(slot))) return
+    var use = LLVMGetFirstUse(slot)
+    while (!pointerIsNull(use)) {
+        val user = LLVMGetUser(use)
+        val opcode = int(LLVMGetInstructionOpcode(user))
+        if (opcode == 28) {
+            if (LLVMGetOperand(user, 1) != slot || LLVMGetOperand(user, 0) == slot) return
+            if (LLVMIsConstant(LLVMGetOperand(user, 0)) == i32(0)) return
+        } else if (opcode == 45) {
+            val called = LLVMGetCalledValue(user)
+            if (called != lifetimes.lifetimeStart && called != lifetimes.lifetimeEnd) return
+        } else return
+        use = LLVMGetNextUse(use)
+    }
+    use = LLVMGetFirstUse(slot)
+    while (!pointerIsNull(use)) {
+        LLVMInstructionEraseFromParent(LLVMGetUser(use))
+        use = LLVMGetFirstUse(slot)
+    }
+    LLVMInstructionEraseFromParent(slot)
+}
+
+private fun bootstrapLlvmStoreLocal(
+    backend: BootstrapLlvmBackend, storage: BootstrapLlvmFunctionStorage,
+    function: BootstrapIrFunction, tables: BootstrapLlvmConstantTables,
+    value: int, destination: i64*, name: string
+): void {
+    // const.string has already made its address. Box it once, at the assignment.
+    if (tables.elided[value] && tables.producer[value] >= 0) {
+        val literal = function.instructions[tables.producer[value]]
+        bootstrapLlvmCallNamed(backend, "abla_string_static",
+            [destination, tables.strings[value], LLVMConstInt(backend.i64Type, literal.text.size, 0)],
+            "", true, [false, false, false])
+    } else bootstrapLlvmCopyValue(backend, storage.values[value], destination, name)
 }
 
 // A constant string's address, as const.string makes it.
@@ -9110,8 +9164,8 @@ fun bootstrapLlvmEmitFunction(
                         backend, storage, instruction.result, native
                     )
                 } else {
-                    bootstrapLlvmCopyValue(
-                        backend, storage.values[instruction.left],
+                    bootstrapLlvmStoreLocal(
+                        backend, storage, function, tables, instruction.left,
                         storage.locals[found], "local.value"
                     )
                     if (!tables.elided[instruction.result]) bootstrapLlvmCopyValue(
@@ -9165,9 +9219,8 @@ fun bootstrapLlvmEmitFunction(
                 supported = true
             } else if (!pointerIsNull(local)) {
                 if ((opcodeHead == 108 && opcode == "local.set")) {
-                    bootstrapLlvmCopyValue(
-                        backend, storage.values[instruction.left], local,
-                        "local.set"
+                    bootstrapLlvmStoreLocal(
+                        backend, storage, function, tables, instruction.left, local, "local.set"
                     )
                 } else if (tables.elided[instruction.result]) {
                     storage.values[instruction.result] = local
@@ -10259,6 +10312,11 @@ fun bootstrapLlvmEmitFunction(
     var addressesValues = false
     for (instruction in function.instructions) {
         if (instruction.text == "ablaRuntimeValueAddress") addressesValues = true
+    }
+    if (!addressesValues && errors == 0) {
+        for (value in tables.checkStores) {
+            if (!tables.elided[value]) bootstrapLlvmDropUnreadSlot(storage.values[value], lifetimes)
+        }
     }
     if (addressesValues && errors == 0) {
         bootstrapLlvmFoldValueSlotAddresses(backend, llvmFunction)
