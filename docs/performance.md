@@ -448,7 +448,7 @@ What changed:
   as a statement. A fifth of json-readers' value slots were written and never read; LLVM
   removed them again after carrying them through most of its passes.
 - **A string template of three parts or more is written once** (`__ablaRuntimeStringConcat4`,
-  four parts at a time) where each part allocated and copied the text so far: strings runs 42%
+  and `__ablaRuntimeStringConcat8` for more than four, eight at a time) where each part allocated and copied the text so far: strings runs 42%
   fewer instructions, json-megabyte 12%. The runtime's own templates (its panic messages) keep
   the old chain, so a program without such a template has no extra kilobyte.
 - **The runtime's rare paths stay small.** Rope flattening, string copying, an array's growth and

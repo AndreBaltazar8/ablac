@@ -10787,26 +10787,40 @@ fun bootstrapLowerStringTemplate(
         texts.append(text)
         part = part + 1
     }
-    // Three parts or more are joined four at a time, each four written once
-    // (__ablaRuntimeStringConcat4), where concatenating one at a time allocates and
-    // copies the text so far for each: a template of four parts allocated thrice. The
-    // runtime's own templates (its panic messages) join one at a time, so a program
-    // without such a template has no __ablaRuntimeStringConcat4 (a kilobyte).
+    // Three or four parts are written once (__ablaRuntimeStringConcat4), where concatenating
+    // one at a time allocates and copies the text so far for each: a template of four parts
+    // allocated thrice. The runtime's own templates (its panic messages) join one at a time,
+    // so a program without such a template has no __ablaRuntimeStringConcat4 (a kilobyte).
     if (texts.size < 3 || bootstrapIrNamePrefix(bootstrapIrSourceLabel, "__ablaRuntime")) {
         for (text in texts) result = lowerer.emit("string.concat", result, text, "")
+    } else if (texts.size <= 4) {
+        if (texts.size == 3) texts.append(result)
+        result = lowerer.emitMany("call", texts, "__ablaRuntimeStringConcat4")
     } else {
+        // More parts are joined eight at a time (__ablaRuntimeStringConcat8), then those
+        // results the same way: joining each group to the text so far copied that text again
+        // for every group.
         val empty = result
-        var next = 0
-        while (next < texts.size) {
-            val operands: array<int> = []
-            if (next > 0) operands.append(result)
-            while (operands.size < 4 && next < texts.size) {
-                operands.append(texts[next])
-                next = next + 1
+        // The parts still to join are texts[begin..]; a round appends its results after them.
+        var begin = 0
+        while (texts.size - begin > 1) {
+            val end = texts.size
+            var next = begin
+            while (next < end) {
+                if (next + 1 == end) {
+                    texts.append(texts[next])
+                    break
+                }
+                val operands: array<int> = []
+                while (operands.size < 8) {
+                    operands.append(if (next < end) texts[next] else empty)
+                    next = next + 1
+                }
+                texts.append(lowerer.emitMany("call", operands, "__ablaRuntimeStringConcat8"))
             }
-            while (operands.size < 4) operands.append(empty)
-            result = lowerer.emitMany("call", operands, "__ablaRuntimeStringConcat4")
+            begin = end
         }
+        result = texts[begin]
     }
     result
 }
