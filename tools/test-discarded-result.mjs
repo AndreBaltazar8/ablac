@@ -27,6 +27,49 @@ function check(args, count, extra) {
   return stderr + (args[0] === '--emit-llvm' ? '' : stdout)
 }
 const lib = 'import "abla/result"\nfun save(): Result<int> = failed<int>("save.full", "disk full")\n'
+const threadSource = lib + `fun main {
+    val worker = thread { save() }
+}`
+const repaired = threadSource.replace('\n}', `
+    when (await worker) {
+        is Ok -> println("ok")
+        is Err -> println("failed")
+    }
+}`).replace('import "abla/result"', 'import "abla/io"\nimport "abla/result"')
+write('threads.ab', threadSource)
+const headline = 'The thread bound to `worker` returns a Result that is never checked. Leaving the scope waits for it but discards any failure.'
+const guidance = 'Check the result with `when (await worker)` or start the name with `_` to ignore it deliberately.'
+for (const args of [['build', 'threads.ab', '-o', 'threads'], ['run', 'threads.ab'], ['--emit-llvm', 'threads.ab']]) {
+  const log = check(args, 1)
+  assert.ok(log.includes(headline) && log.includes(guidance), log)
+  assert.doesNotMatch(log, /never starts|W_DISCARDED_TASK/)
+}
+write('threads.ab', repaired)
+assert.equal(invoke(['run', 'threads.ab']).stdout, 'failed\n')
+check(['--emit-llvm', 'threads.ab'], 0)
+write('threads.ab', lib + `fun launch(): Thread<Result<int>> {
+    val returned = thread { save() }
+    move(returned)
+}
+fun join(own job: Thread<Result<int>>): Result<int> = await job
+fun main {
+    val fromCall = launch()
+    var mutable = thread { save() }
+    val _skipped = thread { save() }
+    val plain = thread { 42 }
+    val used = thread { save() }
+    val _answer = await used
+    val passing = launch()
+    val _joined = join(move(passing))
+    val stored = launch()
+    val _jobs = [move(stored)]
+    val captured = launch()
+    val _closure = move { await captured }
+}`)
+const unusedWorkers = check(['--emit-llvm', 'threads.ab'], 2)
+for (const name of ['fromCall', 'mutable']) assert.ok(unusedWorkers.includes('when (await ' + name + ')'))
+write('own.ab', 'class Result<T>(val data: T)\nfun main { val other = thread { Result(1) } }')
+check(['--emit-llvm', 'own.ab'], 0)
 const main = lib + 'fun main {\n    save()\n    return\n}\n'
 write('main.ab', main)
 const one = check(['--emit-llvm', 'main.ab'], 1)
@@ -338,8 +381,24 @@ for (const [i, prefix] of ['', 'val _ignored = '].entries()) {
 const lostVersion = calls.length
 edit(uri, 16, lost)
 calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
+const threadVersion = calls.length
+for (const [i, text] of [threadSource, repaired].entries()) {
+  edit(uri, 17 + i, text)
+  calls.push(['analyze', { roots: [resolve(cwd, 'main.ab')], fields: ['diagnostics'] }])
+}
 const input = calls.map(([method, params], i) => JSON.stringify({ schema: 1, id: i + 1, method, params })).join('\n') + '\n'
 const replies = invoke(['analyze', '--stdio'], input).stdout.trim().split('\n').map(s => JSON.parse(s))
+for (const i of [0, 1]) {
+  const doc = replies[threadVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)
+  assert.deepEqual(doc.diagnostics.filter(d => d.severity !== 'warning'), [])
+  const warnings = doc.diagnostics.filter(d => d.code === code)
+  assert.equal(warnings.length, 1 - i)
+  if (!i) {
+    assert.equal(warnings[0].range.start, threadSource.indexOf('val worker'))
+    assert.equal(warnings[0].message, `warning[${code}]: ${headline}`)
+    assert.deepEqual(warnings[0].help, [guidance])
+  }
+}
 {
   const lostDoc = replies[lostVersion + 1].result.documents.find(d => d.uri === uri)
   const updates = lostDoc.diagnostics.filter(d => d.code === 'W_LOST_MAP_UPDATE')

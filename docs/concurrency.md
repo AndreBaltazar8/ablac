@@ -80,6 +80,9 @@ returns, see [My program never finishes](debugging.md#my-program-never-finishes)
 Leaving the scope waits for a worker, but it does not check the worker's
 return value. For a failure you can handle, return a
 [`Result`](stdlib/result.md) and check it in the caller.
+An unused local of type `Thread<Result<T>>` gets
+[`W_DISCARDED_RESULT`](diagnostics.md). Start its name with `_` only if
+you mean to ignore failures.
 
 ```abla
 import "abla/io"

@@ -68,6 +68,11 @@ or pass a failure to your caller with `?? return` in a function returning
 `Result`. If an operation is deliberately best effort, give the result an
 underscore-prefixed name. Await a task first so the operation runs.
 
+A [thread](../concurrency.md#getting-an-error-back-from-a-worker) starts
+immediately. Leaving its handle unused waits for the thread at scope exit
+but loses its result. For a `Thread<Result<T>>`, use `when (await worker)`
+to handle both outcomes.
+
 ```abla
 import "abla/result"
 
