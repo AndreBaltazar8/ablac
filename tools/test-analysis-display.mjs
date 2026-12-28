@@ -87,7 +87,7 @@ const [[items], [sorted]] = snapshots([
 ])
 assert.equal(items.length, 1)
 assert.equal(items[0].message, 'error[E_SEMANTIC]: map.member:items')
-assert.deepEqual(items[0].range, { start: 58, end: 59 })
+assert.deepEqual(items[0].range, { start: 60, end: 61 })
 assert.equal(sorted.length, 1)
 assert.equal(sorted[0].message, 'error[E_SEMANTIC]: call.target:sorted')
 assert.deepEqual(sorted[0].range, { start: 51, end: 57 })

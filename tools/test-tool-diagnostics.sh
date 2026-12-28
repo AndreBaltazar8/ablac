@@ -446,3 +446,14 @@ fun read(client: HttpClient): string {
 }
 fun main {}
 AB
+
+reject 2 <<'AB'
+class Row(val n: int)
+fun main {
+    val counts = Map<string, int>()
+    counts.put("a", 1)
+    val n = Row(1).number
+}
+AB
+has 'main.ab:4:12'
+has 'main.ab:5:20'
