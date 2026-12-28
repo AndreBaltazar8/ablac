@@ -7237,6 +7237,33 @@ async function finalCallState(mode) {
 }
 tests.final_call_cancel = () => finalCallState('graph-v1');
 tests.final_call_cancel_v2 = () => finalCallState('graph-v2');
+// The prefix for project/lib.ab is 44 bytes. Line the functions up so a
+// rewritten binder and a different original binder have the very same id.
+async function aliasOffsets(mode) {
+    const lib = ['a', 'b', 'c'].map(name =>
+        `fun ${name}(word: int): int { val n = word; n }`.padEnd(43) + '\n').join('');
+    const p = fixture(`alias-offsets-${mode}`, {
+        'lib.ab': lib,
+        'other.ab': 'import "lib.ab" as zz\n',
+        'main.ab': 'import "other.ab"\nimport "lib.ab"\nfun main: int = a(1) + b(2) + c(3)\n',
+    });
+    const s = await start(p, { mode });
+    try {
+        const answer = await s.analyze();
+        noErrors(answer);
+        const d = doc(answer, path.join(p, 'lib.ab'));
+        for (const name of ['n', 'word']) {
+            const found = occurrence(d, name);
+            assert.equal(found.length, 6);
+            const ids = d.symbols.filter(symbol => symbol.name === name).map(symbol => symbol.id);
+            assert.equal(new Set(ids).size, 3);
+            assert.deepEqual(found.map(value => value.declarationId), ids.flatMap(id => [id, id]));
+        }
+    } finally { await s.close(); }
+}
+tests.alias_offsets = () => aliasOffsets('graph-v1');
+tests.alias_offsets_v2 = () => aliasOffsets('graph-v2');
+
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
