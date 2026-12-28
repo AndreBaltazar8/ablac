@@ -625,3 +625,21 @@ fun show(t: Result<CsvTable>) { for (row in t) {} }
 fun main {}
 AB
 if grep -F '.rows' "$tmp/errors"; then exit 1; fi
+
+for name in rename renameTo; do
+    reject 1 <<AB
+import "abla/fs"
+fun main { Path("in").$name(Path("out")) }
+AB
+    has 'Use `.moveTo` with a destination `Path`'
+done
+accept <<'AB'
+import "abla/fs"
+fun rename(p: Path, newName: string): bool = p.moveTo(p.parent().child(newName))
+fun main {}
+AB
+reject 1 <<'AB'
+class Path(val name: string)
+fun main { Path("in").renameTo(Path("out")) }
+AB
+if grep -F '.moveTo' "$tmp/errors"; then exit 1; fi
