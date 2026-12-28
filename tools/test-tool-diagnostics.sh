@@ -351,3 +351,19 @@ accept <<'AB'
 import "abla/io"
 fun main { val total = 3; println("$total") }
 AB
+
+reject 2 <<'AB'
+fun main {
+    val parsed = "{}".parseJson()
+    val text = JSON.stringify([1])
+}
+AB
+has 'use `jsonParse("{}")`'
+has 'jsonStringify(jsonArray([jsonInteger(1)]))'
+accept <<'AB'
+import "abla/json"
+fun main {
+    val parsed = jsonParse("{}")
+    val text = jsonStringify(jsonArray([jsonInteger(1)]))
+}
+AB
