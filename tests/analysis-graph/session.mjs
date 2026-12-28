@@ -1,6 +1,7 @@
 // Protocol-only fixtures for `ablac analyze --stdio`. Run against a built compiler; never
 // executes a package's or the user's compile-time code (the standard library's subparsers are expanded). Usage: node session.mjs COMPILER
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +16,7 @@ fs.mkdirSync(root, { recursive: true });
 const uri = (file) => pathToFileURL(file).href;
 const bytes = (text) => Buffer.byteLength(text);
 
-// Whole replies are compared as text first, and a mismatch reports where they first differ with a short excerpt of each side (assert.deepEqual of
+// Keep mismatch reporting bounded to a short excerpt of each side at the first difference (assert.deepEqual of
 // two large replies made node build a diff of both: it ran to 112 GB when a replay and a full typing disagreed).
 function stable(value) {
     if (Array.isArray(value)) return '[' + value.map(stable).join(',') + ']';
@@ -36,7 +37,10 @@ function firstDifference(left, right, where, depth = 0) {
     return null;
 }
 function sameReply(actual, expected, message = 'replies differ') {
-    if (stable(actual) === stable(expected)) return;
+    // Matching snapshots can contain thousands of symbols. Compare the parsed
+    // trees directly before sorting keys and rebuilding both strings. Keep the
+    // original normalization and bounded diff for every non-exact match.
+    if (isDeepStrictEqual(actual, expected) || stable(actual) === stable(expected)) return;
     const found = firstDifference(actual, expected, '') ?? { where: '', left: actual, right: expected };
     const excerpt = (value) => (stable(value) ?? '').slice(0, 300);
     assert.fail(`${message}: at ${found.where || '(root)'}: actual ${excerpt(found.left)} / expected ${excerpt(found.right)}`);
@@ -73,7 +77,7 @@ class Session {
         this.id += 1;
         this.process.stdin.write(JSON.stringify({ schema: 1, id: this.id, method, params }) + '\n');
         const next = await this.lines.next();
-        assert.ok(!next.done, `${method}: the service ended: ${fs.readFileSync(this.log, 'utf8')}`);
+        assert.ok(!next.done, next.done ? `${method}: the service ended: ${fs.readFileSync(this.log, 'utf8')}` : undefined);
         const result = JSON.parse(next.value);
         assert.equal(result.schema, 1);
         assert.equal(result.id, this.id);
@@ -3832,7 +3836,7 @@ async function outsideDiagnostics(mode) {
 // A request that must succeed, and its result.
 async function succeeded(s, method, params) {
     const reply = await s.rpc(method, params);
-    assert.equal(reply.error, undefined, `${method}: ${JSON.stringify(reply)}`);
+    assert.equal(reply.error, undefined, reply.error === undefined ? undefined : `${method}: ${JSON.stringify(reply)}`);
     return reply.result;
 }
 // How many lines of the service's trace so far start with `prefix` (ABLA_ANALYSIS_INCREMENTAL_TRACE=1).
@@ -6227,7 +6231,7 @@ async function nestedCallbacks(mode) {
         assert.equal(errors.length, valid ? 0 : 1, text + cli.stderr);
         if (!valid) assert.match(errors[0], /function\.argument:take/);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
-        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file], fields: ['diagnostics'] });
         assert.equal(snapshot.complete, true, text);
         const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
         assert.deepEqual(ds.map(d => d.message), errors, text);
@@ -6274,7 +6278,7 @@ async function namedLambdaContext(mode) {
         for (const code of codes) assert.ok(errors.some(e => e.includes(code)), source + cli.stderr);
         assert.equal(help.includes('expected a lambda with 2 parameters, but this one declares 1'), arity, source + cli.stderr);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text: source });
-        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file], fields: ['diagnostics'] });
         assert.equal(snapshot.complete, true, source);
         const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
         // Only legacy adds a condition error when the ambiguous call already failed.
@@ -6404,7 +6408,7 @@ async function lambdaArityHelp(mode) {
             assert.deepEqual(help, [`expected a lambda with ${count} ${unit}, but this one declares ${given}`], text);
         } else assert.ok(!help.some(h => h.includes('expected a lambda')), text);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
-        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file], fields: ['diagnostics'] });
         assert.equal(snapshot.complete, true, text);
         const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
         assert.deepEqual(ds.map(d => d.message), errors, text);
@@ -6451,7 +6455,7 @@ async function sortByHelp(mode) {
         const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, expected === 'valid' ? 0 : 1, text + cli.stderr);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
-        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file], fields: ['diagnostics'] });
         const errors = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
         const help = [...cli.stderr.matchAll(/^help: (.*)$/gm)].map(m => m[1]);
         assert.equal(errors.length, expected === 'valid' ? 0 : 1, text + JSON.stringify(errors));
@@ -6492,7 +6496,7 @@ async function parseIntHelp(mode) {
         const cli = spawnSync(compiler, ['--diagnostic-format=legacy', '--emit-llvm', file], { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
         assert.equal(cli.status, 1, text + cli.stderr);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
-        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file], fields: ['diagnostics'] });
         const errors = doc(snapshot, file).diagnostics.filter(d => d.code === 'E_SEMANTIC');
         assert.equal(errors.length, 1, text + JSON.stringify(errors));
         const [error] = errors;
@@ -6550,7 +6554,7 @@ async function freeCallFailures(mode) {
         const errors = Array.from(cli.stderr.matchAll(/^error\[.*$/gm), m => m[0]);
         assert.deepEqual(errors, expected.map(e => 'error[E_SEMANTIC]: ' + e), text + cli.stderr);
         await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(file), version: ++version, text });
-        const snapshot = await succeeded(s, 'analyze', { roots: [file] });
+        const snapshot = await succeeded(s, 'analyze', { roots: [file], fields: ['diagnostics'] });
         assert.equal(snapshot.complete, true, text);
         const ds = doc(snapshot, file).diagnostics.filter(d => d.code.startsWith('E_'));
         assert.deepEqual(ds.map(d => d.message), errors, text);
