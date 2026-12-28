@@ -4250,14 +4250,14 @@ fun bootstrapNameReferences(
     count
 }
 
-// Where the last `val name` before `before` is declared under `expression`.
+// Where the last `val name` or `var name` before `before` is declared under `expression`.
 fun bootstrapLocalDeclarationBefore(
     expression: BootstrapExpression,
     name: string,
     before: int
 ): int {
-    var found = if (expression.kind == "local.val" && expression.text == name &&
-        expression.begin < before) expression.begin else -1
+    var found = if ((expression.kind == "local.val" || expression.kind == "local.var") &&
+        expression.text == name && expression.begin < before) expression.begin else -1
     for (child in expression.children) {
         val inner = bootstrapLocalDeclarationBefore(child, name, before)
         if (inner > found) found = inner
@@ -16947,19 +16947,22 @@ class BootstrapAnalyzer(
     // reads it again: it appears once among the arguments, nothing refers to
     // it after the call, and no loop or lambda between its declaration and
     // the call could run the call again. `val x = M("x"); Pair(x, y)` then
-    // stores fresh objects instead of borrowing two locals.
+    // stores fresh objects instead of borrowing two locals. A `var` does too
+    // when every value assigned to it is new and refers to nothing else.
     fun localMovesInto(
         call: BootstrapExpression,
         argument: BootstrapExpression
     ): bool {
         if (argument.kind != "identifier" ||
             !this.hasVisibleLocal(argument.text) ||
-            this.visibleLocalKind(argument.text) != "val" ||
-            this.visibleBorrowSource(argument.text) != "managed.fresh" ||
             this.currentBody.kind == "missing" || call.end <= call.begin) {
             return false
         }
         val name = argument.text
+        val kind = this.visibleLocalKind(name)
+        if (kind != "var" &&
+            (kind != "val" || this.visibleBorrowSource(name) != "managed.fresh")) return false
+        if (kind == "var" && !this.assignsOnlySelfContained(this.currentBody, name)) return false
         if (bootstrapNameReferences(call, name, 0) != 1) return false
         if (bootstrapNameReferences(this.currentBody, name, call.end) > 0) {
             return false
@@ -16967,7 +16970,8 @@ class BootstrapAnalyzer(
         val declared = bootstrapLocalDeclarationBefore(
             this.currentBody, name, call.begin
         )
-        declared >= 0 && !bootstrapRepeatsBetween(this.currentBody, declared, call)
+        declared >= 0 && (kind == "val" || this.varStartsSelfContained(this.currentBody, name, declared)) &&
+            !bootstrapRepeatsBetween(this.currentBody, declared, call)
     }
 
     fun constructorStoredBorrowSource(
@@ -17062,6 +17066,15 @@ class BootstrapAnalyzer(
         true
     }
 
+    /** Whether the `var name` declared at `begin` under `expression` starts
+     *  with a value that borrows nothing. */
+    fun varStartsSelfContained(expression: BootstrapExpression, name: string, begin: int): bool {
+        if (expression.kind == "local.var" && expression.text == name && expression.begin == begin)
+            return expression.children.size > 0 && this.valueIsSelfContained(expression.children[0])
+        for (child in expression.children) if (this.varStartsSelfContained(child, name, begin)) return true
+        false
+    }
+
     /** Whether `value` is `null` or a new object of a class whose fields are
      *  all scalars or strings. Such a value can't hold anything its arguments
      *  name, so it doesn't matter which scope they come from. A call with
@@ -17114,7 +17127,11 @@ class BootstrapAnalyzer(
                     argument, depth + 1, true
                 ) || (allowLocals &&
                     this.blockLocalIsFresh(block, argument, depth + 1)) ||
-                    (allowParameters && this.placeOfParameter(block, argument))
+                    (allowParameters && this.placeOfParameter(block, argument)) ||
+                    // `Outer(Inner(local))`: the inner object stores the local.
+                    (allowLocals && argument.kind == "call" && depth < 32 &&
+                     this.findKind(argument.text) == "class" &&
+                     this.constructorStoresOnlyFreshLocals(block, argument, depth + 1, true, false))
             }
             parameter = parameter + 1
         }

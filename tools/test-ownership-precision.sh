@@ -82,10 +82,11 @@ rejected getter-refused 1 '`holder` is changed while `account`, which borrows it
 rejected getter-mutable 1 "ownership.borrow-mutable-local:account"
 runs view-strings "ann none ann x an red ann/bob ann ann -"
 rejected view-strings-region 3 "region.escape:assignment.saved" "region.escape:assignment.other"
-runs null-stored "none none 2 none 4 7 none 100010000"
-rejected null-stored-refused 5 "ownership.borrow-escape:function.assigned" \
+runs null-stored "none none 2 none 4 7 none 100010000 3 8 none 9"
+rejected null-stored-refused 9 "ownership.borrow-escape:function.assigned" \
     "ownership.borrow-escape:function.local" "ownership.borrow-escape:function.wrapped" \
     "ownership.stored-reference-provenance:Holder" \
-    "ownership.managed-return-borrow-contract:function.branch:nonfresh"
+    "ownership.managed-return-borrow-contract:function.branch:nonfresh" \
+    "ownership.borrow-escape:return" "ownership.borrow-store:append"
 
 echo "ownership precision: ok"
