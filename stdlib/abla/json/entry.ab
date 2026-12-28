@@ -4392,7 +4392,37 @@ private fun jsonAppendString(var output: ByteBuffer, value: string): bool {
     return jsonAppendStringNative(output, value)
 }
 
+// Keep up to eight plain bytes in a local word. No stage byte or
+// count changes until both the complete quoted range and text pass.
+private trusted fun jsonTryShortPlain(var output: ByteBuffer, value: string): bool {
+    val size = value.size
+    val offset = output.staged
+    val stage = output.stage
+    if (offset < 0 || offset > stage.size - (size + 2)) return false
+    val source = ablaUnsafeStringAddress(value)
+    var packed = 0
+    var i = 0
+    while (i < size) {
+        val b = ablaUnsafeLoadU8(nativePointerFromAddress(source + i))
+        if (b < 32 || b >= 128 || b == 34 || b == 92) return false
+        packed = (packed << 8) | b
+        i += 1
+    }
+    val out = ablaUnsafeStringAddress(stage) + offset
+    ablaUnsafeStoreU8(nativePointerFromAddress(out), 34)
+    while (i > 0) {
+        ablaUnsafeStoreU8(nativePointerFromAddress(out + i), packed & 255)
+        packed = packed >> 8
+        i -= 1
+    }
+    ablaUnsafeStoreU8(nativePointerFromAddress(out + size + 1), 34)
+    output.staged = offset + size + 2
+    output.byteCount = output.byteCount + size + 2
+    true
+}
+
 private fun jsonAppendStringNative(var output: ByteBuffer, value: string): bool {
+    if (value.size <= 8 && jsonTryShortPlain(output, value)) return true
     if (jsonStringIsPlain(value)) {
         if (value.size < BYTE_BUFFER_LARGE) {
             jsonAppendPlainNative(output, value)
