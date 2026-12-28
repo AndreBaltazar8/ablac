@@ -58,4 +58,11 @@ trusted noescape extern:"c" fun score(): int
 fun current(): int = trusted("The host returns a score") { score() }
 AB
 refuse "unsupported host import 'page.score'"
+grep -F 'omit `javascript = true` from `wasmBuildModule` and supply `page.score`' "$dir/log" >/dev/null
+build '' || { cat "$dir/log"; exit 1; }
+node --input-type=module - "$dir/badge.wasm" <<'JS'
+import {readFile} from 'node:fs/promises'
+const {instance} = await WebAssembly.instantiate(await readFile(process.argv[2]), {page: {score: () => 42n}})
+if (instance.exports.current() !== 42n) throw Error('missing score')
+JS
 echo 'wasm javascript: string lifetime, panic, bindings, cache and refusals passed'
