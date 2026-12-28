@@ -1,6 +1,7 @@
 // Differential against the previous request parser: byte-preserving prefixes,
 // malformed headers, duplicate order, partial input and allocation boundaries.
 import "abla/http"
+import "abla/http/event"
 import "abla/text"
 import "abla/bytes"
 
@@ -75,6 +76,53 @@ private fun sameRequest(input: string): bool {
     true
 }
 
+// Fixed HTTP/1.1 request line and no transfer coding. Compare the parser
+// even on prefixes the event server would hold for another read.
+private fun sameProbe(input: string): bool {
+    if (!sameRequest(input)) return false
+    val frame = httpEventFrame(input, 16384, 1048576)
+    val end = httpHeaderEnd(input)
+    if (end < 0) return frame.length == 0
+    val expected = httpRequestFraming(beforeParseRequest(input), false, 1048576)
+    if (expected < 0) return frame.length == -1
+    if (input.size < end + expected) return frame.length == 0
+    frame.length == end + expected
+}
+
+private fun headerProbes(): bool {
+    val head = "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n"
+    val tail = "\r\n\r\nabcNEXT"
+    val token = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW"
+    val lengths = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 47, 48, 49]
+    for (n in lengths) {
+        for (v in lengths) {
+            if (!sameProbe(head + token.slice(0, n) + ":" + token.slice(0, v) + tail)) return false
+        }
+    }
+    for (offset in 0 until 5) {
+        val prefix = token.slice(0, offset)
+        for (start in [head + prefix, head + "Key:" + prefix]) {
+            if (!sameProbe(start + "\r") || !sameProbe(start + "\r\nNext: x" + tail)) return false
+            for (byte in 0 until 256) {
+                val input = byteBuffer()
+                input.appendText(start)
+                input.appendByteValue(byte)
+                input.appendText("aaaa:xyz")
+                input.appendText(tail)
+                if (!sameProbe(input.toText())) return false
+            }
+        }
+    }
+    // Resume at every split, including within a four-byte group and
+    // between CR and LF. NEXT must stay available for the next request.
+    val full = head + token + ":" + token + tail
+    for (cut in 0 until (full.size + 1)) {
+        val first = full.slice(0, cut)
+        if (!sameProbe(first) || !sameProbe(first + full.slice(cut))) return false
+    }
+    true
+}
+
 fun check(rounds: int): int {
     val inputs = ["", "G", "GET / HTTP/1.1", "GET /?a??b HTTP/1.1\r\n",
         "\r\n", " GET / HTTP/1.1\r\n:bad\r\n\r\nbody",
@@ -138,6 +186,7 @@ fun check(rounds: int): int {
         }
     }
     if (rounds > 20) {
+        if (!headerProbes()) return 11
         val long = byteBuffer()
         long.appendText("GET / HTTP/1.1\r\nX-β:   ")
         for (index in 0 until 8192) long.appendByteValue(if (index % 17 == 0) 13 else 65)
