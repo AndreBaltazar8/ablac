@@ -5773,6 +5773,31 @@ async function genericDefaultDiagnostics(mode) {
 tests.generic_defaults = () => genericDefaultDiagnostics('graph-v1');
 tests.generic_defaults_v2 = () => genericDefaultDiagnostics('graph-v2');
 
+tests.generic_arity_location = async () => {
+    const model = 'class Page<T, K>(val items: array<T>, val key: K)\n';
+    const main = 'import "model.ab"\nfun first(p: Page<int, int>, q: Page<int>) {}\nfun main {}\n';
+    const p = fixture('generic-arity-location', { 'model.ab': model, 'main.ab': main });
+    const file = path.join(p, 'model.ab'), entry = path.join(p, 'main.ab');
+    const cli = spawnSync(compiler, ['--emit-llvm', entry], { encoding: 'utf8' });
+    assert.equal(cli.status, 1, cli.stderr);
+    const at = main.indexOf('Page<int>');
+    assert.ok(cli.stderr.includes(`source[semantic]:${entry}:${at}:${at + 4}`), cli.stderr);
+    assert.ok(cli.stderr.includes(`source[related]:${file}:0:`), cli.stderr);
+    const s = await start(p, { mode: 'graph-v2' });
+    try {
+        await succeeded(s, 'document/open', { uri: uri(entry), version: 1, text: main });
+        const [arity] = doc(await s.analyze(), entry).diagnostics;
+        assert.equal(arity.range.start, at);
+        assert.equal(arity.related[0].uri, uri(file));
+        const both = main.replace('Page<int, int>', 'Page<string>');
+        await succeeded(s, 'document/change', { uri: uri(entry), version: 2, text: both });
+        const locations = doc(await s.analyze(), entry).diagnostics;
+        assert.deepEqual(locations.map(e => e.range.start).sort(), [both.indexOf('Page<string>'), both.indexOf('Page<int>')].sort());
+        await succeeded(s, 'document/change', { uri: uri(entry), version: 3, text: main.replace('Page<int>', 'Page<int, int>') });
+        noErrors(await s.analyze());
+    } finally { await s.close(); }
+};
+
 async function explicitGenericWidths(mode) {
     const text = 'fun <T> pick(n: T): T = n\nfun main: int {\n' +
         '    val a = pick<u8>(n = 255)\n    int(a) + int(pick<u8>(n = 256))\n}\n';

@@ -40,6 +40,9 @@ import "generic_types.ab"
 import "diagnostic_positions.ab"
 import "parser.ab"
 import "sema.ab"
+import "module_paths.ab"
+import "source_rewrite.ab"
+import "lexer.ab"
 
 /** The results inferred in the check of the generics' own bodies, for the analysis (bootstrapGenericCollectInferred). */
 fun bootstrapGenericCollectInferredResults(check: BootstrapAnalyzer): void {
@@ -81,6 +84,54 @@ fun bootstrapGenericError(var state: BootstrapGenericState, code: string,
         "${state.diagnostics}error[E_SEMANTIC]: $code\nsource[semantic]:${declaration.sourceIdentity}:${declaration.begin}:${if (declaration.end > declaration.begin) declaration.end else declaration.begin + 1}\n"
 }
 
+// Signature requests keep the instance name but no location. On an arity
+// failure only, replay the written types to find the requesting declaration.
+// Use the graph's text (including unsaved edits), never a second file read.
+private fun bootstrapStaleSignature(owner: BootstrapDeclaration, instance: string,
+    name: string, table: BootstrapGenericTable): int {
+    val requests: array<string> = []
+    for (type in owner.parameterTypes) bootstrapGenericRewriteType(type, table, requests)
+    bootstrapGenericRewriteType(owner.resultType, table, requests)
+    for (type in owner.conformances) bootstrapGenericRewriteType(type, table, requests)
+    var matches = false
+    for (request in requests) if (request == instance) matches = true
+    if (!matches) return -1
+    val file = bootstrapGenericSourceFile(owner.sourceIdentity)
+    val source = bootstrapModuleImportsNow().sources.get(file) ?? return -1
+    val rewrite = bootstrapSourceRewriteOf(file)
+    val start = rewrite.original(owner.begin)
+    val end = rewrite.originalEnd(owner.end)
+    if (start < 0 || end <= start || end > source.size) return -1
+    val text = source.slice(start, end)
+    val tokens = bootstrapLex(text)
+    for (i in 0 until tokens.size - 1) {
+        if (tokens[i].kind() != BOOTSTRAP_TOKEN_IDENTIFIER || tokens[i + 1].kind() != BOOTSTRAP_TOKEN_LESS ||
+            bootstrapTokenText(text, tokens[i]) != name) continue
+        val at = rewrite.rewritten(start + tokens[i].begin())
+        if (owner.expression.kind != "missing" && at >= owner.expression.begin) break
+        var inDefault = false
+        for (value in owner.parameterDefaults) if (value.begin <= at && at < value.end) inDefault = true
+        if (inDefault) continue
+        // Match the full instance, not just its arity: Page<int>
+        // and Page<string> can both be stale in one signature.
+        val parts = [name, "<"]
+        var depth = 1
+        for (j in i + 2 until tokens.size) {
+            val kind = tokens[j].kind()
+            if (kind == BOOTSTRAP_TOKEN_LESS) depth += 1
+            if (bootstrapTypeCloseCount(kind) >= depth) {
+                parts.append(text.slice(tokens[j].begin(), tokens[j].begin() + depth))
+                requests.clear()
+                if (bootstrapGenericRewriteType(parts.join(""), table, requests) == instance) return at
+                break
+            }
+            depth -= bootstrapTypeCloseCount(kind)
+            if (kind != BOOTSTRAP_TOKEN_NEWLINE) parts.append(bootstrapTokenText(text, tokens[j]))
+        }
+    }
+    -1
+}
+
 // Both a local annotation and a requested signature can have the wrong
 // arity. Only the standard Result has a fixed failure type.
 private fun bootstrapGenericArityError(var state: BootstrapGenericState, template: int, name: string,
@@ -88,6 +139,9 @@ private fun bootstrapGenericArityError(var state: BootstrapGenericState, templat
     val code = "generic.arity:$name:$expected:$written"
     val record = "error[E_SEMANTIC]: $code\nsource[semantic]:$identity:$begin:${if (end > begin) end else begin + 1}\n"
     state.diagnostics = "${state.diagnostics}$record"
+    val declared = state.table.declarations[template]
+    if (declared.kind == "class" && (identity != declared.sourceIdentity || begin != declared.begin))
+        state.diagnostics += bootstrapRelatedRecord("`$name` is declared here", declared.sourceIdentity, declared.begin)
     if (!(bootstrapCollectSentences || state.display != null)) return
     val source = bootstrapGenericSourceFile(state.table.declarations[template].sourceIdentity)
     if (code == "generic.arity:Result:1:2" && bootstrapStandardLibraryModuleSource(source) &&
@@ -692,11 +746,30 @@ fun bootstrapGenericMakeRequested(var state: BootstrapGenericState): void {
         if (arguments.size != parameters.size) {
             // `Box<int, int>` in a declaration's type (a local's is
             // reported where it is written).
-            if (!state.failed.contains(name)) bootstrapGenericArityError(
-                state, template,
-                bootstrapSourceVisibleType(state.table.names[template]), parameters.size, arguments.size,
-                declaration.sourceIdentity, declaration.begin, declaration.end
-            )
+            if (!state.failed.contains(name)) {
+                val visible = bootstrapSourceVisibleType(state.table.names[template])
+                var identity = declaration.sourceIdentity
+                var begin = declaration.begin
+                var end = declaration.end
+                for (owner in state.conformers) {
+                    var at = bootstrapStaleSignature(owner, name, visible, state.table)
+                    identity = owner.sourceIdentity
+                    if (at < 0) for (method in owner.methods) {
+                        at = bootstrapStaleSignature(method, name, visible, state.table)
+                        if (at >= 0) {
+                            if (method.sourceIdentity != "") identity = method.sourceIdentity
+                            break
+                        }
+                    }
+                    if (at >= 0) {
+                        begin = at
+                        end = at + visible.size
+                        break
+                    }
+                    identity = declaration.sourceIdentity
+                }
+                bootstrapGenericArityError(state, template, visible, parameters.size, arguments.size, identity, begin, end)
+            }
             state.failed.add(name)
             continue
         }
