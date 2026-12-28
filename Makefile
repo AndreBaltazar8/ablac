@@ -532,6 +532,7 @@ test-serial: ablac
 	tools/test-native-object-cache.sh $(COMPILER)
 	tools/test-build-cache-inputs.sh $(COMPILER)
 	tools/test-running-image-identity.sh $(COMPILER)
+	tools/test-llvm-child-environment.sh $(COMPILER)
 	tools/test-discovery-cache.sh $(COMPILER)
 	tools/test-event-shutdown.sh $(COMPILER)
 	tools/test-cache-dir.sh $(COMPILER)
