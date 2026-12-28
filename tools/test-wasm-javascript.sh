@@ -65,4 +65,8 @@ import {readFile} from 'node:fs/promises'
 const {instance} = await WebAssembly.instantiate(await readFile(process.argv[2]), {page: {score: () => 42n}})
 if (instance.exports.current() !== 42n) throw Error('missing score')
 JS
+printf '@export("reset")\nfun reset() {}\n' >"$dir/guest.ab"
+refuse 'Write the return type after the parameter list. Use `: void`'
+printf '@export("reset")\nfun reset(): void {}\n' >"$dir/guest.ab"
+build ', javascript = true' || { cat "$dir/log"; exit 1; }
 echo 'wasm javascript: string lifetime, panic, bindings, cache and refusals passed'
