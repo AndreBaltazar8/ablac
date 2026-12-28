@@ -60,6 +60,9 @@ fun main: int {
 }
 AB
 refuse "expected a plain class" 6
+sed 's/class Order(val id: int)/class G<T>(val v: T)\nclass Order(val id: int)/;s/Map<string,int>/G<int>/' "$out/bad.ab" >"$out/generic.ab"
+mv "$out/generic.ab" "$out/bad.ab"
+refuse "expected a plain class" 7
 cat >"$out/bad.ab" <<'AB'
 @__abla_json_records
 fun <T> fake(x: T): T = x
@@ -67,3 +70,44 @@ fun main: int = fake(0)
 AB
 refuse "annotation.reserved" 1
 echo 'ok   jsonDecodeAs: guide, field diagnostics, cycles and reserved annotation'
+
+# Compare the same late error just below the root and at the depth limit.
+# Take the fastest of three to tolerate scheduling stalls. Re-skipping the
+# subtree at each level costs over 100 times as much on the deep input.
+cat >"$out/depth.ab" <<'AB'
+import "abla/io"
+import "abla/json"
+import "abla/json/records"
+import "abla/process/exit"
+import "abla/process/time"
+import "abla/result"
+
+class Row(val id: int)
+
+fun cost(depth: int, payload: string): int {
+    var prefix = "{\"x\":"
+    for (i in 0 until depth) prefix += "["
+    val text = prefix + "\"" + payload + "\\q\""
+    val limits = JsonLimits(1048576, 256, 1000, 1048576, 100, false)
+    var best = 0
+    for (i in 0 until 3) {
+        val begin = monotonicNanoseconds()
+        val decoded = jsonDecodeAs<Row>(text, limits)
+        val elapsed = monotonicNanoseconds() - begin
+        if (decoded.failureOrNull()?.code != "json.syntax") panic("expected a syntax error")
+        if (i == 0 || elapsed < best) best = elapsed
+    }
+    best
+}
+
+fun main: int {
+    var payload = "a"
+    for (i in 0 until 15) payload = payload + payload
+    val shallow = cost(1, payload)
+    val deep = cost(254, payload)
+    println("jsonDecodeAs failed skip, shallow $shallow ns, deep $deep ns")
+    if (deep > 12 * shallow) 1 else 0
+}
+AB
+"$compiler" build "$out/depth.ab" -o "$out/depth" --fast
+"$out/depth"

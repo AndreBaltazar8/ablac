@@ -9,6 +9,8 @@ class BootstrapJsonBody(val expression: BootstrapExpression, val diagnostics: st
 
 private class RecordWriter(
     val rootType: string,
+    val table: BootstrapGenericTable,
+    val mutableRecords: Map<string, bool>,
     val declarations: array<BootstrapDeclaration>,
     val lines: array<string>,
     val defaults: Map<string, BootstrapExpression>,
@@ -58,7 +60,7 @@ private class RecordWriter(
         if (this.diagnostics != "") return
         if (d.annotations.size > 0 && d.annotations[0] == "__abla_json_records") {
             for (root in this.declarations) {
-                val call = recordSite(root, d.name, this.rootType)
+                val call = recordSite(root, d.name, this.rootType, this.table)
                 if (call != "") {
                     this.diagnostics = "error[E_SEMANTIC]: jsonDecodeAs: $reason\n$call"
                     return
@@ -136,12 +138,14 @@ private class RecordWriter(
         val n = "reader$id"
         val args: array<string> = []
         val types: array<BootstrapGenericType> = []
+        var mutableParent = false
         for (i in 0 until row.parameters.size) {
             val key = row.parameters[i]
             if (row.parameterKinds[i] != "val" && row.parameterKinds[i] != "var") {
                 this.reject(row, i, "declare $key as a val or var field")
                 return
             }
+            if (row.parameterKinds[i] == "var") mutableParent = true
             val child = bootstrapGenericParse(bootstrapNormalizeType(row.parameterTypes[i]))
             types.append(child)
             val fallback = row.parameterDefaults[i]
@@ -164,6 +168,7 @@ private class RecordWriter(
             val key = row.parameters[i]
             this.lines.append("if (key$id == \"$key\") {")
             val child = this.value(types[i], n, "$path + \".$key\"", row, i, stack, depth + 1)
+            if (this.diagnostics != "") return
             this.lines.append("member${id}_$i = $child\ncontinue\n}")
         }
         this.lines.append("val skip$id = state.offset\nablaJsonSkipAtDepth(state, ${depth + 1})")
@@ -171,10 +176,19 @@ private class RecordWriter(
         this.lines.append("$n.expectingValue = false\n}")
         for (i in 0 until row.parameters.size) {
             val local = "member${id}_$i"
+            val child = if (types[i].head == "nullable") types[i].arguments[0] else types[i]
+            val transfer = !mutableParent && (this.mutableRecords.get(child.head) ?? false)
+            if (transfer || mutableParent) this.mutableRecords.set(row.name, true)
+            var argument = local
             if (types[i].head != "nullable" && row.parameterDefaults[i].kind == "missing") {
                 this.lines.append("val present$local = $local ?? return failed<T>(\"json.missing\", recordIssue($path + \".${row.parameters[i]}\", state.offset - 1, \"missing required field\"))")
-                args.append("present$local")
-            } else args.append(local)
+                argument = "present$local"
+            }
+            // Only a parent with all val fields can borrow a mutable
+            // child from a reassigned local. Each child came from this
+            // reader and has no other user. Transfer mutable children out
+            // of a fresh slot exactly once, at the end of the object.
+            args.append(if (transfer) "[$argument].takeAt(0)" else argument)
         }
         this.lines.append("val v$id = ${row.name}(${args.join(", ")})")
     }
@@ -195,8 +209,8 @@ private fun recordScalar(kind: string): string = when (kind) {
 }
 
 fun bootstrapJsonRecordBody(type: string, declarations: array<BootstrapDeclaration>,
-    template: BootstrapDeclaration): BootstrapJsonBody {
-    val writer = RecordWriter(type, declarations, [], Map<string, BootstrapExpression>())
+    template: BootstrapDeclaration, table: BootstrapGenericTable): BootstrapJsonBody {
+    val writer = RecordWriter(type, table, Map<string, bool>(), declarations, [], Map<string, BootstrapExpression>())
     writer.lines.append("fun read {")
     writer.lines.append("val state = recordState(source, limits)\nif (state.errorCode.size != 0) return Err<T>(recordProblem(state, recordRoot(), 0, \"value\"))")
     writer.compact(bootstrapGenericParse(type))
@@ -233,23 +247,23 @@ private fun recordBind(e: BootstrapExpression, defaults: Map<string, BootstrapEx
 
 // An unsupported root has no constructor field. Look up the explicit call
 // only on failure, keeping the specialization queue free of source spans.
-private fun recordSite(d: BootstrapDeclaration, name: string, type: string): string {
-    val offset = recordSiteOffset(d.expression, name, type)
+private fun recordSite(d: BootstrapDeclaration, name: string, type: string, table: BootstrapGenericTable): string {
+    val offset = recordSiteOffset(d.expression, name, type, table)
     if (offset >= 0) return "source[semantic]:${d.sourceIdentity}:$offset:${offset + name.size}\n"
     for (method in d.methods) {
-        val site = recordSite(method, name, type)
+        val site = recordSite(method, name, type, table)
         if (site != "") return site
     }
     ""
 }
 
-private fun recordSiteOffset(e: BootstrapExpression, name: string, type: string): int {
+private fun recordSiteOffset(e: BootstrapExpression, name: string, type: string, table: BootstrapGenericTable): int {
     if (e.kind == "call" && bootstrapGenericCalleeName(e.text) == name) {
         val args = bootstrapGenericCalleeArguments(e.text)
-        if (args.size == 1 && bootstrapNormalizeType(args[0]) == type) return e.begin
+        if (args.size == 1 && bootstrapGenericSpelledName(args[0], table) == type) return e.begin
     }
     for (child in e.children) {
-        val offset = recordSiteOffset(child, name, type)
+        val offset = recordSiteOffset(child, name, type, table)
         if (offset >= 0) return offset
     }
     -1

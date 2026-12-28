@@ -105,51 +105,53 @@ private fun recordKeyError(state: JsonParserState, path: string, start: int, key
     recordProblem(state, path, start, "")
 }
 
-// The skip operation doesn't allocate a path. On failure alone, descend
-// through the child containing the bad byte to recover its name or index.
+// Only on a failed skip, walk the prefix once. Each open array holds
+// its current index. An object holds -1 before its key, then -(offset+2)
+// for the key's opening quote. Decode only keys still on the path.
 private fun recordSkipped(state: JsonParserState, path: string, key: string, start: int): Failure {
-    var location = path + recordKey(key)
-    var begin = start
-    val end = state.errorOffset
-    for (depth in 0 until state.limits.maximumDepth) {
-        val probe = JsonParserState(state.source, state.limits, begin, 0, "", "", 0)
-        jsonSkipWhitespace(probe)
-        if (probe.offset >= end || probe.offset >= state.source.size) break
-        val root = JsonArrayReader(probe, false, false, true)
-        val before = begin
-        if (root.peek() == 5) {
-            val object = root.readObject()
-            while (probe.errorCode == "" && probe.offset <= end) {
-                val pos = probe.offset
-                val name = object.next()
-                if (object.done) break
-                if (probe.errorCode != "") {
-                    if (probe.errorCode == "duplicate_key") return recordKeyError(probe, location, pos, name)
-                    break
-                }
-                val at = probe.offset
-                object.skip()
-                if (probe.errorCode != "" || probe.offset > end) {
-                    begin = at
-                    location += recordKey(name)
+    val source = state.source
+    val end = if (state.errorOffset < source.size) state.errorOffset else source.size
+    val stack: array<int> = []
+    var depth = 0
+    var i = start
+    while (i < end) {
+        val b = source[i]
+        i += 1
+        if (b == 34) {
+            val quote = i - 1
+            while (i < end) {
+                val c = source[i]
+                i += 1
+                if (c == 92) i += 1
+                else if (c == 34) {
+                    if (depth > 0 && stack[depth - 1] == -1) stack[depth - 1] = -quote - 2
                     break
                 }
             }
-        } else if (root.peek() == 4) {
-            val items = root.readArray()
-            var index = 0
-            while (probe.offset <= end && items.next()) {
-                val at = probe.offset
-                items.skip()
-                if (probe.errorCode != "" || probe.offset > end) {
-                    begin = at
-                    location += recordIndex(index)
-                    break
-                }
-                index += 1
-            }
+        } else if (b == 91 || b == 123) {
+            if (depth == stack.size) stack.append(0)
+            stack[depth] = if (b == 91) 0 else -1
+            depth += 1
+        } else if (depth > 0 && (b == 93 || b == 125)) {
+            depth -= 1
+        } else if (depth > 0 && b == 44) {
+            val slot = stack[depth - 1]
+            stack[depth - 1] = if (slot < 0) -1 else slot + 1
         }
-        if (begin == before) break
     }
-    recordProblem(state, location, start, "")
+    val parts = [path, recordKey(key)]
+    for (level in 0 until depth) {
+        val slot = stack[level]
+        if (slot >= 0) parts.append(recordIndex(slot))
+        else if (slot < -1) {
+            val offset = -slot - 2
+            val probe = JsonParserState(source, state.limits, offset, 0, "", "", 0)
+            val name = JsonArrayReader(probe, false, false, true).readString()
+            if (level == depth - 1 && state.errorCode == "duplicate_key") {
+                return recordKeyError(state, parts.join(""), offset, name)
+            }
+            parts.append(recordKey(name))
+        }
+    }
+    recordProblem(state, parts.join(""), start, "")
 }
