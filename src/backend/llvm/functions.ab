@@ -112,6 +112,46 @@ fun bootstrapLlvmDirectParameterScalarType(
     else bootstrapLlvmDirectScalarType(function.parameterTypes[parameter])
 }
 
+// The plain classes of the program being emitted, in a release build: a direct
+// function takes a parameter of one as the object's address, not as a pointer
+// to the caller's box. The box a callee rebuilds lives in its own frame, where
+// LLVM can remove it. A class with a drop function is left out: a callee marks
+// the caller's box when it moves the value. The caller keeps its box, and roots
+// it, for the whole call as before.
+var bootstrapLlvmWordClasses: Map<string, bool> = Map<string, bool>()
+
+fun bootstrapLlvmFindWordClasses(program: BootstrapIrProgram, functions: BootstrapLlvmNameIndex): void {
+    bootstrapLlvmWordClasses = Map<string, bool>()
+    if (!bootstrapLlvmDetectReleaseOptimizations) return
+    for (declared in program.classes) bootstrapLlvmWordClasses.set(declared.name, true)
+    for (function in program.functions) {
+        for (instruction in function.instructions) {
+            if (instruction.opcode == "resource.drop") {
+                val dropped = functions.find(instruction.text)
+                if (dropped >= 0 && program.functions[dropped].parameterTypes.size > 0)
+                    bootstrapLlvmWordClasses.set(bootstrapNormalizeType(program.functions[dropped].parameterTypes[0]), false)
+            }
+        }
+    }
+}
+
+fun bootstrapLlvmDirectParameterIsWord(function: BootstrapIrFunction, parameter: int): bool {
+    if (parameter < 0 || parameter >= function.parameterTypes.size || function.naked ||
+        bootstrapLlvmRuntimeFunction(function) ||
+        function.name.startsWith(bootstrapClosureDropFunctionName(""))) return false
+    if (!(bootstrapLlvmWordClasses.get(bootstrapNormalizeType(function.parameterTypes[parameter])) ?? false)) return false
+    !bootstrapLlvmParameterHasDefault(function, function.parameters[parameter])
+}
+
+// The object's address in the box at `slot`.
+fun bootstrapLlvmBoxedWord(backend: BootstrapLlvmBackend, slot: i64*): i64* {
+    val payload = LLVMBuildStructGEP2(backend.builder, backend.valueType, slot, 2, "argument.payload")
+    val word = LLVMBuildLoad2(backend.builder, backend.i64Type,
+        LLVMBuildStructGEP2(backend.builder, backend.payloadType, payload, 0, "argument.word"), "argument.object")
+    LLVMSetAlignment(word, 8)
+    word
+}
+
 fun bootstrapLlvmDirectNeedsArgumentCount(
     function: BootstrapIrFunction
 ): bool {
@@ -209,8 +249,9 @@ fun bootstrapLlvmDeclareDirectFunction(
             function, parameter
         )
         parameters.append(
-            if (scalar == "") backend.pointerType
-            else bootstrapLlvmDirectType(backend, scalar)
+            if (scalar != "") bootstrapLlvmDirectType(backend, scalar)
+            else if (bootstrapLlvmDirectParameterIsWord(function, parameter)) backend.i64Type
+            else backend.pointerType
         )
         parameter = parameter + 1
     }
@@ -232,7 +273,8 @@ fun bootstrapLlvmDeclareDirectFunction(
         val first = parameters.size - parameterCount - (if (site) 1 else 0)
         parameter = 0
         while (parameter < parameterCount) {
-            if (bootstrapLlvmDirectParameterScalarType(function, parameter) == "") {
+            if (bootstrapLlvmDirectParameterScalarType(function, parameter) == "" &&
+                !bootstrapLlvmDirectParameterIsWord(function, parameter)) {
                 bootstrapLlvmAddParameterAttribute(
                     backend, declared, first + parameter, "noalias"
                 )
@@ -1028,7 +1070,12 @@ fun bootstrapLlvmCreateFunctionStorage(
             // Required arguments are guaranteed by semantic analysis. Keep
             // their incoming AblaValue pointer directly instead of copying a
             // 24-byte value through a second stack slot in every call.
-            slot = LLVMGetParam(llvmFunction, i32(index + parameterBegin))
+            val incoming = LLVMGetParam(llvmFunction, i32(index + parameterBegin))
+            if (bootstrapLlvmDirectParameterIsWord(function, index)) {
+                slot = LLVMBuildAlloca(backend.builder, backend.valueType, "parameter.object")
+                LLVMSetAlignment(slot, 8)
+                bootstrapLlvmStoreValueWords(backend, slot, 8, incoming, LLVMConstInt(backend.i64Type, 0, 0))
+            } else slot = incoming
         }
         parameters.append(slot)
         index = index + 1
@@ -1890,7 +1937,9 @@ fun bootstrapLlvmDirectCallArguments(
             function, parameter
         )
         if (parameter < operands.size) {
-            if (scalar == "") {
+            if (scalar == "" && bootstrapLlvmDirectParameterIsWord(function, parameter)) {
+                arguments.append(bootstrapLlvmBoxedWord(backend, storage.values[operands[parameter]]))
+            } else if (scalar == "") {
                 var slot = storage.values[operands[parameter]]
                 var repeated = false
                 if (!pointerIsNull(copies)) {
