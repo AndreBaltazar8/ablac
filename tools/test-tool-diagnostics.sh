@@ -292,3 +292,17 @@ fun main { val saved = Mock().writeText("x"); if (!saved.succeeded) return }
 AB
 has 'member:bool.succeeded'
 if grep -F 'writeTextAtomicResult' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/text"
+fun main { val fields = "one,two".split(',') }
+AB
+has 'Single quotes give the byte value `44`. For text, use `","`.'
+reject 1 <<'AB'
+fun main { val text = "abc" + '"' }
+AB
+has 'For text, use `"\""`.'
+accept <<'AB'
+import "abla/text"
+fun main { val fields = "one,two".split(",") }
+AB
