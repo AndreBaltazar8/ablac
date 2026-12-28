@@ -747,6 +747,27 @@ AB
 "$compiler" build --fast main.ab -o repairs
 ./repairs >out
 
+cat >main.ab <<'AB'
+import "abla/date"
+fun next(d: UtcDate) { d.plusMonths(1) }
+fun local(d: UtcDate) { d.inZone("Europe/Lisbon") }
+fun main { val amount = 2.5.round() }
+AB
+reject --emit-llvm main.ab
+expect 'cap the day at `dateDaysInMonth(year, month)`'
+expect 'cannot look up daylight saving rules'
+expect 'ties to even, use `roundEven`'
+cat >main.ab <<'AB'
+class UtcDate()
+fun next(d: UtcDate) { d.plusMonths(1) }
+fun local(d: UtcDate) { d.inZone("Europe/Lisbon") }
+fun main { val amount = 2.round() }
+AB
+reject --emit-llvm main.ab
+absent 'dateDaysInMonth'
+absent 'daylight saving'
+absent 'roundEven'
+
 # A fallback is optional. Don't turn an ambiguous comparison into a conversion.
 cat >main.ab <<'AB'
 fun banner(s: string): string = s
