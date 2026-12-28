@@ -756,9 +756,27 @@ control bytes while retaining valid non-ASCII UTF-8. A manually forged invalid
 kind, number, string, or object shape produces the contained fallback `"null"`;
 invalid bytes are never emitted as JSON.
 
-`jsonStringifyPretty(value, sortKeys: true)` returns a `JsonEncoded` fragment
+### Pretty-print an object
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun main {
+    val value = $json {"units":2,"orders":1}
+    val report = jsonStringifyPretty(value, sortKeys = true)
+    if (report.valid) println(report.text)
+}
+// output:
+// {
+//   "orders": 1,
+//   "units": 2
+// }
+```
+
+`jsonStringifyPretty(value, sortKeys = true)` returns a `JsonEncoded` fragment
 with two-space indentation, lexically sorted object keys, and no terminal
-newline. Use the default `sortKeys: false` to retain stored member order.
+newline. Use the default `sortKeys = false` to retain stored member order.
 Check `valid` before writing the fragment. Raw nodes, invalid values and
 values beyond `maxDepth` make it invalid. The root is depth zero.
 
