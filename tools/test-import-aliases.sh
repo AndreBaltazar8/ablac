@@ -157,5 +157,31 @@ status=0
 "$compiler" run --fast "$output/generics/main.ab" > "$output/generics.log" 2>&1 || status=$?
 [[ $status -eq 42 ]] || { echo "import aliases: generics beside an alias exited with $status"; tail -20 "$output/generics.log"; exit 1; }
 
+# A program that builds without the alias builds with it, and gives the same result: what an unaliased module passes on,
+# an extension of a generic class, a built-in type a library function is named like, and an overload that isn't imported.
+beside_alias() {
+    local name=$1 status=0
+    printf '%s\n' 'import "lib.ab" as other' > "$output/beside/$name/side.ab"
+    { echo 'import "side.ab"'; cat "$output/beside/$name/program.ab"; } > "$output/beside/$name/main.ab"
+    "$compiler" run --fast "$output/beside/$name/main.ab" > "$output/beside/$name.log" 2>&1 || status=$?
+    [[ $status -eq 42 ]] || { echo "import aliases: $name beside an alias exited with $status"; cat "$output/beside/$name.log"; exit 1; }
+}
+rm -rf "$output/beside"; mkdir -p "$output/beside/"{reexport,receiver,carried,overload}
+cd "$output/beside"
+printf '%s\n' 'fun answer(): int = 42' > reexport/lib.ab
+printf '%s\n' 'export import "lib.ab"' > reexport/facade.ab
+printf '%s\n' 'import "facade.ab"' 'fun main: int = answer()' > reexport/program.ab
+printf '%s\n' 'class Box<T>(val item: T)' 'fun Box<int>.twice(): int = this.item * 2' > receiver/lib.ab
+printf '%s\n' 'import "lib.ab"' 'fun Box<int>.half(): int = this.item / 2' \
+    'fun main: int = Box(20).twice() + Box(4).half()' > receiver/program.ab
+printf '%s\n' 'export import "abla/uint256"' 'class Wrap(val n: uint256)' > carried/lib.ab
+printf '%s\n' 'import "lib.ab"' 'fun main: int = if (Wrap(uint256(42)).n.toU64() == u64(42)) 42 else 1' > carried/program.ab
+printf '%s\n' 'fun score(value: any): int = 42' > overload/lib.ab
+printf '%s\n' 'fun score(value: string): int = 7' > overload/hidden.ab
+printf '%s\n' 'import "hidden.ab"' 'fun useful(): int = 3' > overload/other.ab
+printf '%s\n' 'import "lib.ab"' 'import "other.ab"' 'fun main: int = score("text")' > overload/program.ab
+cd "$project_root"
+for name in reexport receiver carried overload; do beside_alias "$name"; done
+
 printf '%s\n' \
     'import aliases: qualified values/calls/types + members named like top-level names + isolation + canonical identities + diagnostics passed'

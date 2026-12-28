@@ -3921,7 +3921,10 @@ fun bootstrapModuleRewriteNames(
                 }
             }
         }
-        if (targetPrefix != "" && target != null) {
+        // (A module without a prefix passes on what it exports, which may have one.)
+        val reachedModules = if (target != null && edge.importer == snapshot.path && edge.alias == "")
+            bootstrapAliasReachedModules(edge.target, aliases, summary) else []
+        if (targetPrefix != "" || reachedModules.size > 1) {
             val hidden = ownNames ?? bootstrapStringSet()
             if (ownNames == null) {
                 for (declaration in snapshot.discovery.declarations) {
@@ -3930,11 +3933,12 @@ fun bootstrapModuleRewriteNames(
                 ownNames = hidden
             }
             // A prefixed import exposes its re-exports under each declarer's prefix.
-            for (reached in bootstrapAliasReachedModules(edge.target, aliases, summary)) {
+            for (reached in reachedModules) {
                 val declaring = summary.snapshotIndex.get(reached)
-                if (declaring != null) {
+                val reachedPrefix = summary.targetPrefix(reached)
+                if (declaring != null && reachedPrefix != "") {
                     bootstrapAppendPrefixedNames(
-                        snapshots[declaring].discovery, summary.targetPrefix(reached),
+                        snapshots[declaring].discovery, reachedPrefix,
                         names, replacements, false, hidden
                     )
                 }
@@ -4147,6 +4151,11 @@ fun bootstrapRewriteModuleNames(
                 if (replacement >= 0 && bootstrapNamedArgumentAt(tokens, tokenIndex)) {
                     replacement = -1
                 }
+                // `uint256` is a built-in type and abla/uint256's function: only a call of it means the module's.
+                if (replacement >= 0 && bootstrapIsWideIntType(names[replacement]) &&
+                    (tokenIndex + 1 >= tokens.size || tokens[tokenIndex + 1].kind() != BOOTSTRAP_TOKEN_LPAREN)) {
+                    replacement = -1
+                }
                 val enclosing = if (replacement >= 0) {
                     bootstrapDeclarationAt(snapshot.discovery, token.begin())
                 } else -1
@@ -4173,9 +4182,8 @@ fun bootstrapRewriteModuleNames(
                        ))) ||
                      (tokenIndex > 0 &&
                       tokens[tokenIndex - 1].kind() == BOOTSTRAP_TOKEN_FUN &&
-                      // (`fun Name.member`: the receiver, not a method.)
-                      (tokenIndex + 1 >= tokens.size ||
-                       tokens[tokenIndex + 1].kind() != BOOTSTRAP_TOKEN_DOT)))) {
+                      // (`fun Name.member`, `fun Name<int>.member`: the receiver, not a method.)
+                      !bootstrapStrictReceiverAhead(tokens, tokenIndex)))) {
                     replacement = -1
                 }
                 if (replacement >= 0) {
@@ -5387,6 +5395,7 @@ fun bootstrapValidateStrictImports(
     // The names some module declares as a type, which a type annotation can
     // name (`: never` is the built-in type, whatever values are called).
     val typeNames = bootstrapStringSet()
+    val prefixedDeclaring: Map<string, array<int>> = Map()
     var module = 0
     while (module < snapshots.size) {
         val prefixed = strictSummary.targetPrefix(snapshots[module].path) != ""
@@ -5394,6 +5403,12 @@ fun bootstrapValidateStrictImports(
             if ((declaration.kind == "class" || declaration.kind == "interface" ||
                 declaration.kind == "type") && !bootstrapIsMachineValueType(declaration.name)) {
                 typeNames.add(declaration.name)
+            }
+            if (prefixed && !declaration.isPrivate && declaration.name != "" &&
+                bootstrapDeclarationNamesModuleMember(declaration)) {
+                val holders = prefixedDeclaring.get(declaration.name)
+                if (holders == null) prefixedDeclaring.set(declaration.name, [module])
+                else if (holders[holders.size - 1] != module) holders.append(module)
             }
             if (!prefixed && declaration.extensionOwner == "" &&
                 !declaration.isPrivate && declaration.name != "" &&
@@ -5477,7 +5492,7 @@ fun bootstrapValidateStrictImports(
             val findings = bootstrapStrictImportFindings(
                 snapshot, names, declaring, functionsOnly, classes, classMembers, visible, typeNames,
                 !fullModules.has(snapshot.path), !contractRoots.has(snapshot.path),
-                independent, uses, aliases, strictSummary
+                independent, uses, aliases, strictSummary, prefixedDeclaring
             )
             if (checkUses) {
                 // A plain import of a module whose names carry an alias prefix (from an alias of it, or of a module that
@@ -6151,7 +6166,9 @@ fun bootstrapStrictImportFindings(
     // By module index, set for each visible module a name of this one resolves to (W_UNUSED_IMPORT); empty: not kept.
     var uses: array<bool>,
     aliases: array<BootstrapModuleAlias>,
-    summary: BootstrapAliasSummary
+    summary: BootstrapAliasSummary,
+    // The modules that declare each name under a prefix (imported under an alias somewhere), by the name as written.
+    prefixedDeclaring: Map<string, array<int>>
 ): array<BootstrapStrictImportFinding> {
     val result: array<BootstrapStrictImportFinding> = []
     val source = snapshot.source
@@ -6271,6 +6288,12 @@ fun bootstrapStrictImportFindings(
                         if (candidate != declaring[known][0]) other = true
                     }
                     if (other) seen = true
+                }
+                if (!seen) {
+                    val prefixed = prefixedDeclaring.get(text)
+                    if (prefixed != null) {
+                        for (candidate in prefixed) if (visible[candidate]) seen = true
+                    }
                 }
                 var enclosing = -1
                 if (!seen) {
