@@ -132,6 +132,101 @@ fun main {
 To print an amount as decimal text,
 [`appendFixed(total, 2)`](text.md#ablabytes-building-strings) puts the point back.
 
+### Prices typed by people
+
+Decide which punctuation you accept before removing any of it. This
+example requires two decimal places. That makes both `1,234.50` and
+`1.234,50` unambiguous. It rejects `1,234` and checks the groups so a
+mistyped `12,34.50` cannot silently become 1234.50.
+
+```abla
+import "abla/io"
+import "abla/integer"
+import "abla/text"
+
+fun cents(raw: string): int? {
+    val s = raw.trim()
+    val cut = s.size - 3
+    val sign = if (s.startsWith("+") || s.startsWith("-")) 1 else 0
+    if (cut <= sign || (s[cut] != 46 && s[cut] != 44)) return null
+    val sep = if (s[cut] == 46) "," else "."
+    val parts = s.slice(sign, cut).split(sep)
+    for (i in 0 until parts.size) {
+        val n = parts[i].size
+        if (n == 0 || (i > 0 && n != 3) || (i == 0 && parts.size > 1 && n > 3)) return null
+        if (parts[i].parseDigits() == null) return null
+    }
+    val tail = s.slice(cut + 1)
+    if (tail.parseDigits() == null) return null
+    (s.slice(0, sign) + parts.join("") + tail).parseInt()
+}
+
+fun main {
+    for (s in ["1,234.50", "1.234,50", "1,234", "12,34.50", "-0,05"]) {
+        val n = cents(s)
+        if (n == null) println("invalid")
+        else println("$n cents")
+    }
+}
+// output:
+// 123450 cents
+// 123450 cents
+// invalid
+// invalid
+// -5 cents
+```
+
+### Rounding tax and splitting a bill
+
+Choose **when** to round and **which way** to round a tie. Here the tax
+applies once to the whole invoice and half a cent rounds away from zero,
+including on refunds. For a whole percentage from 0 to 100, multiply the
+whole units and remaining cents separately. This avoids overflowing
+`n * rate` even when the tax fits. Check the final addition too.
+
+To divide the bill, give the first few people the leftover cents.
+Integer division rounds toward zero, so a refund has a negative remainder.
+
+```abla
+import "abla/integer"
+import "abla/io"
+
+fun vat(n: int, rate: int): int? {
+    if (rate < 0 || rate > 100) return null
+    val rest = n % 100 * rate
+    val adjustment = if (rest < 0) -50 else 50
+    n / 100 * rate + (rest + adjustment) / 100
+}
+
+fun gross(n: int, rate: int): int? {
+    val tax = vat(n, rate) ?? return null
+    n.addChecked(tax)
+}
+
+fun share(n: int, count: int, index: int): int? {
+    if (index < 0 || index >= count) return null
+    val r = n % count
+    n / count + (if (index < r) 1 else if (index < -r) -1 else 0)
+}
+
+fun main {
+    val total = gross(50, 23) ?? return
+    for (i in 0 until 3) {
+        val part = share(total, 3, i) ?? return
+        println("$part cents")
+    }
+    val refund = gross(-50, 23) ?? return
+    println("$refund cents refunded")
+    println("overflow: ${gross(9223372036854775807, 23) == null}")
+}
+// output:
+// 21 cents
+// 21 cents
+// 20 cents
+// -62 cents refunded
+// overflow: true
+```
+
 ## `abla/math`
 
 For `int` values use `min(length, capacity)` to cap a length,
