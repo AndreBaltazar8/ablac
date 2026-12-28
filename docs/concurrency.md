@@ -75,6 +75,38 @@ Save the result if you need it twice. For an array of handles use
 of work can return a borrowed view or an affine value. If an await never
 returns, see [My program never finishes](debugging.md#my-program-never-finishes).
 
+### Getting an error back from a worker
+
+Leaving the scope waits for a worker, but it does not check the worker's
+return value. For a failure you can handle, return a
+[`Result`](stdlib/result.md) and check it in the caller.
+
+```abla
+import "abla/io"
+import "abla/result"
+
+fun cost(quantity: int): Result<int> {
+    if (quantity < 1) return failed<int>("qty.range", "quantity must be positive")
+    Ok(quantity * 25)
+}
+
+fun main {
+    val worker = thread { cost(0) }
+    val result = await worker
+    when (result) {
+        is Ok -> println("cents ${result.value}")
+        is Err -> println(result.error.message)
+    }
+}
+// output:
+// quantity must be positive
+```
+
+For several requests, start all the threads before awaiting any of them.
+Each thread can build its own [HTTP client](networking.md#what-went-wrong-during-a-request).
+Give it a `deadlineMilliseconds` for the whole exchange. A timeout on
+each read alone can let a slow response keep the worker busy.
+
 ## Sharing data
 
 A thread **captures** a local when it uses a name from the enclosing
@@ -106,6 +138,11 @@ fun main {
 // hello 2
 // hello 3
 ```
+
+For a simple shared count, use `val hits = TVar(0)`. Increment it with
+`atomic { hits.setValue(hits.getValue() + 1) }` and read it with
+`atomic { hits.getValue() }`. Keep the read and increment in the same
+transaction so two workers cannot lose an update.
 
 ### A counter with a Mutex
 
@@ -439,6 +476,43 @@ fun main {
 }
 // output:
 // too late
+```
+
+### Stopping a periodic worker
+
+A timer can be asleep or blocked sending to a full channel when the
+reader stops. Here the reader cancels after three ticks. A blocked send
+wakes up and returns `false`. A sleeping worker finishes its sleep before
+it sees the cancellation at the next send.
+
+```abla
+import "abla/io"
+import "abla/channel"
+import "abla/process/time"
+
+fun main {
+    val ticks = Channel<int>(1)
+    val timer = thread {
+        var tick = 0
+        while (true) {
+            sleep(10)
+            tick += 1
+            if (!ticks.send(tick)) break
+        }
+    }
+    for (i in 0 until 3) {
+        val tick = ticks.receive() ?? break
+        println("tick $tick")
+    }
+    ticks.cancel()
+    await timer
+    println("stopped")
+}
+// output:
+// tick 1
+// tick 2
+// tick 3
+// stopped
 ```
 
 ### Give a task a deadline
