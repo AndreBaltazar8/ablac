@@ -2444,9 +2444,7 @@ fun bootstrapLlvmFinishSites(debug: BootstrapLlvmDebug, identities: BootstrapLlv
     }
 }
 
-private fun bootstrapLlvmRunText(backend: BootstrapLlvmBackend, text: string, key: int): array<i64*> {
-    if (!bootstrapLlvmLiveRun) return [bootstrapLlvmConstStringPointer(backend, text, "abla.panic.site"),
-        LLVMConstInt(backend.i64Type, text.size, 0)]
+private fun bootstrapLlvmLiveSiteRow(backend: BootstrapLlvmBackend, key: int): i64* {
     val known = bootstrapLiveSitePending.get(bootstrapLlvmRunKey(bootstrapLiveSiteCount - bootstrapLiveSiteStart, key))
     val index = known ?? (bootstrapLiveSitePending.size + bootstrapLiveSiteNew)
     if (known == null) bootstrapLiveSiteNew += 1
@@ -2466,10 +2464,25 @@ private fun bootstrapLlvmRunText(backend: BootstrapLlvmBackend, text: string, ke
         LLVMPositionBuilderAtEnd(backend.builder, block)
     }
     val type = LLVMArrayType2(backend.pointerType, 1)
-    val data = bootstrapLlvmArrayElement(backend, type, bootstrapLiveSiteTable, -2 * index - 2, "")
-    val size = bootstrapLlvmArrayElement(backend, type, bootstrapLiveSiteTable, -2 * index - 1, "")
+    bootstrapLlvmArrayElement(backend, type, bootstrapLiveSiteTable, -2 * index - 2, "")
+}
+
+private fun bootstrapLlvmRunText(backend: BootstrapLlvmBackend, text: string, key: int): array<i64*> {
+    if (!bootstrapLlvmLiveRun) return [bootstrapLlvmConstStringPointer(backend, text, "abla.panic.site"),
+        LLVMConstInt(backend.i64Type, text.size, 0)]
+    bootstrapLlvmReadSite(backend, bootstrapLlvmLiveSiteRow(backend, key))
+}
+
+private fun bootstrapLlvmReadSite(backend: BootstrapLlvmBackend, data: i64*): array<i64*> {
+    val size = bootstrapLlvmArrayElement(backend, LLVMArrayType2(backend.pointerType, 2), data, 1, "")
     [LLVMBuildLoad2(backend.builder, backend.pointerType, data, "site.data"),
      LLVMBuildLoad2(backend.builder, backend.i64Type, size, "site.size")]
+}
+
+private fun bootstrapLlvmRunExit(backend: BootstrapLlvmBackend) {
+    val status = LLVMConstInt(backend.i64Type, 101, 0)
+    if (backend.macOS) bootstrapLlvmDarwinSyscallBy(backend, 1, [status])
+    else bootstrapLlvmLinuxX64Syscall(backend, 231, [status])
 }
 
 // Integer `/` and `%`. A zero divisor panics ("division by zero"): one
@@ -2509,9 +2522,7 @@ fun bootstrapLlvmEmitIntegerDivision(
             [bootstrapLlvmGlobalStringPointer(backend, "division by zero", "division"), LLVMConstInt(backend.i64Type, 16, 0)], "", false, [false, false])
         val line = bootstrapLlvmRunText(backend, "panic: $message\n", -position - 1)
         bootstrapLlvmRuntimeWrite(backend, 2, line[0], line[1])
-        val status = LLVMConstInt(backend.i64Type, 101, 0)
-        if (backend.macOS) bootstrapLlvmDarwinSyscallBy(backend, 1, [status])
-        else bootstrapLlvmLinuxX64Syscall(backend, 231, [status])
+        bootstrapLlvmRunExit(backend)
     } else bootstrapLlvmCallNamed(
         backend, "abla_platform_panic",
         [bootstrapLlvmGlobalStringPointer(
@@ -2728,8 +2739,11 @@ private @inline fun bootstrapLlvmDenseArraySlot(
 private fun bootstrapLlvmAddBounds(
     backend: BootstrapLlvmBackend, debug: BootstrapLlvmDebug, position: int, var args: array<i64*>
 ) {
-    if (bootstrapLlvmBoundsFiles != "")
-        args.append(LLVMConstInt(backend.i64Type, bootstrapLlvmBoundsId(debug, position), 0))
+    if (bootstrapLlvmBoundsFiles == "") return
+    if (bootstrapLlvmLiveRun) {
+        args.append(if (bootstrapLlvmPanicSite(debug, position) == "") LLVMConstInt(backend.i64Type, 0, 0)
+            else LLVMBuildPtrToInt(backend.builder, bootstrapLlvmLiveSiteRow(backend, position), backend.i64Type, "index.site"))
+    } else args.append(LLVMConstInt(backend.i64Type, bootstrapLlvmBoundsId(debug, position), 0))
 }
 
 private fun bootstrapLlvmDenseArrayElement(
@@ -9991,7 +10005,8 @@ fun bootstrapLlvmEmitFunction(
             }
             if (called < 0) supported = false
             if (called >= 0 && locating && !pointerIsNull(forwarded) && bootstrapLlvmDeclaredName(instruction.text) == "__ablaRuntimeIndexSite") {
-                bootstrapLlvmSetNativeValue(backend, storage, instruction.result, forwarded)
+                // The packed decoder must never interpret a live row pointer.
+                bootstrapLlvmSetNativeValue(backend, storage, instruction.result, if (bootstrapLlvmLiveRun) unlocated else forwarded)
             } else if (called >= 0 && instruction.text == "ablaRuntimeFloatReflectionEnabled") {
                 bootstrapLlvmSetNativeValue(backend, storage, instruction.result,
                     LLVMBuildLoad2(backend.builder, backend.i1Type,
@@ -10013,6 +10028,10 @@ fun bootstrapLlvmEmitFunction(
                 )
                 if (locating && instruction.text.startsWith("__ablaRuntime") && bootstrapLlvmForwardsBounds(instruction.text))
                     arguments.append(if (pointerIsNull(forwarded)) unlocated else forwarded)
+                if (!pointerIsNull(forwarded) && bootstrapLlvmRunPanicHint != "" &&
+                    (function.name == "__ablaRuntimePanicArrayIndex" || function.name == "__ablaRuntimePanicStringIndex") &&
+                    instruction.text == "__ablaRuntimePanic")
+                    bootstrapLlvmRunIndexFailure(backend, llvmFunction, forwarded, storage.values[instruction.operands[0]])
                 var destination = called
                 if (instruction.text == "panic" && arguments.size > 0) {
                     val site = bootstrapLlvmPanicSite(debug, instruction.position)
@@ -10791,4 +10810,31 @@ fun bootstrapLlvmUnsupportedPlace(instructionPosition: int, functionPosition: in
     val index = bootstrapDiagnosticSource(sources, path)
     if (!sources.readable[index] || offset > sources.contents[index].size) return ""
     "  --> ${bootstrapDiagnosticLineColumn(path, sources.contents[index], offset)}\n"
+}
+
+// A zero site keeps the platform panic and its rebuild hint. A nonzero
+// one has either already been formatted by the packed decoder or points
+// into the caller's immutable live table. Recover before writing anything.
+private fun bootstrapLlvmRunIndexFailure(
+    backend: BootstrapLlvmBackend, function: i64*, site: i64*, message: i64*
+) {
+    val missing = LLVMBuildICmp(backend.builder, llvmIntEqual(), site, LLVMConstInt(backend.i64Type, 0, 0), "")
+    val fallback = LLVMAppendBasicBlockInContext(backend.context, function, "index.unlocated")
+    val report = LLVMAppendBasicBlockInContext(backend.context, function, "index.report")
+    LLVMBuildCondBr(backend.builder, missing, fallback, report)
+    LLVMPositionBuilderAtEnd(backend.builder, report)
+    val bytes = bootstrapLlvmCallNamed(backend, "abla_string_data", [message], "", false, [true])
+    val length = bootstrapLlvmCallNamed(backend, "abla_string_length_i64", [message], "", false, [true])
+    if (bootstrapLlvmLiveRun || bootstrapLlvmCheckedExports) bootstrapLlvmCallNamed(
+        backend, "abla_runtime_panic_contain", [bytes, length], "", false, [false, false])
+    bootstrapLlvmDebugWrite(backend, "panic: ", "index.prefix")
+    bootstrapLlvmRuntimeWrite(backend, 2, bytes, length)
+    if (bootstrapLlvmLiveRun) {
+        val suffix = bootstrapLlvmReadSite(backend, LLVMBuildIntToPtr(backend.builder, site, backend.pointerType, ""))
+        bootstrapLlvmRuntimeWrite(backend, 2, suffix[0], suffix[1])
+    }
+    bootstrapLlvmDebugWrite(backend, "\n", "index.newline")
+    bootstrapLlvmRunExit(backend)
+    LLVMBuildUnreachable(backend.builder)
+    LLVMPositionBuilderAtEnd(backend.builder, fallback)
 }

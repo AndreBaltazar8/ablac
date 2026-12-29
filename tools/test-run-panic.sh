@@ -10,10 +10,10 @@ mkdir -p "$out"
 cd "$out"
 unset ABLA_DEBUG ABLA_TEST_FAST_BUILDS
 export ABLA_CACHE_DIR="$out/cache"
-cat >"bad index.ab" <<'AB'
+cat >"bad size.ab" <<'AB'
 fun pick(index: int): int {
-    val items = [1]
-    items[index]
+    val size = 0 - index
+    filledArray(size, 0).size
 }
 fun main: int = pick(2)
 AB
@@ -35,15 +35,15 @@ advice() {
     grep -Fx '  ablac symbolize build/panic-debug build/panic.log' err
 }
 for mode in --fast --fast --no-live; do
-    check "$compiler" run "$mode" 'bad index.ab'
-    [[ $(head -1 err) == 'panic: index 2 out of bounds for array of size 1' ]]
-    advice "'bad index.ab'"
+    check "$compiler" run "$mode" 'bad size.ab'
+    [[ $(head -1 err) == 'panic: filledArray with a negative size (-2)' ]]
+    advice "'bad size.ab'"
 done
 # Execute the checked lines verbatim, including quoting, in a clean
 # directory. The debug executable itself panics, so expect status 101.
 if command -v llvm-symbolizer >/dev/null || [[ $(uname) == Darwin ]]; then
     mkdir fresh
-    cp 'bad index.ab' fresh/
+    cp 'bad size.ab' fresh/
     (
         cd fresh
         [[ ! -e build ]]
@@ -53,7 +53,7 @@ if command -v llvm-symbolizer >/dev/null || [[ $(uname) == Darwin ]]; then
         eval "$(sed -n '4p' ../err)" || status=$?
         [[ $status == 101 ]]
         eval "$(sed -n '5p' ../err)" >frames
-        grep -F 'bad index.ab:3' frames || { cat frames >&2; exit 1; }
+        grep -F 'bad size.ab:3' frames || { cat frames >&2; exit 1; }
     )
 fi
 check "$compiler" run explicit.ab
@@ -151,11 +151,11 @@ check ./built
 if grep -F 'help:' err; then exit 1; fi
 grep -Fx 'panic: expected' err
 # The same cached program with and without arguments. Never echo their values.
-check "$compiler" run --fast 'bad index.ab' -- 'private value'
+check "$compiler" run --fast 'bad size.ab' -- 'private value'
 grep -Fx '  Repeat your program arguments after build/panic-debug in the second command.' err
 if grep -F 'private value' err; then exit 1; fi
-check "$compiler" run --fast 'bad index.ab'
-advice "'bad index.ab'"
+check "$compiler" run --fast 'bad size.ab'
+advice "'bad size.ab'"
 # The same site on a cold run and on an object hit. Compare with the
 # executable, and with its first application frame in a debug build.
 located() {
@@ -219,6 +219,90 @@ located unsigned 2:9
 located remainder 2:5
 located thread-panic 5:9
 located divide 2:17
+cat >index.ab <<'AB'
+fun main: int {
+    val a = [4, 5, 6]
+    a[3]
+}
+AB
+located index 3:5
+cat >negative.ab <<'AB'
+fun main: int {
+    val a = [4, 5]
+    a[-1]
+}
+AB
+located negative 3:5
+cat >empty.ab <<'AB'
+fun main: int {
+    val a: array<int> = []
+    a[0]
+}
+AB
+located empty 3:5
+cat >write.ab <<'AB'
+fun main: int {
+    var a = [1]
+    a[9] = 4
+    a[0]
+}
+AB
+located write 3:5
+cat >string-array.ab <<'AB'
+fun main: int {
+    val a = ["tea", "coffee"]
+    a[4].size
+}
+AB
+located string-array 3:5
+cat >object-array.ab <<'AB'
+class Row(val id: int)
+
+fun main: int {
+    val rows = [Row(7)]
+    rows[2].id
+}
+AB
+located object-array 5:5
+cat >after-clear.ab <<'AB'
+fun main: int {
+    var a = [4, 5]
+    a.clear()
+    a[1]
+}
+AB
+located after-clear 4:5
+cat >string-index.ab <<'AB'
+fun main: int {
+    val word = "hello"
+    word[6]
+}
+AB
+located string-index 3:5
+cat >thread.ab <<'AB'
+fun pick(i: int): int {
+    val a = [1, 2]
+    a[i]
+}
+
+fun main: int {
+    val worker = thread { pick(5) }
+    await worker
+}
+AB
+located thread 3:5
+cat >task.ab <<'AB'
+fun pick(i: int): int {
+    val a = [1, 2]
+    a[i]
+}
+
+fun main: int {
+    val job = task { pick(5) }
+    await job
+}
+AB
+located task 3:5
 
 # Only a leading newline changes, including a change in the width of
 # the line number. An active frame keeps its old location.
@@ -250,5 +334,9 @@ for old in false true; do
     line=10
     if [[ $old == true ]]; then line=9; fi
     printf 'panic: live\nat live.ab:%s:5\n' "$line" >expected
+    cmp expected err
+    sed "s/OLD/$old/g; s/panic(\"live\")/[42][1]/" live.in >live.ab
+    check "$compiler" run --live live.ab -- live.ab
+    printf 'panic: index 1 out of bounds for array of size 1\nat live.ab:%s:5\n' "$line" >expected
     cmp expected err
 done

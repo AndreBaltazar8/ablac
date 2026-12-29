@@ -528,11 +528,19 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
         !bootstrapLlvmExportsAreEntries && !bootstrapLlvmCheckedExports &&
         !bootstrapLlvmDebugInfo && !bootstrapTextContains(targetTriple, "wasm") &&
         (backend.macOS || bootstrapTextContains(targetTriple, "linux") || bootstrapLlvmFaultWindows(backend))
-    // Only a closed native executable owns the runtime's private ABI.
-    // In particular a cached development runtime has no site argument.
+    // In an in-process run the index bridges and their callers stay
+    // together in the program object, even with a split host runtime.
+    // A linked development build can instead reuse a runtime without
+    // the extra argument.
     bootstrapLlvmBoundsFiles = ""
     if (plain && bootstrapLlvmRunPanicHint == "" && !bootstrapLlvmStoreBoxes &&
         bootstrapLlvmFastRuntimeObjectGlobals.size == 0) bootstrapLlvmPrepareBounds()
+    if (bootstrapLlvmRunPanicHint != "" && bootstrapLlvmHasRunIndex(program)) {
+        // Live code passes the address of a site pair instead of a packed
+        // line number. No file names are needed in the decoder.
+        if (bootstrapLlvmLiveRun) bootstrapLlvmBoundsFiles = "\n"
+        else bootstrapLlvmPrepareBounds()
+    }
     bootstrapLlvmDeclareRuntime(backend, program)
     // Only a hosted main receives argc/argv. Export-only and freestanding
     // modules keep zero-initialized process globals for process intrinsics but
@@ -805,7 +813,8 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
             settled = settled + bootstrapLlvmSettleText(program.functions[index].name)
             for (instruction in program.functions[index].instructions) {
                 if (bootstrapLlvmLiveRun && (instruction.opcode == "/" || instruction.opcode == "%" ||
-                    (instruction.opcode == "call" && instruction.text == "panic"))) {
+                    (instruction.opcode == "call" && instruction.text == "panic") ||
+                    (bootstrapLlvmBoundsFiles != "" && bootstrapLlvmIndexOpcode(instruction.opcode)))) {
                     bootstrapLiveSiteKeys.append(0)
                     bootstrapLiveSiteOwners.append(0)
                 }
@@ -2224,4 +2233,22 @@ fun bootstrapLlvmTargetProbesStack(targetTriple: string): bool {
     val hostedOs = bootstrapTextContains(targetTriple, "-linux") || bootstrapTextContains(targetTriple, "apple-macos") ||
         bootstrapTextContains(targetTriple, "apple-darwin")
     host64 && hostedOs
+}
+
+private fun bootstrapLlvmIndexOpcode(opcode: string): bool =
+    opcode == "index.get" || opcode == "index.set" || opcode == "string.get" ||
+    opcode.startsWith("array.get") || opcode.startsWith("array.set.")
+
+private fun bootstrapLlvmHasRunIndex(program: BootstrapIrProgram): bool {
+    for (function in program.functions) {
+        if (bootstrapLlvmRuntimeFunction(function)) continue
+        val file = bootstrapIrSourcePositionFile(function.position)
+        if (file < 0 || file >= bootstrapIrSourceFiles.size) continue
+        val path = bootstrapIrSourceFiles[file]
+        if (path.contains("/stdlib/") || path.startsWith("stdlib/") || path.startsWith("<")) continue
+        for (instruction in function.instructions) {
+            if (bootstrapLlvmIndexOpcode(instruction.opcode)) return true
+        }
+    }
+    false
 }
