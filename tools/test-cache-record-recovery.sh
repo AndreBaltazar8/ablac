@@ -92,6 +92,7 @@ for kind in native native-jit; do
     units=("$ABLA_CACHE_DIR"/codegen/*.o)
     [[ ${#units[@]} -gt 1 ]] || fail "no $kind units"
     check_cache_member "${units[0]}" "${units[1]}" recover_units
+    check_cache_member "${units[0]}.check" "${units[1]}.check" recover_units
 done
 echo 'cache recovery: native and compile-time JIT units repaired'
 

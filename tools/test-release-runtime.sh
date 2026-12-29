@@ -92,6 +92,7 @@ runtime_directory=$(dirname "${objects[0]}")
 check_cache_member "${objects[0]}" "${programs[0]}" recover_runtime
 check_cache_member "$runtime_directory/inline.bc" "${objects[0]}" recover_runtime
 check_cache_member "$runtime_directory/record" "$scratch/main.ab" recover_runtime
+check_cache_member "$runtime_directory/complete" "$runtime_directory/record" recover_runtime
 
 # Another compiler's record is never used: rewrite the header's key, and the build makes its own object again.
 record=$(dirname "${objects[0]}")/record

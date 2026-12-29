@@ -74,6 +74,7 @@ fast_dir=$(dirname "${records[0]}")
 check_cache_member "${sidecars[0]}" "$fast_dir/runtime.o" recover_fast
 check_cache_member "$fast_dir/runtime.o" "$scratch/cold.o" recover_fast
 check_cache_member "$fast_dir/host.ab" "$source_file" recover_fast
+check_cache_member "$fast_dir/record" "${sidecars[0]}.check" recover_fast
 
 "$compiler" build "$source_file" --fast --sidecar -o "$program"
 cmp "$scratch/cold" "$program"
