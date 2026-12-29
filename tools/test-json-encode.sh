@@ -17,3 +17,8 @@ for mode in release fast; do
     [[ $result == 'json-encode ok' ]] || { echo "json-encode ($mode): $result" >&2; exit 1; }
 done
 echo "ok   jsonStringify's string path against an independent escaper, release and --fast"
+# Check the lowering too. Both the literal writer and the ordinary method
+# (dynamic names and invalid UTF-8) must be reachable in this program.
+"$compiler" --emit-llvm tests/cases/json-encode/main.ab >"$out/keys.ll"
+grep -Eq '"abla.source"="[^"]*__jsonWriteLiteralKey"' "$out/keys.ll"
+grep -Fq '"abla.source"="extension_JsonEncoder_key"' "$out/keys.ll"

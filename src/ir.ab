@@ -17,6 +17,7 @@ import "receiver_names.ab"
 import "expected_types.ab"
 import "named_arguments.ab"
 import "abla/memory"
+import "abla/json"
 import "abla/runtime/scalar"
 import "generator_ir.ab"
 import "forward_ir.ab"
@@ -12787,6 +12788,26 @@ fun bootstrapIrMemberChainHasStableBindings(expression: BootstrapExpression): bo
     true
 }
 
+// A literal key is a single prevalidated JSON member prefix. Leave
+// invalid UTF-8 to key() as even its partial output is observable.
+private fun bootstrapLiteralJsonKey(var lowerer: BootstrapLowerer, owner: string,
+    name: BootstrapExpression, var arguments: array<int>): string {
+    if (!bootstrapStaticStringValid(name)) return ""
+    val method = lowerer.methodDeclarations.find(owner, "key")
+    if (method < 0) return ""
+    val key = lowerer.methodDeclarations.declarations[method]
+    if (key.sourceIdentity != "${bootstrapCompileProviderStandardLibrary()}/abla/json/entry.ab" ||
+        bootstrapCanonicalDeclarationSourceName(key.extensionOwner) != "JsonEncoder") return ""
+    val writer = bootstrapModuleCanonicalPrefix(key.sourceIdentity) + "jsonWriteLiteralKey"
+    val target = lowerer.functionDeclarations.find(writer)
+    if (target < 0 || !lowerer.declarations[target].isPrivate ||
+        lowerer.declarations[target].sourceIdentity != key.sourceIdentity) return ""
+    val token = jsonEncodeObjectKey(bootstrapStaticString(name).text)
+    if (!token.valid) return ""
+    arguments[1] = lowerer.emit("const.string", -1, -1, "," + token.text)
+    writer
+}
+
 @noinline
 fun bootstrapLowerMemberCall(
     var lowerer: BootstrapLowerer,
@@ -12988,11 +13009,10 @@ fun bootstrapLowerMemberCall(
             expression.text
         )
         if (extensionOwner != "") {
-            result = lowerer.emitMany(
-                "call",
-                arguments,
-                "extension_${extensionOwner}_${expression.text}"
-            )
+            val writer = if (expression.text == "key" && arguments.size == 2)
+                bootstrapLiteralJsonKey(lowerer, methodOwner, expression.children[1], arguments) else ""
+            result = lowerer.emitMany("call", arguments,
+                if (writer != "") writer else "extension_${extensionOwner}_${expression.text}")
         } else if (methodOwner == "") lowerer.errors = lowerer.errors + 1
         else if (lowerer.lowerDefaultMember(methodOwner, expression.text) != "") {
             result = lowerer.emitMany("call", arguments, lowerer.lowerDefaultMember(methodOwner,
