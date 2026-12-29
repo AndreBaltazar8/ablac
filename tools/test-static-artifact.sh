@@ -150,4 +150,11 @@ if ((fixpoint)); then
     if cmp -s "$artifact" "$out/pass2"; then echo "static artifact: fixpoint (the artifact, pass 2 and pass 3 are the same $(wc -c < "$out/pass2") bytes)"
     else echo "static artifact: fixpoint (pass 2 == pass 3, $(wc -c < "$out/pass2") bytes; the artifact differs from them: its builder's static table was older)"; fi
 fi
+if [[ $machine == *X86-64* || $machine == *x86-64* ]]; then
+    if [[ -n ${ABLA_STATIC_LLVM_LIB:-} && -f $ABLA_STATIC_LLVM_LIB/abla-compiler-pgo ]]; then
+        tools/test-llvm-compiler-pgo.sh "$artifact" "${ABLA_LLVM_TOOLS:?compiler PGO check needs reference LLVM tools}"
+    else
+        echo "static artifact: skipping compiler PGO check (no local compiler PGO package selected)"
+    fi
+fi
 echo "static artifact: ok"

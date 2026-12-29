@@ -18,5 +18,13 @@ llvm_dev=$(sed -n 5p <<< "$paths")
     { echo "static-llvm-env: no libLLVMSupport.a in $llvm/lib or no libz.a in $zlib/lib" >&2; exit 1; }
 [[ -f $lld/lib/liblldELF.a && -f $lld_dev/include/lld/Common/Driver.h && -f $llvm_dev/include/llvm/Support/raw_ostream.h ]] ||
     { echo "static-llvm-env: no liblldELF.a in $lld/lib, or no lld or LLVM headers" >&2; exit 1; }
+# An explicit compiler asset replaces only this shell's static compiler input.
+if (( $# )); then
+    [[ $# == 1 && $(uname -sm) == "Linux x86_64" ]] || { echo "expected one x86-64 Linux compiler package directory" >&2; exit 2; }
+    llvm=$(realpath "$1")
+    (export LC_ALL=C; cd "$llvm" && [[ $(<lib/abla-compiler-pgo) == llvm-23.1.3-compiler-pgo-x86_64-linux ]] &&
+        sha256sum MANIFEST LICENSE.TXT lib/abla-compiler-pgo lib/libLLVM*.a | cmp SHA256SUMS -) ||
+        { echo "static-llvm-env: invalid compiler PGO package" >&2; exit 1; }
+fi
 printf 'export ABLA_STATIC_LLVM_LIB=%q\nexport ABLA_STATIC_ZLIB=%q\n' "$llvm/lib" "$zlib/lib"
 printf 'export ABLA_STATIC_LLD_LIB=%q\nexport ABLA_STATIC_LLD_INCLUDE=%q\nexport ABLA_STATIC_LLVM_INCLUDE=%q\n' "$lld/lib" "$lld_dev/include" "$llvm_dev/include"
