@@ -17,6 +17,7 @@ function check(code, source, names = [], extra = {}) {
   const record = r.stderr.split(/^error\[/m).find(block =>
     block.split('\n').some(line => line.split(/[:@]/, 2).join(':') === 'detail: ' + code))
   assert.ok(record, code + '\n' + r.stderr)
+  if (code === 'kernel.tile-stride') assert.doesNotMatch(record, /^help: .*extension_Kernel/m)
   const line = record.split('\n')[0]
   assert.ok(!line.includes(']: ' + code) && !line.includes('__abla_'), line)
   for (const name of names) {
@@ -312,6 +313,16 @@ check('symbol.duplicate', `fun twice(const n: int, x: int): int = x * n
 fun twice__abla_const_2(x: int): int = x
 fun main: int = twice(2, 1)`)
 
+check('symbol.duplicate', `import "first.ab"
+import "second.ab"
+fun main {}`, ['first.ab', 'second.ab', 'string.score'], {
+  'first.ab': 'fun string.score(): int = 0', 'second.ab': 'fun string.score(): int = 1'
+})
+
+check('symbol.duplicate', `import "extra.ab"
+fun int.describe(): string = "mine"
+fun main {}`, ['main.ab', 'extra.ab', 'int.describe'], {'extra.ab': 'fun int.describe(): string = "other"'})
+
 check('symbol.lowered', `fun int.twice():int = this*2
 fun extension_int_twice(x:int):int = x
 fun main:int = 5.twice()`)
@@ -443,7 +454,15 @@ fun pick(xs: KernelBuffers<KernelF32Buffer, 2>, n: int) {
 val i = kernelGlobalId()
 if (i < n) xs.get(0).store(i, xs.get(2).load(i))
 }
-fun main {}`)
+fun main {}`, ['index 2', '0 to 1'])
+
+check('kernel.buffers-index', `import "abla/kernel"
+@kernel
+fun pick(xs: KernelBuffers<KernelF32Buffer, 4>, n: int) {
+val i = kernelGlobalId()
+if (i < n) xs.get(0).store(i, xs.get(7).load(i))
+}
+fun main {}`, ['index 7', '0 to 3'])
 
 check('kernel.call', `import "abla/kernel"
 import "abla/sys/linux"

@@ -11,7 +11,25 @@ const map = 'fun main {\n    val m: Map<string, int> = Map()\n    '
 const result = 'import "abla/result"\nfun get(): Result<int> = Ok<int>(1)\n'
 const update = 'A map is updated with @m.set("key", 1)@.'
 const cases = [
-  ['when.non-exhaustive', 'enum Button { Sm, Md }\nfun f(b: Button): int = when (b) { Button.Sm -> 1 }', 'This @when@ does not cover every value of @Button@.', 'no arm for Md'],
+  ['when.non-exhaustive', 'enum Button { Sm, Md }\nfun f(b: Button): int = when (b) { Button.Sm -> 1 }', 'This @when@ on @Button@ is missing @Button.Md@.', 'no arm for Md'],
+  ['when.non-exhaustive', 'enum Light { A, B, C, D, E, F }\nfun f(x: Light?): int = when (x) { Light.A -> 2 }',
+    'This @when@ on @Light?@ is missing @Light.B@, @Light.C@, @Light.D@ and 3 more.', 'no arm for B, C, D, E, F'],
+  ['when.non-exhaustive', 'fun f(x:bool):int = when (x) { true -> 0 }', 'This @when@ on @bool@ is missing @false@.'],
+  ['when.non-exhaustive', 'enum E { A }\nfun f(x:E?):int = when (x) { E.A -> 0 }', 'This @when@ on @E?@ is missing @null@.'],
+  ['function.arity', 'fun twice(const n:int,x:int):int=x*n\nfun main:int=twice(2)',
+    '@twice@ expects 2 arguments, but this call supplies 1.'],
+  ['function.arity', 'fun plus(const n:int,const b:bool,v:int):int=if (b) n+v else v\nfun main:int=plus(-1,false,1,2)',
+    '@plus@ expects 3 arguments, but this call supplies 4.'],
+  ['function.arity', 'fun <T> read(item:T):T=item\nfun main {read<int>()}',
+    '@read@ expects one argument, but this call supplies none.'],
+  ['function.argument', 'fun twice(const n:int,x:int):int=x*n\nfun main:int=twice(2,"oops")',
+    'Argument 2 to @twice@ must be @int@, but this value is @string@.', 'parseInt'],
+  ['function.argument', 'fun sum(x:int,const n:int,y:int):int=x+n+y\nfun main:int=sum(1,2,"oops")',
+    'Argument 3 to @sum@ must be @int@, but this value is @string@.', 'parseInt'],
+  ['mutex.with.callback-mode', 'resource class Box(var n:int)\nfun main { val m = Mutex(Box(2))\n m.with { a -> a.n } }',
+    'The callback to @Mutex.with@ must borrow the value held by the mutex for changes. Write @{ var a -> … }@.'],
+  ['mutex.with.callback-mode', 'resource class Count(var n:int)\nfun read(c: Count):int=c.n\nfun main:int { val m=Mutex(Count(1))\n m.with(read) }',
+    'The callback to @Mutex.with@ must borrow the value held by the mutex for changes. Declare the callback parameter as @var item: Count@.'],
   ['type.constructor-argument', 'fun main: int = int("12")', "@int(…)@ can't convert a @string@.", 'parseInt'],
   ['main.parameters', 'fun main(x: int): int = x', '@main@ takes no parameters.', 'processArgument'],
   ['index.assign-value', 'fun main { val x = [1]\nx[0] = "a" }', 'This array holds @int@ values, but the value assigned here is @string@.'],
@@ -51,6 +69,7 @@ for (const [i, [code, source, sentence, help]] of cases.entries()) {
   writeFileSync(file, source + '\n')
   const human = emit(file, false)
   const legacy = emit(file, true)
+  assert.doesNotMatch(human, /^help: .*__abla_const_/m)
   const headers = legacy.match(/^error\[E_SEMANTIC\]: .*$/gm) ?? []
   assert.ok(headers[0]?.startsWith('error[E_SEMANTIC]: ' + code), legacy)
   if (sentence === update) {

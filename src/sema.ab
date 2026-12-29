@@ -13126,9 +13126,30 @@ class BootstrapAnalyzer(
         true
     }
 
+    // The const pass keeps the original signature. Check the source
+    // identity too, so a similarly named user function is never shortened.
+    fun constantTemplateIndex(name: string): int {
+        val mark = name.indexOf("__abla_const_")
+        if (mark <= 0) return -1
+        val copy = this.functionDeclarations.find(name)
+        if (copy < 0 || bootstrapGenericSourceInstance(this.declarations[copy].sourceIdentity) != name) return -1
+        this.functionDeclarations.find(name.slice(0, mark))
+    }
+
     fun argumentSentence(expr: BootstrapExpression, name: string, number: int, expected: string, actual: string, indirect: bool = false) {
-        val target = if (indirect) "this function" else "`$name`"
-        val argument = if (number == 1) "The first argument" else "Argument $number"
+        var target = if (indirect) "this function" else "`$name`"
+        var position = number
+        val original = if (indirect) -1 else this.constantTemplateIndex(name)
+        if (original >= 0) {
+            val template = this.declarations[original]
+            val copy = this.declarations[this.functionDeclarations.find(name)]
+            target = "`${bootstrapCanonicalDeclarationSourceName(template.name)}`"
+            if (number > 0 && number <= copy.parameters.size) {
+                for (i in 0 until template.parameters.size)
+                    if (template.parameters[i] == copy.parameters[number - 1]) position = i + 1
+            }
+        }
+        val argument = if (position == 1) "The first argument" else "Argument $position"
         val required = bootstrapShownCodeType(expected)
         val given = bootstrapShownCodeType(actual)
         if (required == given)
@@ -21008,7 +21029,10 @@ class BootstrapAnalyzer(
                     if (code.startsWith("function.result:")) {
                         val declared = bootstrapNormalizeType(declaration.resultType)
                         val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
-                        val subject = if (declaration.generatedNamespace != "") "This generated function" else "`${declaration.name}`"
+                        val original = this.constantTemplateIndex(declaration.name)
+                        val subject = if (declaration.generatedNamespace != "") "This generated function"
+                            else if (original >= 0) "`${bootstrapCanonicalDeclarationSourceName(this.declarations[original].name)}`"
+                            else "`${declaration.name}`"
                         if (bootstrapIsBorrowType(declared))
                             this.headline(bootstrapBorrowResultSentence(subject, declared, this.currentBorrowResultSource))
                         else this.headline("$subject must return `${bootstrapShownCodeType(declared)}`, but $result.",
@@ -21355,7 +21379,12 @@ class BootstrapAnalyzer(
                         }
                     }
                     this.currentSourceIdentity = here.sourceIdentity
-                    this.headline("`${bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(symbolName))}` is already declared. Rename one declaration or remove the duplicate.")
+                    val shown = bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(symbolName))
+                    val firstFile = bootstrapGenericSourceFile(previousSource)
+                    val secondFile = bootstrapGenericSourceFile(here.sourceIdentity)
+                    if (firstFile != secondFile && firstFile != "" && secondFile != "" && firstFile != "unknown")
+                        this.headline("`$shown` is already declared. Both `$firstFile` and `$secondFile` declare it.")
+                    else this.headline("`$shown` is already declared. Rename one declaration or remove the duplicate.")
                     this.fail("symbol.duplicate:$symbolName@${here.begin}:$previousSource:${here.sourceIdentity}")
                     this.currentSourceIdentity = declaration.sourceIdentity
                     if (previousSource != "unknown") this.noteRelated("`$symbolName` is $related here", previousSource, previousBegin, -1)
@@ -23206,7 +23235,20 @@ fun bootstrapInferCall(
             expression.children.size > effectiveParameterCount ||
             expression.children.size < requiredCount) {
             bootstrapPendingTypedHelp = bootstrapArityHelp("`${expression.text}`", requiredCount, effectiveParameterCount, expression.children.size)
-            analyzer.aritySentence("`${expression.text}`", requiredCount, effectiveParameterCount, expression.children.size)
+            val original = if (localCallable) -1 else analyzer.constantTemplateIndex(expression.text)
+            if (original >= 0) {
+                val template = analyzer.declarations[original]
+                val total = template.parameters.size
+                // Each removed constant was both required and supplied.
+                val removed = total - effectiveParameterCount
+                analyzer.aritySentence("`${bootstrapCanonicalDeclarationSourceName(template.name)}`",
+                    requiredCount + removed, total, expression.children.size + removed)
+            } else {
+                val target = bootstrapGenericVisible(bootstrapCanonicalDeclarationSourceName(expression.text))
+                val open = target.indexOf("<")
+                val name = if (open > 0) target.slice(0, open) else target
+                analyzer.aritySentence("`$name`", requiredCount, effectiveParameterCount, expression.children.size)
+            }
             if (!localCallable && expression.text == "jsonArray" && expression.children.size == 0 &&
                 bootstrapFunctionFrom(analyzer, "jsonArray", "json"))
                 bootstrapPendingTypedHelp = "Pass an `array<Json>`. For an empty JSON array use `jsonArray([])`."
@@ -24205,9 +24247,10 @@ fun bootstrapInferMemberCall(
                     bootstrapFunctionParameterCount(callback) == 1) {
                     if (bootstrapFunctionParameterKind(callback, 0) !=
                         "var") {
-                        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
-                            bootstrapMutexCallbackModeHelp(callbackExpression, bootstrapMutexElementType(receiver))
-                        analyzer.headline("The callback must borrow the value held by the mutex for changes.")
+                        val form = bootstrapMutexCallbackForm(callbackExpression, bootstrapMutexElementType(receiver))
+                        val help = "`Mutex.with` requires a `var` parameter even when the callback only reads the value. $form"
+                        if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = help
+                        analyzer.headline("The callback to `Mutex.with` must borrow the value held by the mutex for changes. $form", help)
                         analyzer.fail("mutex.with.callback-mode")
                     }
                     if (!bootstrapTypesCompatible(
@@ -26591,12 +26634,11 @@ private fun bootstrapThreadCaptureHelp(name: string, type: string): string {
     "a thread can use a `val` or loop variable holding a number, `bool`, `string` or enum, and `Shared`, `Mutex`, `Weak`, `TVar` or `Channel`. `$local` is `$shown`. Put the data in a resource class and use `Shared` for reading or `Mutex` for changes."
 }
 
-private fun bootstrapMutexCallbackModeHelp(callback: BootstrapExpression, element: string): string {
-    val why = "`Mutex.with` requires a `var` parameter even when the callback only reads the value."
+private fun bootstrapMutexCallbackForm(callback: BootstrapExpression, element: string): string {
     if ((callback.kind == "lambda" || callback.kind == "lambda.move") && callback.children.size == 2) {
-        return "$why Write `{ var ${bootstrapShortDiagnosticCode(callback.children[0].text)} -> … }`."
+        return "Write `{ var ${bootstrapShortDiagnosticCode(callback.children[0].text)} -> … }`."
     }
-    "$why Declare the callback parameter as `var item: ${bootstrapShownCodeType(element)}`."
+    "Declare the callback parameter as `var item: ${bootstrapShownCodeType(element)}`."
 }
 
 // nullGuard evaluates a call once in a synthetic local. Find that exact
@@ -28769,14 +28811,29 @@ fun bootstrapInferWhen(
             (!bootstrapIsNullableType(bootstrapBorrowElementType(subject)) || hasNull)
     }
     if (!hasElse && !armRefused && !(subject == "bool" && hasTrue && hasFalse) && !sealedCovered && !enumCovered) {
-        if (!bootstrapDiagnosticTypeUnavailable(subject))
-            analyzer.headline("This `when` does not cover every value of `${bootstrapShownCodeType(subject)}`.")
+        val missingClasses = bootstrapWhenSealedMissing(analyzer.declarations, analyzer.declarationNames,
+            subjectElement, isTargets)
+        if (!bootstrapDiagnosticTypeUnavailable(subject)) {
+            val missing: array<string> = []
+            for (name in missingVariants) missing.append("`${bootstrapShownCodeType(subjectElement)}.$name`")
+            for (name in missingClasses) missing.append(name)
+            if (subject == "bool") {
+                if (!hasTrue) missing.append("`true`")
+                if (!hasFalse) missing.append("`false`")
+            }
+            if (!hasNull && bootstrapIsNullableType(bootstrapBorrowElementType(subject))) missing.append("`null`")
+            var more = ""
+            if (missing.size > 3) {
+                more = " and ${missing.size - 3} more"
+                missing.truncate(3)
+            }
+            val shown = bootstrapShownCodeType(subject)
+            analyzer.headline(if (missing.size == 0) "This `when` does not cover every value of `$shown`."
+                else "This `when` on `$shown` is missing ${missing.join(", ")}$more.")
+        }
         analyzer.fail("when.non-exhaustive:$subject")
         if (missingVariants.size > 0) analyzer.diagnostics =
             "${analyzer.diagnostics}help: no arm for ${missingVariants.join(", ")}: add them, or an `else`\n"
-        // A sealed interface's classes are all known too: name the ones no `is` arm covers.
-        val missingClasses = bootstrapWhenSealedMissing(analyzer.declarations, analyzer.declarationNames,
-            subjectElement, isTargets)
         if (missingClasses.size > 0) analyzer.diagnostics =
             "${analyzer.diagnostics}help: no arm for ${missingClasses.join(", ")}: add them, or an `else`\n"
         else if (isTargets.size > 0 && !hasElse && !hasNull &&

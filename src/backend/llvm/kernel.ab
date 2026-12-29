@@ -4,6 +4,7 @@
 // without LLVM, the browser's, never imports it: it has the PTX's lowering and no MSL emitter).
 import "kernel_front.ab"
 import "../../ir.ab"
+import "../../diagnostic_positions.ab"
 import "../../parser.ab"
 import "abla/sys/linux"
 import "abla/process"
@@ -61,6 +62,18 @@ fun bootstrapKernelFail(var emitter: BootstrapKernelEmitter, function: string, r
     emitter.diagnostics = "${emitter.diagnostics}$place"
     if (help != "") emitter.diagnostics = "${emitter.diagnostics}help: $help\n"
     emitter.errors = emitter.errors + 1
+}
+
+// Keep the kernel record and its original help intact for tools.
+private fun bootstrapKernelExplainedFailure(var emitter: BootstrapKernelEmitter, function: string,
+    rule: string, detail: string, help: string, sentence: string): void {
+    val begin = emitter.diagnostics.size
+    bootstrapKernelFail(emitter, function, rule, detail, help)
+    if (bootstrapCollectSentences) {
+        var sink: BootstrapSentenceSink? = null
+        bootstrapRememberSentence(emitter.diagnostics.slice(begin, emitter.diagnostics.size),
+            BootstrapDiagnosticSentence(sentence, help), sink)
+    }
 }
 
 /** Adds the declaration `line` to the module once. */
@@ -524,8 +537,9 @@ fun bootstrapKernelBuffersGet(var emitter: BootstrapKernelEmitter, var state: Bo
     if (bootstrapKernelIsDigits(index.operand)) {
         val k = bootstrapKernelBoundValue(index.operand)
         if (k >= count) {
-            bootstrapKernelFail(emitter, state.name, "buffers-index", "$k",
-                "a KernelBuffers<_, $count> holds buffers 0 to ${count - 1}")
+            bootstrapKernelExplainedFailure(emitter, state.name, "buffers-index", "$k",
+                "a KernelBuffers<_, $count> holds buffers 0 to ${count - 1}",
+                "Buffer index $k is out of range. Use an index from 0 to ${count - 1}.")
             return
         }
         bootstrapKernelSet(state, instruction.result, BootstrapKernelValue("${group.operand}.$k", buffer, "${group.operand}.$k.count"))
@@ -923,7 +937,8 @@ fun bootstrapKernelTileAccess(
     }
     if (bootstrapKernelTileNarrow(emitter, state, instruction.operands[2])) {
         val help = "$name: a tile's rows, 8 elements each, are at least 8 elements apart"
-        bootstrapKernelFail(emitter, state.name, "tile-stride", "stride", help)
+        bootstrapKernelExplainedFailure(emitter, state.name, "tile-stride", "stride", help,
+            "The tile rows would overlap. Use a stride of at least eight elements.")
         return true
     }
     val index = bootstrapKernelTileOperand(emitter, state, instruction, 1, "i64")
