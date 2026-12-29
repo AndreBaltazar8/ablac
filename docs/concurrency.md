@@ -314,6 +314,49 @@ A transaction can't use a channel, because an abandoned attempt couldn't
 take back what it sent (`stm.effect:thread`), and neither can code that runs
 at compile time.
 
+### Wake a worker after a commit
+
+A shop can save an order and mark its day's total stale in the same
+database transaction. After commit, call `trySend` on a one-slot channel.
+Each wake tells the worker to rebuild **all** stale totals. If the slot
+is full, the pending wake covers that order too. This works only if the
+channel stays open until all producers finish and each rebuild checks
+the saved state. For one message per order, use `send` instead.
+
+Wake once at startup too. A process can stop between commit and send.
+Open the worker's database connection on its own thread. Update the
+totals and clear the stale marks in one transaction so a concurrent sale
+can't lose its mark. Leave a failed update marked for retry.
+
+Here the two amounts stand for orders already saved when the worker starts.
+
+```abla run
+import "abla/channel"
+import "abla/io"
+
+fun main {
+    val wake = Channel<int>(1)
+    wake.send(1)
+    val queued = wake.trySend(1)
+    println("$queued")
+    val worker = thread {
+        while (true) {
+            val signal = wake.receive() ?? break
+            if (signal == 1) {
+                var total = 0
+                for (amount in [125, 250]) total += amount
+                println("$total cents")
+            }
+        }
+    }
+    wake.close()
+    await worker
+}
+// output:
+// false
+// 375 cents
+```
+
 ### Two receivers waiting for each other
 
 Here each worker waits for the other to send first. The main thread waits

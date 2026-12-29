@@ -162,6 +162,9 @@ serves requests. Read `/health` twice a second apart to see the counter advance.
 A [task](concurrency.md#tasks) first awaited after `server.run()` would only
 start at shutdown. When the loop returns, main sets the stop flag and waits
 for the thread to finish before returning the server status.
+If you move startup into a function, [copy a parameter into a local
+`val`](concurrency.md#sharing-data) before using it inside the thread.
+For work that must survive a restart, [wake the worker after a commit](concurrency.md#wake-a-worker-after-a-commit).
 
 The event loop accepts concurrent connections and runs one handler at a
 time. The router passes the same store to each handler. Use `var state`
@@ -308,6 +311,68 @@ fun main: int {
     expectEqual(status, 0, "server published a port")
     testsPassed()
 }
+```
+
+## Decode a typed request and share error handling
+
+If you know the [record shape](json.md#read-an-array-of-records), check
+the media type and decode the body once. This route accepts
+`application/json` with optional parameters. Use `parseJson()` for a tree
+when you also want the [other JSON media types](json.md#http-adapter).
+
+Keep failures as `Result` values until the handler chooses a status. Both
+routes below expose the same missing-product error. Other failures get a
+generic reply so database details stay on the server.
+
+```abla run
+import "abla/http"
+import "abla/json/records"
+import "abla/result"
+import "abla/text"
+import "abla/test"
+
+class Lookup(val sku: string)
+
+fun price(sku: string): Result<int> {
+    if (sku == "T") return Ok(125)
+    if (sku == "B") return failed("store", "private database detail")
+    failed("missing", "unknown product")
+}
+
+fun quote(amount: Result<int>): HttpResponse {
+    if (amount is Err) {
+        if (amount.error.code == "missing") return httpText("Unknown product", 404)
+        return httpText("Store unavailable", 503)
+    }
+    httpText("${amount.value} cents")
+}
+
+fun lookup(req: HttpRequest): HttpResponse {
+    val media = req.header("Content-Type").split(";")[0].trim().lowercase()
+    if (media != "application/json") return httpText("Send application/json", 415)
+    val input = jsonDecodeAs<Lookup>(req.body)
+    if (input is Err) return httpText("Expected a product SKU", 400)
+    quote(price(input.value.sku))
+}
+
+fun bySku(req: HttpRequest): HttpResponse = quote(price(req.routeParameter("sku")))
+
+fun main: int {
+    val router = httpRouter()
+    router.get("/price/:sku", bySku)
+    router.post("/price", lookup)
+    val headers = [HttpHeader("Content-Type", "application/json; charset=utf-8")]
+    expectEqual(router.dispatch(httpPost("/price", "{}")).status, 415)
+    expectEqual(router.dispatch(httpPost("/price", "{", headers)).status, 400)
+    expectEqual(router.dispatch(httpPost("/price", "{\"sku\":\"T\"}", headers)).body, "125 cents")
+    expectEqual(router.dispatch(httpGet("/price/X")).status, 404)
+    val down = router.dispatch(httpPost("/price", "{\"sku\":\"B\"}", headers))
+    expectEqual(down.status, 503)
+    expectEqual(down.body, "Store unavailable")
+    testsPassed()
+}
+// output:
+// 6 checks, 0 failed
 ```
 
 ## Test a handler without a socket

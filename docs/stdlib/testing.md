@@ -130,6 +130,9 @@ that uses the suspect value and type `run`.
 
 ## Running a suite
 
+If tests import only the router, they can pass while server startup fails
+to compile. [Check the application entry too](#check-the-application-as-well-as-the-tests).
+
 `ablac test` builds each file (into `build/abla-test/`), runs it, prints
 `PASS <file>` or `FAIL <file> (exit <status>)`, and ends with a summary. Its
 exit status is 1 when any program failed, even if a line such as
