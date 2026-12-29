@@ -3,6 +3,7 @@
 import "parser.ab"
 import "generic_types.ab"
 import "sema.ab"
+import "simd_types.ab"
 import "abla/text"
 
 class BootstrapJsonBody(val expression: BootstrapExpression, val diagnostics: string)
@@ -14,6 +15,8 @@ private class RecordWriter(
     val declarations: array<BootstrapDeclaration>,
     val lines: array<string>,
     val defaults: Map<string, BootstrapExpression>,
+    val operation: string,
+    var rootError: string = "",
     var diagnostics: string = "",
     var count: int = 0
 ) {
@@ -59,16 +62,97 @@ private class RecordWriter(
     fun reject(d: BootstrapDeclaration, field: int, reason: string): void {
         if (this.diagnostics != "") return
         if (d.annotations.size > 0 && d.annotations[0] == "__abla_json_records") {
+            if (this.operation == "jsonEncodeAs") this.rootError = reason
             for (root in this.declarations) {
                 val call = recordSite(root, d.name, this.rootType, this.table)
                 if (call != "") {
-                    this.diagnostics = "error[E_SEMANTIC]: jsonDecodeAs: $reason\n$call"
+                    this.diagnostics = "error[E_SEMANTIC]: ${this.operation}: $reason\n$call"
                     return
                 }
             }
         }
         val at = if (field >= 0 && field < d.parameterDefaults.size) d.parameterDefaults[field].begin else d.begin
-        this.diagnostics = "error[E_SEMANTIC]: jsonDecodeAs: $reason\nsource[semantic]:${d.sourceIdentity}:$at:${at + 1}\n"
+        this.diagnostics = "error[E_SEMANTIC]: ${this.operation}: $reason\nsource[semantic]:${d.sourceIdentity}:$at:${at + 1}\n"
+    }
+
+    // These are expressions for the failure branches. In particular an
+    // array index becomes text only if that element cannot be written.
+    fun guard(condition: string, path: string, kind: int): void {
+        this.lines.append("if ($condition) return recordWriteFailure($kind, $path)")
+    }
+
+    fun write(type: BootstrapGenericType, input: string, indices: string, label: string,
+        owner: BootstrapDeclaration, field: int, stack: string, depth: int, counted: bool = false): void {
+        if (this.diagnostics != "") return
+        if (depth > 32 || this.count >= 512) {
+            this.reject(owner, field, "$label: the record schema is too large")
+            return
+        }
+        val id = this.count
+        this.count += 1
+        val v = "v$id"
+        val kind = type.head
+        val path = recordWritePath(label, indices)
+        this.lines.append("val $v = $input")
+        if (!counted) {
+            this.guard("limits.maximumDepth < $depth", path, 1)
+            this.guard("nodes >= limits.maximumNodes", path, 2)
+            this.lines.append("nodes += 1")
+        }
+        if (kind == "nullable" && type.arguments.size == 1) {
+            this.lines.append("if ($v == null) { out.appendText(\"null\") } else {")
+            this.write(type.arguments[0], v, indices, label, owner, field, stack, depth, true)
+            this.lines.append("}")
+        } else if (kind == "array" && type.arguments.size == 1) {
+            this.lines.append("out.appendText(\"[\")\nfor (i$id in 0 until $v.size) {")
+            this.lines.append("if (i$id > 0) out.appendText(\",\")")
+            this.write(type.arguments[0], "$v[i$id]", "$indices i$id", "$label[]",
+                owner, field, stack, depth + 1)
+            this.lines.append("}\nout.appendText(\"]\")")
+        } else if (recordScalar(kind) != "") {
+            if (kind == "string") {
+                this.guard("$v.size > limits.maximumStringBytes", path, 3)
+                this.guard("$v.size > limits.maximumBytes - out.size()", path, 0)
+                this.guard("!$v.isValidUtf8()", path, 4)
+            } else if (kind == "f64") {
+                this.guard("!recordFinite($v)", path, 5)
+            }
+            if (kind == "f64") this.lines.append("out.appendF64($v)")
+            else this.lines.append("ablaJsonWriteValue(out, $v)")
+        } else {
+            val row = this.schema(kind)
+            if (bootstrapIsSecretType(kind)) {
+                this.reject(owner, field, "$label: a secret cannot be written as JSON")
+                return
+            }
+            if (row == null || type.arguments.size != 0) {
+                this.reject(owner, field, "$label: expected a plain class, array, string, int, f64 or bool")
+                return
+            }
+            if (row.isResource || stack.contains("|$kind|")) {
+                this.reject(owner, field, "$label: a record cannot be a resource or contain itself")
+                return
+            }
+            this.guard("limits.maximumObjectMembers < ${row.parameters.size}", path, 6)
+            if (row.parameters.size == 0) this.lines.append("out.appendText(\"{\")")
+            for (i in 0 until row.parameters.size) {
+                val key = row.parameters[i]
+                val childPath = recordWritePath("$label.$key", indices)
+                if (!recordPublicField(row, i)) {
+                    this.reject(row, i, "$label.$key: expected a public val or var constructor field")
+                    return
+                }
+                this.guard("limits.maximumStringBytes < ${key.size}", childPath, 7)
+                // A field name is a source identifier. It cannot contain a
+                // quote or escape, so include its punctuation in one append.
+                val prefix = if (i == 0) "{" else ","
+                this.lines.append("out.appendText(\"$prefix\\\"$key\\\":\")")
+                val child = bootstrapGenericParse(bootstrapNormalizeType(row.parameterTypes[i]))
+                this.write(child, "$v.$key", indices, "$label.$key", row, i, "$stack$kind|", depth + 1)
+            }
+            this.lines.append("out.appendText(\"}\")")
+        }
+        this.guard("out.size() > limits.maximumBytes", path, 0)
     }
 
     fun check(path: string, id: int, want: string): void {
@@ -219,6 +303,33 @@ private class RecordWriter(
     }
 }
 
+private fun recordPublicField(row: BootstrapDeclaration, i: int): bool {
+    if (row.parameterKinds[i] != "val" && row.parameterKinds[i] != "var") return false
+    for (a in 0 until row.annotations.size) {
+        if (row.annotations[a] == "__abla_trusted_fields" && a < row.annotationArguments.size) {
+            for (key in row.annotationArguments[a].text.split(",")) {
+                if (key.trim() == row.parameters[i]) return false
+            }
+        }
+    }
+    true
+}
+
+// Carry index variable names through the schema walk, never in the output
+// loop. More than one dimension needs an expression on the failure edge.
+private fun recordWritePath(label: string, indices: string): string {
+    if (indices == "") return "\"$label\", -1"
+    val names = indices.trim().split(" ")
+    if (names.size == 1) return "\"$label\", ${names[0]}"
+    val pieces = label.split("[]")
+    var result = "\"${pieces[0]}\""
+    for (i in 0 until names.size) {
+        result += " + recordIndex(${names[i]})"
+        if (i + 1 < pieces.size) result += " + \"${pieces[i + 1]}\""
+    }
+    "$result, -1"
+}
+
 private fun recordLiteral(e: BootstrapExpression): bool =
     e.kind == "integer" || e.kind == "float" || e.kind == "string" ||
     e.kind == "true" || e.kind == "false" || e.kind == "null" ||
@@ -234,19 +345,38 @@ private fun recordScalar(kind: string): string = when (kind) {
 }
 
 fun bootstrapJsonRecordBody(type: string, declarations: array<BootstrapDeclaration>,
-    template: BootstrapDeclaration, table: BootstrapGenericTable): BootstrapJsonBody {
-    val writer = RecordWriter(type, table, Map<string, bool>(), declarations, [], Map<string, BootstrapExpression>())
-    writer.lines.append("fun read {")
-    writer.lines.append("val state = recordState(source, limits)\nif (state.errorCode.size != 0) return Err<T>(recordProblem(state, recordRoot(), 0, \"value\"))")
-    writer.compact(bootstrapGenericParse(type))
-    writer.lines.append("val root = JsonArrayReader(state, false, false, true)")
-    val value = writer.value(bootstrapGenericParse(type), "root", "recordRoot()", template, -1, "|", 1)
-    writer.lines.append("jsonSkipWhitespace(state)\nif (state.offset != source.size) return failed<T>(\"json.syntax\", recordIssue(recordRoot(), state.offset, \"trailing input\"))")
-    if (writer.diagnostics != "") return BootstrapJsonBody(template.expression, writer.diagnostics)
-    writer.lines.append("return Ok<T>($value)\n}")
+    template: BootstrapDeclaration, table: BootstrapGenericTable, instance: string,
+    resolutions: array<BootstrapOverloadResolution>): BootstrapJsonBody {
+    val operation = bootstrapCanonicalDeclarationSourceName(template.name)
+    val writer = RecordWriter(type, table, Map<string, bool>(), declarations, [], Map<string, BootstrapExpression>(),
+        operation)
+    if (operation == "jsonEncodeAs") {
+        writer.lines.append("fun write {")
+        writer.lines.append("if (!recordLimitsValid(limits)) return failed<string>(\"input_limit\", recordRoot() + \" invalid JSON limits\")")
+        writer.lines.append("val out = byteBuffer()\nvar nodes = 0")
+        writer.write(bootstrapGenericParse(type), "value", "", "$", template, -1, "|", 1)
+        // The probe knows which inferred call requested this specialization.
+        if (writer.rootError != "") for (call in resolutions) {
+            if (call.name == instance) {
+                val source = "source[semantic]:${call.sourceIdentity}:${call.begin}:${call.end}\n"
+                return BootstrapJsonBody(template.expression, "error[E_SEMANTIC]: jsonEncodeAs: ${writer.rootError}\n$source")
+            }
+        }
+        if (writer.diagnostics != "") return BootstrapJsonBody(template.expression, writer.diagnostics)
+        writer.lines.append("return Ok<string>(out.toText())\n}")
+    } else {
+        writer.lines.append("fun read {")
+        writer.lines.append("val state = recordState(source, limits)\nif (state.errorCode.size != 0) return Err<T>(recordProblem(state, recordRoot(), 0, \"value\"))")
+        writer.compact(bootstrapGenericParse(type))
+        writer.lines.append("val root = JsonArrayReader(state, false, false, true)")
+        val value = writer.value(bootstrapGenericParse(type), "root", "recordRoot()", template, -1, "|", 1)
+        writer.lines.append("jsonSkipWhitespace(state)\nif (state.offset != source.size) return failed<T>(\"json.syntax\", recordIssue(recordRoot(), state.offset, \"trailing input\"))")
+        if (writer.diagnostics != "") return BootstrapJsonBody(template.expression, writer.diagnostics)
+        writer.lines.append("return Ok<T>($value)\n}")
+    }
     val parsed = bootstrapParseWithIdentity(writer.lines.join("\n"), template.sourceIdentity)
     if (parsed.errors != 0 || parsed.declarations.size != 1) {
-        writer.reject(template, -1, "cannot generate a reader for this record shape")
+        writer.reject(template, -1, "cannot generate code for this record shape")
         return BootstrapJsonBody(template.expression, writer.diagnostics)
     }
     val body = parsed.declarations[0].expression

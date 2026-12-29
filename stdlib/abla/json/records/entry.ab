@@ -1,5 +1,7 @@
 // Decode directly into ordinary constructor fields. The compiler specializes
 // this template for the requested shape. There is no runtime type lookup.
+import "abla/bytes"
+import "abla/float/text"
 import "abla/json"
 import "abla/result"
 import "abla/text"
@@ -10,14 +12,41 @@ import "abla/text"
 fun <T> jsonDecodeAs(source: string, limits: JsonLimits = jsonDefaultLimits()): Result<T> =
     failed<T>("json.schema", "A concrete JSON record type is required.")
 
+/** Write public constructor fields in declaration order, including nulls.
+ *  Use a separate response class for a stable public JSON contract. */
+@__abla_json_records
+fun <T> jsonEncodeAs(value: T, limits: JsonLimits = jsonDefaultLimits()): Result<string> =
+    failed<string>("json.schema", "A concrete JSON record type is required.")
+
+// The hot path passes a literal such as "$.items[].sku" and the current
+// index. Construct the diagnostic only after a limit or value check fails.
+private @noinline fun recordWriteFailure(kind: int, path: string, index: int): Result<string> {
+    val where = if (index < 0) path else path.replace("[]", recordIndex(index))
+    when (kind) {
+        1 -> failed<string>("depth_limit", "$where nesting limit exceeded")
+        2 -> failed<string>("node_limit", "$where node limit exceeded")
+        3 -> failed<string>("string_limit", "$where string limit exceeded")
+        4 -> failed<string>("invalid_unicode", "$where invalid UTF-8")
+        5 -> failed<string>("json.range", "$where non-finite number")
+        6 -> failed<string>("node_limit", "$where too many object members")
+        7 -> failed<string>("string_limit", "$where key exceeds string limit")
+        else -> failed<string>("input_limit", "$where output exceeds byte limit")
+    }
+}
+
+private @inline fun recordFinite(value: f64): bool = value == value && value - value == 0.0
+
+private fun recordLimitsValid(limits: JsonLimits): bool =
+    limits.maximumBytes > 0 && limits.maximumDepth > 0 && limits.maximumDepth <= 256 &&
+    limits.maximumNodes > 0 && limits.maximumStringBytes > 0 && limits.maximumObjectMembers > 0
+
 private fun recordState(source: string, limits: JsonLimits): JsonParserState {
     val strict = if (limits.rejectDuplicateKeys) limits else JsonLimits(
         limits.maximumBytes, limits.maximumDepth, limits.maximumNodes,
         limits.maximumStringBytes, limits.maximumObjectMembers, true
     )
     val state = JsonParserState(source, strict, 0, 0, "", "", 0)
-    if (limits.maximumBytes <= 0 || limits.maximumDepth <= 0 || limits.maximumDepth > 256 ||
-        limits.maximumNodes <= 0 || limits.maximumStringBytes <= 0 || limits.maximumObjectMembers <= 0) {
+    if (!recordLimitsValid(limits)) {
         state.fail("input_limit", "invalid JSON parser limits", 0)
     } else if (source.size > limits.maximumBytes) {
         state.fail("input_limit", "input exceeds byte limit", limits.maximumBytes)

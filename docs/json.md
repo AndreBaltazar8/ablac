@@ -137,6 +137,46 @@ using the result. This example returns `null` on any failure. A reader’s
 `state` also carries `errorCode`, `errorMessage` and `errorOffset` for
 parser errors.
 
+## Write a record as JSON
+
+Use a separate class for public replies. Adding a constructor field to
+that class puts it on the wire, even if it has a default or holds `null`.
+For example, keep a user's private details out of the reply class.
+
+```abla run
+import "abla/http"
+import "abla/io"
+import "abla/json/records"
+import "abla/result"
+
+class Profile(val name: string, val city: string? = null)
+
+fun profile(request: HttpRequest): HttpResponse {
+    val reply = Profile("Ana")
+    val encoded = jsonEncodeAs(reply)
+    if (encoded is Err) return httpJson("{\"error\":\"cannot write profile\"}", 500)
+    httpJson(encoded.value)
+}
+
+fun main {
+    println(profile(httpGet("/me")).body)
+}
+// output:
+// {"name":"Ana","city":null}
+```
+
+`jsonEncodeAs(reply)` infers the type. You can also write
+`jsonEncodeAs<Profile>(reply)`. Public constructor fields appear once
+each, in declaration order, with their original names. Arrays keep their
+order. Use the same types as for [reading records](#read-an-array-of-records).
+The compiler rejects secrets, inaccessible fields and recursive types,
+even inside arrays or nullable fields.
+
+Pass [limits](#strict-parsing) as the second argument. The byte limit
+applies to the finished JSON, including escapes. Invalid UTF-8, a
+non-finite number or an exceeded limit returns an `Err` with the field
+path and reason. It contains neither the value nor a partial reply.
+
 ## Read a JSON tree
 
 Use `jsonParse` when you need a tree of `Json` values to change.

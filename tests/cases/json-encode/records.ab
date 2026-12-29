@@ -1,0 +1,41 @@
+import "abla/io"
+import "abla/json"
+import "abla/json/records"
+import "abla/process/exit"
+import "abla/result"
+import "abla/text"
+
+class Line(val sku: string, var qty: int = -5)
+class Cart(val lines: array<Line?>, val note: string? = null)
+class Reading(val sample: f64)
+
+fun refusal(reply: Result<string>, code: string, at: string): void {
+    val error = reply.failureOrNull() ?? panic("accepted $code")
+    if (error.code != code || !error.message.startsWith(at + " ") ||
+        error.message.size <= at.size + 1 || error.message.contains("private")) panic(error.message)
+}
+
+fun main {
+    val lines: array<Line?> = [null, Line("café\n\"")]
+    val cart = Cart(lines)
+    val expected = "{\"lines\":[null,{\"sku\":\"café\\n\\\"\",\"qty\":-5}],\"note\":null}"
+    if (jsonEncodeAs(cart).unwrap() != expected) panic("field order or spelling")
+    val read = jsonDecodeAs<Cart>(expected)
+    if (read is Err) panic("decode")
+    if (jsonEncodeAs<Cart>(read.value).unwrap() != expected) panic("round trip")
+    val exact = JsonLimits(expected.size, 4, 7, 7, 2, true)
+    if (jsonEncodeAs(cart, exact).unwrap() != expected) panic("exact limits")
+    refusal(jsonEncodeAs(cart, JsonLimits(expected.size - 1, 4, 7, 7, 2, true)), "input_limit", "$")
+    refusal(jsonEncodeAs(cart, JsonLimits(100, 3, 7, 7, 2, true)), "depth_limit", "$.lines[1].sku")
+    refusal(jsonEncodeAs(cart, JsonLimits(100, 4, 6, 7, 2, true)), "node_limit", "$.note")
+    refusal(jsonEncodeAs(cart, JsonLimits(100, 4, 7, 6, 2, true)), "string_limit", "$.lines[1].sku")
+    refusal(jsonEncodeAs(cart, JsonLimits(100, 4, 7, 4, 2, true)), "string_limit", "$.lines")
+    refusal(jsonEncodeAs(cart, JsonLimits(100, 4, 7, 7, 1, true)), "node_limit", "$")
+    refusal(jsonEncodeAs(cart, JsonLimits(100, 0, 7, 7, 2, true)), "input_limit", "$")
+    refusal(jsonEncodeAs("\x01", JsonLimits(7, 1, 1, 1, 1, true)), "input_limit", "$")
+    refusal(jsonEncodeAs([[cart], [Cart(lines, "private\xff")]]), "invalid_unicode", "$[1][0].note")
+    for (number in [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0]) {
+        refusal(jsonEncodeAs([Reading(number)]), "json.range", "$[0].sample")
+    }
+    println("records ok")
+}
