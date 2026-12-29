@@ -35,6 +35,14 @@ for flag in '' '--check'; do
     grep -F "ablac fmt ${flag:+$flag }." err >/dev/null
 done
 status=0
+"$compiler" rename oldName newName >out 2>err || status=$?
+[[ $status == 2 && ! -s out ]]
+test "$(cat err)" = 'ablac has no rename command. Use Rename Symbol in your editor or the separate abla-refactor tool.'
+status=0
+"$compiler" rename-file >out 2>err || status=$?
+[[ $status == 2 && ! -s out ]]
+grep '^usage: ablac build ' err >/dev/null
+status=0
 "$compiler" nonsense --help >out 2>err || status=$?
 test "$status" = 2 && test ! -s out || exit 1
 grep 'usage: ablac build ' err >/dev/null

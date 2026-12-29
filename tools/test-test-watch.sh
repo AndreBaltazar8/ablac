@@ -67,6 +67,7 @@ echo 'fun main: int = 0' >suite/first.test.ab
 "$compiler" test --watch suite >stdout 2>stderr &
 pid=$!
 wait_runs 1
+grep -Fx 'ablac test --watch: passed; watching 1 file' stderr
 echo 'fun main: int = 1' >added
 mv added suite/added.test.ab
 wait_runs 2
