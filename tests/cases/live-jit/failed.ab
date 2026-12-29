@@ -1,0 +1,69 @@
+// The first reload of a program with one thread fails: a new variable's initializer panics after it has stored literals and
+// objects of a new class in the program's arrays. The program goes on, collects, reads them, and the next reloads give the
+// same names other types and bodies, fail again, and apply. (tools/test-live-jit.sh)
+import "abla/live"
+import "abla/process/exit"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/process"
+import "abla/io"
+import "abla/memory"
+
+var saved = 17
+val notes: array<any> = []
+val words: array<string> = []
+// insert
+fun read(): int = saved // result
+
+fun churn(): void {
+    for (i in 0 until 3) {
+        memoryCollect()
+        val kept: array<string> = []
+        for (j in 0 until 20000) kept.append("c$j")
+    }
+}
+
+fun check(what: string, right: bool): void {
+    if (right) return
+    println("failed: $what")
+    exit(1)
+}
+
+// The program with `added` for its marked line and `value` for what `read` returns.
+fun edit(source: string, added: string, value: string): string =
+    source.replace("// ins" + "ert", added).replace("saved // res" + "ult", value)
+
+fun main: int {
+    val path = Path(linuxArgument(linuxArgumentCount() - 1))
+    val source = path.readText()
+    saved = 40
+    val fresh = "class Fresh(val label: string, val parts: array<string>)\n"
+    val leaves = "fun breaks(): int {\n    words.append(\"left by the failed reload\")\n" +
+        "    for (i in 0 until 50) notes.append(Fresh(\"kept \$i\", [\"x\$i\", \"literal\"]))\n    7 / (saved - 40)\n}\n"
+    check("write", path.writeText(edit(source, fresh + leaves + "val broken: int = breaks()", "saved + broken")))
+    val first = liveReload()
+    check("the first reload fails: ${first.message}", first.failed() && first.message.contains("E_LIVE_PANIC") &&
+        first.message.contains("division by zero") && read() == 40)
+    churn()
+    check("what it left", words.size == 1 && words[0] == "left by the failed reload" && notes.size == 50)
+
+    val says = "fun breaks(): string {\n    words.append(\"left again\")\n    if (saved == 40) panic(\"not yet\")\n    \"\"\n}\n"
+    check("write", path.writeText(edit(source, says + "val broken: string = breaks()", "saved + broken.size")))
+    val second = liveReload()
+    check("the second reload fails: ${second.message}", second.failed() && second.message.contains("not yet") && read() == 40)
+    churn()
+    check("what both left", words.size == 2 && words[1] == "left again" && notes.size == 50)
+
+    val good = "fun breaks(): string = \"two\" + \"s\".repeat(saved - 39)\nval broken: string = breaks()\n"
+    check("write", path.writeText(edit(source, good + "fun extra(): int = saved / 40\n", "saved + broken.size + extra()")))
+    val third = liveReload()
+    check("the third reload applies: ${third.message}, ${read()}", third.applied() && read() == 45)
+    churn()
+    check("write", path.writeText(edit(source, good + "fun extra(): int = saved / 20\n", "saved + broken.size + extra()")))
+    val fourth = liveReload()
+    check("the fourth reload applies: ${fourth.message}, ${read()}", fourth.applied() && read() == 46)
+    notes.clear()
+    churn()
+    check("the first words", words[0] == "left by the failed reload")
+    println("ok")
+    0
+}

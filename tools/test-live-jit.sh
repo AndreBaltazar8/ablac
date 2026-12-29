@@ -72,6 +72,17 @@ under_lldb() {
     tail -n 20 "$out/lldb.out" >&2
 }
 touch "$started"
+# A failed first reload of a program with one thread, and what it leaves behind.
+for profile in o1 fast; do
+    cp tests/cases/live-jit/failed.ab "$out/failed.ab"
+    status=0
+    limited "$compiler" run "--$profile" --live "$out/failed.ab" -- "$out/failed.ab" > "$out/failed.out" 2>&1 || status=$?
+    if [[ $status -ne 0 ]] || ! grep -Fxq ok "$out/failed.out"; then
+        echo "live jit (failed reload, $profile): exit status $status" >&2
+        tail -n 20 "$out/failed.out" >&2
+        exit 1
+    fi
+done
 program=tests/cases/live-jit/calls.ab
 run() {
     local name=$1

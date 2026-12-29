@@ -395,9 +395,9 @@ val __ablaRuntimeHostHeapCacheTotal: int = 33554432
 trusted fun __ablaRuntimeHostHeapNative(): bool =
     ablaHostOwnsRuntime() || (ablaHostIsMacOS() && !ablaHostIsIOS())
 
-/// Returns the address of the allocator's statically reserved state.
+/// Returns the address of the allocator's statically reserved state; its last 64 bytes (+2176) are the heap mutex.
 @inline
-trusted fun __ablaRuntimeHostHeapState(): int = nativeStaticAllocate(2176)
+trusted fun __ablaRuntimeHostHeapState(): int = nativeStaticAllocate(2240)
 
 /// Returns the address of the allocator's internal futex word.
 @inline
@@ -1482,7 +1482,9 @@ trusted fun __ablaRuntimeHostThreadsShare(): void {
     if (__ablaRuntimeHostHeapMutex == 0) {
         // Static storage, the platform's whole mutex (40 bytes on Linux, 64 on Darwin; a 40-byte block let
         // every lock/unlock on macOS write past it into its neighbour): never a block of the heap it guards.
-        val mutex = nativeStaticAllocate(64)
+        // On a native heap it is the end of the heap's own state. Static storage of this function would belong to the
+        // module that first calls it: in `ablac run` that can be a reload's, unmapped when its initializer panics.
+        val mutex = if (__ablaRuntimeHostHeapNative()) __ablaRuntimeHostHeapState() + 2176 else nativeStaticAllocate(64)
         __ablaRuntimePlatformMutexInitialize(mutex)
         __ablaRuntimeHostHeapMutex = mutex
     }
@@ -1526,7 +1528,15 @@ trusted fun __ablaRuntimeExportLeave(): int = __ablaRuntimeHostLeaveToOutside()
 // `ablac run --live`: a reload's new variables are initialized by a thread that may not be the program's (the --watch
 // thread) or that is inside the compiler's reload (native code): it enters as an export's caller does
 // (src/backend/llvm/live_globals.ab). Plain runtime functions: the export bridges exist only in a library.
-trusted fun __ablaRuntimeLiveEnter(): int = __ablaRuntimeHostEnterFromOutside()
+trusted fun __ablaRuntimeLiveEnter(): int {
+    // The main thread of a program that never started a thread has no record, but its frames are on its chain. It is
+    // registered for good here, as __ablaRuntimePlatformThreadsEnable does: registered by the entry alone, its last
+    // leave would take its frames off the chain while it still runs in them.
+    val running = __ablaRuntimeHostStwRecord() == 0 && ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress()) != 0
+    __ablaRuntimeHostEnterFromOutside()
+    if (running) __ablaRuntimePlatformThreadRegister()
+    0
+}
 
 /// Leaves a live JIT runtime call and returns zero.
 trusted fun __ablaRuntimeLiveLeave(): int = __ablaRuntimeHostLeaveToOutside()

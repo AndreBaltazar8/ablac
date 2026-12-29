@@ -137,6 +137,54 @@ trusted fun bootstrapLiveDisposeHeld(): void {
 // loses emulated TLS and JITLink cannot load the resulting TLS relocations.
 // For explicit --fast only, request fast instruction selection per definition
 // after mem2reg and simplifycfg, so optnone does not disable those passes.
+private noescape extern:"c" fun LLVMGetFirstGlobal(module: i64*): i64*
+private noescape extern:"c" fun LLVMGetNextGlobal(global: i64*): i64*
+private noescape extern:"c" fun LLVMGetFirstGlobalAlias(module: i64*): i64*
+private noescape extern:"c" fun LLVMGetNextGlobalAlias(alias: i64*): i64*
+
+// A generation whose new variables' initializer panicked stays loaded: what ran before the panic may have left
+// something of its module behind (a literal in an array, an object whose class only it describes). Its names would be
+// defined twice by the next reload, so from then on each goes by a new one, in definitions and references alike.
+private var bootstrapLiveKeptNames: Map<string, string> = Map()
+private var bootstrapLiveKeptCount = 0
+// The names the generation being added defines, when it could be kept so.
+private var bootstrapLiveDefinedNames: array<string> = []
+
+private fun bootstrapLiveSymbol(name: string): string = bootstrapLiveKeptNames.get(name) ?? name
+
+private trusted fun bootstrapLiveNameValue(value: i64*): void {
+    if (int(LLVMGetLinkage(value)) != int(llvmExternalLinkage())) return
+    val name = bootstrapLlvmDebugValueName(value)
+    if (LLVMIsDeclaration(value) == 0) bootstrapLiveDefinedNames.append(name)
+    val kept = bootstrapLiveKeptNames.get(name)
+    if (kept != null) LLVMSetValueName2(value, kept, kept.size)
+}
+
+private trusted fun bootstrapLiveNameModule(module: i64*): void {
+    bootstrapLiveDefinedNames = []
+    if (bootstrapLlvmLiveNewGlobalNames.size == 0 && bootstrapLiveKeptCount == 0) return
+    var function = LLVMGetFirstFunction(module)
+    while (!pointerIsNull(function)) {
+        bootstrapLiveNameValue(function)
+        function = LLVMGetNextFunction(function)
+    }
+    var global = LLVMGetFirstGlobal(module)
+    while (!pointerIsNull(global)) {
+        bootstrapLiveNameValue(global)
+        global = LLVMGetNextGlobal(global)
+    }
+    var alias = LLVMGetFirstGlobalAlias(module)
+    while (!pointerIsNull(alias)) {
+        bootstrapLiveNameValue(alias)
+        alias = LLVMGetNextGlobalAlias(alias)
+    }
+}
+
+private fun bootstrapLiveKeepGeneration(): void {
+    bootstrapLiveKeptCount += 1
+    for (name in bootstrapLiveDefinedNames) bootstrapLiveKeptNames.set(name, "$name.kept$bootstrapLiveKeptCount")
+}
+
 trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string): LlvmOrcGeneration {
     val context = bootstrapLlvmHeldContext
     val module = bootstrapLlvmHeldModule
@@ -278,6 +326,7 @@ trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
         return 0
     }
     bootstrapLiveDumpDispatcher(bootstrapLlvmHeldModule, generation)
+    bootstrapLiveNameModule(bootstrapLlvmHeldModule)
     val added = bootstrapRunAddHeld(bootstrapLiveSession, bootstrapLivePasses)
     if (added.status != 0) {
         bootstrapLlvmLiveGeneration = generation - 1
@@ -288,7 +337,7 @@ trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
     // The bodies first: looking one up links the module.
     val addresses: array<int> = []
     for (body in bootstrapLlvmLiveChangedBodies) {
-        val found = bootstrapLiveSession.lookupMeasuring(body)
+        val found = bootstrapLiveSession.lookupMeasuring(bootstrapLiveSymbol(body))
         if (found.status != 0 || found.address == 0) {
             bootstrapLiveReply(buffer, capacity,
                 "E_LIVE_LINK: $body was not found (status ${found.status})")
@@ -336,14 +385,14 @@ trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
         }
         ablaUnsafeAtomicFence()
         ablaUnsafeStoreI64(nativePointerFromAddress(table.address), provisional)
-        val initializing = bootstrapLiveSession.lookup(bootstrapLlvmLiveGlobalsEntryName(generation))
+        val initializing = bootstrapLiveSession.lookup(bootstrapLiveSymbol(bootstrapLlvmLiveGlobalsEntryName(generation)))
         if (initializing.status != 0 || initializing.address == 0) {
             ablaUnsafeStoreI64(nativePointerFromAddress(table.address), old)
             bootstrapLiveReply(buffer, capacity,
                 "E_LIVE_LINK: the new variables' initializer was not found (status ${initializing.status})")
             return 2
         }
-        // A panic in one is contained (the entry's recovery frame): this generation goes, nothing is published, and
+        // A panic in one is contained (the entry's recovery frame): nothing of this generation is published, and
         // the program keeps running its code with its variables as they were.
         val panicCapacity = 4096
         val panicBuffer = nativeByteBuffer(panicCapacity)
@@ -363,7 +412,7 @@ trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
             }
             panicBuffer.close()
             ablaUnsafeStoreI64(nativePointerFromAddress(table.address), old)
-            added.remove()
+            bootstrapLiveKeepGeneration()
             bootstrapLlvmLiveGeneration = generation - 1
             bootstrapLiveReply(buffer, capacity,
                 "E_LIVE_PANIC: a new variable's initializer panicked (${bootstrapLlvmLiveNewGlobalNames.join(", ")}): ${text.trim()}")
@@ -379,9 +428,9 @@ trusted fun bootstrapLiveReload(buffer: int, capacity: int): int {
     // The lambdas this generation added: code that was not redefined finds their dispatchers here.
     if (bootstrapLlvmLiveLambdaNewIds.size > 0) {
         val registry = bootstrapLiveSession.lookup("abla_live_lambdas")
-        val call = bootstrapLiveSession.lookup(bootstrapLlvmLiveLambdaCallDispatcher)
+        val call = bootstrapLiveSession.lookup(bootstrapLiveSymbol(bootstrapLlvmLiveLambdaCallDispatcher))
         val drop = if (bootstrapLlvmLiveLambdaDropDispatcher == "") 0 else {
-            val found = bootstrapLiveSession.lookup(bootstrapLlvmLiveLambdaDropDispatcher)
+            val found = bootstrapLiveSession.lookup(bootstrapLiveSymbol(bootstrapLlvmLiveLambdaDropDispatcher))
             if (found.status == 0) found.address else 0
         }
         if (registry.status != 0 || registry.address == 0 || call.status != 0 || call.address ==
