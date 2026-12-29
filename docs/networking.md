@@ -725,6 +725,50 @@ parse successfully while the body is still short. For example, a server might
 send only the first two bytes of `123`. The prefix `12` is valid JSON too.
 Check the HTTP status separately from the result of parsing JSON.
 
+For a local HTTPS API serving `{"total":42}`, save this as `main.ab`.
+The program prints `total: 42` or exits with status 1 and names the
+request on standard error. A failed exchange can have an empty `error`.
+Check [`transportReason`](#what-went-wrong-during-a-request) too.
+
+```abla run driver=https-total
+import "abla/http"
+import "abla/http/tls"
+import "abla/http/json"
+import "abla/json"
+import "abla/io"
+import "abla/integer"
+import "abla/process/environment"
+
+fun failedRequest(reason: string): int {
+    val detail = if (reason == "") "request failed" else reason
+    eprintln("GET /total: $detail")
+    1
+}
+
+fun main: int {
+    val port = processEnvironmentOr("PORT", "8443").parseDigits() ?? -1
+    if (port < 1 || port > 65535) return failedRequest("invalid PORT")
+    val client = httpsClient("127.0.0.1", port, timeoutMilliseconds = 2000, deadlineMilliseconds = 5000)
+    val result = client.send(httpGet("/total"))
+    if (!result.succeeded) {
+        return failedRequest(if (result.error != "") result.error else result.transportReason)
+    }
+    if (!result.complete) return failedRequest("incomplete response")
+    if (result.response.status != 200) return failedRequest("HTTP ${result.response.status}")
+    val parsed = result.response.parseJson()
+    if (!parsed.succeeded) return failedRequest(parsed.error.message)
+    val total = parsed.value.intOrNull("total") ?? return failedRequest("expected integer total")
+    println("total: $total")
+    0
+}
+```
+
+For a local server on port 8443 with a certificate for `127.0.0.1` signed
+by your test CA, run `NIX_SSL_CERT_FILE="$PWD/ca.pem" ./main` after building
+with `ablac build main.ab -o main`. That command replaces the
+[trust store](tls.md#checks-that-refuse-by-default) for this process only.
+A `tls` failure can also mean the connection ended abruptly.
+
 This test uses a local transport callback so it can reproduce the short read
 without starting a server. The same guard works with `httpIpv4Client` and
 `httpsClient`.

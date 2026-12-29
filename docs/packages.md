@@ -33,8 +33,10 @@ The alias affects source lookup only. Lock identity, vendoring, offline cache
 keys, and canonical declarations continue to use the resolved package and
 module identity.
 
-In an existing application, put the import in the entry file named by
-`abla.toml`, then run `ablac package update` from the project root.
+In an existing application, put the import in each file that uses the
+package. If `src/label.ab` calls the package, an import in `src/main.ab`
+alone won't make its names visible there. Run `ablac package update`
+from the project root. It follows imports from the entry in `abla.toml`.
 Review `abla.lock` and any [native code grants](#trusted-and-extern-code-in-a-dependency)
 before building. If you haven't written the import yet,
 [`ablac package add`](#inspecting-a-package) can write it and lock the

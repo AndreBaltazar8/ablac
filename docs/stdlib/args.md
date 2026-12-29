@@ -35,7 +35,7 @@ fun main {
 Pass `processArguments()` from `abla/process/arguments` directly to `cli.parse`. Its first element is
 `processArgument(0)`. The program name belongs to `processExecutable()` and is excluded from the array.
 
-```abla build
+```abla run driver=count
 import "abla/args"
 import "abla/io"
 import "abla/process/arguments"
@@ -51,6 +51,11 @@ fun main: int {
     0
 }
 ```
+
+Save the example as `main.ab`. Run `ablac run main.ab -- -q report.txt`
+to print `report.txt`. The first `--` ends the compiler options. To pass a
+filename starting with a dash, use `ablac run main.ab -- -- -Ada`. The
+second `--` ends the program's options.
 
 ## Subcommands
 

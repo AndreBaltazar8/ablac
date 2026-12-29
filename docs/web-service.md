@@ -110,6 +110,16 @@ fun checkStock(req: HttpRequest, var state: State): HttpResponse {
 fun missing(req: HttpRequest, var state: State): HttpResponse =
     httpJsonValue($json {"error": "no such route"}, 404)
 
+fun routes(): HttpContextRouter<State> {
+    val router = httpContextRouter<State>()
+    router.post("/stock", save)
+    router.get("/stock/:name", readStock)
+    router.get("/health", health)
+    router.get("/check", checkStock)
+    router.notFound(missing)
+    router
+}
+
 fun main: int {
     val port = processEnvironmentOr("PORT", "0").parseDigits() ?? -1
     if (port < 0 || port > 65535) {
@@ -121,12 +131,7 @@ fun main: int {
         eprintln(jsonStringify($json {"event": "config", "message": "UPSTREAM must be 1 to 65535"}))
         return 2
     }
-    val router = httpContextRouter<State>()
-    router.post("/stock", save)
-    router.get("/stock/:name", readStock)
-    router.get("/health", health)
-    router.get("/check", checkStock)
-    router.notFound(missing)
+    val router = routes()
     val opts = httpEventServerOptions().copy(drainTimeoutMilliseconds = 500)
     val server = httpEventServerContext(router, State(Map(), upstream), ipv4Loopback(port), opts)
     if (server.listenError() != 0) {
@@ -304,7 +309,7 @@ fun main: int {
 
 To check just the JSON handler, save this as `dispatch.test.ab` beside
 `api.ab` and run `ablac test --fast dispatch.test.ab`. Importing the service
-lets the test register its handler with fresh state. The service's `main`
+lets the test use the same `routes()` with fresh state. The service's `main`
 doesn't run. A plain `httpPost` with a JSON string has no JSON content type,
 so the first request gets 415. Use `httpPostJson` for the successful request.
 
@@ -317,20 +322,25 @@ import "abla/json"
 import "abla/test"
 
 fun main: int {
-    val router = httpContextRouter<State>()
-    router.post("/stock", save)
+    val router = routes()
     var state = State(Map(), 9001)
     val raw = httpPost("/stock", "{}")
     expectEqual(router.dispatch(raw, state).status, 415)
     val post = httpPostJson("/stock", $json {"name": "tea", "count": 2})
     expectEqual(router.dispatch(post, state).status, 201)
     expectEqual(state.stock.get("tea") ?? -1, 2)
+    val get = httpParseRequest("GET /stock/tea?label=x HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    val fetched = router.dispatch(get, state)
+    expectEqual(fetched.status, 200)
+    expectEqual(fetched.parseJson().value.intOrNull("count") ?? -1, 2)
     testsPassed()
 }
 ```
 
-This checks the handler and the change to the map. Keep the free-port test
-to catch a missing route in `main` or a shutdown failure.
+Use `httpParseRequest` to split the query from the path as the server does.
+The count must be nonnegative, so `-1` makes a missing or mistyped field
+fail the check even when the expected count is zero. Keep the free-port
+test to check startup and shutdown.
 
 ## Keep serving through a database restart
 

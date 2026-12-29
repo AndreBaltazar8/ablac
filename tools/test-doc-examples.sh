@@ -15,6 +15,7 @@
 #                      block has `// output:`, unchecked otherwise, but a crash
 #                      always fails)
 #   ```abla run driver=web-service build api.ab beside the integration test
+#   ```abla run driver=sales, count or https-total  check success and error exits
 #   ```abla run driver=tcp-lines   run the turn-based server with two loopback clients
 #   ```abla run driver=http-workers  check two Linux workers sharing a port
 #   ```abla build      a complete program that is compiled but not run
@@ -133,6 +134,14 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
             verdict_fail "$dir" "service does not compile" "$dir/api.log"
             return
         fi
+    fi
+    if [[ $mode == sales || $mode == count || $mode == https-total ]]; then
+        if ! node "$project_root/tools/test-doc-inputs.mjs" "$mode" "$binary" >"$dir/inputs.log" 2>&1; then
+            verdict_fail "$dir" "$mode example failed" "$dir/inputs.log"
+            return
+        fi
+        echo pass >"$dir/result"
+        return
     fi
     if [[ $mode == tcp-lines || $mode == http-workers ]]; then
         if ! node "$project_root/tools/test-doc-$mode.mjs" "$binary" >"$dir/clients.log" 2>&1; then
@@ -288,6 +297,9 @@ for doc in "$@"; do
             fragment) skipped=$((skipped + 1)); continue ;;
             run | build | error) ;;
             *) fail "$location" "unknown example mode '$mode'"; continue ;;
+        esac
+        case $info in
+            "abla run driver=sales"|"abla run driver=count"|"abla run driver=https-total") mode=${info#*=} ;;
         esac
         if [[ $info == "abla run driver=private-dir" ]]; then mode=private-dir; fi
         if [[ $info == "abla run driver=web-service" ]]; then mode=web-service; fi

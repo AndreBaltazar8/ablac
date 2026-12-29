@@ -37,6 +37,11 @@ The runner shows the program's own nonzero status in the `FAIL` line and
 exits 1 for a failed suite. Return `testsPassed()` for the
 check summary and to signal failure when running the program directly.
 
+For an `int?`, choose a fallback outside the valid range before comparing
+with an `int`. The [stock test](../web-service.md#test-a-handler-without-a-socket)
+uses `-1` for a missing count. If every integer is valid, check for null
+separately before comparing the value.
+
 ## Reproduce an intermittent failure
 
 Run `ablac test first.test.ab --repeat 20`. Each selected file is built

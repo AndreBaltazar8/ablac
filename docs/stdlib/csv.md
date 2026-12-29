@@ -6,7 +6,16 @@ checks the entire input before the loop starts. Look up `units` once so
 the total stays correct when columns move or the file gains extra columns.
 For prices, see [Money in cents](numbers.md#money-in-cents) for an exact total.
 
-```abla
+Save this as `sales.csv` beside the program and run it from that directory.
+
+```csv file=sales.csv
+units,sku,name
+2,1001,"Tea, green"
+3,1002,Coffee
+```
+
+```abla run driver=sales
+import "abla/fs"
 import "abla/csv"
 import "abla/integer"
 import "abla/io"
@@ -23,16 +32,29 @@ fun totalUnits(text: string): Result<int> {
     Ok(total)
 }
 
-fun main {
-    val total = totalUnits("units,sku,name\r\n2,1001,\"Tea, green\"\r\n3,1002,Coffee")
+fun main: int {
+    val file = Path("sales.csv").readTextResult()
+    if (!file.succeeded) {
+        val reason = file.errorMessage()
+        eprintln("sales.csv: " + if (reason == "") "read failed" else reason)
+        return 1
+    }
+    val total = totalUnits(file.text)
     when (total) {
-        is Ok<int> -> println("units: ${total.value}")
-        is Err<int> -> println(total.error.message)
+        is Ok<int> -> { println("units: ${total.value}"); return 0 }
+        is Err<int> -> {
+            val reason = total.error.message
+            eprintln("sales.csv: " + if (reason == "") "invalid data" else reason)
+            return 1
+        }
     }
 }
-// output:
-// units: 5
 ```
+
+This prints `units: 5`. File and data errors go to standard error and exit
+with status 1. To name the physical line of a bad cell, use
+[`csvReader`](#paste-csv-into-the-playground) and `reader.rowLine()`. A quoted
+newline can put the next record several lines down.
 
 `csvRows(text: string, header: bool = false): Result<CsvTable>` returns a
 table with `rows: array<array<string>>` and `header: array<string>?`. By
