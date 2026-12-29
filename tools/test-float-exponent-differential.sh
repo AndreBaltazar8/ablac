@@ -10,6 +10,7 @@ seeds=${2:-1-2}
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 command -v node > /dev/null || { echo 'float exponent differential: no node' >&2; exit 1; }
+node tools/gen-f64-powers.mjs
 out=build/float-exponent-differential
 rm -rf "$out"
 mkdir -p "$out"

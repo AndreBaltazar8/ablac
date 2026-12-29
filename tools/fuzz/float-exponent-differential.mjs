@@ -49,6 +49,17 @@ for (let i = 0; i < 400; i++) {
     cases.push(text);
 }
 
+// Check every power in the binary64 table, on both sides of the 19-digit prefix limit.
+for (let q = -342; q <= 308; ++q) {
+    for (const digits of ["100000000000000001", "999999999999999999", "1234567890123456789", "9999999999999999999", "99999999999999999999"]) {
+        cases.push(digits + "e" + q);
+    }
+}
+// Halfway integers of both parities, the zero/subnormal boundary and the overflow boundary.
+cases.push("9007199254740993", "9007199254740995", "-0e-333",
+    "2.4703282292062327208e-324", "2.4703282292062327209e-324",
+    "1.7976931348623158e308", "1.7976931348623159e308");
+
 // A text outside f64Parse's grammar (a shift that made an exponent negative twice) is not a case.
 const grammar = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 for (let i = cases.length - 1; i >= 0; i--) if (!grammar.test(cases[i])) cases.splice(i, 1);
