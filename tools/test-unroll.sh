@@ -52,8 +52,8 @@ refused() { # $1 = case, $2 = the text its diagnostics must contain
 }
 refused count 'error[E_PARSE_UNROLL_COUNT]: @unroll(n) takes a whole number from 1 to 9999'
 refused zero 'error[E_PARSE_UNROLL_COUNT]'
-refused dynamic 'error[E_SEMANTIC]: unroll.trip-count'
-refused while 'error[E_SEMANTIC]: unroll.trip-count'
+refused dynamic 'detail: unroll.trip-count'
+refused while 'detail: unroll.trip-count'
 refused target 'error[E_PARSE_UNROLL_TARGET]: @unroll must precede a loop'
 
 echo "unroll: CPU loops carry the unroll metadata and keep their results; a kernel's @unroll loop has no back edge in the PTX (its @unroll(1) twin has); a bad count, a loop without a constant trip count and a non-loop are refused"

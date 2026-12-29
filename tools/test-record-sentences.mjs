@@ -19,7 +19,10 @@ function check(code, source, names = [], extra = {}) {
   assert.ok(record, code + '\n' + r.stderr)
   const line = record.split('\n')[0]
   assert.ok(!line.includes(']: ' + code) && !line.includes('__abla_'), line)
-  for (const name of names) assert.ok(line.includes(name), code + '\n' + line)
+  for (const name of names) {
+    const found = /^\w+$/.test(name) ? line.split(/\W+/).includes(name) : line.includes(name)
+    assert.ok(found, code + ' missing ' + name + '\n' + line)
+  }
 }
 
 // Regions, transactions and workers
@@ -607,3 +610,347 @@ fun main: int = u32x4(1).a`)
 
 check('wideint.import', `fun text(a:uint256):string = "$a"
 fun main {}`)
+
+// Annotations, compile-time code and remaining records
+check('annotation.reserved', `@__abla_json_records
+fun fake(n: int): int = n
+fun main {}`)
+
+check('break.unknown-label', `fun f { while (true) { break@lost } }
+fun main {}`, ['lost'])
+
+check('break.unknown-label', `fun main { for (x in [1]) { break@outer } }`, ['outer'])
+
+check('call.overload-ambiguous', `class A {}
+class B {}
+fun f(a: A?, n: int = 0): int = n
+fun f(b: B?, n: int = 0): int = n
+fun main: int = f(null, n = 1)`)
+
+check('compile.call-runtime', `compile fun twice(x: int): int = x * 2
+fun main: int = twice(21)`, ['twice'])
+
+check('compile.call-runtime', `compile fun enabled():bool=true
+fun main { val b=enabled() }`, ['enabled'])
+
+check('compile.capability-not-authorized', `import "abla/compiler"
+#compilerGrant("filesystem.read")
+fun main {}`, ['filesystem.read'])
+
+check('compile.capability-not-authorized', `import "abla/compiler"
+#compilerGrant("environment")
+fun main {}`, ['environment'])
+
+check('compile.capability-unknown', `import "abla/compiler"
+#compilerGrant("files.read")
+fun main {}`, ['files.read'])
+
+check('compile.capability-unknown', `import "abla/compiler"
+#compilerGrant("unknown.feature")
+fun main {}`, ['unknown.feature'])
+
+check('compile.effect-denied', `import "abla/io"
+compile fun take(): string = readLine()
+val text = #take()
+fun main {}`)
+
+check('compile.function-not-called', `import "abla/compiler/parser"
+#compilerRegisterSubparser
+fun main: int = 0`, ['compilerRegisterSubparser'])
+
+check('compile.function-not-called', `compile fun emit():int=42
+#emit
+fun main {}`, ['emit'])
+
+check('compile.runtime-local', `fun f(x:int) = #(x)
+fun main {}`, ['x'])
+
+check('compile.runtime-local', `fun count(total:int):int = #(total+1)
+fun main {}`, ['total'])
+
+check('compile.value-runtime', `import "abla/compiler"
+fun main: int {
+val runtimeCompiler = compiler
+42
+}`)
+
+check('compile.edit-fixpoint', `import "abla/compiler"
+fun tagged(): int = 1
+compile fun grow(): int {
+val function = compiler.findFunction("tagged")
+compiler.addFunctionAnnotation(function, "tag\${compiler.annotationCount(function)}")
+0
+}
+val marker = #grow()
+fun main: int = tagged() + marker`, [], {"abla.toml": "compileCapabilities = [\"transform.library\"]\n"})
+
+check('compile.result', `compile fun stagedGenerator(): Generator<int> = generator { yield(1) }
+val NUMBERS = #stagedGenerator()
+fun main: int = 0`)
+
+check('continue.unknown-label', `fun f { while (true) { continue@lost } }
+fun main {}`, ['lost'])
+
+check('continue.unknown-label', `fun main { for (i in [1,2]) { continue@skip } }`, ['skip'])
+
+check('declaration.block.compile-only', `import "abla/compiler"
+fun consumeDeclarations(declarations: DeclarationBlock): int = 0
+fun main: int = consumeDeclarations {
+fun copied(): int = 42
+}`)
+
+check('defer.result', `fun main { defer { unknown } }`)
+
+check('export.local-unbound', `@exportLocal("nobodyCalls")
+fun main: int = 0`)
+
+check('extern.export-mismatch', `extern:"c" fun x(n:int): int
+@export("x") fun y(n:string):int = 1
+fun main {}`)
+
+check('field.extension-default', `class Point
+var Point.missing:int
+fun main {}`, ['Point.missing'])
+
+check('field.extension-default', `class Item(val id:int)
+val Item.tag:string
+fun main {}`, ['Item.tag'])
+
+check('field.extension-delegate', `class Box(var current:int) { fun getValue():int = current }
+class Point
+val Point.label:int by Box(1)
+fun main {}`, ['Point.label'])
+
+check('field.extension-delegate', `class Box(var current:int) { fun getValue():int = current }
+class Job
+val Job.count:int by Box(9)
+fun main {}`, ['Job.count'])
+
+check('field.extension-owner', `type Meters = int
+var Meters.x: int = 0
+fun main {}`, ['Meters'])
+
+check('field.extension-owner', `type Distance = int
+val Distance.unit:string="m"
+fun main {}`, ['Distance'])
+
+check('field.extension-reassigned', `class Point(val x: int)
+val Point.born: int = 0
+fun twice(): int {
+val p = Point(1)
+p.born = 1
+p.born = 2
+p.born
+}
+val r = #twice()
+fun main: int = r`)
+
+check('field.extension-resource', `resource class Ticket(val id: int)
+class Plain(val x: int)
+var Plain.t: Ticket? = null
+fun main: int = 0`, ['Plain.t'])
+
+check('field.extension-resource', `resource class Job
+class Entry
+val Entry.job:Job=Job()
+fun main {}`, ['Entry.job'])
+
+check('field.extension-shadows', `class Point(val x:int)
+var Point.x:int = 1
+fun main {}`, ['Point.x'])
+
+check('field.extension-shadows', `class File { fun size():int=1 }
+val File.size:int=0
+fun main {}`, ['File.size'])
+
+check('field.extension-type', `class Point(val x:int)
+var Point.wrong:int = "x"
+fun main {}`, ['Point.wrong'])
+
+check('field.extension-type', `class Row
+val Row.name:string=10
+fun main {}`, ['Row.name'])
+
+check('field.extension-untyped', `class Point(val x:int)
+var Point.untyped = 1
+fun main {}`, ['Point.untyped'])
+
+check('field.extension-untyped', `class Data
+val Data.ready=true
+fun main {}`, ['Data.ready'])
+
+check('float.f32-range', `fun main { val f: f32 = 1e39 }`)
+
+check('generated.hygiene', `import "provider.ab"
+fun makeBox(width: int, height: int, depth: int = 1): int = width * 100 + height * 10 + depth
+fun main(): int = $generatedTargetNested()`, [], {"provider.ab": "import \"abla/compiler\"\nimport \"abla/compiler/parser\"\n\n// Subparsers that build calls with named arguments. `$name()` takes no text.\ncompile fun noArguments(cursor: ParserCursor) {\n    parserExpect(cursor, \"(\")\n    parserExpect(cursor, \")\")\n}\n\ncompile fun named(name: string, value: int): SyntaxExpression =\n    syntaxNamedArgument(name, syntaxInteger(value))\ncompile fun finalizeTargetNested(generatedName: string,\n    expression: SyntaxExpression): GeneratedModuleBuilder {\n    val module = compilerGeneratedModule(generatedName, expression)\n    val names: array<string> = []\n    val types: array<int> = []\n    val arguments: array<SyntaxExpression> = [syntaxNamedArgument(\"width\", named(\"height\", 4))]\n    compilerGeneratedExportFunction(\n        module, generatedName, names, types, compilerFindType(\"i64\"),\n        syntaxCallTarget(compilerFindFunction(\"makeBox\"), arguments)\n    )\n    module\n}\n\ncompile fun parseGeneratedTargetNested(cursor: ParserCursor): SyntaxExpression {\n    noArguments(cursor)\n    compilerRecordGeneratedExtensionRequest(\"generatedTargetNested\", \"generatedTargetNested\",\n        syntaxInteger(0), finalizeTargetNested)\n    val none: array<SyntaxExpression> = []\n    syntaxCall(\"generatedTargetNested\", none)\n}\n#compilerRegisterSubparser(\"generatedTargetNested\", parseGeneratedTargetNested)\n"})
+
+check('generator.empty', `fun f = generator {}
+fun main {}`)
+
+check('generator.loop-control', `fun f = generator { break; yield 1 }
+fun main {}`)
+
+check('generator.result', `fun f = generator { yield 1; 2 }
+fun main {}`)
+
+check('generator.yield-position', `fun misplaced(): Generator<int> = generator {
+    val x = if (true) { yield 1; 2 } else 3
+    yield x
+}
+fun main {}`)
+
+check('hostImport.extern', `@hostImport("env", "f") fun f():int = 1
+fun main {}`)
+
+check('identifier', `fun main {
+    for (i, x in [1]) { val n = __abla_index_0 }
+}`)
+
+check('identifier', `import "provider.ab"
+fun makeBox(width: int, height: int, depth: int = 1): int = width * 100 + height * 10 + depth
+fun main(): int = $generatedTargetNested()`, [], {"provider.ab": "import \"abla/compiler\"\nimport \"abla/compiler/parser\"\n\n// Subparsers that build calls with named arguments. `$name()` takes no text.\ncompile fun noArguments(cursor: ParserCursor) {\n    parserExpect(cursor, \"(\")\n    parserExpect(cursor, \")\")\n}\n\ncompile fun named(name: string, value: int): SyntaxExpression =\n    syntaxNamedArgument(name, syntaxInteger(value))\ncompile fun finalizeTargetNested(generatedName: string,\n    expression: SyntaxExpression): GeneratedModuleBuilder {\n    val module = compilerGeneratedModule(generatedName, expression)\n    val names: array<string> = []\n    val types: array<int> = []\n    val arguments: array<SyntaxExpression> = [syntaxNamedArgument(\"width\", named(\"height\", 4))]\n    compilerGeneratedExportFunction(\n        module, generatedName, names, types, compilerFindType(\"i64\"),\n        syntaxCallTarget(compilerFindFunction(\"makeBox\"), arguments)\n    )\n    module\n}\n\ncompile fun parseGeneratedTargetNested(cursor: ParserCursor): SyntaxExpression {\n    noArguments(cursor)\n    compilerRecordGeneratedExtensionRequest(\"generatedTargetNested\", \"generatedTargetNested\",\n        syntaxInteger(0), finalizeTargetNested)\n    val none: array<SyntaxExpression> = []\n    syntaxCall(\"generatedTargetNested\", none)\n}\n#compilerRegisterSubparser(\"generatedTargetNested\", parseGeneratedTargetNested)\n"})
+
+check('inline-assembly.literal-template-constraints', `trusted noescape extern:"inline-assembly" fun op(x:string,y:string): void
+trusted fun f(x:string) { op(x,"") }
+fun main {}`)
+
+check('inline-assembly.scalar-parameter', `trusted noescape extern:"inline-assembly" fun op(x:string,y:string,z:string): void
+trusted fun f() { op("","","") }
+fun main {}`)
+
+check('inline-assembly.scalar-result', `trusted noescape extern:"inline-assembly" fun op(x:string,y:string): string
+trusted fun f() { op("","") }
+fun main {}`)
+
+check('inline-assembly.trusted-noescape', `extern:"inline-assembly" fun op(x:string,y:string): void
+fun main { op("", "") }`)
+
+check('loop.label-shadowed', `fun main { same@ while(true) { same@ while(true) {} } }`, ['same'])
+
+check('loop.label-shadowed', `fun main { outer@ while(true) { outer@ for (i in [1]) {} } }`, ['outer'])
+
+check('map.type', `fun main { val m = Map<int>() }`)
+
+check('method.default', `class A { fun f(i:int = "x") {} }
+fun main {}`, ['A.f'])
+
+check('method.default', `class Box { fun put(n:string=0):string=n }
+fun main {}`, ['Box.put'])
+
+check('naked.arguments', `@naked(1) @inline trusted fun g() {}
+fun main {}`)
+
+check('naked.function', `@naked class X
+fun main {}`)
+
+check('naked.inline', `@naked(1) @inline trusted fun g() {}
+fun main {}`)
+
+check('naked.inline-assembly-body', `@naked fun f() {}
+fun main {}`)
+
+check('naked.trusted', `@naked fun f() {}
+fun main {}`)
+
+check('native.runtime-internal', `import "abla/runtime/scalar"
+fun f(value:any): int = ablaRuntimeValueWord0(value)
+fun main {}`)
+
+check('native.trust', `fun main: int = __ablaRuntimeHostRegistryLast()`)
+
+check('noinline.arguments', `@noinline(1) fun f {}
+fun main {}`)
+
+check('noinline.function', `@noinline class A
+fun main {}`)
+
+check('noinline.inline', `@inline @noinline fun f():int = 1
+fun main {}`)
+
+check('private.export', `private @export("f") fun f() {}
+fun main {}`)
+
+check('resource.drop-duplicate', `resource class R { fun drop() {}
+fun drop() {} }
+fun main {}`, ['R'])
+
+check('resource.drop-duplicate', `resource class File(val path:string) { fun drop():void {}
+fun drop():void {} }
+fun main {}`, ['File'])
+
+check('resource.drop-signature', `resource class R { fun drop(n:int) {} }
+fun main {}`, ['R'])
+
+check('resource.drop-signature', `resource class Token { fun drop():int=1 }
+fun main {}`, ['Token'])
+
+check('section.arguments', `@section(1) fun g {}
+fun main {}`)
+
+check('section.function', `@section(".data") class A
+fun main {}`)
+
+check('type.as-value', `type Age = int
+fun f = Age
+fun main {}`, ['Age'])
+
+check('type.as-value', `type Count = int
+fun main { val number=Count }`, ['Count'])
+
+check('type.constructor-argument', `import "abla/ct"
+fun main: int = int((secretU32(1) + 1).declassify())`)
+
+check('type.constructor-arity', `enum A { X, Y }
+fun f { A() }
+fun main {}`)
+
+check('unroll.trip-count', `fun f(n: int): int {
+    var t = 0
+    @unroll
+    while (t < n) t = t + 1
+    t
+}
+fun main {}`)
+
+check('wasmImport.arguments', `@wasmImport(["module", "name", "extra"])
+trusted noescape extern:"c" fun tooMany(): i32
+fun main {}`)
+
+check('wasmImport.extern', `@wasmImport("module")
+fun notExtern():i32 = 1
+fun main {}`)
+
+check('when.else-duplicate', `fun main { when (1) { else -> 1; else -> 2 } }`)
+
+check('when.else-last', `fun main { when (1) { else -> 1; 0 -> 2 } }`)
+
+check('when.empty', `fun main { when (1) {} }`)
+
+check('when.is-type', `fun main { val a = "a"; val y = when(a) { is int -> 3; else -> 1 } }`)
+
+check('yield.affine', `resource class B
+fun f = generator { yield Shared(B()) }
+fun main {}`)
+
+check('yield.outside-generator', `fun main { yield 1 }`)
+
+check('yield.type', `fun f = generator { yield 1; yield true }
+fun main {}`)
+
+check('assignment.unassigned', `fun choose(): int {
+    var answer: int
+    answer
+}
+fun main: int = choose()`, ['choose', 'answer'])
+
+check('assignment.unassigned', `fun read(ok:bool):int { var value:int; if(ok) value=1; value }
+fun main:int=read(true)`, ['read', 'value'])
+
+check('operator.declaration', `import "abla/io"
+class Box(val x: int)
+operator fun Box.get(index: int): int = this.x + index
+fun main {
+    val box = Box(1)
+    println("\${box[2]}")
+}`)

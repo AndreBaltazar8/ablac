@@ -211,7 +211,7 @@ build_and_run() { # dir tag entry mode
         # compiler's, and the harness's may be a pipe that never ends.
         ABLA_NO_SIDECAR=1 \
         ABLA_COMPILE_EVAL=$mode ABLA_MAX_MEMORY_MB=${ABLA_MAX_MEMORY_MB:-4096} \
-            limited "$compiler" build "$entry" -o "$tag.program" --no-cache $flags \
+            limited "$compiler" --diagnostic-format=legacy build "$entry" -o "$tag.program" --no-cache $flags \
             >"$tag.compiler.out" 2>"$tag.err" </dev/null
     )
     status=$?

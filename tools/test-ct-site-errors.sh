@@ -45,7 +45,7 @@ for case in bounds division panic exit deep late denied; do
     diff <(common "$interp") <(common "$jit") > "$out/$case.diff" ||
         fail "$case: the tiers' reports differ outside the place line" "$out/$case.diff"
     if [[ $case == denied ]]; then
-        grep -q '^error\[E_SEMANTIC\]: compile.effect-denied:environment' "$jit" || fail "denied: not refused" "$jit"
+        grep -q '^detail: compile.effect-denied:environment' "$jit" || fail "denied: not refused" "$jit"
         continue
     fi
     site=$(grep -o "^  = note: in \`#[^\`]*\` at $case.ab:[0-9]*:[0-9]*$" "$jit") ||

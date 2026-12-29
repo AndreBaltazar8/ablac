@@ -201,7 +201,7 @@ AB
             echo "compile-time $alias readLine ran without process.io" >&2
             exit 1
         fi
-        grep -Fxq 'error[E_SEMANTIC]: compile.effect-denied:process.io:value->readLine' read.err
+        grep -Fxq 'detail: compile.effect-denied:process.io:value->readLine' read.err
         ! grep -q 'trusted.native' read.err || exit 1
     done
 )

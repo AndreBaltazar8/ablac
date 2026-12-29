@@ -25,7 +25,7 @@ for name in ablaRuntimeValueAddress ablaRuntimeValueWord0 __ablaRuntimeWord0 \
     ablaRuntimeLoadSlotI64 ablaRuntimeStoreSlotI32 ablaRuntimeStoreSlotI64 \
     ablaRuntimeLoadSlotU8 ablaRuntimeStoreSlotU8 __ablaRuntimeObjectDescriptor \
     __ablaRuntimeFieldLoad __ablaRuntimeFieldStore; do
-    grep -qF "error[E_SEMANTIC]: native.runtime-internal:$name" \
+    grep -qF "detail: native.runtime-internal:$name" \
         "$output_directory/refused.err" ||
         { echo "runtime internal: $name not refused"; cat "$output_directory/refused.err"; exit 1; }
 done

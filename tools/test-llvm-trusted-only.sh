@@ -40,7 +40,7 @@ build llvm-modules
 [[ $status != 0 ]] || fail "llvm-modules built"
 for what in llvmHostCpuName llvmOrcCreateSession LlvmOrcSession.addText LlvmOrcSession.lookup LlvmOrcGeneration.remove \
     LlvmOrcSession.close llvmOrcRunFile llvmAotEmitObjectFile; do
-    grep "error\[E_SEMANTIC\]: native.trust:$what\($\|@\|:\)" "$out/llvm-modules.log" > /dev/null ||
+    grep "detail: native.trust:$what\($\|@\|:\)" "$out/llvm-modules.log" > /dev/null ||
         fail "llvm-modules: $what is not refused: $(head -4 "$out/llvm-modules.log")"
 done
 for what in LLVMContextDispose LLVMContextCreate LlvmOrcMainCall; do
@@ -50,12 +50,13 @@ done
 build llvm-fields
 [[ $status != 0 ]] || fail "llvm-fields built"
 for what in LlvmOrcSession.holds LlvmOrcSession.dylib LlvmOrcSession.jit LlvmOrcGeneration.tracker LlvmOrcGeneration.hold; do
-    grep "error\[E_SEMANTIC\]: native.trust:$what\($\|@\|:\)" "$out/llvm-fields.log" > /dev/null ||
+    grep "detail: native.trust:$what\($\|@\|:\)" "$out/llvm-fields.log" > /dev/null ||
         fail "llvm-fields: $what is not refused: $(head -4 "$out/llvm-fields.log")"
 done
 ! grep "native.trust:[A-Za-z]*\.status" "$out/llvm-fields.log" > /dev/null || fail "llvm-fields: a status read was refused"
-others=$(grep '^error' "$out/llvm-fields.log" | grep -v 'native.trust:LlvmOrc\(Session\|Generation\)\.' || true)
-[[ -z $others ]] || fail "llvm-fields: other errors: $(head -3 <<< "$others")"
+# Every error has to be accounted for by one of the expected field refusals.
+[[ $(grep -c '^error' "$out/llvm-fields.log") == $(grep -c '^detail: native.trust:LlvmOrc\(Session\|Generation\)\.' "$out/llvm-fields.log") ]] ||
+    fail "llvm-fields: other errors: $(head -6 "$out/llvm-fields.log")"
 build llvm-trusted
 [[ $status == 0 ]] || fail "llvm-trusted was refused: $(head -4 "$out/llvm-trusted.log")"
 ! grep -q 'native.trust' "$out/llvm-trusted.log" || fail "llvm-trusted warned: $(head -3 "$out/llvm-trusted.log")"

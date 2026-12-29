@@ -29,7 +29,7 @@ for refused in free-call:__ablaRuntimeHostRegistryLast free-call:__ablaRuntimePl
     IFS=: read -r name what <<< "$refused"
     [[ -f $out/$name.log ]] || build "$name"
     [[ $status != 0 ]] || fail "$name built"
-    grep -q "error\[E_SEMANTIC\]: native.trust:$what\b" "$out/$name.log" || fail "$name: no native.trust:$what: $(head -4 "$out/$name.log")"
+    grep -q "detail: native.trust:$what\b" "$out/$name.log" || fail "$name: no native.trust:$what: $(head -4 "$out/$name.log")"
     grep -q "help: the runtime's own functions are for the standard library" "$out/$name.log" || fail "$name: no help: $(head -5 "$out/$name.log")"
 done
 

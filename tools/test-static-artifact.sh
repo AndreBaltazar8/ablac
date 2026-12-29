@@ -99,7 +99,7 @@ if ((${#runner[@]} == 0)) || ((empty_path)); then
         printf 'compileCapabilities = [%s]\n' "$list" > "$out/ct-jit/abla.toml"
         { printf 'import "abla/compiler"\n%b' "$grants"; cat "$out/ct-jit/ungranted.ab"; } > "$out/ct-jit/main.ab"
         status=0
-        ABLA_COMPILE_EVAL=jit ABLA_COMPILE_EVAL_TRACE=1 "${runner[@]}" "$artifact" build "$out/ct-jit/main.ab" -o "$out/ct-jit/main.o" \
+        ABLA_COMPILE_EVAL=jit ABLA_COMPILE_EVAL_TRACE=1 "${runner[@]}" "$artifact" --diagnostic-format=legacy build "$out/ct-jit/main.ab" -o "$out/ct-jit/main.o" \
             --emit object --no-cache > "$out/ct-jit/build.log" 2>&1 || status=$?
         ((status != 0)) || break
         denied=$(sed -n 's/^error\[E_SEMANTIC\]: compile.effect-denied:\([a-z.]*\).*/\1/p' "$out/ct-jit/build.log" | sort -u)

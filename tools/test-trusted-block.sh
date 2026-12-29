@@ -29,7 +29,7 @@ build() { # name [flags]: the log in $out/<name>.log, the status in $status
     local name=$1
     shift
     status=0
-    "$compiler" build "$cases/$name.ab" -o "$out/$name" --fast --no-cache "$@" > "$out/$name.log" 2>&1 || status=$?
+    "$compiler" --diagnostic-format=legacy build "$cases/$name.ab" -o "$out/$name" --fast --no-cache "$@" > "$out/$name.log" 2>&1 || status=$?
 }
 errors() { sed -nE '/^error/{s/^error\[([A-Z_]+)\]: /\1 /;s/@[0-9]+$//;p;}' "$out/$1.log" | sort; }
 

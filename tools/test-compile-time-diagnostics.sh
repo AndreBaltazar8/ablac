@@ -69,13 +69,13 @@ grep -q '^error\[E_EVAL_MEMORY_UNAVAILABLE\]: `runtimeMemoryLiveBytes` has no pr
 
 log=$output/compile-fun.log
 build_fails compile-fun-at-run-time.ab "$log"
-grep -q '^error\[E_SEMANTIC\]: compile.call-runtime:twice' "$log" ||
+grep -q '^detail: compile.call-runtime:twice' "$log" ||
     fail "compile fun at run time: not reported" "$log"
 ! grep -qE 'E_IR_|E_LLVM_' "$log" || fail "compile fun at run time: code-generation noise" "$log"
 
 log=$output/run-time-local.log
 build_fails run-time-local-in-compile.ab "$log"
-grep -q '^error\[E_SEMANTIC\]: compile.runtime-local:n' "$log" ||
+grep -q '^detail: compile.runtime-local:n' "$log" ||
     fail "run-time local in #: not reported" "$log"
 ! grep -qE 'E_IR_|E_LLVM_|E_EVAL_' "$log" || fail "run-time local in #: noise" "$log"
 
@@ -174,7 +174,7 @@ grep -q 'E_SOURCE_NOT_FOUND' "$log" || fail "run missing: not reported" "$log"
 # isn't charged its effects, a call of the function itself is.
 log=$output/scoped-effects.log
 build_fails scoped-call-effects.ab "$log"
-[[ $(grep -c '^error\[E_SEMANTIC\]: compile.effect-denied:' "$log") -eq 2 ]] ||
+[[ $(grep -c '^detail: compile.effect-denied:' "$log") -eq 2 ]] ||
     fail "scoped effects: not two denials" "$log"
 grep -q 'effect-denied:trusted.native:printsInBody->loud->poke->' "$log" ||
     fail "scoped effects: a call beside a lambda parameter not charged" "$log"

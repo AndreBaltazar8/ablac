@@ -301,7 +301,7 @@ expect_failure invalid-dynamic-subparser.ab \
     'error\[E_EXT_SUBPARSER_REGISTRATION\]: compilerRegisterSubparser registers'
 # A top-level action that fails is reported at that action, in its file.
 expect_failure invalid-bare-action.ab '--> .*invalid-bare-action\.ab:4:2'
-grep -Fq 'error[E_SEMANTIC]: compile.function-not-called:compilerRegisterSubparser' "$output_directory/invalid-bare-action.ab.err"
+grep -Fq 'detail: compile.function-not-called:compilerRegisterSubparser' "$output_directory/invalid-bare-action.ab.err"
 grep -Fq 'names a compile function without calling it. Write `#f()` to run `f`' "$output_directory/invalid-bare-action.ab.err"
 # A registration the registry refuses is reported at that registration.
 registration_status=0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A `#` expression whose code needs a compile capability its module hasn't granted says what to add (sema.ab:
-# bootstrapCompileGrantHelp, compileEffectPathShown), under the unchanged compile.effect-denied line: the module's
+# bootstrapCompileGrantHelp, compileEffectPathShown), alongside the compile.effect-denied detail: the module's
 # `#compilerGrant("<capability>")`, and when the governing abla.toml doesn't authorize it, that file's
 # `compileCapabilities` with what it lists plus the capability (or, with no manifest, the one line to write beside the
 # entry); the path stops at the first standard-library function (`home` → `processEnvironment`, inside
@@ -25,8 +25,8 @@ check() { # case expected-help-line
 }
 
 check nomanifest 'help: the `#` expression reaches `load` → `Path.readText`, which needs `filesystem.read`: add `#compilerGrant("filesystem.read")` to main.ab; and authorize it in an abla.toml beside the entry: `compileCapabilities = ["filesystem.read"]`'
-grep -qF 'error[E_SEMANTIC]: compile.effect-denied:filesystem.read:load->Path.readText' "$work/nomanifest.log" ||
-    { echo "ct-grant-help: the error line changed" >&2; exit 1; }
+grep -qF 'detail: compile.effect-denied:filesystem.read:load->Path.readText' "$work/nomanifest.log" ||
+    { echo "ct-grant-help: the error detail changed" >&2; exit 1; }
 check merged 'help: the `#` expression reaches `home` → `processEnvironment` (inside abla/process/environment), which needs `environment`: add `#compilerGrant("environment")` to main.ab; and authorize it in ./abla.toml: `compileCapabilities = ["clock", "environment"]`'
 check authorized 'help: the `#` expression reaches `home` → `processEnvironment` (inside abla/process/environment), which needs `environment`: add `#compilerGrant("environment")` to main.ab'
 check misspelled 'help: `filesytem.read` isn'"'"'t a compile capability; did you mean `filesystem.read`?'
