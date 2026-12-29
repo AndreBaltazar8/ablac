@@ -34,12 +34,17 @@ status=0
 # A mistaken program switch is diagnosed without printing its value,
 # following arguments or the full compiler usage.
 cp "$source" main.ab
+cp main.ab args.ab
+status=0
+"$compiler" run --fast args.ab --max 3 >out 2>err || status=$?
+[[ $status == 2 && ! -s out && $(wc -l <err) == 2 && $(head -1 err) == 'help: start with `ablac run --fast args.ab -- --max` '* ]] || { cat err >&2; exit 1; }
+rm args.ab
 for entry in main.ab '--project .'; do
     for option in -n --help --key=private; do
         status=0
         # shellcheck disable=SC2086
         "$compiler" run $entry --fast "$option" 2 private >out 2>err || status=$?
-        printf 'unknown `ablac run` option `%s`.\nhelp: put `--` before program arguments, for example `ablac run main.ab -- -n 2 Ana`\n' "${option%%=*}" >expected
+        printf 'help: start with `ablac run --fast %s -- %s` and keep any values and remaining arguments.\nunknown `ablac run` option `%s`.\n' "$entry" "${option%%=*}" "${option%%=*}" >expected
         [[ $status == 2 && ! -s out ]] && cmp expected err || { cat err >&2; exit 1; }
     done
 done
