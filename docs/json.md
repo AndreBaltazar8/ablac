@@ -1,13 +1,42 @@
 # JSON
 
-[Read a JSON file](#serve-a-count-from-a-json-file), [parse an array](#read-an-array-of-records)
-or [write JSON](#pretty-print-an-object).
+- Know the shape? [Decode into a class](#read-an-array-of-records) with `jsonDecodeAs<T>`.
+- Reading fields or passing JSON on? [Use `jsonDocument`](#check-and-pass-on-json).
+- Need to change the tree? [Build it with `jsonParse`](#read-a-json-tree)
+  and write it with `jsonStringify`.
 
-See [A small web service](web-service.md) for a complete JSON API and its integration test.
+See also [Read a JSON file](#serve-a-count-from-a-json-file),
+[pretty-print an object](#pretty-print-an-object) and
+[a small web service](web-service.md) with an integration test.
 
 `abla/json` provides one phase-safe JSON data model for runtime parsing,
 compile-time evaluation, and `$json` literals. It has no HTTP or host-runtime
 dependency.
+
+## Check and pass on JSON
+
+Check `succeeded` before using the document. `emit()` writes compact JSON,
+so whitespace around the fields can change.
+
+```abla
+import "abla/io"
+import "abla/json"
+
+fun main: int {
+    val parsed = jsonDocument("{ \"price\": 2.50 }")
+    if (!parsed.succeeded) {
+        eprintln(parsed.error.message)
+        return 1
+    }
+    println(parsed.document.emit())
+    0
+}
+// output:
+// {"price":2.50}
+```
+
+Use [`root()`](#documents-a-parsed-tree-without-the-tree) to read fields
+without building the whole tree.
 
 ## Read an array of records
 
@@ -110,7 +139,7 @@ parser errors.
 
 ## Read a JSON tree
 
-Use `jsonParse` for random access or when the shape varies.
+Use `jsonParse` when you need a tree of `Json` values to change.
 `jsonDecode` builds the same tree with a [typed outcome](#decoding-with-a-typed-outcome).
 Neither one constructs a class for you. The [`$json` literal](#serialization-and-literals)
 builds a value from Abla expressions.

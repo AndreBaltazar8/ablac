@@ -47,7 +47,7 @@ with `ablac doc` to look up a signature. Otherwise start here.
 | [security.md](security.md) | What Abla checks for you and what your program still must do: trusted code, regions, dependencies, compile-time grants, `$html`, HTTP, TLS, signed releases |
 | [standard-library.md](standard-library.md) | Every `abla/...` module, by task, with links to their API pages |
 | [stdlib/text.md](stdlib/text.md), [stdlib/system.md](stdlib/system.md), [stdlib/numbers.md](stdlib/numbers.md), [stdlib/security-and-dates.md](stdlib/security-and-dates.md), [stdlib/testing.md](stdlib/testing.md) | Library API pages: text, files and processes, math, hashing and dates, testing |
-| [json.md](json.md) | `abla/json`, `$json` and `$jsons` |
+| [json.md](json.md) | [`jsonDecodeAs`](json.md#read-an-array-of-records) for a known shape, [`jsonDocument`](json.md#check-and-pass-on-json) to read or pass JSON on, [`jsonParse`](json.md#read-a-json-tree) to change the tree. Also `$json` and `$jsons`. |
 | [A small web service](web-service.md) | Validate JSON, share state and test a server on a free port |
 | [networking.md](networking.md) | Sockets, HTTP, WebSocket, TLS and JWT |
 | [migrating-from-tls-hosted.md](migrating-from-tls-hosted.md) | Replace the removed hosted TLS and crypto APIs |
