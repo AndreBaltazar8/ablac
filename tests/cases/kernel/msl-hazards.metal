@@ -173,8 +173,8 @@ kernel void orderOfLoads(constant orderOfLoads_args& args [[buffer(0)]]) {
     } else {
         l4 = l3;
     }
-    const long v11 = ((long)((unsigned long)(v2) + (unsigned long)(l4)));
-    l5 = v11;
+    const long v12 = ((long)((unsigned long)(v2) + (unsigned long)(l4)));
+    l5 = v12;
     if (((unsigned long)(0) < args.out_count)) args.out[0] = ((uint)(l5));
     if (((unsigned long)(1) < args.out_count)) args.out[1] = ((uint)(l3));
     return;

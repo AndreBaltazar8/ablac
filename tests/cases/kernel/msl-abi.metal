@@ -153,25 +153,25 @@ kernel void widths(constant widths_args& args [[buffer(0)]], uint abla_gtid [[th
         l7 = 0;
     }
     if (((unsigned long)(v61) < args.out_count)) args.out[v61] = ((uint)(l7));
-    const long v77 = (8L * l5);
-    const long v79 = (v77 + 5L);
-    const int v84 = (((((int)(3))) < 0 || (((int)(3))) >= 32) ? 0 : (args.small) >> (((int)(3))));
-    if (((unsigned long)(v79) < args.out_count)) args.out[v79] = ((uint)(((long)(v84))));
-    const long v90 = (8L * l5);
-    const long v92 = (v90 + 6L);
+    const long v78 = (8L * l5);
+    const long v80 = (v78 + 5L);
+    const int v85 = (((((int)(3))) < 0 || (((int)(3))) >= 32) ? 0 : (args.small) >> (((int)(3))));
+    if (((unsigned long)(v80) < args.out_count)) args.out[v80] = ((uint)(((long)(v85))));
+    const long v91 = (8L * l5);
+    const long v93 = (v91 + 6L);
     l8 = 0;
-    const bool v96 = (args.small < ((int)(0)));
-    if (v96) {
+    const bool v97 = (args.small < ((int)(0)));
+    if (v97) {
         l8 = ((long)(args.last));
     } else {
         l8 = 0;
     }
-    if (((unsigned long)(v92) < args.out_count)) args.out[v92] = ((uint)(l8));
-    const long v105 = (8L * l5);
-    const long v107 = (v105 + 7L);
-    const long v111 = ((long)((unsigned long)(((long)(args.small))) * (unsigned long)(l5)));
-    const long v114 = ((long)((unsigned long)(v111) + (unsigned long)(((long)(args.k)))));
-    if (((unsigned long)(v107) < args.out_count)) args.out[v107] = ((uint)(v114));
+    if (((unsigned long)(v93) < args.out_count)) args.out[v93] = ((uint)(l8));
+    const long v106 = (8L * l5);
+    const long v108 = (v106 + 7L);
+    const long v112 = ((long)((unsigned long)(((long)(args.small))) * (unsigned long)(l5)));
+    const long v115 = ((long)((unsigned long)(v112) + (unsigned long)(((long)(args.k)))));
+    if (((unsigned long)(v108) < args.out_count)) args.out[v108] = ((uint)(v115));
     return;
 }
 

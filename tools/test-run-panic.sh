@@ -363,3 +363,32 @@ if grep -q '^at ' err; then exit 1; fi
 check ./outer
 grep -Fxq 'panic: slice 3..8 out of bounds for string of size 5' err
 [[ $(wc -l <err) == 1 ]]
+
+# Code run during the build is not the program: it uses nothing of the live
+# run's, and what stops it is an error of the build with the compiler alive.
+cat >site-fine.ab <<'AB'
+fun total(count: int): int {
+    val values: array<int> = []
+    for (index in 0 until count) values.append(index * 2)
+    var sum = 0
+    for (index in 0 until count) sum = sum + values[index] / (index + 1)
+    sum
+}
+fun main: int = #total(5)
+AB
+status=0
+ABLA_COMPILE_EVAL=jit "$compiler" run site-fine.ab >out 2>err || status=$?
+[[ $status == 4 && ! -s out && ! -s err ]] || { cat out err; exit 1; }
+site_stops() { # NAME CODE BODY
+    printf 'import "abla/process"\nfun stop(n: int): int {\n    val values = [1, 2, 3]\n    %s\n}\nfun main: int = #stop(0)\n' "$3" >"site-$1.ab"
+    local status=0
+    ABLA_COMPILE_EVAL=jit "$compiler" run "site-$1.ab" >out 2>err || status=$?
+    [[ $status != 0 && $status != 101 ]] && grep -Fq "$2" err && ! grep -q '^at \|JIT session error' err ||
+        { echo "a stop in build-time code ($1): status $status" >&2; cat out err; exit 1; }
+}
+site_stops division 'by zero' '7 / n'
+site_stops remainder 'by zero' '7 % n'
+site_stops index 'out of bounds' 'values[n + 5]'
+site_stops slice 'out of bounds' '"abc".slice(n + 1, n + 9).size'
+site_stops panic 'stopped here' 'if (n == 0) panic("stopped here")
+    values.size'
