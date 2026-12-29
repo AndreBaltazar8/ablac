@@ -2685,7 +2685,13 @@ private fun httpAbsoluteTargetValid(path: string): bool {
 /** RFC 9112 3.2.2: a request whose target is an absolute form (`http://host/p`) is served as `/p` with the target's
  *  authority as its Host (any Host field it sent is replaced), so routes and a Host check see what a proxy routed by.
  *  Any other request is returned as it is. Call it after `httpRequestLineVersion` accepted the line. */
-fun httpRequestOriginForm(request: HttpRequest): HttpRequest {
+@inline fun httpRequestOriginForm(request: HttpRequest): HttpRequest {
+    val path = request.path
+    if ((path.size > 0 && path[0] == 47) || path == "*") return request
+    httpNormalizeAbsoluteRequest(request)
+}
+
+private fun httpNormalizeAbsoluteRequest(request: HttpRequest): HttpRequest {
     val authority = httpAbsoluteAuthority(request.path)
     if (authority.size == 0) return request
     val rest = request.path.slice(request.path.indexOf("://") + 3, request.path.size)
@@ -2739,7 +2745,7 @@ private fun httpLineVersionChecked(
     if (method > 0 && request.path.size > 0 && after + 10 <= headerEnd && httpLineMethodToken(input, method) &&
         input[method] == 32) {
         if (input[after] == 63) after = after + 1 + request.query.size
-        if (after + 10 <= headerEnd && httpLineProtocolChecked(input, after) &&
+        if (after + 10 <= headerEnd && after + 10 < input.size && httpLineProtocolChecked(input, after) &&
             httpLineTargetChecked(input, method + 1, after)) {
             version = if (input[after + 8] == 49) 1 else 0
         }
@@ -2749,13 +2755,21 @@ private fun httpLineVersionChecked(
 
 // The same reads through raw loads: a few instructions a request. No allocation between taking the address
 // of the input and the last byte read.
-private trusted fun httpLineProtocolNative(data: int, at: int): bool =
+// The caller bounds all eleven bytes, including the final LF.
+private trusted fun httpLineProtocolNative(data: int, at: int): bool {
+    if (httpWordReads()) {
+        // The space followed by HTTP/1. in little-endian order.
+        return ablaUnsafeLoadI64(nativePointerFromAddress(data + at)) == 0x2e312f5054544820 &&
+            (httpLineByte(data, at + 8) == 48 || httpLineByte(data, at + 8) == 49) &&
+            httpLineByte(data, at + 9) == 13 && httpLineByte(data, at + 10) == 10
+    }
     httpLineByte(data, at) == 32 && httpLineByte(data, at + 9) == 13 &&
         httpLineByte(data, at + 10) == 10 && httpLineByte(data, at + 1) == 72 &&
         httpLineByte(data, at + 2) == 84 && httpLineByte(data, at + 3) == 84 &&
         httpLineByte(data, at + 4) == 80 && httpLineByte(data, at + 5) == 47 &&
         httpLineByte(data, at + 6) == 49 && httpLineByte(data, at + 7) == 46 &&
         (httpLineByte(data, at + 8) == 48 || httpLineByte(data, at + 8) == 49)
+}
 
 private trusted fun httpLineTargetNative(data: int, first: int, end: int): bool {
     val lead = httpLineByte(data, first)
@@ -2780,7 +2794,7 @@ private trusted fun httpLineVersionNative(
     if (method > 0 && request.path.size > 0 && after + 10 <= headerEnd && httpLineMethodTokenNative(data, method) &&
         httpLineByte(data, method) == 32) {
         if (httpLineByte(data, after) == 63) after = after + 1 + request.query.size
-        if (after + 10 <= headerEnd && httpLineProtocolNative(data, after) &&
+        if (after + 10 <= headerEnd && after + 10 < input.size && httpLineProtocolNative(data, after) &&
             httpLineTargetNative(data, method + 1, after)) {
             version = if (httpLineByte(data, after + 8) == 49) 1 else 0
         }
