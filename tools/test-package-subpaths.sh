@@ -164,7 +164,7 @@ AB
     if "$compiler" --emit-llvm "$project/src/main.ab" > /dev/null 2> "$project/fail"; then
         fail 'a missing package import was accepted'
     fi
-    grep -F 'help: import the package in ' "$project/fail" | grep -F 'caller.ab' | grep -Fq "$provider" ||
+    grep -F 'help: import the package in ' "$project/fail" | grep -F 'caller.ab' | grep -F "$provider" >/dev/null ||
         { cat "$project/fail" >&2; fail 'missing provider in caller advice'; }
     if grep -E 'does not export|help: add:.*\.abla/packages' "$project/fail"; then fail 'wrong package advice'; fi
     node - "$compiler" "$project" "$provider" <<'JS'

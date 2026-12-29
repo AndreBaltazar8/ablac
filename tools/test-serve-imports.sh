@@ -73,7 +73,7 @@ check_generation() {
 check_generation 'value()'
 if grep -q "dep.ab" watched; then exit 1; fi
 check_generation '1'
-grep -F 'warning[W_UNUSED_IMPORT]' watched | grep -q 'dep.ab'
+grep -F 'warning[W_UNUSED_IMPORT]' watched | grep 'dep.ab' >/dev/null
 check_generation 'value() + 2'
 if grep -q "dep.ab" watched; then exit 1; fi
 check_generation 'more(value())' '' 'fun more(x: int): int = x + 1'
