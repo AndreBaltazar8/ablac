@@ -11,7 +11,7 @@ const list = 'tools/semantic-sentence-debt.txt';
 // Exact keys only. A matching prefix does not cover a new subcode.
 const renderer = readFileSync('src/diagnostic_positions.ab', 'utf8');
 const records = renderer.match(/private fun bootstrapRecordText\([^]*?\n\}/)?.[0] ?? '';
-const explained = new Set(renderer.includes('bootstrapRecordSentence(line, bootstrapCliSentences.get(') &&
+const explained = new Set(renderer.includes('bootstrapRecordSentence(line, bootstrapCliSentence(lines, at, ') &&
     renderer.includes('val text = bootstrapRecordText(parts)') ?
     Array.from(records.matchAll(/^        "([\w.-]+)" -> "[^"]+/gm), m => m[1]) : []);
 function inventory(source) {
