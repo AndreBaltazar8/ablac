@@ -2,7 +2,7 @@
 // original training map every time so successive releases cannot reset drift.
 import { readFileSync } from 'node:fs';
 
-const budget = 8;
+const minimumPercent = 95n;
 const namePattern = /^[A-Za-z0-9_;]+$/;
 const numberPattern = /^(0|[1-9][0-9]{0,19})$/;
 function requireRecord(ok, message) {
@@ -28,21 +28,13 @@ function readMap(file) {
 }
 
 function filter(training, candidate, file) {
-    const dropped = new Set();
-    let added = 0;
+    const dropped = new Map();
     for (const [name, key] of training) {
-        if (candidate.get(name) === key) continue;
-        console.error('PGO drop', name, key, '->', candidate.get(name) ?? 'removed');
-        dropped.add(name);
+        if (candidate.get(name) !== key) dropped.set(name, 0n);
     }
-    for (const [name, key] of candidate) {
-        if (!training.has(name)) {
-            console.error('PGO new', name, key);
-            ++added;
-        }
-    }
-    console.error('PGO drift', dropped.size, 'dropped,', added, 'new');
-    requireRecord(dropped.size <= budget && added <= budget, 'profile drift exceeds budget, retrain');
+    const added = [...candidate.keys()].filter(name => !training.has(name)).length;
+    let total = 0n;
+    let retained = 0n;
 
     // Only canonical llvm-profdata merge --text edge counts. The linker can
     // remove instrumented functions, so the profile is a subset of the map.
@@ -61,11 +53,28 @@ function filter(training, candidate, file) {
             countsLabel === '# Counter Values:' && String(counts.length) === size,
             'malformed profile for ' + name);
         requireRecord(training.get(name) === integer(hash) + '/' + size, 'unrecognized key ' + name);
-        counts.forEach(integer);
-        if (!dropped.has(name)) kept.push(record);
+        const weight = counts.reduce((sum, count) => sum + BigInt(integer(count)), 0n);
+        total += weight;
+        if (dropped.has(name)) {
+            dropped.set(name, weight);
+        } else {
+            retained += weight;
+            kept.push(record);
+        }
     }
-    requireRecord(kept.length, 'empty profile');
-    console.error('PGO retained', kept.length, 'of', seen.size, 'records');
+    requireRecord(total > 0n, 'empty profile');
+    // Keep the decision exact, including when a single counter exceeds 2^53.
+    const percent = Number(retained * 1000000n / total) / 10000;
+    console.error('PGO drift', dropped.size, 'dropped,', added, 'new,',
+        kept.length, 'of', seen.size, 'records retained');
+    console.error('PGO weight', retained + '/' + total, percent.toFixed(4) + '% retained');
+    const heaviest = [...dropped].sort((a, b) => a[1] > b[1] ? -1 : a[1] < b[1] ? 1 : 0);
+    for (const [name, weight] of heaviest.slice(0, 10)) {
+        console.error('PGO drop', name, weight.toString(), training.get(name), '->',
+            candidate.get(name) ?? 'removed');
+    }
+    requireRecord(retained * 100n >= minimumPercent * total,
+        'less than 95% retained, retrain with tools/compiler-profile/train.sh');
     return header + kept.join('\n\n') + '\n\n';
 }
 

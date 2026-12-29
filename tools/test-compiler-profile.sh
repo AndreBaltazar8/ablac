@@ -23,15 +23,28 @@ cp "$data/compiler.proftext" "$work/counts"
 cp "$work/base" "$work/current"
 filter >"$work/out"
 cmp "$work/counts" "$work/out"
-tail -n +9 "$work/base" >"$work/current"
-for i in {1..8}; do printf 'new%s\t1\t1\n' "$i"; done >>"$work/current"
+# Use two counts in the hot record. A changed key plus twelve cold names
+# may disappear when exactly 95% of the weight remains.
+printf 'hot\t1\t2\n' >"$work/base"
+printf '# IR level Instrumentation Flag\n:ir\nhot\n# Func Hash:\n1\n# Num Counters:\n2\n# Counter Values:\n9000000000000000000\n500000000000000000\n\n' >"$work/counts"
+printf 'changed\n# Func Hash:\n2\n# Num Counters:\n1\n# Counter Values:\n500000000000000000\n\n' >>"$work/counts"
+printf 'hot\t1\t2\nchanged\t3\t1\n' >"$work/current"
+for i in {1..12}; do
+    printf 'gone%s\t1\t1\n' "$i" >>"$work/base"
+    printf 'new%s\t1\t1\n' "$i" >>"$work/current"
+done
+printf 'changed\t2\t1\n' >>"$work/base"
 filter >"$work/out" 2>"$work/log"
-grep -q '8 dropped, 8 new' "$work/log"
-! cmp -s "$work/counts" "$work/out" || fail 'dropped records still present'
-printf 'new9\t1\t1\n' >>"$work/current"
-reject 'exceeds budget' filter
-tail -n +10 "$work/base" >"$work/current"
-reject 'exceeds budget' filter
+grep -q '13 dropped, 12 new' "$work/log"
+grep -q '95.0000% retained' "$work/log"
+[[ $(grep -c '^PGO drop ' "$work/log") == 10 ]]
+grep -q '^PGO drop changed 500000000000000000 ' "$work/log"
+if grep -qx changed "$work/out"; then fail 'changed key still present'; fi
+# One additional lost count is below the cutoff, beyond double precision.
+sed -i '/^changed$/,$s/500000000000000000/500000000000000001/' "$work/counts"
+reject 'retrain with tools/compiler-profile/train.sh' filter
+cp "$data/training.tsv" "$work/base"
+cp "$data/compiler.proftext" "$work/counts"
 cp "$work/base" "$work/current"
 head -1 "$work/base" >>"$work/current"
 reject 'duplicate name' filter
@@ -48,4 +61,4 @@ reject 'duplicate name' filter
 export profile_work=$work profile_bin=$work
 reject 'O1 fallback' "$dir/use-opt.sh" '-passes=default<O1>,globaldce' \
     --discard-value-names test.preopt.bc -o test.prepartition.bc
-echo 'compiler profile: canonical text, drift budget, malformed data, duplicate and fallback checks passed'
+echo 'compiler profile: canonical text, weight threshold, malformed data, duplicate and fallback checks passed'

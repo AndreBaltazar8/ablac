@@ -13,11 +13,6 @@ fi
 export ABLA_SYSROOT=$PWD ABLA_STDLIB=$PWD/stdlib
 [[ -n ${ABLA_STATIC_LLD_LIB:-} ]] || { echo "compiler profile: real lld shim required" >&2; exit 1; }
 profile_bin=${ABLA_LLVM_TOOLS:?use the development shell}
-version=$(awk '$1 == "llvm" {print $2}' "$here/linux-x86_64/manifest")
-for tool in opt llvm-profdata; do
-    "$profile_bin/$tool" --version | grep -F "LLVM version $version" >/dev/null ||
-        { echo "compiler profile: expected $tool $version" >&2; exit 1; }
-done
 profile_work=$(mktemp -d)
 trap 'rm -rf "$profile_work"' EXIT
 export profile_bin profile_work

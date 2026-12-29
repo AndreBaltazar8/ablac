@@ -39,17 +39,23 @@ archives and real lld shim inputs selected by `tools/static-llvm-env.sh`.
 Use the same invocation for every profiled self-build. Only the private opt
 driver sees the profile. It verifies the pinned tools, pipeline and files,
 generates the candidate map from the actual input bitcode and takes the
-intersection with the original keys. The two budgets are independent.
+intersection with the original keys. Only records matching the function
+name, hash and counter count survive. The driver leaves new and changed
+functions unprofiled and never updates the checked-in files.
 
-* At most eight original keys may disappear or change hash or counter count.
-* At most eight entirely new names may appear.
+The retained records must carry at least 95% of the original sum of all
+edge counters. This compares integer sums before rounding. A function
+discarded by the training link has no counters and contributes zero.
+The log counts all dropped keys and new names, shows the retained share
+and lists up to ten dropped keys with the largest counts.
 
-The gate counts changes against the full training map, including functions
-the linker discarded. Every removal and addition appears in the log. No
-record is reassigned to a new function. Within budget the driver uses a
-temporary filtered profile and never updates the checked-in files. A
-larger change requires full retraining. A toolchain or pipeline change
-also requires checking the recipe and refreshing the pins.
+On Linux x86-64 the local release gate runs the same check after bootstrap.
+To run it alone in the development shell, use
+`tools/compiler-profile/check.sh build/gate/stage2`. It emits the static
+compiler bitcode and checks the filtered profile without optimizing or
+linking the static compiler. Below 95%, retrain with
+`tools/compiler-profile/train.sh`. A toolchain or pipeline change also
+requires checking the recipe and refreshing the pins.
 
 The driver verifies a canonical text round trip and rejects opt diagnostics
 and the automatic O1 fallback. A successful build logs the source revision,

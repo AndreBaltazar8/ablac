@@ -26,6 +26,7 @@
 # --release is the release gate (a release's Prepare commit): stage 3 is built whole and compared as an executable too, the suite
 # is the full one (RUN_TESTS_FULL=1), and the reproducible-elsewhere check runs on the finished compiler (tools/gate-release.sh
 # calls it so). --dry-run prints what each chunk would run, writes nothing and runs nothing.
+# Linux x86_64 release gates also check static compiler profile drift after bootstrap.
 # Linux x86_64 gates use CI's pinned Android NDK and bionic inputs for the suite.
 # Set ABLA_NIX_ANDROID_TESTS=0 to omit those inputs (about 1.47 GB of source downloads).
 set -u
@@ -196,6 +197,12 @@ if ((!release)) && [[ -x $tree/tools/bootstrap-stages.sh ]] && grep -q -- '--sta
         [[ \$status == 0 ]]"
 fi
 
+compiler_profile_check() {
+    if ((release)) && [[ $(uname -sm) == "Linux x86_64" && -x $tree/tools/compiler-profile/check.sh ]]; then
+        step profile "time taskset -c $cpus tools/compiler-profile/check.sh build/gate/stage2"
+    fi
+}
+
 # Keep repeated LLVM code generation out of the regular gate and the
 # already long three-stage hold. Older trees may not have this check.
 repeat_codegen() {
@@ -214,6 +221,7 @@ step builds "$seed_step
         $stages
         cp build/gate/stage2 build/ablac.bin
         $self_rebuild" &&
+    compiler_profile_check &&
     repeat_codegen &&
     linux_package &&
     step suite "rm -f build/test-logs/*.log 2>/dev/null || true

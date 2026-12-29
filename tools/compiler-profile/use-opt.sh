@@ -3,9 +3,7 @@
 set -euo pipefail
 export LC_ALL=C
 die() { echo "compiler profile: $*" >&2; exit 1; }
-hash() { sha256sum <"$1" | cut -d' ' -f1; }
 here=$(dirname "$(realpath "$0")")
-data=$here/linux-x86_64
 work=${profile_work:?}
 bin=${profile_bin:?}
 # bootstrapPrepareSplitLlvm retries failed opt runs at O1. A failure must
@@ -13,17 +11,7 @@ bin=${profile_bin:?}
 [[ $# == 5 && $1 == -passes=* && $2 == --discard-value-names &&
    $3 == *.preopt.bc && $4 == -o && $5 == *.prepartition.bc ]] || die 'unexpected opt invocation'
 passes=${1#-passes=}
-pin() { awk -v key="$1" '$1 == key {print $2}' "$data/manifest"; }
-[[ $(printf '%s' "$passes" | sha256sum | cut -d' ' -f1) == "$(pin pipeline)" ]] ||
-    die 'unexpected pass list or O1 fallback'
-for file in training.tsv compiler.proftext; do
-    [[ $(hash "$data/$file") == "$(pin "$file")" ]] || die "bad digest for $file"
-done
-ABLA_LLVM_TOOLS=$bin "$here/map.sh" "$3" >"$work/current.tsv"
-node "$here/filter.mjs" "$data/training.tsv" "$work/current.tsv" "$data/compiler.proftext" >"$work/current.txt"
-"$bin/llvm-profdata" merge -j 1 -o "$work/current.profdata" "$work/current.txt"
-"$bin/llvm-profdata" merge --text -o "$work/roundtrip.txt" "$work/current.profdata"
-cmp "$work/current.txt" "$work/roundtrip.txt"
+ABLA_LLVM_TOOLS=$bin "$here/derive.sh" "$3" "$work" "$passes"
 # opt can diagnose discarded counts without returning failure.
 status=0
 "$bin/opt" --disable-vp --fatal-warnings --no-pgo-warn-mismatch=false \
@@ -34,6 +22,4 @@ if ((status)) || [[ -s $work/diagnostics ]]; then
     die 'profile use failed or emitted diagnostics'
 fi
 [[ -s $5 ]] || die 'missing optimized bitcode'
-printf 'PGO input=%s map=%s profile=%s training=%s\n' \
-    "$(hash "$3")" "$(hash "$work/current.tsv")" "$(hash "$work/current.profdata")" \
-    "$(pin compiler.proftext)" >"$work/proof"
+mv "$work/digests" "$work/proof"

@@ -537,6 +537,8 @@ done
 printf '#!/bin/sh\nexit 0\n' >"$new_tree/tools/bootstrap-stages.sh"
 chmod +x "$new_tree/tools/bootstrap-stages.sh"
 cp "$new_tree/tools/bootstrap-stages.sh" "$new_tree/tools/test-repeat-codegen.sh"
+mkdir -p "$new_tree/tools/compiler-profile"
+cp "$new_tree/tools/bootstrap-stages.sh" "$new_tree/tools/compiler-profile/check.sh"
 # The regular gate, a tree without bootstrap-stages.sh: the pinned seed, three builds and a cmp, the suite (not the full one), no reproducibility check.
 out=$("$gate" "$old_tree" 3 --dry-run 2>&1) || { echo "$out" >&2; fail "gate --dry-run failed"; }
 grep -q 'tools/bootstrap-compiler.sh build/gate/seed.bin' <<<"$out" || fail "the gate does not take its seed from the pin"
@@ -560,6 +562,7 @@ grep -q 'taskset -c 24-31 tools/test-pure-self-rebuild.sh build/gate/stage1 buil
     fail "the self-rebuild does not check the stage 2 that bootstrap-stages built"
 grep -q 'make self-rebuild' <<<"$out" && fail "a tree with bootstrap-stages.sh rebuilds the compiler a third time"
 grep -q 'test-repeat-codegen.sh' <<<"$out" && fail "the regular gate repeats code generation"
+grep -q "compiler-profile/check.sh" <<<"$out" && fail "the regular gate checks compiler profile drift"
 out5=$("$gate" "$new_tree" 5 --dry-run 2>&1)
 grep -q ' JOBS=9 taskset -c 20-27 tools/run-tests.sh' <<<"$out5" || fail "slot 5 is not 9 jobs on 20-27"
 # The release gate: --full stages, the full suite, reproducibility; gate-release.sh is gate.sh --release.
@@ -568,6 +571,7 @@ grep -q 'tools/bootstrap-stages.sh build/gate/seed.bin build/gate --full' <<<"$o
 grep -q 'RUN_TESTS_FULL=1 ABLA_TEST_GC_LAZY_MUTANTS=1 JOBS=9 taskset -c 0-7 tools/run-tests.sh' <<<"$out" || fail "the release gate's suite is not the full one"
 if [[ $(uname -s)/$(uname -m) == Linux/x86_64 ]]; then
     grep -q 'taskset -c 0-7 tools/gate-linux-package.sh --check 0-7$' <<<"$out" || fail "the release gate does not rehearse the Linux package"
+    grep -q "taskset -c 0-7 tools/compiler-profile/check.sh build/gate/stage2$" <<<"$out" || fail "release gate skips compiler profile drift"
 fi
 grep -q 'test-reproducible-elsewhere.sh --self build/ablac.bin' <<<"$out" || fail "the reproducibility check is missing"
 grep -q 'taskset -c 0-7 tools/test-repeat-codegen.sh build/gate/stage2 build/gate/stage2.bc$' <<<"$out" ||
