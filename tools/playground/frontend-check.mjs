@@ -111,8 +111,11 @@ fun main: int = check(true)
         const ran = await run(module, base, files);
         const error = "error[E_OWNERSHIP]: ownership." + kind;
         const ok = checked.status === 1 && checked.stderr.includes(error) && checked.stderr.includes("errors=1 ") &&
-            !ran.ok && ran.diagnostics.includes(error) && ran.locations.length === 1 &&
-            ran.locations[0].file === "main.ab" && ran.locations[0].code === "E_OWNERSHIP";
+            !ran.ok && ran.diagnostics.includes("detail: ownership." + kind + ":") &&
+            ran.locations.length === 1 && ran.locations[0].file === "main.ab" && ran.locations[0].code === "E_OWNERSHIP" &&
+            ran.locations[0].message.startsWith("In `") &&
+            ran.diagnostics.includes("error[E_OWNERSHIP]: " + ran.locations[0].message) &&
+            ran.diagnostics.match(/^error\[E_OWNERSHIP\]/gm)?.length === 1;
         check(`ownership before evaluation (${name})`, ok, ok ? "" : checked.stderr + ran.diagnostics);
     }
     // The host marks only the generated wrapper. The same path can be user code.
