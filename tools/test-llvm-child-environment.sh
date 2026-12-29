@@ -50,12 +50,12 @@ check() {
 }
 unset GLIBC_TUNABLES
 export ABLA_LLVM_TOOLS=$work
-check configured glibc.malloc.hugetlb=1
+check configured '<unset>'
 GLIBC_TUNABLES=glibc.malloc.trim_threshold=65536 check existing glibc.malloc.trim_threshold=65536
 GLIBC_TUNABLES='' check empty ''
 unset ABLA_LLVM_TOOLS
 PATH=$work:$PATH check path '<unset>'
-# An explicitly configured shell wrapper has no known ELF interpreter.
+# A configured wrapper inherits the same environment as an ELF tool.
 mkdir "$work/scripts"
 for tool in opt llc; do
     printf '#!/bin/sh\nexec "%s/%s" "$@"\n' "$work" "$tool" >"$work/scripts/$tool"

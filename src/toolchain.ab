@@ -1023,7 +1023,6 @@ fun bootstrapLinkProbeWords(line: string): array<string> {
 }
 
 var bootstrapHostLlvmToolsDirectory: string = ""
-var bootstrapHostLlvmFromPath: bool = false
 
 // Where a host build's opt and llc are: ABLA_LLVM_TOOLS (shell.nix sets it), else the bin/
 // beside a shipped toolchain's libexec/ablac.bin, else the first directory on PATH that holds
@@ -1039,7 +1038,6 @@ fun bootstrapHostLlvmTool(name: string): string {
             if (bootstrapHoldsLlvmTools(shipped.text)) directory = shipped.text
         }
         if (directory == "") {
-            bootstrapHostLlvmFromPath = true
             val search = linuxEnvironment("PATH")
             if (search.found) {
                 for (entry in search.value.split(":")) {
@@ -1055,45 +1053,6 @@ fun bootstrapHostLlvmTool(name: string): string {
 
 fun bootstrapHoldsLlvmTools(directory: string): bool =
     Path("$directory/opt").info().isFile() && Path("$directory/llc").info().isFile()
-
-// Look at the tool itself, not the compiler's libc. A Nix interpreter can be
-// hundreds of KiB into the file. Read only the header page and PT_INTERP.
-private fun bootstrapGlibcInterpreter(descriptor: int, head: string): bool {
-    if (head.size < 64 || head[0] != 127 || head[1] != 69 || head[2] != 76 ||
-        head[3] != 70 || head[4] != 2 || head[5] != 1 || bootstrapImageField(head, 54, 2) != 56) return false
-    var at = bootstrapImageField(head, 32, 8)
-    val count = bootstrapImageField(head, 56, 2)
-    if (at < 64 || at > head.size - count * 56) return false
-    val end = at + count * 56
-    while (at < end) {
-        if (bootstrapImageField(head, at, 4) == 3) {
-            val offset = bootstrapImageField(head, at + 8, 8)
-            val size = bootstrapImageField(head, at + 32, 8)
-            if (offset < 0 || size < 2 || size > 512) return false
-            val loader = bootstrapReadFileRange(descriptor, offset, size)
-            return loader.startsWith("/") && (loader.endsWith("/ld-linux-x86-64.so.2\0") ||
-                loader.endsWith("/ld-linux-aarch64.so.1\0") || loader.endsWith("/ld-linux-riscv64-lp64d.so.1\0"))
-        }
-        at = at + 56
-    }
-    false
-}
-
-// Only the selected host toolchain. Leave PATH wrappers and user tunables
-// (including an explicitly empty value) alone. No change to the parent.
-private fun bootstrapHostLlvmCommand(name: string, driver: string = ""): LinuxCommand {
-    val tool = bootstrapHostLlvmTool(name)
-    val command = linuxCommand(if (driver == "") tool else driver)
-    if (bootstrapHostLlvmFromPath || !tool.startsWith("/") || linuxHostIsWindows() ||
-        ablaHostIsMacOS() || linuxEnvironment("GLIBC_TUNABLES").found) return command
-    val file = linuxOpen(tool, 524288 | 2048)
-    if (file.descriptor >= 0) {
-        val glibc = bootstrapGlibcInterpreter(file.descriptor, file.read(4096))
-        file.close()
-        if (glibc) command.environment("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1")
-    }
-    command
-}
 
 fun bootstrapTargetDescriptor(name: string): BootstrapTargetDescriptor {
     var result = BootstrapTargetDescriptor(
@@ -2439,7 +2398,7 @@ fun bootstrapOwnToolCommand(tool: string): LinuxCommand {
 // An LLVM tool of the host path (opt): the compiler's own when it carries them (the static one), else the toolchain's. ABLA_CODEGEN_INPROCESS=0 runs the external one.
 fun bootstrapLlvmToolCommand(name: string): LinuxCommand =
     if (bootstrapInProcessToolInstalled && bootstrapInProcessEmitterOn()) bootstrapOwnToolCommand(name)
-    else bootstrapHostLlvmCommand(name)
+    else linuxCommand(bootstrapHostLlvmTool(name))
 
 // A tool of the PATH (llvm-extract, llvm-ar): the compiler's own when it carries it (the static one), else the one on the PATH. ABLA_CODEGEN_INPROCESS=0 runs the external one.
 fun bootstrapOwnOrPathToolCommand(name: string): LinuxCommand =
@@ -3492,7 +3451,7 @@ fun bootstrapTryPreparedReleasePlan(llvmPath: string, preparedPath: string): boo
     if (!opt.startsWith("/") || !plugin.startsWith("/") || !Path("$plugin.llvm").info().isFile()) return false
     val driver = Path(plugin).parent().child("abla-release-plan-driver").text
     if (!Path(driver).info().isFile()) return false
-    val prepare = bootstrapHostLlvmCommand("opt", driver)
+    val prepare = linuxCommand(driver)
     prepare.argument("run").argument(opt).argument(plugin)
     bootstrapSplitLlvmArguments(
         prepare, llvmPath, preparedPath, "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
@@ -3580,7 +3539,7 @@ fun bootstrapEmitWholeProgramObject(optimizedPath: string, objectPath: string): 
 }
 
 fun bootstrapWholeProgramObjectCommand(optimizedPath: string, objectPath: string): LinuxCommand {
-    val emitObject = bootstrapHostLlvmCommand("llc")
+    val emitObject = linuxCommand(bootstrapHostLlvmTool("llc"))
     emitObject.argument("-filetype=obj")
     emitObject.argument("-relocation-model=pic")
     emitObject.argument("-O2")
