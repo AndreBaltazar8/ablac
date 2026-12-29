@@ -916,6 +916,7 @@ test-serial: ablac
 	tools/test-named-affine-borrow.sh $(COMPILER)
 	tools/test-transform-reuse.sh $(COMPILER)
 	tools/test-serve-outputs.sh $(COMPILER)
+	tools/test-serve-imports.sh $(COMPILER)
 	tools/test-shell-environment.sh $(COMPILER)
 	tools/test-emit-reachable.sh $(COMPILER)
 	tools/test-cli-help.sh $(COMPILER)
