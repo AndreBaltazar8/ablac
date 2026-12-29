@@ -3594,12 +3594,24 @@ fun jsonReadIntegerFallback(var state: JsonParserState, begin: int): int {
 
 // Keep the native scans local: a shared helper added overhead even with LLVM
 // inlining. Both readers clear expectingValue only after parsing/diagnostics.
-trusted fun JsonObjectReader.readInteger(): int {
+@inline trusted fun JsonObjectReader.readInteger(): int {
     // A short compact integer (up to eighteen digits) at the cursor, which
     // needs no allocation. Everything else takes the checked path.
-    val state = this.state
+    if (this.expectingValue) {
+        val n = jsonReadCompactInteger(this.state)
+        if (n != 0) {
+            this.expectingValue = false
+            return n
+        }
+    }
+    jsonObjectReaderIntegerChecked(this)
+}
+
+// The compact path consumes only a nonzero integer of at most 18 digits.
+// Zero signals a miss and leaves the cursor for the checked parser.
+private @inline trusted fun jsonReadCompactInteger(var state: JsonParserState): int {
     val begin = state.offset
-    if (this.expectingValue && begin >= 0 && state.errorCode.size == 0 && !ablaAtCompileTime()) {
+    if (begin >= 0 && state.errorCode.size == 0 && !ablaAtCompileTime()) {
         val size: int = state.source.size
         if (begin < size) {
             // The state retains the source; no call in this scan allocates.
@@ -3621,14 +3633,13 @@ trusted fun JsonObjectReader.readInteger(): int {
                 }
                 // The usual ends of a value in compact JSON.
                 if (byte == 44 || byte == 125 || byte == 93) {
-                    this.state.offset = cursor
-                    this.expectingValue = false
+                    state.offset = cursor
                     return if (negative) 0 - value else value
                 }
             }
         }
     }
-    jsonObjectReaderIntegerChecked(this)
+    0
 }
 
 private @noinline trusted fun jsonObjectReaderIntegerChecked(var reader: JsonObjectReader): int {
