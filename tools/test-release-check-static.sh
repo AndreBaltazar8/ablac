@@ -70,7 +70,25 @@ printf '#!/bin/sh\necho "ablac 9.9.9"\necho static-not-really\n' > artifacts/abl
 chmod +x artifacts/ablac-x86_64-linux
 cp stage2 artifacts/ablac-dynamic-x86_64-linux
 for name in ablac-x86_64-linux ablac-dynamic-x86_64-linux; do (cd artifacts && sha256sum "$name" > "$name.sha256"); done
+# The default x86-64 fixpoint must reject a missing or corrupt package even
+# when a generic LLVM directory is already set. Preserve other offline traps.
+mv "$offline/curl" "$offline/unexpected-curl"
+cat >"$offline/curl" <<'SH'
+#!/usr/bin/env bash
+case ${!#} in
+    https://github.com/AndreBaltazar8/llvm-project/releases/download/*/llvm-23.1.3-compiler-pgo-x86_64-linux.tar.xz)
+        [[ -n ${BAD_DOWNLOAD:-} ]] || exit 22
+        echo broken ;;
+    *) exec "$(dirname "$0")/unexpected-curl" "$@" ;;
+esac
+SH
+chmod +x "$offline/curl"
 switched=$(run expected-without out6)
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    [[ $(line static "$switched") == FAIL*"download failed"* ]] || { echo "$switched" >&2; exit 1; }
+    corrupt=$(BAD_DOWNLOAD=1 ABLA_STATIC_LLVM_LIB=/generic run expected-without out-corrupt)
+    [[ $(line static "$corrupt") == FAIL*"SHA-256 mismatch"* ]] || { echo "$corrupt" >&2; exit 1; }
+fi
 [[ $(line assets "$switched") == PASS* ]] || { echo "assets, switched layout: $(line assets "$switched")" >&2; exit 1; }
 [[ $(line stage2 "$switched") == PASS* ]] || { echo "stage2 vs the dynamic asset, switched layout: $(line stage2 "$switched")" >&2; exit 1; }
 [[ $(line static "$switched") == FAIL* ]] || { echo "a script passed as the static default asset: $(line static "$switched")" >&2; exit 1; }

@@ -33,6 +33,8 @@ fi
 echo 4242
 GH
 chmod +x bin/gh
+printf '#!/bin/sh\nexit 22\n' > bin/curl
+chmod +x bin/curl
 run() { # LOGFILE -> the output lines
     FAKE_GH_LOG=$1 PATH="$work/bin:$PATH" "$root/tools/release-check.sh" v9.9.9 1 stage2 --artifacts artifacts --assets-from expected --out "out-$RANDOM" --source-ref 0000000000000000000000000000000000000000 2>&1 || true
 }

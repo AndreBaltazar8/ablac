@@ -405,18 +405,19 @@ for static_arch in x86_64 aarch64; do
     else
         chmod +x "$static"
         static_args=("$static" "$version")
-        if ((switched)) && [[ $static_arch == x86_64 ]]; then static_args+=(--compiler-profile); fi
-        # The default asset (decision #90 A) must reach the fixpoint: its archives come from nix (tools/static-llvm-env.sh) when the caller set none.
-        if ((switched)) && [[ $static_arch == x86_64 && -z ${ABLA_STATIC_LLVM_LIB:-} ]]; then
-            eval "$("$(dirname -- "${BASH_SOURCE[0]}")/static-llvm-env.sh" 2> "$out/static-llvm-env.log")" || true
+        static_check=(tools/test-static-artifact.sh)
+        fixpoint_note=", fixpoint"
+        if ((switched)) && [[ $static_arch == x86_64 ]]; then
+            # Always use the same pinned compiler package as the release build,
+            # even if the caller has generic LLVM archives in its environment.
+            static_check=(tools/with-compiler-llvm.sh tools/test-static-artifact.sh)
+            static_args+=(--compiler-profile)
+        elif [[ $static_arch == aarch64 || -z ${ABLA_STATIC_LLVM_LIB:-} ]]; then
+            static_args+=(--no-fixpoint)
+            fixpoint_note=' (no fixpoint)'
         fi
-        if [[ $static_arch == aarch64 || -z ${ABLA_STATIC_LLVM_LIB:-} ]]; then static_args+=(--no-fixpoint); fi
-        if ((switched)) && [[ $static_arch == x86_64 && -z ${ABLA_STATIC_LLVM_LIB:-} ]]; then
-            report FAIL "$static_label" "the default asset needs its fixpoint check: no static LLVM archives (ABLA_STATIC_LLVM_LIB, or nix for tools/static-llvm-env.sh: $out/static-llvm-env.log)"
-            continue
-        fi
-        if (cd "$(dirname -- "${BASH_SOURCE[0]}")/.." && STATIC_ARTIFACT_OUTPUT="$out/static-check-$static_arch" tools/test-static-artifact.sh "${static_args[@]}") > "$out/static-$static_arch.log" 2>&1; then
-            report PASS "$static_label" "no PT_INTERP, no DT_NEEDED, smoke compile$([[ $static_arch == x86_64 && -n ${ABLA_STATIC_LLVM_LIB:-} ]] && echo ', fixpoint' || echo ' (no fixpoint)')"
+        if (cd "$(dirname -- "${BASH_SOURCE[0]}")/.." && STATIC_ARTIFACT_OUTPUT="$out/static-check-$static_arch" "${static_check[@]}" "${static_args[@]}") > "$out/static-$static_arch.log" 2>&1; then
+            report PASS "$static_label" "no PT_INTERP, no DT_NEEDED, smoke compile$fixpoint_note"
         else
             report FAIL "$static_label" "$(tail -n 1 "$out/static-$static_arch.log") ($out/static-$static_arch.log)"
         fi

@@ -111,6 +111,8 @@ if command -v jq > /dev/null; then
     (cd "$switched_dir" && sha256sum ablac-dynamic-x86_64-linux > ablac-dynamic-x86_64-linux.sha256 && ls) > "$work/names-switched.txt"
     static_gh=$work/static-gh
     mkdir -p "$static_gh"
+    printf '#!/bin/sh\nexit 22\n' > "$static_gh/curl"
+    chmod +x "$static_gh/curl"
     cat > "$static_gh/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail

@@ -96,3 +96,15 @@ initializers from unrelated command-line drivers can otherwise hide a
 duplicate option until startup. The optional third test argument runs the
 six-round spill-order check on a large compiler input. Use a separate local
 output directory for these tests if another compiler build is active.
+
+## Release selection
+
+The proposed asset is `llvm-23.1.3-compiler-pgo-x86_64-linux.tar.xz` under
+`AndreBaltazar8/llvm-project` tag `llvm-23.1.3-compiler-pgo-1`. The release
+workflow and the independent release check both run the x86-64 Linux
+static compiler steps through `tools/with-compiler-llvm.sh`. It verifies
+the pinned archive SHA-256 before extraction and the package manifest
+before exporting the private library directory. Each invocation uses a
+fresh temporary directory. Missing or corrupt downloads fail the step
+even when the caller supplied generic archives. Keep the toolchain for
+user programs on the ordinary LLVM package.
