@@ -1,0 +1,62 @@
+// A handler may edit the response headers after constructing a reply.
+// Compare the whole connection with the portable writer, including a
+// refused reply followed by another request on the same connection.
+import "abla/io"
+import "abla/net"
+import "abla/http"
+import "abla/http/event"
+import "abla/text"
+
+fun answer(request: HttpRequest): HttpResponse {
+    val result = if (request.path == "/json") httpJson(request.body) else httpText(request.body)
+    if (request.path == "/edit") result.headers[0] = HttpHeader("Content-Type", "application/json\r")
+    if (request.path == "/extra") result.headers.append(HttpHeader("X", "second"))
+    if (request.path == "/case") result.headers[0] = HttpHeader("content-type", "application/json")
+    result
+}
+
+noescape fun localAnswer(request: HttpRequest): HttpResponse = answer(request)
+
+fun exchange(local: bool, path: string, method: string): bool {
+    val options = HttpEventServerOptions(4, 16384, 16384, 32768, 100, 30000, 16384, 1000)
+    val server = if (local) httpEventServerNoEscapeHandler(localAnswer, ipv4Loopback(0), options)
+        else httpEventServerHandler(answer, ipv4Loopback(0), options)
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    server.step(1000)
+    client.setNonblocking()
+    for (size in [0, 9, 10, 99, 100, 999, 1000, 10000]) {
+        val keep = size != 10000
+        val connection = if (keep) "keep-alive" else "close"
+        val body = "x".repeat(size)
+        val wire = "$method $path HTTP/1.1\r\nHost: a\r\nConnection: $connection\r\nContent-Length: $size\r\n\r\n$body"
+        val request = httpParseRequest(wire)
+        val response = if (path == "/edit") httpResponseRefused() else answer(request)
+        val expected = httpEventResponsePortable(request, response, keep)
+        client.write(wire)
+        var got = ""
+        for (i in 0 until 40) {
+            server.step(5)
+            got = got + client.readCompact(32768)
+            if (got.size >= expected.size) break
+        }
+        if (got != expected || server.activeConnections() != (if (keep) 1 else 0)) return false
+    }
+    client.close()
+    server.stop()
+    true
+}
+
+fun main: int {
+    for (local in [true, false]) {
+        for (path in ["/text", "/json", "/case", "/extra", "/edit"]) {
+            for (method in ["POST", "HEAD"]) {
+                if (!exchange(local, path, method)) {
+                    println("failed $local $method $path")
+                    return 1
+                }
+            }
+        }
+    }
+    println("http-event replies ok")
+    0
+}

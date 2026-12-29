@@ -781,6 +781,35 @@ trusted fun httpEventResponseNative(
     if (flat.size > 0) flat else httpEventResponsePortable(request, encoded, keepAlive)
 }
 
+// Recognize the complete, current response, never the constructor that
+// made it. The exact literals prove that the only field is safe and
+// carries no framing. All other replies go through sendable as before.
+private trusted fun httpEventCommonResponse(response: HttpResponse, keepAlive: bool): string {
+    if (response.status != 200 || response.headers.size != 1) return ""
+    val header = response.headers[0]
+    if (header.name != "Content-Type") return ""
+    val start = if (header.value == "application/json")
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    else if (header.value == "text/plain; charset=utf-8")
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+    else return ""
+    val fields = if (keepAlive) "Connection: keep-alive\r\nContent-Length: "
+        else "Connection: close\r\nContent-Length: "
+    val body = response.body
+    val digits = httpEventDecimalSize(body.size)
+    val total = start.size + fields.size + digits + 4 + body.size
+    val output = adoptNativeString(
+        ablaUnsafePointerAddress(ablaUnsafeAllocate(total + 1)), total
+    )
+    val address = ablaUnsafeStringAddress(output)
+    var at = httpEventResponseCopy(address, total, 0, start)
+    at = httpEventResponseCopy(address, total, at, fields)
+    at = httpEventResponseDecimal(address, total, at, body.size, digits)
+    at = httpEventResponseCopy(address, total, at, "\r\n\r\n")
+    at = httpEventResponseCopy(address, total, at, body)
+    if (at == total) output else ""
+}
+
 // A status line is never empty. Return "" on a sizing mismatch so a caller
 // can distinguish the portable, possibly segmented fallback.
 private trusted fun httpEventFlatResponse(
@@ -911,11 +940,18 @@ fun HttpEventServer.dispatchNoEscape(slot: int, request: HttpRequest, http10: bo
         !this.draining &&
         this.requestCounts[slot] <
             this.options.maximumRequestsPerConnection
-    var encoded = this.sendable(slot, response, request.method == "HEAD")
-    if (encoded.body.size >= this.options.gzipMinimumBytes) {
-        encoded = httpGzipResponse(request, encoded, this.options.gzipMinimumBytes)
+    val head = request.method == "HEAD"
+    val minimum = this.options.gzipMinimumBytes
+    var encoded = response
+    var flat = if (ablaAtCompileTime()) "" else if (!head && response.body.size < minimum)
+        httpEventCommonResponse(response, keepAlive) else ""
+    if (flat.size == 0) {
+        encoded = this.sendable(slot, response, head)
+        if (encoded.body.size >= minimum) {
+            encoded = httpGzipResponse(request, encoded, minimum)
+        }
+        flat = if (ablaAtCompileTime()) "" else httpEventFlatResponse(request, encoded, keepAlive)
     }
-    val flat = if (ablaAtCompileTime()) "" else httpEventFlatResponse(request, encoded, keepAlive)
     val framedResponse = if (flat.size > 0) flat else httpEventResponsePortable(request, encoded, keepAlive)
     this.closing[slot] = !keepAlive
     if (framedResponse.size > this.options.maximumPendingBytes) {
