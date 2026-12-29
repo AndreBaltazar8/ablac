@@ -35,6 +35,7 @@ check_product ifProduct
 check_product whenProduct
 check_product returnProduct
 check_product failProduct
+check_product guardedProduct
 
 for tier in interp jit; do
     ABLA_COMPILE_EVAL=$tier "$compiler" build "$cases/native.ab" \
