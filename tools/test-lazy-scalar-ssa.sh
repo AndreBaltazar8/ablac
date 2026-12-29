@@ -16,6 +16,9 @@ typed_source="$project_root/tests/cases/modules/typed-collection-ops.ab"
 typed_ir="$output_directory/typed-collection-ops.ll"
 typed_executable="$output_directory/typed-collection-ops"
 
+# Rebuild the scalar plan from scratch too. In choose, omitting local.load
+# from the dependent instructions leaves a stale result after seeding.
+export ABLA_SCALAR_PLAN_CHECK=1
 "$compiler" --emit-llvm "$source_file" > "$llvm_ir"
 opt -passes=verify -disable-output "$llvm_ir"
 
