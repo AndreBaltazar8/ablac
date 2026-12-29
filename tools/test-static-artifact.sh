@@ -9,15 +9,17 @@
 #      holds), so pass 1 against pass 2 is reported, and only pass 2 against pass 3 fails the check.
 # It needs the static archives again for the self-builds (ABLA_STATIC_LLVM_LIB, ABLA_STATIC_ZLIB; eval "$(tools/static-llvm-env.sh)").
 # --empty-path clears PATH for compiler and smoke-program invocations on a native runner.
-# Usage: tools/test-static-artifact.sh <static-compiler> [expected-version] [--no-fixpoint] [--empty-path]
+# Usage: tools/test-static-artifact.sh <static-compiler> [expected-version] [--no-fixpoint] [--empty-path] [--compiler-profile]
 set -euo pipefail
 export LC_ALL=C
 fixpoint=1
+compiler_profile=0
 empty_path=0
 args=()
 for argument in "$@"; do
     case $argument in
         --no-fixpoint) fixpoint=0 ;;
+        --compiler-profile) compiler_profile=1 ;;
         --empty-path) empty_path=1 ;;
         *) args+=("$argument") ;;
     esac
@@ -131,8 +133,19 @@ fi
 if ((fixpoint)); then
     [[ -n ${ABLA_STATIC_LLVM_LIB:-} && -f ${ABLA_STATIC_LLVM_LIB}/libLLVMSupport.a ]] ||
         fail 'the fixpoint needs ABLA_STATIC_LLVM_LIB (eval "$(tools/static-llvm-env.sh)"), or pass --no-fixpoint'
-    "${runner[@]}" "$artifact" build src/orc_main_static.ab -o "$out/pass2" --no-cache > "$out/pass2.log" 2>&1 || { tail -8 "$out/pass2.log" >&2; fail "the static compiler cannot build itself (pass 2)"; }
-    "${runner[@]}" "$out/pass2" build src/orc_main_static.ab -o "$out/pass3" --no-cache > "$out/pass3.log" 2>&1 || { tail -8 "$out/pass3.log" >&2; fail "pass 2 cannot build the compiler (pass 3)"; }
+    rebuild() {
+        if ((compiler_profile)); then
+            tools/compiler-profile/build.sh "$1" "$2"
+        else
+            "${runner[@]}" "$1" build src/orc_main_static.ab -o "$2" --no-cache
+        fi
+    }
+    rebuild "$artifact" "$out/pass2" > "$out/pass2.log" 2>&1 || { tail -8 "$out/pass2.log" >&2; fail "the static compiler cannot build itself (pass 2)"; }
+    rebuild "$out/pass2" "$out/pass3" > "$out/pass3.log" 2>&1 || { tail -8 "$out/pass3.log" >&2; fail "pass 2 cannot build the compiler (pass 3)"; }
+    if ((compiler_profile)); then
+        grep -h "^PGO " "$out/pass2.log" "$out/pass3.log"
+        cmp "$artifact" "$out/pass2" || fail "profiled compiler differs from pass 2"
+    fi
     cmp -s "$out/pass2" "$out/pass3" || fail "no fixpoint: pass 2 and pass 3 differ ($(sha256sum < "$out/pass2" | cut -c1-12) vs $(sha256sum < "$out/pass3" | cut -c1-12))"
     if cmp -s "$artifact" "$out/pass2"; then echo "static artifact: fixpoint (the artifact, pass 2 and pass 3 are the same $(wc -c < "$out/pass2") bytes)"
     else echo "static artifact: fixpoint (pass 2 == pass 3, $(wc -c < "$out/pass2") bytes; the artifact differs from them: its builder's static table was older)"; fi

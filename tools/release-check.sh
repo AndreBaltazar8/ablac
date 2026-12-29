@@ -405,6 +405,7 @@ for static_arch in x86_64 aarch64; do
     else
         chmod +x "$static"
         static_args=("$static" "$version")
+        if ((switched)) && [[ $static_arch == x86_64 ]]; then static_args+=(--compiler-profile); fi
         # The default asset (decision #90 A) must reach the fixpoint: its archives come from nix (tools/static-llvm-env.sh) when the caller set none.
         if ((switched)) && [[ $static_arch == x86_64 && -z ${ABLA_STATIC_LLVM_LIB:-} ]]; then
             eval "$("$(dirname -- "${BASH_SOURCE[0]}")/static-llvm-env.sh" 2> "$out/static-llvm-env.log")" || true
