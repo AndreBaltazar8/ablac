@@ -56,6 +56,24 @@ var bootstrapLlvmStackClosureSitesAll: array<array<bool>> = []
 var bootstrapLlvmStackClosureFlags: array<bool> = []
 val bootstrapLlvmNoStackClosures: array<bool> = []
 var bootstrapLlvmEscapeDebug: bool = false
+
+// Set while the analysis follows objects made of constants, not closures and cells (bootstrapLlvmConstantObjectSites), and the
+// classes such objects have: a parameter of another class holds none.
+var bootstrapLlvmEscapeObjects: bool = false
+var bootstrapLlvmConstantClasses: Map<string, bool> = Map()
+// The objects that are a constant image, by the instruction that makes one (its function's id * 2^32 + its place), and the stores of
+// their fields, which the image holds already.
+var bootstrapLlvmConstantObjects: Map<int, BootstrapLlvmConstantObject> = Map()
+var bootstrapLlvmConstantStores: Map<int, bool> = Map()
+// The instructions that make the object being followed.
+var bootstrapLlvmConstantFirst: int = -1
+var bootstrapLlvmConstantLast: int = -1
+
+fun bootstrapLlvmConstantObjectAt(function: int, at: int): BootstrapLlvmConstantObject? =
+    bootstrapLlvmConstantObjects.get(function * 4294967296 + at)
+
+fun bootstrapLlvmConstantStoreAt(function: int, at: int): bool =
+    bootstrapLlvmConstantStores.has(function * 4294967296 + at)
 var bootstrapLlvmEscapeDebugLines: array<string> = []
 
 // Whether instruction `at` of the function being emitted makes a frame closure.
@@ -69,6 +87,25 @@ fun bootstrapLlvmEscapeInvokesOnly(name: string, position: int): bool =
 
 fun bootstrapLlvmEscapeStores(opcode: string): bool =
     opcode == "local.declare" || opcode == "local.set" || opcode == "local.assign"
+
+// Whether an instruction naming a local that holds an object is one bootstrapLlvmEscapes follows, or only notes a read of a place.
+private fun bootstrapLlvmEscapeNameStays(opcode: string): bool =
+    bootstrapLlvmEscapeStores(opcode) || opcode == "local.load" || opcode == "resource.peek" || opcode == "place.root" ||
+        opcode == "place.load" || opcode == "parameter.load"
+
+// Whether `instruction` names one of `locals` or a place in it (`local.field`).
+private fun bootstrapLlvmEscapeNames(instruction: BootstrapInstruction, locals: array<string>): bool {
+    for (local in locals) {
+        if (bootstrapLlvmEscapePlaceIn(instruction.text, local)) return true
+        for (text in instruction.texts) {
+            if (bootstrapLlvmEscapePlaceIn(text, local)) return true
+        }
+    }
+    false
+}
+
+private fun bootstrapLlvmEscapePlaceIn(text: string, local: string): bool =
+    text.startsWith(local) && (text.size == local.size || text[local.size] == 46 || text[local.size] == 91)
 
 // Whether the values `tracked` starts with (and `locals`) reach a use that may
 // outlive the frame. `create` is the closure.create's instruction for the loop rule,
@@ -94,8 +131,8 @@ fun bootstrapLlvmEscapes(
             // a load there reads the value the cell is made from.
             val beforeCell = create >= 0 && at < create &&
                 instructions[create].opcode == "cell.create"
-            if ((instruction.opcode == "local.load" ||
-                 instruction.opcode == "resource.peek") && !beforeCell &&
+            if ((instruction.opcode == "local.load" || instruction.opcode == "resource.peek" ||
+                 (bootstrapLlvmEscapeObjects && instruction.opcode == "place.root")) && !beforeCell &&
                 instruction.result >= 0 && instruction.result < tracked.size &&
                 !tracked[instruction.result] &&
                 bootstrapLlvmEscapeHasLocal(locals, instruction.text)) {
@@ -120,6 +157,14 @@ fun bootstrapLlvmEscapes(
     }
     for (at in 0 until instructions.size) {
         val instruction = instructions[at]
+        // A tracked local, or a place in it, named in a way not followed above (moved, cleared, captured, written).
+        if (bootstrapLlvmEscapeObjects && bootstrapLlvmEscapeNames(instruction, locals) &&
+            (!bootstrapLlvmEscapeNameStays(instruction.opcode) ||
+                (instruction.opcode == "place.root" && !bootstrapLlvmEscapeHasLocal(locals, instruction.text)))) {
+            if (bootstrapLlvmEscapeDebug) bootstrapLlvmEscapeDebugLines
+                .append("${function.name}: name@$at ${instruction.opcode} '${instruction.text}'")
+            return true
+        }
         // Stores into a tracked local: under the loop rule only the create's own
         // value, right after it. A cell, made in no loop, also lets its variable's
         // local be stored before it (the variable's value, before it had a cell).
@@ -173,6 +218,12 @@ fun bootstrapLlvmEscapeUseStays(
 ): bool {
     val opcode = instruction.opcode
     if (bootstrapLlvmEscapeStores(opcode) && position == 0) return true
+    // An object is only read: any other use could write it, keep it or tell it from another.
+    if (bootstrapLlvmEscapeObjects) {
+        if (opcode.startsWith("field.get")) return position == 0
+        if (opcode == "field.set" && at > bootstrapLlvmConstantFirst && at <= bootstrapLlvmConstantLast) return position == 0
+        if (opcode != "call") return false
+    }
     if (opcode == "resource.drop" || opcode == "closure.drop") return position == 0
     if (opcode == "call.indirect" || opcode == "call.indirect.once") return position == 0
     // Reading or writing through a cell keeps the cell (writing a value into one
@@ -276,33 +327,8 @@ fun bootstrapLlvmStackClosureSites(
     functionIndex: BootstrapLlvmNameIndex,
     emitted: array<bool>
 ): array<array<bool>> {
-    var parameterEscapes: array<array<bool>> = []
-    for (index in 0 until program.functions.size) {
-        val escapes: array<bool> = []
-        for (parameter in 0 until program.functions[index].parameters.size) {
-            escapes.append(false)
-        }
-        parameterEscapes.append(escapes)
-    }
-    var changed = true
-    while (changed) {
-        changed = false
-        for (index in 0 until program.functions.size) {
-            if (index < emitted.size && emitted[index]) {
-                val function = program.functions[index]
-                for (parameter in 0 until function.parameters.size) {
-                    if (!parameterEscapes[index][parameter] &&
-                        bootstrapLlvmParameterEscapes(
-                            program, function, parameter, functionIndex, emitted,
-                            parameterEscapes
-                        )) {
-                        parameterEscapes[index][parameter] = true
-                        changed = true
-                    }
-                }
-            }
-        }
-    }
+    var parameterEscapes = bootstrapLlvmEscapeNoSummaries(program)
+    bootstrapLlvmEscapeSummaries(program, functionIndex, emitted, parameterEscapes)
     val sites: array<array<bool>> = []
     for (index in 0 until program.functions.size) {
         val function = program.functions[index]
@@ -347,6 +373,48 @@ fun bootstrapLlvmStackClosureSites(
     sites
 }
 
+// A summary per function and parameter, none escaping yet.
+private fun bootstrapLlvmEscapeNoSummaries(program: BootstrapIrProgram): array<array<bool>> {
+    val parameterEscapes: array<array<bool>> = []
+    for (index in 0 until program.functions.size) {
+        val escapes: array<bool> = []
+        for (parameter in 0 until program.functions[index].parameters.size) {
+            escapes.append(false)
+        }
+        parameterEscapes.append(escapes)
+    }
+    parameterEscapes
+}
+
+// Marks each parameter a value given to which may outlive the call.
+private fun bootstrapLlvmEscapeSummaries(
+    program: BootstrapIrProgram,
+    functionIndex: BootstrapLlvmNameIndex,
+    emitted: array<bool>,
+    var parameterEscapes: array<array<bool>>
+): void {
+    var changed = true
+    while (changed) {
+        changed = false
+        for (index in 0 until program.functions.size) {
+            if (index < emitted.size && emitted[index]) {
+                val function = program.functions[index]
+                for (parameter in 0 until function.parameters.size) {
+                    if (!parameterEscapes[index][parameter] &&
+                        bootstrapLlvmParameterEscapes(
+                            program, function, parameter, functionIndex, emitted,
+                            parameterEscapes
+                        )) {
+                        parameterEscapes[index][parameter] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    return
+}
+
 // Per instruction, whether it lies within a loop: between a label and a later jump
 // or branch back to it (the lowering's loops are structured).
 fun bootstrapLlvmEscapeInLoop(function: BootstrapIrFunction): array<bool> {
@@ -381,10 +449,10 @@ fun bootstrapLlvmParameterEscapes(
 ): bool {
     // Only a parameter that can hold a closure is followed; no closure reaches any
     // other, so calling it escaping costs nothing.
-    if (!bootstrapLlvmEscapeMayHoldClosure(
-        if (parameter < function.parameterTypes.size) function.parameterTypes[parameter]
-        else "unknown"
-    )) return true
+    val type = if (parameter < function.parameterTypes.size) function.parameterTypes[parameter] else "unknown"
+    if (bootstrapLlvmEscapeObjects) {
+        if (!bootstrapLlvmConstantClasses.has(type)) return true
+    } else if (!bootstrapLlvmEscapeMayHoldClosure(type)) return true
     val name = function.parameters[parameter]
     var tracked = bootstrapLlvmEscapeValues(function)
     for (instruction in function.instructions) {
@@ -413,4 +481,173 @@ fun bootstrapLlvmEscapeValues(function: BootstrapIrFunction): array<bool> {
     val values: array<bool> = []
     for (index in 0 until count) values.append(false)
     values
+}
+
+// An object of constants: its class's place in the program, the value each field holds, and the last instruction that makes it (a
+// lifted object's fields are set one by one after its object.allocate).
+class BootstrapLlvmConstantObject(val made: int, val values: array<int>, val last: int)
+
+// Whether an object of `made` could be an image: a few fields, each a number, a bool or a string.
+private fun bootstrapLlvmConstantClass(made: BootstrapIrClass): bool {
+    val count = made.fields.size
+    if (!made.objects || count == 0 || count > 16 || made.fieldPlaces.size != count) return false
+    for (place in made.fieldPlaces) {
+        val kind = bootstrapIrFieldPlaceKind(place)
+        if (kind != BOOTSTRAP_IR_FIELD_STRING && kind != BOOTSTRAP_IR_FIELD_BOOL && kind != BOOTSTRAP_IR_FIELD_WORD) return false
+    }
+    true
+}
+
+// The object instruction `at` makes when its image can be a constant, else null: every field is given by a constant of
+// the same function. `found` is its class (bootstrapLlvmConstantClass). `producer` is each value's one instruction (bootstrapLlvmEscapeProducers).
+private fun bootstrapLlvmConstantObjectMade(
+    program: BootstrapIrProgram,
+    function: BootstrapIrFunction,
+    at: int,
+    found: int,
+    producer: array<int>
+): BootstrapLlvmConstantObject? {
+    val instruction = function.instructions[at]
+    if (instruction.result < 0 || producer[instruction.result] != at) return null
+    val made = program.classes[found]
+    val count = made.fields.size
+    val values = filledArray(count, -1)
+    var last = at
+    if (instruction.opcode == "object.create") {
+        if (made.fieldParameters.size != count || instruction.operands.size != count) return null
+        for (field in 0 until count) {
+            val argument = made.fieldParameters[field]
+            if (argument < 0 || argument >= count) return null
+            values[field] = instruction.operands[argument]
+        }
+    } else {
+        // Only the constants and the stores of this object's own fields, one each, up to the last field.
+        var set = 0
+        var next = at + 1
+        while (set < count) {
+            if (next >= function.instructions.size) return null
+            val store = function.instructions[next]
+            if (store.opcode == "field.set") {
+                if (store.operands.size != 2 || store.operands[0] != instruction.result) return null
+                val symbol = if (store.text.startsWith("#")) store.text else "#${bootstrapLlvmStableNameId(store.text)}"
+                var field = 0
+                while (field < count && "#${bootstrapLlvmStableNameId(made.fields[field])}" != symbol) field = field + 1
+                if (field == count || values[field] >= 0) return null
+                values[field] = store.operands[1]
+                set = set + 1
+                last = next
+            } else if (!store.opcode.startsWith("const.")) return null
+            next = next + 1
+        }
+    }
+    for (field in 0 until count) {
+        val value = values[field]
+        if (value < 0 || value >= producer.size || producer[value] < 0) return null
+        val opcode = function.instructions[producer[value]].opcode
+        val kind = bootstrapIrFieldPlaceKind(made.fieldPlaces[field])
+        val fits = (kind == BOOTSTRAP_IR_FIELD_STRING && opcode == "const.string") ||
+            (kind == BOOTSTRAP_IR_FIELD_BOOL && opcode == "const.bool") ||
+            (kind == BOOTSTRAP_IR_FIELD_WORD && opcode == "const.i64")
+        if (!fits) return null
+    }
+    BootstrapLlvmConstantObject(found, values, last)
+}
+
+// Each value's one instruction, or a negative number.
+fun bootstrapLlvmEscapeProducers(function: BootstrapIrFunction): array<int> {
+    val producer: array<int> = []
+    for (_ in bootstrapLlvmEscapeValues(function)) producer.append(-1)
+    for (at in 0 until function.instructions.size) {
+        val result = function.instructions[at].result
+        if (result >= 0) producer[result] = if (producer[result] == -1) at else -2
+    }
+    producer
+}
+
+// Records in bootstrapLlvmConstantObjects the objects that are made of constants and only read, by the function that makes them
+// and those it gives them to. One constant image serves every execution: nothing can write it, keep it or compare it.
+fun bootstrapLlvmConstantObjectSites(
+    program: BootstrapIrProgram,
+    functionIndex: BootstrapLlvmNameIndex,
+    classIndex: BootstrapLlvmNameIndex,
+    emitted: array<bool>
+): void {
+    bootstrapLlvmConstantObjects = Map()
+    bootstrapLlvmConstantStores = Map()
+    bootstrapLlvmConstantClasses = Map()
+    val functions: array<int> = []
+    val places: array<int> = []
+    val objects: array<BootstrapLlvmConstantObject> = []
+    val eligible: array<bool> = []
+    for (made in program.classes) eligible.append(bootstrapLlvmConstantClass(made))
+    for (index in 0 until program.functions.size) {
+        if (index >= emitted.size || !emitted[index]) continue
+        val function = program.functions[index]
+        var producer: array<int> = []
+        for (at in 0 until function.instructions.size) {
+            val instruction = function.instructions[at]
+            // object.create or object.allocate: 111 is `o`.
+            val size = instruction.opcode.size
+            if ((size != 13 && size != 15) || instruction.opcode[0] != 111) continue
+            if (instruction.opcode != "object.create" && instruction.opcode != "object.allocate") continue
+            val found = classIndex.find(instruction.text)
+            if (found < 0 || !eligible[found]) continue
+            if (producer.size == 0) producer = bootstrapLlvmEscapeProducers(function)
+            val made = bootstrapLlvmConstantObjectMade(program, function, at, found, producer) ?? continue
+            functions.append(index)
+            places.append(at)
+            objects.append(made)
+        }
+    }
+    if (functions.size == 0) return
+    bootstrapLlvmEscapeObjects = true
+    var parameterEscapes = bootstrapLlvmEscapeNoSummaries(program)
+    // First as if every call only read its arguments: few objects are left, so few parameters have to be followed.
+    val left: array<int> = []
+    for (site in 0 until functions.size) {
+        if (!bootstrapLlvmConstantObjectEscapes(
+            program, functions[site], places[site], objects[site].last, functionIndex, emitted, parameterEscapes
+        )) {
+            left.append(site)
+            bootstrapLlvmConstantClasses.set(program.functions[functions[site]].instructions[places[site]].text, true)
+        }
+    }
+    if (left.size > 0) bootstrapLlvmEscapeSummaries(program, functionIndex, emitted, parameterEscapes)
+    for (site in left) {
+        if (bootstrapLlvmConstantObjectEscapes(
+            program, functions[site], places[site], objects[site].last, functionIndex, emitted, parameterEscapes
+        )) continue
+        val key = functions[site] * 4294967296
+        bootstrapLlvmConstantObjects.set(key + places[site], objects[site])
+        for (store in places[site] + 1 until objects[site].last + 1) {
+            if (program.functions[functions[site]].instructions[store].opcode == "field.set")
+                bootstrapLlvmConstantStores.set(key + store, true)
+        }
+    }
+    bootstrapLlvmEscapeObjects = false
+    return
+}
+
+// Whether the object of constants that instructions `at` to `last` of function `index` make has a use other than a read.
+private fun bootstrapLlvmConstantObjectEscapes(
+    program: BootstrapIrProgram,
+    index: int,
+    at: int,
+    last: int,
+    functionIndex: BootstrapLlvmNameIndex,
+    emitted: array<bool>,
+    parameterEscapes: array<array<bool>>
+): bool {
+    val function = program.functions[index]
+    var tracked = bootstrapLlvmEscapeValues(function)
+    tracked[function.instructions[at].result] = true
+    var locals: array<string> = []
+    bootstrapLlvmConstantFirst = at
+    bootstrapLlvmConstantLast = last
+    val escapes = bootstrapLlvmEscapes(
+        program, function, tracked, locals, -1, functionIndex, emitted,
+        parameterEscapes, bootstrapLlvmNoStackClosures
+    )
+    bootstrapLlvmConstantLast = -1
+    escapes
 }

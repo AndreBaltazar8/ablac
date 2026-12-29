@@ -760,6 +760,12 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     bootstrapLlvmStackClosureSitesAll = bootstrapLlvmStackClosureSites(
         program, functionIndex, emittedFunctions
     )
+    // (A 32-bit target's string address does not fit a 64-bit word of a constant, and Mach-O's fixups have no room for the
+    // class descriptor's address with the header's high bit.)
+    if (!bootstrapLlvmTargetUses32BitPointers(backend.targetTriple) &&
+        !bootstrapTextContains(backend.targetTriple, "apple")) bootstrapLlvmConstantObjectSites(
+        program, functionIndex, classIndex, emittedFunctions
+    )
     for (line in bootstrapLlvmEscapeDebugLines) {
         if (bootstrapTextContains(line,
             escapeDebug.value)) linuxWriteStandardError("escape: $line\n")
@@ -837,6 +843,8 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     }
     bootstrapLlvmTraceMemory("functions.end:errors=$errors")
     bootstrapLlvmStackClosureSitesAll = []
+    bootstrapLlvmConstantObjects = Map()
+    bootstrapLlvmConstantStores = Map()
     bootstrapLlvmStackClosureFlags = bootstrapLlvmNoStackClosures
     bootstrapLlvmEmitGeneratorSteps(backend, program, identities, emittedFunctions)
     bootstrapLlvmDefineStmInvoke(backend)
@@ -2151,7 +2159,7 @@ fun bootstrapEmitLlvm(source: string): string =
 
 // ABLA_CLOSURE_TRACE=1: how many closures with captures the program makes, and how
 // many of them keep their captures in the frame; how many cells, and how many of
-// them are in the frame.
+// them are in the frame; and the objects that are a constant image, as function:class.
 fun bootstrapLlvmTraceStackClosures(program: BootstrapIrProgram, emitted: array<bool>): void {
     val configured = linuxEnvironment("ABLA_CLOSURE_TRACE")
     if (!configured.found || configured.value == "") return
@@ -2159,11 +2167,13 @@ fun bootstrapLlvmTraceStackClosures(program: BootstrapIrProgram, emitted: array<
     var stack = 0
     var cells = 0
     var frameCells = 0
+    var names = ""
     for (index in 0 until program.functions.size) {
         if (index < emitted.size && emitted[index]) {
             val function = program.functions[index]
             for (at in 0 until function.instructions.size) {
                 val instruction = function.instructions[at]
+                if (bootstrapLlvmConstantObjectAt(index, at) != null) names = "$names ${function.name}:${instruction.text}"
                 if (instruction.opcode == "cell.create") {
                     cells = cells + 1
                     if (index < bootstrapLlvmStackClosureSitesAll.size &&
@@ -2181,6 +2191,7 @@ fun bootstrapLlvmTraceStackClosures(program: BootstrapIrProgram, emitted: array<
     }
     linuxWriteStandardError("closures: $stack of $sites with captures keep them in the frame\n")
     linuxWriteStandardError("cells: $frameCells of $cells in the frame\n")
+    linuxWriteStandardError("constant objects:$names\n")
     return
 }
 

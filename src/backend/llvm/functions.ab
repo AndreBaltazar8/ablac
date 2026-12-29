@@ -734,6 +734,56 @@ fun bootstrapLlvmConstStringPointer(
     bootstrapLlvmGlobalStringPointer(backend, text, name)
 } else LLVMBuildGlobalStringPtr(backend.builder, text, name)
 
+// The image of the object of constants that is value `result`, as abla_object_create and abla_field_initialize would leave it
+// (bootstrapIrFieldPlace). For 64-bit targets, all little-endian.
+private fun bootstrapLlvmConstantObjectImage(
+    backend: BootstrapLlvmBackend,
+    function: BootstrapIrFunction,
+    result: int,
+    object: BootstrapLlvmConstantObject,
+    made: BootstrapIrClass,
+    symbol: string,
+    tables: BootstrapLlvmConstantTables
+): i64* {
+    val count = (made.size + 7) / 8
+    val bits: array<int> = []
+    val words = llvmPointerVector(count)
+    for (word in 0 until count) {
+        bits.append(0)
+        words.set(word, LLVMConstInt(backend.i64Type, 0, 0))
+    }
+    words.set(0, LLVMConstAdd(LLVMConstPtrToInt(bootstrapLlvmClassDescriptor(backend, made), backend.i64Type),
+        LLVMConstInt(backend.i64Type, 4611686018427387904, 0)))
+    val producer = bootstrapLlvmEscapeProducers(function)
+    for (field in 0 until made.fields.size) {
+        val value = object.values[field]
+        val constant = function.instructions[producer[value]]
+        val offset = made.fieldPlaces[field] % 4294967296
+        val word = offset / 8
+        if (constant.opcode == "const.string") {
+            val name = bootstrapLlvmStringSymbolFrom(symbol, value)
+            var address = if (value < tables.strings.size) tables.strings[value] else nativeNullPointer()
+            if (pointerIsNull(address)) address = LLVMGetNamedGlobal(backend.module, name)
+            if (pointerIsNull(address)) address = bootstrapLlvmConstStringPointer(backend, constant.text, name)
+            words.set(word, LLVMConstPtrToInt(address, backend.i64Type))
+            words.set(word + 1, LLVMConstInt(backend.i64Type, constant.text.size, 0))
+        } else {
+            val number = if (constant.opcode == "const.bool") (if (constant.text == "true") 1 else 0)
+                else bootstrapLlvmParseInteger(constant.text)
+            bits[word] = bits[word] | (number << ((offset & 7) * 8))
+            words.set(word, LLVMConstInt(backend.i64Type, bits[word], 1))
+        }
+    }
+    val image = LLVMAddGlobal(backend.module, LLVMArrayType2(backend.i64Type, count),
+        "abla_object_${symbol}_$result")
+    LLVMSetInitializer(image, LLVMConstArray2(backend.i64Type, words.pointer(), count))
+    words.drop()
+    LLVMSetGlobalConstant(image, 1)
+    LLVMSetLinkage(image, llvmPrivateLinkage())
+    LLVMSetAlignment(image, 16)
+    image
+}
+
 // The static AblaValue of constant `value` (made by a const.* instruction):
 // the layouts of __ablaRuntimeI64 (f64 boxes its bits the same way),
 // __ablaRuntimeBool and __ablaRuntimeStringStatic. On 32-bit targets a string's
@@ -9997,7 +10047,17 @@ fun bootstrapLlvmEmitFunction(
             matched = true
             val found = classIndex.find(instruction.text)
             if (found < 0) supported = false
-            if (found >= 0) {
+            // An object of constants that is only read (bootstrapLlvmConstantObjectSites) is its image.
+            val constant = bootstrapLlvmConstantObjectAt(functionId, instructionIndex)
+            if (found >= 0 && constant != null) {
+                bootstrapLlvmStoreTaggedWordValue(
+                    backend, storage.values[instruction.result], 8,
+                    LLVMConstPtrToInt(bootstrapLlvmConstantObjectImage(
+                        backend, function, instruction.result, constant, program.classes[found],
+                        identities.symbols[functionId], tables
+                    ), backend.i64Type)
+                )
+            } else if (found >= 0) {
                 val foundClass = program.classes[found]
                 // The high bit distinguishes a known size from a class symbol.
                 val layout = if (foundClass.size < 2147483648) 2147483648 + foundClass.size
@@ -10090,7 +10150,7 @@ fun bootstrapLlvmEmitFunction(
                 supported = false
             }
             if (found >= 0 && instruction.operands.size == 2) {
-                bootstrapLlvmCallNamed(
+                if (!bootstrapLlvmConstantStoreAt(functionId, instructionIndex)) bootstrapLlvmCallNamed(
                     backend, "abla_field_set",
                     [storage.values[instruction.operands[0]], LLVMConstInt(
                         backend.i32Type,

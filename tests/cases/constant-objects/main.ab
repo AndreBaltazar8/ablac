@@ -1,0 +1,155 @@
+import "abla/io"
+import "abla/memory"
+
+// Objects made of constants (src/backend/llvm/escape.ab, bootstrapLlvmConstantObjectSites). Those only read may be one image in
+// the program; every other must be a new object each time. Each function's comment says which.
+class Point(var x: int, var y: int) {
+    fun total(): int = this.x + this.y
+    fun bump(): int {
+        this.x = this.x + 1
+        this.x
+    }
+}
+class Label(val text: string, val shown: bool, val hidden: bool, val weight: int, val tail: string)
+class Holder(var point: Point)
+class Node(val value: int, var next: Node?)
+
+interface Sized { fun area(): int }
+class Box(val w: int, val h: int) : Sized { fun area(): int = this.w * this.h }
+
+fun sum(p: Point): int = p.x + p.y
+fun through(p: Point): int = sum(p) + p.x
+fun describe(label: Label): string =
+    "${label.text}|${label.shown}|${label.hidden}|${label.weight}|${label.tail}|${label.tail.size}"
+fun grow(var p: Point): int {
+    p.x = p.x + 1
+    p.x
+}
+fun growOther(var p: Point): int {
+    p.y = p.y + 1
+    p.y
+}
+fun growDeep(var p: Point): int = grow(p) + p.y
+val kept: array<Point> = []
+fun keep(p: Point): int {
+    kept.append(p)
+    p.x
+}
+fun same(p: Point): Point = p
+fun countdown(p: Point, left: int): int = if (left == 0) p.x else countdown(p, left - 1) + 1
+fun mutualA(var p: Point, left: int): int = if (left == 0) p.y else mutualB(p, left - 1)
+fun mutualB(var p: Point, left: int): int = if (left == 1) grow(p) else mutualA(p, left - 1)
+fun areaOf(s: Sized): int = s.area()
+
+// Images.
+fun readHere(): int {
+    val p = Point(3, -4)
+    p.x * 10 + p.y
+}
+fun readThere(): int = through(Point(-9223372036854775807, 7)) + 9223372036854775807
+fun readText(): string = describe(Label("a \"quote\" é", true, false, -1, ""))
+fun readRecursive(): int = countdown(Point(5, 6), 4)
+fun readEither(flag: bool): int {
+    var p = Point(1, 2)
+    if (flag) p = Point(30, 40)
+    sum(p)
+}
+fun readMethod(): int = Point(20, 3).total()
+fun lifted(): Label = Label("lifted", false, true, 12, "end")
+fun readLifted(): string = describe(#lifted())
+
+// New objects.
+fun writeHere(): int {
+    val p = Point(1, 1)
+    p.x = p.x + 1
+    p.x
+}
+fun writeThere(): int = grow(Point(1, 1))
+fun writeOther(): int = growOther(Point(1, 1))
+fun writeDeep(): int = growDeep(Point(1, 1))
+fun writeMutual(): int = mutualA(Point(1, 1), 2)
+fun writeMethod(): int {
+    var p = Point(1, 1)
+    p.bump()
+}
+fun writeAfter(flag: bool): int {
+    var p = Point(1, 1)
+    if (flag) p = Point(7, 7)
+    val before = sum(p)
+    p.y = 40
+    before + p.y
+}
+fun fromLocal(): Point {
+    var p = Point(1, 1)
+    p
+}
+fun writeOneOf(flag: bool): int {
+    val fixed = Point(1, 1)
+    val p = if (flag) fixed else Point(5, 5)
+    p.x = p.x + 1
+    fixed.x
+}
+fun returned(): Point = Point(1, 1)
+fun returnedThere(): Point = same(Point(1, 1))
+fun inField(): Holder = Holder(Point(1, 1))
+fun setField(var holder: Holder): void { holder.point = Point(1, 1) }
+fun inArray(): array<Point> = [Point(1, 1)]
+fun inClosure(): FnMut() -> int {
+    val p = Point(1, 1)
+    { ->
+        p.x = p.x + 1
+        p.x
+    }
+}
+fun inList(): Node = Node(1, null)
+fun asInterface(): int = areaOf(Box(3, 4))
+fun liftedPoint(): Point = Point(1, 1)
+fun writeLifted(): int {
+    var p = #liftedPoint()
+    grow(p)
+}
+
+fun main: int {
+    var failed = 0
+    val check = { name: string, right: bool ->
+        if (!right) {
+            println("wrong: $name")
+            failed = failed + 1
+        }
+    }
+    for (round in 0 until 3) {
+        check("readHere", readHere() == 26)
+        check("readThere", readThere() == -9223372036854775807 + 7)
+        check("readText", readText() == "a \"quote\" é|true|false|-1||0")
+        check("readRecursive", readRecursive() == 9)
+        check("readEither", readEither(false) == 3 && readEither(true) == 70)
+        check("readLifted", readLifted() == "lifted|false|true|12|end|3")
+        check("writeHere", writeHere() == 2)
+        check("writeThere", writeThere() == 2)
+        check("writeOther", writeOther() == 2)
+        check("writeDeep", writeDeep() == 3)
+        check("writeMutual", writeMutual() == 2)
+        check("writeOneOf", writeOneOf(true) == 2 && writeOneOf(false) == 1)
+        check("readMethod", readMethod() == 23)
+        check("writeMethod", writeMethod() == 2)
+        check("writeAfter", writeAfter(false) == 42 && writeAfter(true) == 54)
+        check("writeLifted", writeLifted() == 2)
+        check("asInterface", asInterface() == 12)
+        check("inClosure", inClosure()() == 2)
+        check("inList", inList().value == 1)
+        for (p in [fromLocal(), returned(), returnedThere(), inField().point, inArray()[0]]) {
+            check("a returned object", p.x == 1)
+            p.x = 50
+        }
+        val holder = inField()
+        setField(holder)
+        check("setField", holder.point.x == 1)
+        holder.point.x = 50
+        check("keep", keep(Point(1, 1)) == 1)
+        kept[round].x = 60 + round
+        memoryCollect()
+    }
+    check("kept", kept[0].x == 60 && kept[1].x == 61 && kept[2].x == 62)
+    println("constant objects: $failed failed")
+    if (failed == 0) 0 else 1
+}
