@@ -95,6 +95,10 @@ pkgs.mkShell {
     ''}
     # A host build's opt and llc (src/toolchain.ab), whatever else is first on PATH.
     export ABLA_LLVM_TOOLS="${llvmTools}/bin"
+    ${pkgs.lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux") ''
+      # The development shell's clang wrapper carries its own resource directory.
+      export ABLA_COMPILER_RT_BUILTINS="''${ABLA_COMPILER_RT_BUILTINS-${clang}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a}"
+    ''}
     ${pkgs.lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux" && !(xtensa && prebuiltUsable)) ''
       export ABLA_RELEASE_PLAN_DEFAULT_PLUGIN="${releasePlanPlugin}/lib/abla-release-plan.so"
       export ABLA_RELEASE_PLAN_DEFAULT_OPT="${llvmTools}/bin/opt"

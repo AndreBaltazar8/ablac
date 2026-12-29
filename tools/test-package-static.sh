@@ -39,6 +39,28 @@ hello() { # output name, cache name
 env -i PATH="$PWD/$out/empty" "$PWD/$pkg/bin/ablac" --version > "$out/version.txt" 2>&1 || fail "ablac --version failed with an empty PATH"
 grep "^ablac " "$out/version.txt" > /dev/null || fail "ablac --version printed: $(cat "$out/version.txt")"
 hello hello1 cache1
+# The native 128-bit operators can lower without libcalls. Require an actual
+# compiler-rt division symbol so that a missing archive fails the link.
+cat > "$out/division.ab" <<'AB'
+noescape extern:"c" fun __udivdi3(n: u64, d: u64): u64
+
+fun main: int = if (__udivdi3(u64(9876543210), u64(10)) == u64(987654321)) 0 else 1
+AB
+mkdir -p "$out/trap"
+cat > "$out/trap/clang" <<'SH'
+#!/bin/sh
+echo clang > "$HOME/clang-started"
+exit 99
+SH
+chmod +x "$out/trap/clang"
+for directory in empty trap; do
+    env -i PATH="$PWD/$out/$directory" HOME="$PWD/$out" ABLA_CACHE_DIR="$PWD/$out/division-$directory.cache" \
+        "$PWD/$pkg/bin/ablac" build "$out/division.ab" --fast -o "$out/division-$directory" \
+        > "$out/division-$directory.log" 2>&1 || { tail -5 "$out/division-$directory.log" >&2; fail "bundled division did not link"; }
+    "$out/division-$directory" || fail "wrong compiler-rt division result"
+    nm "$out/division-$directory" | grep -E ' [Tt] __udivdi3$' >/dev/null || fail "no compiler-rt division symbol"
+done
+[[ ! -e $out/clang-started ]] || fail "the packaged compiler started clang"
 grep -Fq 'discovery.shipped-hit:' "$out/hello1.log" || fail 'hello did not use the packaged stdlib records'
 grep -Fq "release-collector.hit" "$out/hello1.log" || fail "hello did not use the packaged collector"
 [[ $("$out/hello1") == hello ]] || fail "hello did not print hello"
