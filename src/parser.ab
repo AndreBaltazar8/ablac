@@ -3115,10 +3115,58 @@ class BootstrapParser(
     /** `for (x in xs)`, or `for (i, x in xs)` with the position of each element too: the loop is then a block holding a counter
      *  and the `for`, whose body begins `val i = counter` and `counter = counter + 1` (so `continue` still counts the element), and
      *  every later stage sees plain code (bootstrapIndexedLoop). */
+    // Called only at a missing '(' or 'in'. Scan without consuming anything
+    // until the header has a boundary, so ordinary broken loops keep their
+    // existing recovery. Nested calls don't end a C-style header.
+    fun foreignFor(start: BootstrapToken, parenthesized: bool): BootstrapExpression? {
+        if (!(bootstrapCollectSentences || bootstrapEditorRecovery) || start.kind() != BOOTSTRAP_TOKEN_FOR) return null
+        val i = this.position
+        if (i + 2 >= this.tokens.size) return null
+        val next = this.tokens[i + 1].kind()
+        val python = !parenthesized && this.at(BOOTSTRAP_TOKEN_IDENTIFIER) && next == BOOTSTRAP_TOKEN_IN
+        if (!parenthesized && !python && !(this.at(BOOTSTRAP_TOKEN_IDENTIFIER) &&
+            next == BOOTSTRAP_TOKEN_COLON && this.tokens[i + 2].kind() == BOOTSTRAP_TOKEN_EQUAL)) return null
+        if (parenthesized && !this.at(BOOTSTRAP_TOKEN_EQUAL) &&
+            !(this.at(BOOTSTRAP_TOKEN_IDENTIFIER) && next == BOOTSTRAP_TOKEN_EQUAL)) return null
+        var depth = 0
+        var semis = 0
+        var cursor = i
+        while (cursor < this.tokens.size) {
+            val kind = this.tokens[cursor].kind()
+            if (kind == BOOTSTRAP_TOKEN_END || kind == BOOTSTRAP_TOKEN_RBRACE) return null
+            if (kind == BOOTSTRAP_TOKEN_LBRACE) break
+            if (depth == 0) {
+                if (kind == BOOTSTRAP_TOKEN_RPAREN && parenthesized) break
+                if (kind == BOOTSTRAP_TOKEN_NEWLINE && !parenthesized) return null
+                if (kind == BOOTSTRAP_TOKEN_COLON && python) break
+                if (kind == BOOTSTRAP_TOKEN_SEMICOLON) semis += 1
+            }
+            if (kind == BOOTSTRAP_TOKEN_LPAREN) depth += 1
+            if (kind == BOOTSTRAP_TOKEN_RPAREN) {
+                if (depth == 0) return null
+                depth -= 1
+            }
+            cursor += 1
+        }
+        if (cursor >= this.tokens.size || (!python && semis != 2)) return null
+        this.fail("EXPECTED_TOKEN", "A `for` loop binds a name with `in`. Put the header in parentheses.",
+            "For example, `for (i in 0 until 3) { }` visits 0, 1 and 2.")
+        this.position = cursor
+        if (!this.at(BOOTSTRAP_TOKEN_LBRACE)) this.position += 1
+        this.skipSeparators()
+        if (this.at(BOOTSTRAP_TOKEN_END) || this.at(BOOTSTRAP_TOKEN_RBRACE))
+            return BootstrapExpression("block", "", start.begin(), this.tokens[cursor].end(), [])
+        this.parseControlBody()
+    }
+
     fun parseFor(): BootstrapExpression {
         val start = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_FOR)
-        this.expect(BOOTSTRAP_TOKEN_LPAREN)
+        if (!this.consume(BOOTSTRAP_TOKEN_LPAREN)) {
+            val recovered = this.foreignFor(start, false)
+            if (recovered != null) return recovered
+            this.expect(BOOTSTRAP_TOKEN_LPAREN)
+        }
         this.skipSeparators()
         this.parseForHeader(start)
     }
@@ -3158,7 +3206,13 @@ class BootstrapParser(
                     name.begin(), name.end(), "give them two")
             }
         }
-        this.expect(BOOTSTRAP_TOKEN_IN)
+        if (!this.consume(BOOTSTRAP_TOKEN_IN)) {
+            if (!indexed && !pattern) {
+                val recovered = this.foreignFor(start, true)
+                if (recovered != null) return recovered
+            }
+            this.expect(BOOTSTRAP_TOKEN_IN)
+        }
         this.skipSeparators()
         val source = this.parseExpression()
         // `for (i in 9 downTo 0)`, `for (i in 0 until n step 2)`, `for (i in 9 downTo 0 step 3)`: words that follow the source only here.

@@ -57,3 +57,12 @@ const provider = check('import (missing())\nfun main {}', 'ImportSource')
 assert.ok(!provider.includes('quoted module path'))
 check('func twice(n int) int { return n * 2 }\nfun main {}', 'fun twice(n: int): int')
 check('import "abla/io"\nfun twice(n: int): int = n * 2\nfun main { println("hello") }')
+
+for (const header of ['for (i = 0; i < 3; i++)', 'for (int i = 0; i < limit(3); i++)',
+  'for i := 0; i < 3; i++', 'for i in range(3):']) {
+  check(main(header + ' { val x = 1 }'), 'for (i in 0 until 3)', 1)
+  const log = check(main(header + ' { let x = 1 }'), 'for (i in 0 until 3)', 2)
+  assert.ok(log.includes('instead of `let`'), log)
+}
+check(main('for (i in 0 until 3) { }'))
+check(main('for i in range(3):\n    println(i)'), 'for (i in 0 until 3)', 1)
