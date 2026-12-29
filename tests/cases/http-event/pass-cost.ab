@@ -1,7 +1,5 @@
-// A pass of the HTTP event server looks at the timeouts of the connections it served, not of every open one: with 300 idle connections a pass
-// that answers one request looks at a few, as with none (the per-request cost of a server with many connections grew with their number).
-// The idle ones are still closed by the idle timeout (1500 ms here) though no pass serves them. One program, the server and its clients in
-// one thread. Prints "http-event pass-cost ok".
+// Completed requests leave no clocks to start. An early bound may
+// cause a walk but cannot close a slot before its own deadline.
 import "abla/io"
 import "abla/http"
 import "abla/http/event"
@@ -52,23 +50,17 @@ fun main: int {
         println("FAIL ${answered} of 50 requests were answered")
         return 1
     }
-    if (most > 8) {
-        println("FAIL a pass that served one connection looked at the timeouts of ${most} (of ${IDLE + 1} open)")
+    if (most != 0) {
+        println("FAIL a complete request checked $most slots")
         return 1
     }
-    // One ready connection on top of the slots already touched takes
-    // the count to 150 (sparse) or 151 (dense) out of 301 open slots.
-    for (n in [149, 150]) {
-        for (i in 0 until n) server.deadlines.touched.append(i)
-        active.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
-        server.step(1000)
-        val expected = if (n == 149) 150 else IDLE + 1
-        if (server.timeoutChecks() != expected || server.deadlines.touched.size != 0) {
-            println("FAIL expected $expected timeout checks, got ${server.timeoutChecks()}")
-            return 1
-        }
-        if (!active.readResult(4096).hasData()) return 1
-    }
+    // A previous deadline may now be early (for instance after activity).
+    server.deadlines.next = server.passMilliseconds
+    server.step(0)
+    if (server.timeoutChecks() != IDLE + 1 || server.activeConnections() != IDLE + 1 ||
+        server.deadlines.next <= server.passMilliseconds) return 1
+    server.step(0)
+    if (server.timeoutChecks() != 0) return 1
     // No pass serves the idle connections; the idle timeout closes them all the same.
     val started = linuxMonotonicMilliseconds()
     while (server.activeConnections() > 0 && linuxMonotonicMilliseconds() - started < 5000) server.step(50)

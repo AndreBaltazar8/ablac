@@ -1,0 +1,161 @@
+// One stalled slot among busy peers. Keep the start times before the
+// server clears them on close, and compare with the pass that closed it.
+import "abla/io"
+import "abla/process/arguments"
+import "abla/integer"
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+import "abla/process/time"
+import "abla/text"
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+val request = "GET / HTTP/1.1\r\nHost: local\r\n\r\n"
+var blockOnce = false
+
+fun reply(request: HttpRequest): HttpResponse {
+    if (blockOnce) {
+        blockOnce = false
+        sleep(450)
+    }
+    httpText(if (request.path == "/big") "y".repeat(1500000) else "ok")
+}
+
+// SO_SNDBUF of 4096 on the listener: the connections it accepts take it, so a response the peer does not read stays queued in the server.
+trusted fun smallSendBuffer(descriptor: int): void {
+    val value = nativeByteBuffer(8)
+    value.store(0, 0)
+    value.store(1, 16)
+    value.store(2, 0)
+    value.store(3, 0)
+    linuxSyscall5(54, descriptor, 1, 7, nativePointerAddress(value.address), 4)
+    value.close()
+    return
+}
+
+// 0 idle, 1 incomplete head, 2 body, 3 blocked response,
+// 4 waiting for a second request, 5 chunk head with no body byte.
+private fun stalled(n: int, mode: int): bool {
+    val router = httpRouter()
+    router.get("/", reply)
+    router.get("/big", reply)
+    router.post("/", reply)
+    val opts = HttpEventServerOptions(n, 65536, 1048576, 2097152, 100000, 850, 2000000, 1000, 300, 600, 500)
+    val server = httpEventServer(router, ipv4Loopback(0), opts)
+    smallSendBuffer(server.listener.descriptor)
+    val peers: array<TcpConnection> = []
+    val port = server.localPort()
+    for (i in 0 until n) peers.append(tcpConnectIpv4("127.0.0.1", port, 2000))
+    for (i in 0 until 10) server.step(0)
+    if (server.activeConnections() != n) {
+        println("accepted ${server.activeConnections()} of $n")
+        return false
+    }
+    val accepted = server.lastActivityMilliseconds[0]
+    if (mode == 1) sleep(30)
+    if (mode == 1) peers[0].write("GET / HTTP/1.1\r\n")
+    if (mode == 2) peers[0].write("POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\na")
+    if (mode == 3) peers[0].write("GET /big HTTP/1.1\r\nHost: local\r\n\r\n")
+    if (mode == 4) {
+        sleep(30)
+        peers[0].write(request)
+    }
+    if (mode == 5) peers[0].write("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    server.step(0)
+    val started = server.passMilliseconds
+    if (mode == 1 && server.lastActivityMilliseconds[0] != started) return false
+    if (mode == 4 && (server.lastActivityMilliseconds[0] <= accepted || server.requestCounts[0] != 1)) return false
+    if ((mode == 1 || mode == 2 || mode == 5) && server.deadlines.requestStarted[0] != started) return false
+    if (mode == 3 && server.deadlines.outputStarted[0] != started) return false
+    val expiry = if (mode == 0) accepted + 850 else if (mode == 4) started + 850
+        else if (mode == 1) started + 300 else if (mode == 3) started + 500 else started + 600
+    if (server.deadlines.next <= 0 || server.deadlines.next > expiry) return false
+    val stop = monotonicMilliseconds() + 4000
+    while (server.passMilliseconds < expiry) {
+        if (server.descriptors[0] < 0) return false
+        for (i in 1 until n) peers[i].write(request)
+        sleep(40)
+        server.step(0)
+        if (monotonicMilliseconds() > stop) return false
+    }
+    val ok = server.descriptors[0] < 0 && server.activeConnections() == n - 1 &&
+        (n == 1 || server.requestCounts[1] > 0)
+    for (i in 0 until n) peers[i].close()
+    ok
+}
+
+// Model a complete request buffered before the drain. A blocked first
+// response would instead mark that slot closing and skip processSlot.
+private fun queuedInDrain(n: int): bool {
+    val router = httpRouter()
+    router.get("/big", reply)
+    val opts = HttpEventServerOptions(n, 65536, 1048576, 2097152, 100000, 0, 2000000, 4000, 0, 0, 350)
+    val server = httpEventServer(router, ipv4Loopback(0), opts)
+    smallSendBuffer(server.listener.descriptor)
+    val peers: array<TcpConnection> = []
+    for (i in 0 until n) peers.append(tcpConnectIpv4("127.0.0.1", server.localPort(), 2000))
+    for (i in 0 until 10) server.step(0)
+    if (server.activeConnections() != n) return false
+    server.inputs[0] = "GET /big HTTP/1.1\r\nHost: local\r\n\r\n"
+    server.passMilliseconds = 1
+    val before = monotonicMilliseconds()
+    server.beginDrain()
+    if (server.activeConnections() != 1 || server.outputs[0].size == 0 ||
+        server.deadlines.outputStarted[0] != 0 || server.deadlines.next != 1) return false
+    server.step(0)
+    val started = server.deadlines.outputStarted[0]
+    if (started < before || started != server.passMilliseconds) return false
+    while (server.activeConnections() > 0 && monotonicMilliseconds() - started < 2000) server.step(50)
+    val elapsed = server.passMilliseconds - started
+    val ok = server.activeConnections() == 0 && elapsed >= 350 && elapsed < 2000
+    for (i in 0 until n) peers[i].close()
+    ok
+}
+
+// Every ready socket shares the timestamp taken just after the wait.
+// The first handler runs past both deadlines before the others run.
+private fun sameBatch(): bool {
+    val router = httpRouter()
+    router.get("/", reply)
+    val opts = httpEventServerOptions().copy(idleTimeoutMilliseconds = 300, requestHeadTimeoutMilliseconds = 300)
+    val server = httpEventServer(router, ipv4Loopback(0), opts)
+    val clients: array<TcpConnection> = []
+    for (i in 0 until 4) {
+        clients.append(tcpConnectIpv4("127.0.0.1", server.localPort(), 2000))
+        clients[i].write("GET / HTTP/1.1\r\nHost: local\r\n")
+    }
+    for (i in 0 until 10) server.step(0)
+    for (i in 0 until 4) clients[i].write("\r\n")
+    blockOnce = true
+    server.step(100)
+    for (i in 0 until 4) {
+        clients[i].setNonblocking()
+        if (!clients[i].readResult(4096).hasData()) return false
+        clients[i].close()
+    }
+    true
+}
+
+fun main: int {
+    val largest = if (processArgumentCount() > 0) (processArgument(0).parseInt() ?? 0) else 1000
+    if (largest < 100 || largest > 1000) return 1
+    for (n in [1, 33]) {
+        if (!queuedInDrain(n)) {
+            println("FAIL drain connections=$n")
+            return 1
+        }
+    }
+    for (n in [1, 32, 33, largest]) {
+        for (mode in 0 until 6) {
+            if (!stalled(n, mode)) {
+                println("FAIL connections=$n clock=$mode")
+                return 1
+            }
+        }
+    }
+    if (!sameBatch()) return 1
+    println("http-event clock starts ok")
+    0
+}

@@ -2,8 +2,7 @@
 # A request sent a few bytes at a time costs the HTTP event servers time in proportion to its size, not its square (#1139 area 4):
 # the plain server (tests/cases/http-event/drip.ab) and the HTTPS server, here without TLS (drip-https.ab); and the request, head and response deadlines
 # (deadlines.ab, deadlines-https.ab, late.ab); and the server-wide budget of buffered request bytes, HTTP/1 and HTTP/2 (budget.ab); and the request line of a streaming
-# route's head (stream-line.ab) and its chunked body's framing (stream-chunked.ab); and a graceful shutdown (SIGTERM) ending run() (shutdown.ab); and a pass looking at the timeouts of the connections it
-# served, not of every open one (pass-cost.ab); and one onAbort for a streaming exchange whose body passes the route's limit, when the client then
+# route's head (stream-line.ab) and its chunked body's framing (stream-chunked.ab); and a graceful shutdown (SIGTERM) ending run() (shutdown.ab); and deadline starts and idle passes (clock-starts.ab, pass-cost.ab); and one onAbort for a streaming exchange whose body passes the route's limit, when the client then
 # closes or sends the rest (stream-abort.ab); and a paused streaming exchange whose output waits (stuck-output.ab).
 # Usage: tools/test-http-event-drip.sh [compiler]
 set -euo pipefail
@@ -14,13 +13,30 @@ cd "$root"
 out=build/http-event-drip
 rm -rf "$out"
 mkdir -p "$out"
-for case in "replies:http-event replies ok" "short-receive:http-event short receive ok" "partial:http-event partial ok" "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "late:http-event late ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "stream-chunked:http-event stream-chunked ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "stream-abort:http-event stream-abort ok" "stuck-output:http-event stuck-output ok"; do
+for case in "replies:http-event replies ok" "short-receive:http-event short receive ok" "partial:http-event partial ok" "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "late:http-event late ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "stream-chunked:http-event stream-chunked ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "clock-starts:http-event clock starts ok" "stream-abort:http-event stream-abort ok" "stuck-output:http-event stuck-output ok"; do
     name=${case%%:*} expected=${case#*:}
     "$compiler" build "tests/cases/http-event/$name.ab" -o "$out/$name" --no-cache
     # A shutdown that is never seen leaves run() running: 30 s, not the runner's default 600, says so.
     seconds=600
     [[ $name == shutdown ]] && seconds=30
-    result=$(ABLA_MAX_SECONDS=$seconds "$root/tools/run-limited.sh" "$out/$name") || { echo "http-event-drip: $name: $result" >&2; exit 1; }
+    [[ $name == clock-starts ]] && seconds=90
+    result=$(
+        # The 1,000 loopback connections have both endpoints in this process.
+        args=()
+        if [[ $name == clock-starts ]]; then
+            hard=$(ulimit -Hn)
+            needed=2048
+            if [[ $hard != unlimited ]] && (( hard < needed )); then needed=$hard; fi
+            if [[ $(ulimit -Sn) != unlimited ]] && (( $(ulimit -Sn) < needed )); then
+                ulimit -Sn "$needed" || exit 1
+            fi
+            count=$(( (needed - 48) / 2 ))
+            echo "clock-starts: largest group $count peers" >&2
+            (( count >= 100 )) || { echo "clock-starts needs room for at least 100 peers" >&2; exit 1; }
+            args=("$count")
+        fi
+        ABLA_MAX_SECONDS=$seconds "$root/tools/run-limited.sh" "$out/$name" "${args[@]}"
+    ) || { echo "http-event-drip: $name: $result" >&2; exit 1; }
     [[ $result == "$expected" ]] || { echo "http-event-drip: $name: $result" >&2; exit 1; }
     echo "$result"
 done
