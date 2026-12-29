@@ -163,7 +163,7 @@ errors() {
     awk -v file="$2" -v kind="$3" '
         function flush() { if (pending != "") print pending "@none"; pending = "" }
         function ends(text, tail) { return length(text) >= length(tail) && substr(text, length(text) - length(tail) + 1) == tail }
-        function own(path) { return kind == "fmt" ? path == "<memory>" : (path == file || ends(path, "/" file)) }
+        function own(path) { return path == file || ends(path, "/" file) }
         kind == "fmt" && NR == 1 && /^error\[E_FORMAT\]: .*: input has syntax errors: error\[E_[A-Z_]+\]: / {
             sub(/^.*: input has syntax errors: /, ""); heading = 1 }
         /^error\[E_[A-Z_]+\]: / { flush(); if (summaries) bad++; pending = $0; sub(/^error\[/, "", pending); sub(/\].*/, "", pending)
