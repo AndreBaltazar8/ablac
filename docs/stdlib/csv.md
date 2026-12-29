@@ -25,9 +25,11 @@ fun totalUnits(text: string): Result<int> {
     val table = csvRows(text, header = true) ?? return
     val column = csvColumnIndex(table.header, "units") ?? return
     var total = 0
+    var record = 1 // header
     for (row in table.rows) {
-        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Expected a signed 64-bit integer")
-        total = total.addChecked(units) ?? return failed<int>("sales.overflow", "Unit total is out of range")
+        record = record + 1
+        val units = row[column].parseInt() ?? return failed<int>("sales.units", "Record $record, units: expected a signed 64-bit integer")
+        total = total.addChecked(units) ?? return failed<int>("sales.overflow", "Record $record, units: total is out of range")
     }
     Ok(total)
 }
@@ -52,9 +54,12 @@ fun main: int {
 ```
 
 This prints `units: 5`. File and data errors go to standard error and exit
-with status 1. To name the physical line of a bad cell, use
+with status 1. Change the second data row's units to `?` and run again.
+You'll see `sales.csv: Record 3, units: expected a signed 64-bit integer`.
+Count records even when a quoted field contains a newline. To name the physical line of a bad cell, use
 [`csvReader`](#paste-csv-into-the-playground) and `reader.rowLine()`. A quoted
-newline can put the next record several lines down.
+newline can put the next record several lines down. For output, see
+[Align a table](text.md#align-a-table).
 
 `csvRows(text: string, header: bool = false): Result<CsvTable>` returns a
 table with `rows: array<array<string>>` and `header: array<string>?`. By

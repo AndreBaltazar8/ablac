@@ -155,6 +155,39 @@ fun main {
 Positions and lengths are in bytes, matching `size` and `slice`. Case mapping
 and trimming are ASCII-only, so UTF-8 text passes through unchanged.
 
+## Align a table
+
+`padEnd` counts bytes. For names like Café, measure the displayed names
+first, then add spaces. Show tabs and line breaks as text before measuring.
+This assumes one cell per code point. Combining marks, emoji and wide
+characters can break that assumption. Reject other control characters
+before printing untrusted input to a terminal.
+
+```abla
+import "abla/io"
+import "abla/math"
+import "abla/text"
+
+fun label(s: string): string =
+    s.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+
+fun main {
+    val names = ["Café", "Tea\nhot", "A\r\tB"]
+    val units = [3, 5, 7]
+    var width = 0
+    for (name in names) width = max(width, label(name).codePointCount())
+    for (i in 0 until names.size) {
+        val text = label(names[i])
+        val gap = " ".repeat(width - text.codePointCount() + 2)
+        println("$text$gap${units[i]}")
+    }
+}
+// output:
+// Café      3
+// Tea\nhot  5
+// A\r\tB    7
+```
+
 ## `abla/text`: Unicode
 
 Strings are byte sequences. These functions read them as UTF-8, explicitly:

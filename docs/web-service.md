@@ -16,9 +16,14 @@ Here `--fast` shortens the build of both programs. Before shipping, run
 `ablac build api.ab -o api && ablac test stock.test.ab` to test the optimized service.
 
 For a [browser client](browser.md) use the same origin for the API and
-the generated files. For persistent state, see [a PostgreSQL context](networking.md#share-one-postgresql-connection).
+the generated files. For persistent state, see [a PostgreSQL context](networking.md#share-one-postgresql-connection)
+or [bind a value and read a count with SQLite](packages.md#call-sqlite-and-receive-a-row).
 
 ## Decode and validate before changing state
+
+Here `stringOrNull` gives one answer for a missing field, JSON null and a
+wrong type. To tell clients which field failed and why, see
+[decode into a class](json.md#read-an-array-of-records).
 
 The two parsers report failure differently.
 
@@ -306,6 +311,11 @@ fun main: int {
 ```
 
 ## Test a handler without a socket
+
+For a database test, [label setup with `expect` and close the database
+even on failure](packages.md#call-sqlite-and-receive-a-row). For a file,
+[use a private directory](stdlib/testing.md#give-a-test-a-private-directory)
+and remove only files the test created.
 
 To check just the JSON handler, save this as `dispatch.test.ab` beside
 `api.ab` and run `ablac test --fast dispatch.test.ab`. Importing the service

@@ -75,7 +75,12 @@ the background collector, an explicit import of the runtime platform, or
 an OpenSSL ABI module use the regular runtime build. With
 `ABLA_KEEP_LLVM_TEXT=1`, the retained LLVM module includes the runtime.
 
-`ablac run` compiles the program in process, runs the `--o1` IR pipeline on it
+If the project lists libraries in `nativeLibraries`, `ablac run` and
+`ablac run --fast` automatically use `--built` so the linker can resolve
+their symbols. For watched rebuilds use `ablac serve`. The in-process
+options `--live`, `--watch` and `--jit` require a program without these libraries.
+
+Otherwise `ablac run` compiles the program in process, runs the `--o1` IR pipeline on it
 (`--jit` names this default) and calls it through LLVM
 ORC. Its `argv[0]` is the source path. With `--fast`, both the first run and
 any live reload use a shorter IR pipeline and skip optional machine-code
@@ -745,7 +750,7 @@ different execution backend for that IR and must pass interpreter/JIT parity.
 
 ### Live run: `ablac run` (`--no-live` to opt out)
 
-`ablac run` (with the default `--o1` or with `--fast`) runs the program so that its functions can be redefined
+In-process `ablac run` (with the default `--o1` or with `--fast`) runs the program so that its functions can be redefined
 while it runs. It is the default where live mode is supported, x86-64 Linux and macOS (decision #65); `--no-live`
 runs it as before, and elsewhere `run` is not live unless `--live` asks (no ablac is built for AArch64 Linux). `--built` and
 `--release` ignore both without a warning, and `ablac build` and `ablac test` never build this way.

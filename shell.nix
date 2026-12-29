@@ -85,6 +85,7 @@ pkgs.mkShell {
 
   shellHook = ''
     export ABLAC_DEV_SHELL=1
+    export ABLA_DOC_SQLITE_LIB="${pkgs.lib.getLib pkgs.sqlite}/lib"
     ${pkgs.lib.optionalString androidTests ''
       export ABLA_ANDROID_NDK="${androidInputs}/ndk"
       export ABLA_BIONIC_ROOT="${androidInputs}/bionic"

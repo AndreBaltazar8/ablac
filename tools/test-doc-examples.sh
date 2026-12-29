@@ -16,6 +16,7 @@
 #                      always fails)
 #   ```abla run driver=web-service build api.ab beside the integration test
 #   ```abla run driver=sales, count or https-total  check success and error exits
+#   ```abla run driver=sqlite     link the SQLite example with the shell's library
 #   ```abla run driver=tcp-lines   run the turn-based server with two loopback clients
 #   ```abla run driver=http-workers  check two Linux workers sharing a port
 #   ```abla run driver=request-log   check access records from a loopback server
@@ -104,6 +105,10 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
     local mode=$1 source=$2 location=$3 dir=$4
     local binary=$dir/program log=$dir/build.log status has_main=0
     local emit=()
+    if [[ $mode == sqlite && -n ${ABLA_DOC_SQLITE_LIB:-} ]]; then
+        export LIBRARY_PATH="$ABLA_DOC_SQLITE_LIB${LIBRARY_PATH:+:$LIBRARY_PATH}"
+        export LD_LIBRARY_PATH="$ABLA_DOC_SQLITE_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
     if grep -qE '^[[:space:]]*fun main\b' "$source"; then has_main=1; fi
     # A library-shaped example (no main) is built as an object file.
     if ((has_main == 0)); then emit=(--emit object); binary=$dir/program.o; fi
@@ -302,6 +307,7 @@ for doc in "$@"; do
         case $info in
             "abla run driver=sales"|"abla run driver=count"|"abla run driver=https-total") mode=${info#*=} ;;
         esac
+        if [[ $info == "abla run driver=sqlite" ]]; then mode=sqlite; fi
         if [[ $info == "abla run driver=private-dir" ]]; then mode=private-dir; fi
         if [[ $info == "abla run driver=web-service" ]]; then mode=web-service; fi
         if [[ $info == "abla run driver=tcp-lines" ]]; then mode=tcp-lines; fi

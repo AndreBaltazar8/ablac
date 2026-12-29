@@ -356,23 +356,27 @@ native dependencies; dependency manifests do not silently add linker inputs.
 
 ### Call SQLite and receive a row
 
-On hosted x86-64 Linux, use the installed SQLite 3 library to query an
-in-memory database. This example needs the development library
-(`libsqlite3.so`). Put this in `abla.toml`.
+On x86-64 Linux, install the SQLite 3 development library. If the
+linker cannot find `-lsqlite3`, set `LIBRARY_PATH` to the directory
+containing `libsqlite3.so` for the build. If the executable cannot load
+the library, set `LD_LIBRARY_PATH` for that process. Use the bare library
+name in `abla.toml`.
 
-```toml
+```toml file=abla.toml
 name = "sqlite-demo"
 version = "0.1.0"
 entry = "main.ab"
 nativeLibraries = ["sqlite3"]
 ```
 
-Save this as `main.ab`. The library's header is the authority for the
-argument and result types. C's `int` is `i32` here. Abla's `int` is 64 bits.
-The callback uses it for the three pointer-sized arguments on this target.
+Save this as `main.ab` and run `ablac run`. The table lives only until
+the connection closes, so each run starts empty. The library's header
+gives the argument types. C's `int` is `i32`. The callback receives
+pointer-sized arguments as Abla `int` on this target.
 
-```abla fragment
-import "abla/io"
+```abla run driver=sqlite
+import "abla/test"
+import "abla/text"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "abla/unsafe/native/function-address"
@@ -380,53 +384,70 @@ import "abla/unsafe/native/function-address"
 trusted extern:"c" fun sqlite3_open(name: cstring, db: i64*): i32
 trusted extern:"c" fun sqlite3_close(db: i64*): i32
 trusted extern:"c" fun sqlite3_exec(db: i64*, sql: cstring, row: i64*, ctx: i64*, error: i64*): i32
+trusted extern:"c" fun sqlite3_prepare_v2(db: i64*, sql: cstring, n: i32, stmt: i64*, tail: i64*): i32
+trusted extern:"c" fun sqlite3_bind_text(stmt: i64*, index: i32, text: cstring, n: i32, cleanup: i64*): i32
+trusted extern:"c" fun sqlite3_step(stmt: i64*): i32
+trusted extern:"c" fun sqlite3_finalize(stmt: i64*): i32
 
-trusted fun readRow(ctx: int, count: i32, values: int, names: int): i32 {
-    if (count != 1 || values == 0) return 1
+trusted fun insertName(db: i64*, name: string): bool {
+    if (name.contains("\u{0}") || !name.isValidUtf8()) return false
+    val none = nativeNullPointer()
+    val slot = nativePointerCell(none)
+    if (sqlite3_prepare_v2(db, "INSERT INTO users VALUES (?)", -1, slot.address, none) != 0) return false
+    val stmt = slot.load()
+    val copy = nativePointerFromAddress(-1) // SQLITE_TRANSIENT
+    val bound = sqlite3_bind_text(stmt, 1, name, -1, copy) == 0
+    val done = bound && sqlite3_step(stmt) == 101 // SQLITE_DONE
+    val closed = sqlite3_finalize(stmt)
+    done && closed == 0
+}
+
+trusted fun readRow(ctx: int, columns: i32, values: int, names: int): i32 {
+    if (columns != 1 || values == 0) return 1
     val first = nativeView(values, 8).loadI64(0)
     if (first == 0) return 1
-    println(nativeCString(nativePointerFromAddress(first)))
-    0
+    val count = nativeCString(nativePointerFromAddress(first)).parseInt() ?? return 1
+    if (nativeView(ctx, 8).storeI64(0, count)) 0 else 1
 }
 
-trusted fun main: int {
+trusted fun demo(): int? {
     val none = nativeNullPointer()
-    val cell = nativePointerCell(none)
-    val opened = sqlite3_open(":memory:", cell.address)
-    val db = cell.load()
-    if (pointerIsNull(db)) return 1
+    val slot = nativePointerCell(none)
+    val opened = sqlite3_open(":memory:", slot.address)
+    val db = slot.load()
+    if (pointerIsNull(db)) return null
+    val result = nativeByteBuffer(8)
+    result.storeI64(0, -1)
     val row = nativePointerFromAddress(nativeFunctionAddress(readRow))
-    val rc = if (opened == 0) sqlite3_exec(db, "SELECT 'Zoë'", row, none, none) else opened
+    val ready = opened == 0 && sqlite3_exec(db, "CREATE TABLE users(name TEXT UNIQUE)", none, none, none) == 0
+    val ok = expect(ready, "open a fresh database and create users") &&
+        insertName(db, "Zoë O'Brien") &&
+        !insertName(db, "Zoë O'Brien") &&
+        sqlite3_exec(db, "SELECT count(*) FROM users", row, result.address, none) == 0
     val closed = sqlite3_close(db)
-    if (rc == 0 && closed == 0) 0 else 1
+    val count = result.loadI64(0)
+    result.close()
+    if (ok && closed == 0) count else null
 }
+
+fun main: int {
+    expectEqual(demo() ?? -1, 1, "one user after a duplicate insert")
+    testsPassed()
+}
+// output:
+// 2 checks, 0 failed
 ```
 
-`nativePointerCell` owns the slot where SQLite writes the handle. Close
-the database separately, even if opening it returned an error with a
-non-null handle. The SQL here is fixed. For user input use prepared
-statements with bound parameters.
+Bind text to `?` so a quote stays part of the name. `SQLITE_TRANSIENT`
+asks SQLite to copy it before the native call returns. The length
+`-1` stops at NUL, so reject embedded NUL first. The second insert tests
+the unique constraint. Finalize the statement even on failure.
 
-`nativeFunctionAddress` gives SQLite a C entry for a named function.
-No `@export` is needed. SQLite calls it before `sqlite3_exec` returns.
-The column pointers belong to SQLite and expire when the callback
-returns. Check for SQL NULL before copying the first column with
-`nativeCString`. A `cstring` parameter converts text in the other direction,
-adding a NUL terminator. An embedded NUL ends the text seen by C.
-
-Both builds print `Zoë`.
-
-```sh
-ablac build --project . -o query
-./query
-ablac build --project . --fast -o query-fast
-./query-fast
-```
-
-For a library outside the system search path, set `LIBRARY_PATH` to its
-directory when building and `LD_LIBRARY_PATH` when running. The manifest
-takes the bare name `sqlite3`, without a directory, `lib` prefix or `.so`
-suffix.
+`nativeFunctionAddress` supplies the callback without `@export`. SQLite
+calls it before `sqlite3_exec` returns. Check for SQL NULL and copy the
+column with `nativeCString` while it is valid. The callback stores the
+count in the caller's eight-byte buffer. The pointer cell owns only
+the slot. Close a non-null database handle even if opening failed.
 
 ### A local C archive
 

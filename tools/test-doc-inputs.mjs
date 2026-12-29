@@ -33,8 +33,9 @@ if (mode === "count") {
     const file = resolve(cwd, "sales.csv");
     await check([], 0, /^units: 5\n$/, /^$/);
     for (const [data, error] of [
-        ["units\n?", /^sales\.csv: Expected a signed 64-bit integer\n$/],
-        ["units\n9223372036854775807\n1", /^sales\.csv: Unit total is out of range\n$/],
+        ["units\n?", /^sales\.csv: Record 2, units: expected a signed 64-bit integer\n$/],
+        ['name,units\n"green\ntea",1\nOil,?', /^sales\.csv: Record 3, units: expected a signed 64-bit integer\n$/],
+        ["units\n9223372036854775807\n1", /^sales\.csv: Record 3, units: total is out of range\n$/],
         ["sku\n1", /^sales\.csv: .+\n$/],
         ['units\n"unclosed', /^sales\.csv: .+\n$/],
     ]) {
