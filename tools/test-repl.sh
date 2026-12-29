@@ -53,7 +53,23 @@ printf ':help\n:nope 1\n20 + 22\n  :quit \n20 + 1\n' | session commands 300 &
 commands=$!
 # A diagnostic names its place in the entry (line and column of what was typed), never the session's hidden source
 # file: in a declaration over lines, in an expression, and at the end of one cut short.
-printf 'fun f(): int {\n    return missing\n}\n1 + nope\n(2 *\n\n:quit\n' | session diagnostics 300 &
+session diagnostics 300 <<'AB' &
+fun f(): int {
+    return missing
+}
+1 + nope
+(2 *
+
+fakeCall(2)
+"hey".badMethod()
+"hey".zz
+3 + "no"
+fun wrong(): int {
+    val x = 1
+    return x === 1
+}
+:quit
+AB
 diagnostics=$!
 # Each line compiles in a child compiler (about half a second, most of it
 # the runtime, on an idle machine), so 32 generations stay within the memory
@@ -91,6 +107,24 @@ if ((live)); then
     printf ':load %s\nnorm1(Point(2, 3))\nloadedMain()\n:load %s\nnorm1(Point(2, 3))\n:load %s\n:load\n:quit\n' \
         "$base.load/lib.ab" "$base.load/broken.ab" "$base.load/none.ab" | session load 300 &
     loading=$!
+    # The body only reaches the ownership checker when called in a later
+    # entry. Redefining earlier also invalidates a previous declaration.
+    session prior 300 <<'AB' &
+val thing: int = "wrong"
+fun broken(): int {
+    val source = [42]
+    val first = move(source)
+    val second = move(source)
+    first[0] + second[0]
+}
+broken()
+fun earlier(): int = 1
+fun dependent(): int = earlier()
+fun earlier(): string = "x"
+dependent()
+:quit
+AB
+    prior=$!
 fi
 waited recovery "$recovery"
 waited definitions "$definitions"
@@ -99,6 +133,12 @@ waited commands "$commands"
 waited diagnostics "$diagnostics"
 waited generations "$generations"
 if ((live)); then
+    waited prior "$prior"
+    history_err=$(< "$base.prior.err")
+    [[ $history_err == *$'error[E_SEMANTIC]: `thing` is declared as `int`, but its initial value is `string`.\n  --> entry:1:18'* &&
+        $history_err == *$'error[E_OWNERSHIP]: In `broken`, `source` is used after it was moved.\n  --> in another entry: `val second = move(source)`\nnote: `source` was moved here\n  --> in another entry: `val first = move(source)`'* &&
+        $history_err == *$'error[E_SEMANTIC]: `dependent` must return `int`, but its result is `string`.\n  --> in another entry: `fun dependent(): int = earlier()`'* ]] ||
+        { cat "$base.prior.err" >&2; exit 1; }
     waited state "$state"
     waited panic "$panicking"
     waited refused "$refused"
@@ -119,7 +159,8 @@ if ((live)); then
         { echo 'repl (classes): a class could not be added, or a changed one was not refused' >&2; cat "$base.classes.out" "$base.classes.err" >&2; exit 1; }
     waited load "$loading"
     [[ $(< "$base.load.out") == "abla> loaded 4 declarations from $base.load/lib.ab (its main is loadedMain())"$'\nabla> 5\nabla> main ran\n0\nabla> abla> 5\nabla> abla> abla> ' ]] &&
-        grep -q 'identifier:missing' "$base.load.err" && grep -q "^:load: no such file: $base.load/none.ab\$" "$base.load.err" &&
+        grep -Fq 'No value called `missing` is visible here.' "$base.load.err" &&
+        grep -Fq 'detail: identifier:missing' "$base.load.err" && grep -q "^:load: no such file: $base.load/none.ab\$" "$base.load.err" &&
         grep -q '^:load needs a file' "$base.load.err" ||
         { echo 'repl (load): a file was not loaded as declarations, or a broken one changed the session' >&2; cat "$base.load.out" "$base.load.err" >&2; exit 1; }
 fi
@@ -134,9 +175,20 @@ diagnostics_err=$(< "$base.diagnostics.err")
 # The place comes right after the sentence, and the code after the help.
 [[ $diagnostics_err == *$'error[E_SEMANTIC]: No value called `missing` is visible here.\n  --> entry:2:12\nhelp: Check its spelling or declare it before use.\ndetail: identifier:missing\n'* &&
     $diagnostics_err == *$'error[E_SEMANTIC]: No value called `nope` is visible here.\n  --> entry:1:5\nhelp: Check its spelling or declare it before use.\ndetail: identifier:nope\n'* &&
+    $diagnostics_err == *$'No function or class called `fakeCall` is visible here.\n  --> entry:1:1\nhelp: Check the spelling and imports.\ndetail: call.target:fakeCall'* &&
+    $diagnostics_err == *$'No method called `badMethod` is visible on `string`.\n  --> entry:1:7\nhelp: Check its spelling and any extension imports.'* &&
+    $diagnostics_err == *$'`string` has no visible field called `zz`.\n  --> entry:1:7'* &&
+    $diagnostics_err == *$'`+` cannot add an `int` and a `string`.\n  --> entry:1:1\nhelp: `+` joins two strings.'* &&
+    $diagnostics_err == *$'Abla has no `===`. Use `==`.\n  --> entry:3:16'* &&
     $(grep -c '^  --> entry:1:5$' <<< "$diagnostics_err") -ge 2 ]] &&
     ! grep -qE 'abla-repl-source|^source\[|LLVM compilation failed|@[0-9]+$' <<< "$diagnostics_err" ||
     { echo 'repl (diagnostics): a diagnostic did not name its place in the entry, or showed the session source file' >&2; cat "$base.diagnostics.out" "$base.diagnostics.err" >&2; exit 1; }
+# Stable codes are for detail lines. A missing source-keyed sentence
+# used to put the raw code (sometimes with a session offset) first.
+if grep -E '^error\[[^]]+\]: [a-z_][a-zA-Z0-9_-]*([.:@][a-zA-Z0-9_-]+)+(:|$)' "$base".*.err; then
+    echo 'repl: internal code used as an error heading' >&2
+    exit 1
+fi
 commands_out=$(< "$base.commands.out")
 [[ $commands_out == 'abla> Commands:'* && $commands_out == *$'\n  :reset '* && $commands_out == *$'\nabla> abla> 42\nabla> ' ]] &&
     [[ $(< "$base.commands.err") == 'unknown command :nope (:help lists them)' ]] ||

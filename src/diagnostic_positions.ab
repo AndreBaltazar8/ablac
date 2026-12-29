@@ -158,10 +158,16 @@ private fun bootstrapDiagnosticSpelling(line: string): string {
 
 fun bootstrapCommandLineDiagnostics(raw: string): string {
     var sources = BootstrapDiagnosticSources([], [], [])
-    val records = bootstrapDiagnosticPositionsIn(raw, sources)
+    // A REPL entry replaces the source record and drops the absolute
+    // offset. Resolve the sentence (and any token-based repair) while
+    // both parts of the original lookup key are still available.
+    val entry = !bootstrapLegacyDiagnostics && bootstrapDiagnosticInEntry()
+    val diagnostics = bootstrapGenericDiagnostics(raw)
+    val records = bootstrapDiagnosticPositionsIn(
+        if (entry) bootstrapRenderHumanDiagnostics(diagnostics, sources) else diagnostics, sources)
     // Deduplicate the final repairs. Two identical condition errors may need
     // different advice when only one was an assignment.
-    val positioned = if (bootstrapLegacyDiagnostics) records else bootstrapRenderHumanDiagnostics(records, sources)
+    val positioned = if (bootstrapLegacyDiagnostics || entry) records else bootstrapRenderHumanDiagnostics(records, sources)
     val seen: Map<string, bool> = Map()
     val pieces: array<string> = []
     var source = ""
@@ -632,16 +638,6 @@ fun bootstrapRecordSentence(line: string, specific: BootstrapDiagnosticSentence?
     val parts = bootstrapDiagnosticSpelling(line.slice(start + 3, line.size)).split(":")
     val at = parts[0].indexOf("@")
     if (at >= 0) parts[0] = parts[0].slice(0, at)
-    // A REPL entry has already been remapped to its own line and column,
-    // so the original source-keyed sentence may no longer be available.
-    if (parts[0] == "identifier") {
-        val name = bootstrapRecordWord(parts, 1, "")
-        if (name != "") {
-            val advice = "Check its spelling or declare it before use."
-            return BootstrapDiagnosticSentence("No value called $name is visible here.",
-                "no value called $name is visible here. $advice", advice)
-        }
-    }
     val text = bootstrapRecordText(parts)
     if (text == "") specific else BootstrapDiagnosticSentence(text)
 }
@@ -757,7 +753,8 @@ fun bootstrapDiagnosticInEntry(): bool {
 
 // `line` without a trailing `@<offset>` when it is a REPL entry's diagnostic.
 fun bootstrapDiagnosticEntryMessage(line: string): string {
-    if (bootstrapDiagnosticEntryPath == "" || !(line.startsWith("error[") || line.startsWith("warning["))) return line
+    if (bootstrapDiagnosticEntryPath == "" || !(line.startsWith("error[") || line.startsWith("warning[") ||
+        line.startsWith("detail: "))) return line
     var at = line.size
     while (at > 0 && line[at - 1] >= 48 && line[at - 1] <= 57) at = at - 1
     if (at < line.size && at > 0 && line[at - 1] == 64) line.slice(0, at - 1) else line
@@ -782,12 +779,10 @@ fun bootstrapDiagnosticEntryPlace(contents: string, offset: int): string {
 
 fun bootstrapDiagnosticPositions(raw: string): string {
     var sources = BootstrapDiagnosticSources([], [], [])
-    bootstrapDiagnosticPositionsIn(raw, sources)
+    bootstrapDiagnosticPositionsIn(bootstrapGenericDiagnostics(raw), sources)
 }
 
-private fun bootstrapDiagnosticPositionsIn(raw: string, var sources: BootstrapDiagnosticSources): string {
-    // A place in a generic's instance is its generic's (generic_types.ab).
-    val diagnostics = bootstrapGenericDiagnostics(raw)
+private fun bootstrapDiagnosticPositionsIn(diagnostics: string, var sources: BootstrapDiagnosticSources): string {
     bootstrapDiagnosticEntryFromEnvironment()
     // The text is collected in pieces and joined once: appending each line to one string copied it every time.
     val pieces: array<string> = []
