@@ -10,7 +10,9 @@ import "abla/bytes"
 import "abla/text"
 import "abla/array"
 
-// ---- the tables (generated from RFC 7541 appendices A and B by tools/gen-hpack-tables.sh; do not edit) ----
+// ---- the tables (from RFC 7541 appendices A and B; do not edit) ----
+// The codec does not read these four after the program starts: a program can write an array's elements, so threads may not share one.
+// It reads strings made from them below, which nothing can change, so a server can run in `thread { }`.
 val HPACK_STATIC_NAMES: array<string> = [
     ":authority",
     ":method",
@@ -673,8 +675,6 @@ private fun hpackOverLimit(error: string): HpackBlock = HpackBlock(false, [], er
 // A tree built once from the code table: node n has children left[n] (bit 0) and right[n] (bit 1); a leaf stores symbol + 1 in `leaf`.
 private class HpackTree(val left: array<int>, val right: array<int>, val leaf: array<int>)
 
-private val hpackTree: HpackTree = hpackBuildTree()
-
 private fun hpackBuildTree(): HpackTree {
     val left: array<int> = [0]
     val right: array<int> = [0]
@@ -700,15 +700,43 @@ private fun hpackBuildTree(): HpackTree {
     HpackTree(left, right, leaf)
 }
 
+// Each byte's code length, a byte each.
+private val hpackHuffmanLengths: string = hpackBuildHuffmanLengths()
+
+private fun hpackBuildHuffmanLengths(): string {
+    var bytes = byteBuffer()
+    for (symbol in 0 until 256) bytes.appendByteValue(HPACK_HUFFMAN_LENGTHS[symbol])
+    bytes.toText()
+}
+
+// Each byte's code, four bytes each, the lowest first: a code of at most 8 bits (letters, digits, common punctuation) is one load.
+private val hpackHuffmanCodes: string = hpackBuildHuffmanCodes()
+
+private fun hpackBuildHuffmanCodes(): string {
+    var bytes = byteBuffer()
+    for (symbol in 0 until 256) {
+        val code = HPACK_HUFFMAN_CODES[symbol]
+        for (at in 0 until 4) bytes.appendByteValue((code >> (at * 8)) & 255)
+    }
+    bytes.toText()
+}
+
 /** The Huffman coding of `text`: the bytes, the last byte padded with the high bits of EOS (all ones). */
 fun hpackHuffmanEncode(text: string): string {
+    val lengths = hpackHuffmanLengths
+    val codes = hpackHuffmanCodes
     var buffer = byteBuffer()
     var accumulator = 0
     var bits = 0
     for (i in 0 until text.size) {
         val symbol = text[i]
-        accumulator = (accumulator << HPACK_HUFFMAN_LENGTHS[symbol]) | HPACK_HUFFMAN_CODES[symbol]
-        bits = bits + HPACK_HUFFMAN_LENGTHS[symbol]
+        val length = lengths[symbol]
+        var code = codes[symbol * 4]
+        if (length > 8) {
+            code = code | (codes[symbol * 4 + 1] << 8) | (codes[symbol * 4 + 2] << 16) | (codes[symbol * 4 + 3] << 24)
+        }
+        accumulator = (accumulator << length) | code
+        bits = bits + length
         while (bits >= 8) {
             buffer.appendByteValue((accumulator >> (bits - 8)) & 255)
             bits = bits - 8
@@ -720,8 +748,9 @@ fun hpackHuffmanEncode(text: string): string {
 }
 
 private fun hpackHuffmanLength(text: string): int {
+    val lengths = hpackHuffmanLengths
     var bits = 0
-    for (i in 0 until text.size) bits = bits + HPACK_HUFFMAN_LENGTHS[text[i]]
+    for (i in 0 until text.size) bits = bits + lengths[text[i]]
     (bits + 7) / 8
 }
 
@@ -729,86 +758,97 @@ private fun hpackHuffmanLength(text: string): int {
  *  longer than 7 bits or not all ones, a code that leads nowhere) or one that would decode to more than `limit`. */
 private class HpackText(val ok: bool, val text: string, val limit: bool)
 
-// Decoding four bits at a time, from the tree once (as nghttp2 does). For the node a decode has reached and the next four bits, at
-// index node * 16 + bits: the node they lead to, the symbol they complete on the way (HPACK_NIBBLE_NONE for none; every code is at
-// least 5 bits long, so there is at most one), and whether they lead nowhere or to EOS. And for each node whether a string may end
-// there: the bits since the last symbol are at most 7, all ones (a prefix of EOS). The decode walked the tree a bit at a time, eight
-// steps a byte: 57k of the 110k instructions of an h2c request with a 100-byte path.
-private class HpackNibbles(val next: array<int>, val symbol: array<int>, val fail: array<bool>, val ending: array<bool>)
+// Decoding four bits at a time, from the tree once (as nghttp2 does). A state is a node of the tree that is not a leaf: there are 256,
+// so it fits a byte. For the state a decode has reached and the next four bits, at index state * 16 + bits, a byte each: the state they
+// lead to; HPACK_NIBBLE_KINDS on, what happens on the way (HPACK_NIBBLE_SYMBOL: they complete a symbol, at most one as every code is at
+// least 5 bits long; HPACK_NIBBLE_FAIL: they lead nowhere or to EOS); and HPACK_NIBBLE_SYMBOLS on, that symbol. A string may end where the bits since the last symbol
+// are at most 7, all ones (a prefix of EOS): those are states 0 to 7. The decode walked the tree a bit at a time, eight steps a byte: 57k
+// of the 110k instructions of an h2c request with a 100-byte path.
+private val HPACK_NIBBLE_KINDS = 4096
+private val HPACK_NIBBLE_SYMBOLS = 8192
+private val HPACK_NIBBLE_SYMBOL = 1
+private val HPACK_NIBBLE_FAIL = 2
+private val HPACK_LAST_ENDING_STATE = 7
 
-private val HPACK_NIBBLE_NONE = -1
+private val hpackNibbles: string = hpackBuildNibbles()
 
-private val hpackNibbles: HpackNibbles = hpackBuildNibbles()
-
-private fun hpackBuildNibbles(): HpackNibbles {
-    val tree = hpackTree
-    val nodes = tree.left.size
-    val next = filledArray(nodes * 16, 0)
-    val symbol = filledArray(nodes * 16, HPACK_NIBBLE_NONE)
-    val fail = filledArray(nodes * 16, false)
-    val ending = filledArray(nodes, false)
-    ending[0] = true
+private fun hpackBuildNibbles(): string {
+    val tree = hpackBuildTree()
+    // The states' nodes: the root and the seven after it on the way to EOS first, then the others.
+    val nodes: array<int> = []
+    val states = filledArray(tree.left.size, -1)
     var ones = 0
-    var depth = 0
-    while (depth < 7 && tree.right[ones] != 0) {
+    while (nodes.size <= HPACK_LAST_ENDING_STATE) {
+        states[ones] = nodes.size
+        nodes.append(ones)
         ones = tree.right[ones]
-        depth = depth + 1
-        ending[ones] = true
     }
-    for (state in 0 until nodes) {
-        if (state == 0 || tree.leaf[state] == 0) {
-            for (bits in 0 until 16) {
-                val index = state * 16 + bits
-                var node = state
-                var step = 0
-                while (step < 4) {
-                    val one = (bits >> (3 - step)) & 1
-                    node = if (one == 1) tree.right[node] else tree.left[node]
-                    if (node == 0) {
-                        fail[index] = true
-                        step = 4
-                    } else if (tree.leaf[node] == 257) {
-                        fail[index] = true
-                        step = 4
-                    } else {
-                        if (tree.leaf[node] != 0) {
-                            symbol[index] = tree.leaf[node] - 1
-                            node = 0
-                        }
-                        step = step + 1
-                    }
-                }
-                next[index] = node
-            }
+    for (node in 0 until tree.left.size) {
+        if (tree.leaf[node] == 0 && states[node] < 0) {
+            states[node] = nodes.size
+            nodes.append(node)
         }
     }
-    HpackNibbles(next, symbol, fail, ending)
+    val next: array<int> = []
+    val kinds: array<int> = []
+    val symbols: array<int> = []
+    for (start in nodes) {
+        for (bits in 0 until 16) {
+            var node = start
+            var symbol = 0
+            var kind = 0
+            var step = 0
+            while (step < 4) {
+                node = if (((bits >> (3 - step)) & 1) == 1) tree.right[node] else tree.left[node]
+                step = step + 1
+                if (node == 0 || tree.leaf[node] == 257) {
+                    kind = kind | HPACK_NIBBLE_FAIL
+                    node = 0
+                    step = 4
+                } else if (tree.leaf[node] != 0) {
+                    symbol = tree.leaf[node] - 1
+                    kind = kind | HPACK_NIBBLE_SYMBOL
+                    node = 0
+                }
+            }
+            next.append(states[node])
+            symbols.append(symbol)
+            kinds.append(kind)
+        }
+    }
+    var bytes = byteBuffer()
+    for (table in [next, kinds, symbols]) {
+        for (byte in table) bytes.appendByteValue(byte)
+    }
+    bytes.toText()
 }
 
 private fun hpackHuffmanDecode(data: string, limit: int): HpackText {
     val table = hpackNibbles
     var buffer = byteBuffer()
-    var node = 0
+    var state = 0
     var count = 0
     for (i in 0 until data.size) {
         val byte = data[i]
         var half = 0
         while (half < 2) {
-            val index = node * 16 + (if (half == 0) byte >> 4 else byte & 15)
-            // A symbol completed before the bits went wrong counts first, as it did a bit at a time.
-            val symbol = table.symbol[index]
-            if (symbol != HPACK_NIBBLE_NONE) {
-                count = count + 1
-                if (count > limit) return HpackText(false, "", true)
-                buffer.appendByteValue(symbol)
+            val index = state * 16 + (if (half == 0) byte >> 4 else byte & 15)
+            val kind = table[HPACK_NIBBLE_KINDS + index]
+            if (kind != 0) {
+                // A symbol completed before the bits went wrong counts first, as it did a bit at a time.
+                if ((kind & HPACK_NIBBLE_SYMBOL) != 0) {
+                    count = count + 1
+                    if (count > limit) return HpackText(false, "", true)
+                    buffer.appendByteValue(table[HPACK_NIBBLE_SYMBOLS + index])
+                }
+                if ((kind & HPACK_NIBBLE_FAIL) != 0) return HpackText(false, "", false)
             }
-            if (table.fail[index]) return HpackText(false, "", false)
-            node = table.next[index]
+            state = table[index]
             half = half + 1
         }
     }
     // What is left is padding: at most 7 bits, all ones (a prefix of EOS).
-    if (!table.ending[node]) return HpackText(false, "", false)
+    if (state > HPACK_LAST_ENDING_STATE) return HpackText(false, "", false)
     HpackText(true, buffer.toText(), false)
 }
 
@@ -934,8 +974,9 @@ private fun HpackDecoder.string(data: string, at: int): HpackString {
 }
 
 // The static table's fields, made once: a field is immutable, so the decoded blocks share them (one object an indexed field was made
-// each time).
-private val hpackStaticFields: array<HpackField> = hpackBuildStaticFields()
+// each time). @threadShared holds because only this initializer fills the array, before the program can start a thread: the array is
+// private, the module only reads its elements, and a field has only `val`s of strings and a bool. tools/test-https-workers.sh checks that.
+private @threadShared val hpackStaticFields: array<HpackField> = hpackBuildStaticFields()
 
 private fun hpackBuildStaticFields(): array<HpackField> {
     val fields: array<HpackField> = []
@@ -946,7 +987,7 @@ private fun hpackBuildStaticFields(): array<HpackField> {
 // The name of table entry `index`, or null when there is none (as lookup, without making a field).
 private fun HpackDecoder.lookupName(index: int): string? {
     if (index <= 0) return null
-    if (index <= 61) return HPACK_STATIC_NAMES[index - 1]
+    if (index <= 61) return hpackStaticFields[index - 1].name
     val dynamic = index - 62
     if (dynamic >= this.table.names.size) return null
     this.table.names[this.table.names.size - 1 - dynamic]
@@ -1030,10 +1071,15 @@ private fun HpackDecoder.overLimit(error: string): HpackBlock {
 }
 
 // ---- the encoder ----
-/** The names that are never put in the dynamic table, besides the credentials built in. */
-private val HPACK_SECRET_NAMES: array<string> = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token"]
-/** Stable names whose long values may still be indexed. */
-private val HPACK_STABLE_NAMES: array<string> = [":authority", ":scheme", ":method", "user-agent", "accept", "accept-encoding", "accept-language", "content-type"]
+// Whether `name` is one that is never put in the dynamic table: a credential.
+private fun hpackSecretName(name: string): bool =
+    name == "authorization" || name == "proxy-authorization" || name == "cookie" || name == "set-cookie" || name == "x-api-key" ||
+    name == "x-auth-token"
+
+// Whether `name` is a stable one, whose long values may still be indexed.
+private fun hpackStableName(name: string): bool =
+    name == ":authority" || name == ":scheme" || name == ":method" || name == "user-agent" || name == "accept" ||
+    name == "accept-encoding" || name == "accept-language" || name == "content-type"
 
 // Holds the encoder's dynamic table, size cap, pending size updates, and names to avoid indexing.
 class HpackEncoder(val table: HpackTable, val cap: int, val neverIndex: array<string>, var pendingSmallest: int, var pendingFinal: int)
@@ -1058,17 +1104,40 @@ fun HpackEncoder.setPeerTableSize(size: int): void {
 // Returns the byte size of the encoder's dynamic table.
 fun HpackEncoder.tableBytes(): int = this.table.size
 
-// The static table's entries by name, in order, made once: a field looked its name up against all 61 entries, about 250 string compares a
-// response of four fields.
-private val hpackStaticIndexes: Map<string, array<int>> = hpackBuildStaticIndexes()
+// Where each name's entries begin in the static table (they are next to each other), by the name's hash: 128 slots of a byte, the
+// first entry's index from 1, or 0 for a free slot, the next slot when another name has it. A field looked its name up against all 61
+// entries, about 250 string compares a response of four fields.
+private val hpackStaticSlots: string = hpackBuildStaticSlots()
 
-private fun hpackBuildStaticIndexes(): Map<string, array<int>> {
-    val indexes: Map<string, array<int>> = Map()
+private fun hpackNameSlot(name: string): int =
+    (name.size * 7 + name[name.size / 2] * 5 + name[name.size - 1] * 3) & 127
+
+private fun hpackBuildStaticSlots(): string {
+    val slots = filledArray(128, 0)
     for (i in 0 until 61) {
-        val known = indexes.get(HPACK_STATIC_NAMES[i])
-        if (known != null) known.append(i) else indexes.set(HPACK_STATIC_NAMES[i], [i])
+        if (i == 0 || HPACK_STATIC_NAMES[i] != HPACK_STATIC_NAMES[i - 1]) {
+            var slot = hpackNameSlot(HPACK_STATIC_NAMES[i])
+            while (slots[slot] != 0) slot = (slot + 1) & 127
+            slots[slot] = i + 1
+        }
     }
-    indexes
+    var bytes = byteBuffer()
+    for (first in slots) bytes.appendByteValue(first)
+    bytes.toText()
+}
+
+// The index (from 1) of the first static table entry named `name`, or 0 when there is none.
+private fun hpackStaticFirst(name: string): int {
+    if (name.size == 0) return 0
+    val slots = hpackStaticSlots
+    var slot = hpackNameSlot(name)
+    var first = slots[slot]
+    while (first != 0) {
+        if (hpackStaticFields[first - 1].name == name) return first
+        slot = (slot + 1) & 127
+        first = slots[slot]
+    }
+    0
 }
 
 private fun hpackListHas(list: array<string>, name: string): bool {
@@ -1106,11 +1175,12 @@ fun HpackEncoder.encode(fields: array<HpackField>): string {
         // The best match: a whole field, else a name, in the static table first, then the dynamic one.
         var whole = 0
         var named = 0
-        val statics = hpackStaticIndexes.get(name)
-        if (statics != null) {
-            for (i in statics) {
-                if (named == 0) named = i + 1
-                if (HPACK_STATIC_VALUES[i] == value && whole == 0) whole = i + 1
+        named = hpackStaticFirst(name)
+        if (named != 0) {
+            var i = named
+            while (whole == 0 && i <= 61 && (i == named || hpackStaticFields[i - 1].name == name)) {
+                if (hpackStaticFields[i - 1].value == value) whole = i
+                i = i + 1
             }
         }
         for (i in 0 until this.table.names.size) {
@@ -1120,7 +1190,7 @@ fun HpackEncoder.encode(fields: array<HpackField>): string {
                 if (this.table.values[i] == value && whole == 0) whole = index
             }
         }
-        val secret = field.sensitive || hpackListHas(HPACK_SECRET_NAMES, name) || hpackListHas(this.neverIndex, name)
+        val secret = field.sensitive || hpackSecretName(name) || hpackListHas(this.neverIndex, name)
         if (whole != 0 && !secret) {
             hpackWriteInteger(buffer, 128, 7, whole)
         } else if (secret) {
@@ -1128,7 +1198,7 @@ fun HpackEncoder.encode(fields: array<HpackField>): string {
             hpackWriteInteger(buffer, 16, 4, named)
             if (named == 0) hpackWriteString(buffer, name)
             hpackWriteString(buffer, value)
-        } else if (value.size < 16 || hpackListHas(HPACK_STABLE_NAMES, name)) {
+        } else if (value.size < 16 || hpackStableName(name)) {
             hpackWriteInteger(buffer, 64, 6, named)
             if (named == 0) hpackWriteString(buffer, name)
             hpackWriteString(buffer, value)

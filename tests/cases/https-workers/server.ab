@@ -1,0 +1,66 @@
+// The server for tools/test-https-workers.sh: <workers> threads, each with its own HttpsEventServer (abla/http/event/tls) and
+// router, all on one loopback port (SO_REUSEPORT, so the kernel spreads the connections). Cleartext: HTTP/1.1, and h2c with prior
+// knowledge. Prints "listening <port>", serves until a line or the end of its input, stops every worker and prints
+// "served <requests of each worker>". Every answer names a header the request sent, so a field another worker's request held shows.
+import "abla/io"
+import "abla/channel"
+import "abla/http"
+import "abla/http/event/tls"
+import "abla/integer"
+import "abla/net"
+import "abla/process/arguments"
+import "abla/text"
+
+// What a worker's handlers count.
+class Served(var requests: int)
+
+fun answer(request: HttpRequest, var state: Served): HttpResponse {
+    state.requests += 1
+    var client = ""
+    for (header in request.headers) if (header.name.lowercase() == "x-client") client = header.value
+    httpText("${state.requests} ${request.method} ${request.path} $client\n")
+}
+
+fun serve(port: int, ports: Channel<int>, stop: TVar<bool>): int {
+    val state = Served(0)
+    val router = httpContextRouter<Served>()
+    router.get("/", answer)
+    val server = httpsEventServerContext(router, state, ipv4Loopback(port), null, HttpsEventServerOptions(), true)
+    ports.send(if (server.listenError() == 0) server.port() else -1)
+    while (!atomic { stop.getValue() }) server.step(20)
+    server.stop()
+    var rounds = 0
+    while (server.activeConnections() > 0 && rounds < 100) {
+        server.step(20)
+        rounds = rounds + 1
+    }
+    state.requests
+}
+
+fun main: int {
+    val workers = processArgument(0).parseInt() ?? 3
+    val ports = Channel<int>(1)
+    val stop = TVar(false)
+    val threads: array<Thread<int>> = []
+    var port = 0
+    for (i in 0 until workers) {
+        // The first worker takes a free port, the others the same one.
+        val shared = port
+        threads.append(thread { serve(shared, ports, stop) })
+        port = ports.receive() ?? -1
+        if (port < 0) {
+            println("a worker could not listen")
+            return 1
+        }
+    }
+    println("listening $port")
+    readLine()
+    atomic { stop.setValue(true) }
+    var counts = ""
+    while (threads.size > 0) {
+        val worker = threads.takeAt(0)
+        counts = "$counts ${await worker}"
+    }
+    println("served$counts")
+    0
+}

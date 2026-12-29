@@ -1,0 +1,74 @@
+// The HPACK tables threads share (abla/http/h2/hpack): workers encode and decode at the same time, each checking every static
+// table entry (the credentials' never-indexed form too) and every byte through the Huffman code, and allocate meanwhile, so that
+// collections one of them starts stop the others while they read the shared fields. Every worker, and the main thread before and
+// after them, must get the same bytes. Prints "https workers tables ok" and exits 42.
+import "abla/io"
+import "abla/crypto"
+import "abla/http/h2/hpack"
+import "abla/memory"
+
+// One pass over the tables: a text of what every step gave, or "" with the reason printed.
+fun pass(): string {
+    var seen = ""
+    // Every indexed field of the static table, with a dynamic table of nothing, and back through the encoder.
+    for (i in 1 until 62) {
+        var decoder = hpackDecoderNew(0, 65536, 16384, 256)
+        val block = decoder.decode(cryptoByteString([128 | i]))
+        if (!block.ok || block.fields.size != 1) return ""
+        val field = block.fields[0]
+        var encoder = hpackEncoderNew(0)
+        val sent = encoder.encode([field])
+        val back = decoder.decode(sent)
+        if (!back.ok || back.fields[0].name != field.name || back.fields[0].value != field.value) return ""
+        seen = "$seen$i ${field.name}=${field.value} ${hexEncode(sent)}\n"
+    }
+    // Every byte through the Huffman code, and a name no table has.
+    for (b in 0 until 256) {
+        val value = cryptoByteString([b, 97, 101, b, 97, 101, 97])
+        var encoder = hpackEncoderNew(0)
+        var decoder = hpackDecoderNew(0, 65536, 16384, 256)
+        val sent = encoder.encode([HpackField("x-worker", value)])
+        val back = decoder.decode(sent)
+        if (!back.ok || back.fields[0].name != "x-worker" || back.fields[0].value != value) return ""
+        seen = seen + hexEncode(sent)
+    }
+    seen
+}
+
+fun worker(expected: string): int {
+    var round = 0
+    var good = 0
+    // At least 6 passes, and as many more as it takes for three collections to have stopped threads (as gc-threads/churn.ab).
+    while (round < 6 || (memoryHeapStat(7) < 3 && round < 400)) {
+        if (pass() == expected) good += 1
+        round += 1
+    }
+    if (good == round) 0 else 1
+}
+
+fun main: int {
+    val expected = pass()
+    if (expected == "") {
+        println("https workers tables: a wrong field")
+        return 1
+    }
+    // What the codec gave when its tables were arrays and a map, one thread only.
+    if (hexEncode(sha256(expected)) != "67456792d7389ced1232d62af5f0a755b8376ca9c781cd7336ffe139cea71802") {
+        println("https workers tables: other bytes than before")
+        return 1
+    }
+    val first = thread { worker(expected) }
+    val second = thread { worker(expected) }
+    val third = thread { worker(expected) }
+    val wrong = (await first) + (await second) + (await third)
+    if (wrong != 0 || pass() != expected) {
+        println("https workers tables: $wrong workers got other bytes")
+        return 1
+    }
+    if (memoryHeapStat(7) < 1) {
+        println("https workers tables: no collection stopped a worker")
+        return 1
+    }
+    println("https workers tables ok")
+    42
+}
