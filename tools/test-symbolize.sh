@@ -46,6 +46,28 @@ done
 # A --fast build on x86-64 Linux links the prebuilt runtime, whose DWARF names the standard library under /abla-toolchain/stdlib
 # (llvm-symbolizer says so): symbolize names the installed file instead, one that exists.
 if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+    # Tiny programs can lose the entire runtime .text to section GC.
+    # A range relocated to zero then shadows the program in LLVM's reader.
+    for op in divide remainder unsigned recursion; do
+        case $op in
+            divide) expr='42 / n'; arg=0 ;;
+            remainder) expr='17 % n'; arg=0 ;;
+            unsigned) expr='int(u8(250) / u8(n))'; arg=0 ;;
+            recursion) expr='if (n == 0) 0 else n - stepDown(n - 1)'; arg=-1 ;;
+        esac
+        printf 'fun stepDown(n: int): int {\n    %s\n}\nfun main: int = stepDown(%s) + 1\n' "$expr" "$arg" >"$out/$op.ab"
+        "$compiler" build "$out/$op.ab" --fast -g -o "$out/$op"
+        status=0
+        "$out/$op" >/dev/null 2>"$out/$op.log" || status=$?
+        [[ $status == 101 ]] || { echo "$op exited $status" >&2; exit 1; }
+        "$compiler" symbolize "$out/$op" "$out/$op.log" >"$out/$op.frames"
+        grep -Eq "^First application frame: .*stepDown at .*$op\\.ab:2:" "$out/$op.frames" ||
+            { cat "$out/$op.frames" >&2; exit 1; }
+        if command -v gdb >/dev/null; then
+            gdb -nx -batch "$out/$op" -ex "info line $op.ab:2" >"$out/$op.gdb" 2>&1
+            grep -Fq 'stepDown' "$out/$op.gdb" || { cat "$out/$op.gdb" >&2; exit 1; }
+        fi
+    done
     "$compiler" build "$project_root/tests/cases/symbolize/crash.ab" -o "$out/fast" --fast -g --no-cache
     set +e
     "$out/fast" > /dev/null 2> "$out/fast.txt"
