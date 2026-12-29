@@ -31,3 +31,27 @@ compiler size, hello, server, self-build and output checks before replacing
 the three linux-x86_64 files together. Never include a raw or indexed
 profile in a release. The training binary and its writer never enter the
 normal compiler link.
+
+## Deriving a release profile
+
+Run `tools/compiler-profile/build.sh COMPILER OUTPUT` with the static
+archives and real lld shim inputs selected by `tools/static-llvm-env.sh`.
+Use the same invocation for every profiled self-build. Only the private opt
+driver sees the profile. It verifies the pinned tools, pipeline and files,
+generates the candidate map from the actual input bitcode and takes the
+intersection with the original keys. The two budgets are independent.
+
+* At most eight original keys may disappear or change hash or counter count.
+* At most eight entirely new names may appear.
+
+The gate counts changes against the full training map, including functions
+the linker discarded. Every removal and addition appears in the log. No
+record is reassigned to a new function. Within budget the driver uses a
+temporary filtered profile and never updates the checked-in files. A
+larger change requires full retraining. A toolchain or pipeline change
+also requires checking the recipe and refreshing the pins.
+
+The driver verifies a canonical text round trip and rejects opt diagnostics
+and the automatic O1 fallback. A successful build logs the source revision,
+input bitcode, map, training text, filtered profile and executable hashes.
+The profile digest is independent of the training executable's build ID.
