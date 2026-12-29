@@ -3,6 +3,7 @@ set -euo pipefail
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 compiler=${1:-"$project_root/build/ablac"}
+[[ $compiler != */* || $compiler == /* ]] || compiler=$PWD/$compiler
 output_directory="$project_root/build/native-library-test"
 fixture="$project_root/tests/cases/native-library-project"
 host=$(uname -s)
@@ -76,3 +77,64 @@ done
 
 printf '%s\n' \
     'manifest native libraries: linked dependency and rejected unsafe, malformed, and duplicate declarations'
+
+# Use a private shared library with a symbol the compiler cannot supply.
+(
+    cd "$output_directory"
+    export LIBRARY_PATH="$PWD${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
+    mkdir -p app/src
+    cp "$fixture/abla.toml" app/
+    cat >app/src/main.ab <<'AB'
+import "abla/io"
+import "abla/process/arguments"
+noescape extern:"c" fun abla_native_probe(): i32
+fun main: int {
+    println("value ${int(abla_native_probe())}")
+    if (processArgumentCount() == 0) return 0
+    eprintln(processArgument(0))
+    println(processArgument(1))
+    2
+}
+AB
+    printf 'value 42\nsecond argument\n' >want
+    printf '%s\n' '--first' >want-err
+    check_run() {
+        local rc=0
+        "$compiler" run "$@" -- --first "second argument" >out 2>err || rc=$?
+        [[ $rc == 2 ]] && cmp want out && cmp want-err err || { cat out err >&2; exit 1; }
+    }
+    check_run --project app
+    check_run --fast app/src/main.ab
+    check_run --no-live --project app
+    (cd app; cp ../want ../want-err .; check_run --fast)
+    for mode in --live --watch --jit; do
+        rc=0
+        "$compiler" run "$mode" --project app >out 2>err || rc=$?
+        [[ $rc == 2 && ! -s out && $(wc -l <err) == 1 ]]
+        grep -F -- "$mode" err | grep -q nativeLibraries
+    done
+    # serve already links each generation. Check the actual program output.
+    python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$compiler" serve --project app >out 2>err &
+    server=$!
+    trap 'kill -TERM -- "-$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+    for ((attempt=0; attempt<600; ++attempt)); do
+        grep -qx 'value 42' out && break
+        kill -0 "$server" 2>/dev/null || break
+        sleep 0.1
+    done
+    grep -qx 'value 42' out || { cat err >&2; exit 1; }
+)
+(
+    cd "$output_directory"
+    mkdir -p absent
+    sed s/abla_native_probe/abla_missing_probe/ "$fixture/abla.toml" >absent/abla.toml
+    mkdir -p absent/src
+    echo 'fun main {}' >absent/src/main.ab
+    if LIBRARY_PATH="$PWD${LIBRARY_PATH:+:$LIBRARY_PATH}" "$compiler" run --fast --project absent >out 2>err; then
+        echo 'linked a nonexistent library' >&2
+        exit 1
+    fi
+    grep -F 'abla_missing_probe' err | grep -Fq "$PWD" || { cat err >&2; exit 1; }
+)

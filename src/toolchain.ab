@@ -963,9 +963,8 @@ fun bootstrapLinkReadsEnvironment(entry: string): bool =
     entry.startsWith("CLANG_") || entry.startsWith("CCC_") ||
     entry.startsWith("ZERO_AR_DATE=")
 
-// The command clang runs for `link`, one argument a line with the object and the output as
-// placeholders; "" unless clang prints exactly one command, an `ld.lld`, holding each once.
-fun bootstrapProbeHostLink(link: LinuxCommand, objectPath: string, outputPath: string): string {
+// Parse the single command printed by the host driver, without running it.
+fun bootstrapHostLinkWords(link: LinuxCommand, outputPath: string): array<string> {
     val probe = bootstrapLinkTool(link.arguments[0])
     var index = 1
     while (index < link.arguments.size) {
@@ -979,20 +978,42 @@ fun bootstrapProbeHostLink(link: LinuxCommand, objectPath: string, outputPath: s
     val status = bootstrapRunTool(probe)
     val text = Path(printed).readText()
     Path(printed).remove()
-    if (status != 0) return ""
-    var command: array<string> = []
+    if (status != 0) return []
+    var command = ""
     var commands = 0
     for (line in text.split("\n")) {
         if (line.startsWith(" \"")) {
             commands = commands + 1
-            command = bootstrapLinkProbeWords(line)
+            command = line
         }
     }
-    if (commands != 1 || command.size < 2 || !command[0].endsWith("/ld.lld")) return ""
+    if (commands != 1) return []
+    bootstrapLinkProbeWords(command)
+}
+
+// Ask the same driver with the same options. Its -L paths include
+// directories supplied by wrappers as well as the configured search path.
+fun bootstrapNativeLinkHelp(link: LinuxCommand, outputPath: string, libraries: array<string>): void {
+    val paths: array<string> = []
+    var separate = false
+    for (word in bootstrapHostLinkWords(link, outputPath)) {
+        if (separate) paths.append(word)
+        else if (word.startsWith("-L") && word.size > 2) paths.append(word.slice(2, word.size))
+        separate = word == "-L"
+    }
+    val search = if (paths.size == 0) "the system linker search path" else paths.join(", ")
+    linuxPrintStandardError("help: nativeLibraries (${libraries.join(", ")}) searched $search. Check the library names and set LIBRARY_PATH to the directory containing the development library.\n")
+}
+
+// The command clang runs for `link`, one argument a line with the object and the output as
+// placeholders; "" unless clang prints exactly one command, an `ld.lld`, holding each once.
+fun bootstrapProbeHostLink(link: LinuxCommand, objectPath: string, outputPath: string): string {
+    val command = bootstrapHostLinkWords(link, outputPath)
+    if (command.size < 2 || !command[0].endsWith("/ld.lld")) return ""
+    var index = 0
     var objects = 0
     var outputs = 0
     var kept = ""
-    index = 0
     while (index < command.size) {
         var argument = command[index]
         if (argument.indexOf("\n", 0) >= 0 || argument.indexOf("\x01", 0) >= 0) return ""
@@ -7506,6 +7527,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             if (libcFree) link.errors(failures)
             else if (explainHosted) link.errors(hostedFailures)
             else if (explainCross) link.errors(crossFailures)
+            val linkingNative = status == 0 && nativeLibraries.size > 0
             if (status == 0) status = if (macTarget) bootstrapRunTool(link)
                 else bootstrapRunHostLink(link, linkedObject, publishPath)
             if (explainCross) {
@@ -7542,6 +7564,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 }
                 Path(hostedFailures).remove()
             }
+            if (linkingNative && status != 0) bootstrapNativeLinkHelp(link, publishPath, nativeLibraries)
             if (status == 0 && libcFree && !aarch64Linux) {
                 // abla_start applies R_X86_64_RELATIVE relocations only.
                 val other = bootstrapOtherRelocation(publishPath, "R_X86_64_", 8)
