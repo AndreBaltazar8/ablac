@@ -67,6 +67,36 @@ sed -e '2s/:/: int/' -e '4,5s/: =/: int =/' -e '6s/"wrong"/1/' -e '7s/: )/: int)
     "$output_directory/empty.ab" > "$output_directory/filled.ab"
 "$compiler" --emit-llvm "$output_directory/filled.ab" >/dev/null
 
+# Punctuation where a type goes, or inside one, is refused at the token: once for each type, in every place that takes a type.
+cat > "$output_directory/punctuation.ab" <<'AB'
+extern:"c" fun a(): `
+extern:"c" fun b(x: @): int
+fun c(x: +): int = 0
+fun d(): array<`> { return [] }
+class E(val x: [int])
+interface F { fun f(x: int`): int }
+fun g(x: (int) -> ): int = 0
+fun h(x: int[]): int = 0
+fun i(x: ?int): int = 0
+extern:"c" fun j(): .
+class K: int & int
+fun l(x: (`) -> int, y: string): int = 0
+fun m(x: Map<string, *>): int = 0
+extern:"c" fun n(x: (int, string,) -> int, y: array<array<int?>>, z: i64*): i64*
+fun main: int = 0
+AB
+log="$output_directory/punctuation.err"
+if "$compiler" --emit-llvm "$output_directory/punctuation.ab" >/dev/null 2>"$log"; then
+    echo 'unknown type: punctuation was accepted as a type' >&2
+    exit 1
+fi
+for place in 1:21 2:21 3:10 4:16 5:16 6:27 7:19 8:13 9:10 10:21 11:14 12:11 13:22; do
+    grep -qFx "  --> $output_directory/punctuation.ab:$place" "$log" ||
+        { echo "unknown type: no error at $place" >&2; cat "$log" >&2; exit 1; }
+done
+[[ $(grep -c '^error\[E_PARSE_TYPE\]' "$log") == 13 && $(grep -c '^error\[' "$log") == 13 ]] ||
+    { echo 'unknown type: punctuation did not report one error for each type' >&2; cat "$log" >&2; exit 1; }
+
 output="$output_directory/ok-known-types"
 "$compiler" build "$project_root/tests/cases/unknown-type/ok-known-types.ab" -o "$output" >"$output.out" 2>"$output.err" ||
     { echo "unknown type: ok-known-types did not build" >&2; cat "$output.err" >&2; exit 1; }
