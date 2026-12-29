@@ -216,6 +216,7 @@ a GitHub Actions workflow.
 `make ablac` produces the single compiler interface:
 
 ```sh
+build/ablac check program.ab
 build/ablac build program.ab -o build/program
 build/ablac build program.ab -o build/program --fast
 ABLA_MACOS_SDK=/path/to/MacOSX.sdk \

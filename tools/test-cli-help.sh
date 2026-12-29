@@ -12,7 +12,7 @@ for flag in --help -h help; do
     grep '^       targets: ' out >/dev/null
 done
 for flag in -h --help; do
-    for cmd in build new test run repl serve fix fix-imports fmt symbolize analyze --emit-llvm doc package; do
+    for cmd in build check new test run repl serve fix fix-imports fmt symbolize analyze --emit-llvm doc package; do
         "$compiler" "$cmd" "$flag" >out 2>err
         test ! -s err
         grep "^usage: ablac $cmd " out >/dev/null

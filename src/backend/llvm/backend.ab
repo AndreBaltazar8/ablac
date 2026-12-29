@@ -180,10 +180,11 @@ fun bootstrapEmitUnavailable(
     program: BootstrapIrProgram,
     targetTriple: string,
     requireMain: bool,
-    buildingExecutable: bool
+    buildingExecutable: bool,
+    checkOnly: bool
 ): BootstrapLlvmEmission = BootstrapLlvmEmission("", 1, "")
 
-var bootstrapEmitProgram: (BootstrapIrProgram, string, bool, bool) -> BootstrapLlvmEmission = bootstrapEmitUnavailable
+var bootstrapEmitProgram: (BootstrapIrProgram, string, bool, bool, bool) -> BootstrapLlvmEmission = bootstrapEmitUnavailable
 
 // The compile-time tiers that run a pass's sites as native code (ct_jit.ab) are LLVM's too: a pass without them analyses the program and
 // leaves its `#` sites to the interpreter (ABLA_COMPILE_EVAL=interp, the default).
@@ -209,10 +210,11 @@ fun bootstrapEmitLlvmProgram(
     program: BootstrapIrProgram,
     targetTriple: string,
     requireMain: bool = true,
-    buildingExecutable: bool = false
+    buildingExecutable: bool = false,
+    checkOnly: bool = false
 ): BootstrapLlvmEmission = bootstrapEmitLlvmProgramPrepared(
     bootstrapLlvmObjectZeroPolicy(program, targetTriple, requireMain),
-    targetTriple, requireMain, buildingExecutable
+    targetTriple, requireMain, buildingExecutable, checkOnly
 )
 
 // A standalone runtime object publishes only its private link ABI. Keep
@@ -278,7 +280,8 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     given: BootstrapIrProgram,
     targetTriple: string,
     requireMain: bool,
-    buildingExecutable: bool
+    buildingExecutable: bool,
+    checkOnly: bool
 ): BootstrapLlvmEmission {
     // `ablac run --live`: a reload's lambdas take the running code's names (live_lambdas.ab).
     var livePass = false
@@ -474,6 +477,14 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     val interruptCode = bootstrapLlvmXtensaInterruptCode(
         program, functionIndex, interruptHandlerRoots, exports
     )
+    // Target availability and export reachability also determine diagnostics.
+    // Stop before allocating a context or constructing the final module.
+    if (checkOnly) {
+        val missing = bootstrapLlvmMainDiagnostic(functionIndex.find("main"), exports, requireMain,
+            buildingExecutable, targetTriple)
+        return BootstrapLlvmEmission("", program.errors + (if (missing == "") 0 else 1),
+            bootstrapLlvmExportAbi(exports), missing)
+    }
     val backend = bootstrapLlvmBackend(targetTriple)
     backend.pressureSafePoints = pressureSafePoints
     // A live run keeps the panic recovery: a reload contains a panic in its new variables' initializers
@@ -2053,7 +2064,8 @@ fun bootstrapCompileLlvmParsedCached(
     // Release builds decide whether to hold the module after lowering.
     holdLlvmClient: bool = false,
     holdTextModule: bool = false,
-    buildingExecutable: bool = false
+    buildingExecutable: bool = false,
+    checkOnly: bool = false
 ): BootstrapLlvmCompilation {
     val prepared = bootstrapPrepareLlvmCompilation(
         written, cache, targetTriple, pruneUnused, requireMain, round, committed, globalsBefore
@@ -2078,7 +2090,7 @@ fun bootstrapCompileLlvmParsedCached(
     } else {
         val enclosingFloatKinds = bootstrapLlvmFloatKindEquality
         bootstrapLlvmFloatKindEquality = prepared.floatKinds
-        val result = bootstrapEmitProgram(program, targetTriple, prepared.requireMain, buildingExecutable)
+        val result = bootstrapEmitProgram(program, targetTriple, prepared.requireMain, buildingExecutable, checkOnly)
         bootstrapLlvmFloatKindEquality = enclosingFloatKinds
         result
     }

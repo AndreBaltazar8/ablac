@@ -1180,7 +1180,8 @@ fun bootstrapOrcBuildSingleWithModuleState(
     useCache: bool,
     target: BootstrapTargetDescriptor,
     artifact: string,
-    var moduleState: BootstrapModuleState
+    var moduleState: BootstrapModuleState,
+    checkOnly: bool = false
 ): int {
     var status = 1
     if (fast && bootstrapTargetIsHost(target)) {
@@ -1192,7 +1193,8 @@ fun bootstrapOrcBuildSingleWithModuleState(
             useCache,
             target,
             artifact,
-            moduleState
+            moduleState,
+            checkOnly = checkOnly
         ).status
     }
     if (!fast && bootstrapOrcBalanced && bootstrapTargetIsHost(target)) {
@@ -1204,7 +1206,8 @@ fun bootstrapOrcBuildSingleWithModuleState(
             useCache,
             target,
             artifact,
-            moduleState
+            moduleState,
+            checkOnly = checkOnly
         ).status
     }
     if (!fast && !bootstrapOrcBalanced && bootstrapTargetIsHost(target)) {
@@ -1216,7 +1219,8 @@ fun bootstrapOrcBuildSingleWithModuleState(
             useCache,
             target,
             artifact,
-            moduleState
+            moduleState,
+            checkOnly = checkOnly
         ).status
     }
     if (!bootstrapTargetIsHost(target)) {
@@ -1249,9 +1253,10 @@ fun bootstrapOrcBuildSingleWithModuleState(
             target,
             artifact,
             moduleState,
-            targetTools.identity
+            targetTools.identity,
+            checkOnly
         ).status
-        if (status == 0 && targetTools.root != "" &&
+        if (!checkOnly && status == 0 && targetTools.root != "" &&
             !Path("$outputPath.xtensa-tools.json")
             .writeTextAtomic(bootstrapXtensaBuildManifest(targetTools))) {
             linuxPrintStandardError("error[E_XTENSA_MANIFEST]: could not record the selected code-generation stages\n")
@@ -1411,11 +1416,12 @@ fun bootstrapOrcBuild(
     useCache: bool,
     target: BootstrapTargetDescriptor,
     artifact: string,
-    testProgram: bool = false
+    testProgram: bool = false,
+    checkOnly: bool = false
 ): int {
     val moduleState = bootstrapModuleState()
     bootstrapOrcBuildModuleState(
-        sourcePath, outputPath, fast, useCache, target, artifact, moduleState, testProgram
+        sourcePath, outputPath, fast, useCache, target, artifact, moduleState, testProgram, checkOnly
     )
 }
 
@@ -1427,17 +1433,20 @@ fun bootstrapOrcBuildModuleState(
     target: BootstrapTargetDescriptor,
     artifact: string,
     var moduleState: BootstrapModuleState,
-    testProgram: bool = false
+    testProgram: bool = false,
+    checkOnly: bool = false
 ): int {
-    val commandScratch = prepareScratch(outputPath) ?? return 153
+    val commandScratch = prepareScratch(if (checkOnly) "" else outputPath) ?? return 153
     defer { commandScratch.finish() }
     bootstrapIndependentModules = []
     bootstrapTakeApplePackages()
     bootstrapTakeCompileProgramRequests()
     bootstrapTakeDefinedTargets()
     bootstrapTakeArtifactRootRequests()
-    bootstrapRemoveAbandonedBuildScratch()
-    bootstrapRemoveOldBuildTransactions()
+    if (!checkOnly) {
+        bootstrapRemoveAbandonedBuildScratch()
+        bootstrapRemoveOldBuildTransactions()
+    }
     if (bootstrapOrcValgrind() && !bootstrapOrcValgrindTarget(target)) {
         linuxPrintStandardError(
             "error[E_BUILD_VALGRIND_TARGET]: --valgrind is for programs valgrind runs: Linux on x86-64 or AArch64, not target '${target.name}'\n"
@@ -1458,7 +1467,8 @@ fun bootstrapOrcBuildModuleState(
     bootstrapLlvmDebugEntry = sourcePath
     bootstrapBuildingTests = testProgram
     var status = bootstrapOrcBuildSingleWithModuleState(
-        sourcePath, outputPath, fast, useCache, target, artifact, moduleState
+        sourcePath, if (checkOnly) "$bootstrapProcessScratchBase/check" else outputPath,
+        fast, useCache, target, artifact, moduleState, checkOnly
     )
     bootstrapBuildingTests = false
     bootstrapLlvmDebugInfo = false
@@ -1474,6 +1484,15 @@ fun bootstrapOrcBuildModuleState(
     bootstrapLlvmPruneActive = false
     val queued = bootstrapTakeCompileProgramRequests()
     val artifactRoots = bootstrapTakeArtifactRootRequests()
+    if (checkOnly) {
+        val defined = bootstrapTakeDefinedTargets()
+        val packages = bootstrapTakeApplePackages()
+        if (status == 0 && (queued.size > 0 || artifactRoots.size > 0 || defined.size > 0 || packages.size > 0)) {
+            linuxPrintStandardError("error[E_BUILD_COMMAND_UNSUPPORTED]: check cannot execute programmable build nodes. Use 'ablac build'.\n")
+            return 1
+        }
+        return status
+    }
     val sliceEntries: array<string> = []
     if (status == 0) status = bootstrapAppendArtifactSlices(
         queued,
@@ -1759,6 +1778,7 @@ private fun bootstrapUsageText(command: string): string {
     if (command == "fix") return BOOTSTRAP_FIX_USAGE
     val commands = [
         "build [<file.ab> | --project <dir>] [-o output] [--emit executable|object|static-library|shared-library] [--fast | --o1] [-g | --debug | --no-debug] [--backtrace] [--wasm-names] [--wasm-imports] [--wasm-simd128] [--wasm-opt-level 1|2|3] [--valgrind] [--no-cache] [--sidecar | --no-sidecar] [--offline] [--strict-imports | --strict-imports=error | --flat-imports | --strict-imports=warn] [--visibility-report <file>] [--path-prefix-map OLD=NEW] [--warn-unused-imports | --no-warn-unused-imports] [--warn-unused-locals] [--warn-unused-parameters] [--warn-unused-declarations] [--warn-redundant-conversions] [--warn-unused-trusted] [--warn-json-construction] [--warn-regex-construction] [--target <name> | --target-triple <triple> --object-format <elf|macho|coff|wasm>]\n       Build options may precede or follow the source file.\n       targets: ${bootstrapSupportedTargets()}\n       --flat-imports sets only packages that do not say visibility: one with visibility = \"imports\" in its abla.toml stays strict",
+        "check [<file.ab> | --project <dir>] [--offline] [--cache-dir <dir> | --no-cache] [--target <name>] [--strict-imports | --flat-imports] [build warning options]\n       Check through lowering without producing an artifact. Build to catch link errors.",
         "new <name> [--lib] [--github]",
         "package add <name|owner/repo> [--tag <tag>] [--project <dir>] [--module <file.ab>]",
         "package search <words> [--offline]",
@@ -2175,7 +2195,8 @@ fun main: int {
             status = result.status
         }
     }
-    if (argumentCount >= 1 && argument0 == "build") {
+    if (argumentCount >= 1 && (argument0 == "build" || argument0 == "check")) {
+        val checking = argument0 == "check"
         var sourcePath = ""
         var outputPath = "build/abla-out"
         var outputExplicit = false
@@ -2183,7 +2204,7 @@ fun main: int {
         // release build by definition).
         var fast = false
         val fastBuilds = linuxEnvironment("ABLA_TEST_FAST_BUILDS")
-        if (fastBuilds.found && fastBuilds.value == "1") {
+        if (!checking && fastBuilds.found && fastBuilds.value == "1") {
             fast = true
             var argument = 1
             while (argument < argumentCount) {
@@ -2206,6 +2227,15 @@ fun main: int {
         var projectSpecified = false
         while (option < argumentCount) {
             val value = bootstrapArgument(option)
+            if (checking && (value == "-o" || value == "--emit" || value == "--emit-llvm" || value == "--sidecar" ||
+                value == "--no-sidecar" || value == "--debug" || value == "-g" || value == "--no-debug" ||
+                value == "--backtrace" || value == "--valgrind" || value == "--fast" || value == "--o1" ||
+                value == "--release" || value == "--wasm-opt-level" || value == "--wasm-names" ||
+                value == "--visibility-report" || value == "--path-prefix-map" || value == "--coverage-functions" ||
+                value == "--wasm-imports" || value == "--verbose" || value == "-v")) {
+                linuxPrintStandardError("error[E_USAGE]: '$value' is a build option and cannot be used with 'ablac check'.\n")
+                return 2
+            }
             // Operand tokens are consumed below and never reach this check.
             if ((projectSpecified && value == "--project") ||
                 (outputExplicit && value == "-o") ||
@@ -2471,7 +2501,8 @@ fun main: int {
                 fast,
                 useCache,
                 target,
-                artifact
+                artifact,
+                checkOnly = checking
             )
         }
     }

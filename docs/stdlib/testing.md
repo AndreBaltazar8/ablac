@@ -306,7 +306,7 @@ instead. Use `export import` there for modules that callers should see.
 `ablac test tests` builds the test files and their imports. If a test imports
 `booking.ab` directly, it can still pass after you accidentally remove the
 import from `src/main.ab`. Build the project entry in CI to catch that error.
-During development, run `ablac build --project . --fast && ablac test tests --fast`
+During development, run `ablac check --project . && ablac test tests --fast`
 to check both after an edit. An unchanged build can reuse a cached executable.
 Even a one-line change to a return value can require optimizing the program
 again in the default build.
@@ -317,6 +317,7 @@ these commands from the project root and stop at the first failure.
 ```sh
 set -e
 ablac package install --offline
+ablac check --project . --offline  # only the build catches link errors
 ablac build --project . --offline
 ablac test tests --offline
 ablac fmt --check src tests

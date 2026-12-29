@@ -86,7 +86,7 @@ with `ablac doc` to look up a signature. Otherwise start here.
 | [playground.md](playground.md) | The compiler in a page: the front end as a Wasm module, running programs with the evaluator, the release package |
 | [browser.md](browser.md) | Call Abla from a browser button, fetch JSON, pass text and numbers, and read a Wasm panic |
 | [wasm-threads.md](wasm-threads.md) | Building and loading shared-memory Wasm programs in browsers and Node.js |
-| [toolchain.md](toolchain.md) | `ablac build`, `run`, `repl`, `serve`, `package`; targets and Wasm |
+| [toolchain.md](toolchain.md) | `ablac check`, `build`, `run`, `repl`, `serve`, `package`; targets and Wasm |
 | [llvm-backend.md](llvm-backend.md) | How code is emitted; `@naked`, `@section`, inline assembly |
 | [freestanding.md](freestanding.md) | Programs without libc or an operating system |
 | [performance.md](performance.md) | Fast builds and fast programs: `--fast` or release, the build cache, measuring by instructions, runtime tips; the measurement log |

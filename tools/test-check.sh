@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Compare diagnostics in independent processes, then exercise the shared cache.
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
+root=$(cd "$(dirname "$0")/.." && pwd)
+export ABLA_SYSROOT=$root
+unset ABLA_TEST_FAST_BUILDS
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/src"
+cd "$work/src"
+export ABLA_CACHE_DIR="$work/cache"
+compare() {
+    local expected=$1 built=0 checked=0
+    shift
+    "$compiler" check --offline --no-cache "$@" >../check.out 2>../check.err || checked=$?
+    "$compiler" build --offline --no-cache "$@" -o "$work/program" >../build.out 2>../build.err || built=$?
+    if [[ $built != "$checked" || ($expected == ok && $built != 0) || ($expected == error && $built == 0) ]]; then
+        echo "build $built, check $checked for $*" >&2
+        cat ../build.err ../check.err >&2
+        exit 1
+    fi
+    diff -u ../build.out ../check.out
+    diff -u ../build.err ../check.err
+}
+printf 'fun main: int = 0\n' > main.ab
+compare ok main.ab
+test ! -s ../check.out
+test ! -s ../check.err
+printf 'fun unused(): int = "wrong"\nfun main: int = 0\n' > bad.ab
+compare error bad.ab
+# Compare the legacy renderer too. Granted filesystem operations are immediate.
+legacy=--diagnostic-format=legacy
+for mode in build check; do
+    status=0
+    "$compiler" "$legacy" "$mode" bad.ab --offline --no-cache 2>"../$mode.legacy" || status=$?
+    test "$status" = 1
+done
+cmp ../build.legacy ../check.legacy
+mkdir staged
+cp "$root/tests/cases/compile-time-files/"{abla.toml,publish.ab} staged/
+(
+    cd staged
+    "$compiler" check publish.ab --offline --no-cache
+    test -d build/compile-time-files/publish/made
+    test ! -f build/abla-out
+)
+printf 'fun helper(): int = 1\n' > library.ab
+compare error library.ab
+compare error "$root/tests/cases/compile-eval-map-targets/fail.ab"
+grep -q 'catalog key missing' ../check.err
+printf 'import "abla/io"\nfun main { println("hello") }\n' > hosted.ab
+compare error hosted.ab --target x86_64-windows-freestanding
+mkdir broken
+printf 'name = "broken"\nversion = "0.1.0"\nentry = "absent.ab"\n' > broken/abla.toml
+compare error --project broken
+printf 'import "library.ab"\nfun main: int = 0\n' > warn.ab
+compare ok warn.ab
+grep -q W_UNUSED_IMPORT ../check.err
+compare ok warn.ab --no-warn-unused-imports
+test ! -s ../check.err
+for option in -o --emit --sidecar --debug --fast --visibility-report; do
+    status=0
+    "$compiler" check main.ab "$option" >../out 2>../err || status=$?
+    test "$status" = 2
+    grep -Fq -- "$option" ../err
+done
+# No link is attempted by check.
+if [[ $(uname -s) == Linux ]]; then
+    env -u ABLA_MACOS_SDK "$compiler" check main.ab --target arm64-macos --no-cache
+    if env -u ABLA_MACOS_SDK "$compiler" build main.ab --target arm64-macos --no-cache -o "$work/mac" 2>../err; then exit 1; fi
+    grep -q E_MACOS_SDK ../err
+fi
+printf 'name = "check-demo"\nversion = "0.1.0"\nentry = "warn.ab"\n' > abla.toml
+find . -print | sort >../before
+"$compiler" check --offline --cache-dir "$work/shared" 2>../cold
+grep -q W_UNUSED_IMPORT ../cold
+test -z "$(find ../shared -name 'native-*.source' -print -quit)"
+"$compiler" build --offline --project . -o "$work/app" --cache-dir "$work/shared" 2>../built
+test -x ../app
+cmp ../cold ../built
+ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" check --offline --project . --cache-dir "$work/shared" 2>../hit
+if grep -q 'frontend.parse.begin' ../hit; then echo 'check missed the built entry' >&2; exit 1; fi
+grep -q W_UNUSED_IMPORT ../hit
+"$compiler" check --offline --project . --cache-dir "$work/shared" 2>../warm
+cmp ../cold ../warm
+find . -print | sort >../after
+diff -u ../before ../after
+echo 'check agrees with build through lowering, replays warnings and leaves no output'

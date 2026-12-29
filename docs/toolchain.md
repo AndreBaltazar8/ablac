@@ -40,6 +40,7 @@ non-glibc dependencies. The release job checks every ELF file of the archive
 its LLVM tools carry the instcombine fix (`tools/test-external-llvm-fdiv.sh`).
 
 ```sh
+ablac check app.ab
 ablac build app.ab -o build/app
 ablac build app.ab -o build/app --fast
 ablac build app.ab -o build/app --fast --no-cache
@@ -124,6 +125,22 @@ Commit `abla.lock`; moving dependencies is a deliberate `package update`.
 `ablac package vendor --project <dir>` publishes the complete locked source
 graph under `vendor/`. The provider and lock contract is specified in
 `docs/packages.md`.
+
+## Check
+
+Run `ablac check app.ab` for one entry point or `ablac check --project dir`
+for a project. With no arguments, it checks the current project. It checks
+dependencies and function bodies, including unused functions, and reports
+errors and warnings through lowering. Success is silent unless there are
+warnings. Use `ablac build` to catch code generation and link errors.
+
+The same target, import, warning, offline, cache and compile-time limits
+apply as for a build. Compile-time code runs with the same permissions.
+Code granted filesystem write access can still change files during a check.
+A check can use a matching successful build and replay its warnings. It
+can populate the discovery cache but produces no executable, object or
+LLVM text. It discards staged outputs and rejects programmable build
+nodes. Use `ablac build` for those projects.
 
 ## Build
 
