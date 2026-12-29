@@ -24,7 +24,41 @@ private trusted fun check(field: string, key: string, comma: bool, expected: int
     result == expected
 }
 
+// End both the compact reader and its fallback at the guard page.
+// Consume through each cut so even a missing value exercises finishNested.
+private fun readItem(input: string): string {
+    val items = jsonArrayReader(input)
+    val more = items.next()
+    val item = items.readObject()
+    val sku = item.nextExpectedRaw("sku")
+    val text = item.readString()
+    val qty = item.nextExpectedRaw("qty")
+    val value = item.readInteger()
+    val closed = item.finishNested()
+    val done = items.finishNested()
+    val state = items.state
+    "$more:$sku:$text:$qty:$value:$closed:$done:${state.offset}:" +
+        "${state.errorCode}:${state.errorOffset}:${state.errorMessage}"
+}
+
+private trusted fun checkItem(field: string): bool {
+    val base = mmap(0, 131072, 3, 34, -1, 0)
+    if (base == -1) return false
+    val at = base + 65536 - field.size
+    ablaUnsafeCopyMemory(at, ablaUnsafeStringAddress(field), field.size)
+    val input = ablaUnsafeAdoptString(nativePointerFromAddress(at), field.size)
+    if (munmap(base + 65536, 65536) != 0) return false
+    val same = readItem(input) == readItem(field)
+    munmap(base, 65536)
+    same
+}
+
 fun main(): int {
+    for (item in ["[{\"sku\":\"item-128\",\"qty\":12345678}]", "[ { \"sku\" : \"x\" , \"qty\":-5 } ]"]) {
+        for (end in 1 until item.size + 1) {
+            if (!checkItem(item.slice(0, end))) return 4
+        }
+    }
     val letters = "abcdefghijklmnopq"
     for (length in 0 until 18) {
         val key = letters.slice(0, length)

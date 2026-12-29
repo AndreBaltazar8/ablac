@@ -3418,20 +3418,20 @@ fun JsonObjectReader.nextExpectedRaw(name: string): bool {
         "unexpected_token", "previous JSON object value was not consumed",
         this.state.offset
     )
-    val state = this.state
-    val originalOffset = state.offset
-    val compactEnd = if (state.errorCode.size == 0) {
-        ablaJsonMatchCompactObjectField(
-            state.source, originalOffset, name, !this.first
-        )
-    } else -1
-    if (compactEnd >= 0) {
-        this.state.offset = compactEnd
+    if (jsonConsumeField(this.state, name, !this.first)) {
         this.expectingValue = true
         this.first = false
         return true
     }
-    jsonObjectReaderExpectedRawFallback(this, name, originalOffset)
+    jsonObjectReaderExpectedRawFallback(this, name, this.state.offset)
+}
+
+private @inline fun jsonConsumeField(var state: JsonParserState, name: string, comma: bool): bool {
+    if (state.errorCode.size != 0) return false
+    val end = ablaJsonMatchCompactObjectField(state.source, state.offset, name, comma)
+    if (end < 0) return false
+    state.offset = end
+    true
 }
 
 // Keep diagnostics outside the common constant-schema comparison, allowing
@@ -3863,14 +3863,23 @@ fun JsonObjectReader.finish(): bool {
         this.state.offset == this.state.source.size
 }
 
+// Consume only an exact byte at the current cursor. On a miss the
+// caller retains the original whitespace and error handling.
+private @inline fun jsonCompactDelimiter(var state: JsonParserState, expected: int): bool {
+    if (state.errorCode.size != 0) return false
+    val source = state.source
+    val offset = state.offset
+    if (offset >= source.size) return false
+    if (source[offset] != expected) return false
+    state.offset = offset + 1
+    true
+}
+
 // Returns true if the nested object ended cleanly and every member was consumed, leaving the cursor after its closing brace.
 @inline fun JsonObjectReader.finishNested(): bool {
     // Compact JSON has the closing brace right here, so the scan for another
     // member is needed only for whitespace, extra members and errors.
-    val offset = this.state.offset
-    if (!this.expectingValue && !this.done && this.state.errorCode.size == 0 &&
-        offset < this.state.source.size && this.state.source[offset] == 125) {
-        this.state.offset = offset + 1
+    if (!this.expectingValue && !this.done && jsonCompactDelimiter(this.state, 125)) {
         this.done = true
         return true
     }
@@ -4146,14 +4155,19 @@ fun JsonArrayReader.readNull(): bool {
 }
 
 // Returns a nested reader sharing the parser state, which records an error if the current element is missing or is not an object.
-fun JsonArrayReader.readObject(): JsonObjectReader {
-    if (!this.expectingValue) this.state.fail(
-        "unexpected_token", "JSON array reader has no current value",
-        this.state.offset
-    )
-    jsonReaderConsume(this.state, 123)
+@inline fun JsonArrayReader.readObject(): JsonObjectReader {
+    if (!this.expectingValue || !jsonCompactDelimiter(this.state, 123)) jsonOpenObjectFallback(this)
     this.expectingValue = false
     JsonObjectReader(this.state, [], true, false, false)
+}
+
+private @noinline fun jsonOpenObjectFallback(var reader: JsonArrayReader): void {
+    if (!reader.expectingValue) reader.state.fail(
+        "unexpected_token", "JSON array reader has no current value",
+        reader.state.offset
+    )
+    jsonReaderConsume(reader.state, 123)
+    return
 }
 
 // Returns a nested reader sharing the parser state, which records an error if the current element is missing or is not an array.
