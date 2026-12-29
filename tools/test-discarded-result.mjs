@@ -254,6 +254,26 @@ for (const [i, suffix] of ['', '; val _value = await job'].entries()) {
 }
 const loopVersion = calls.length
 const shrink = 'W_LOOP_SHRINKS_ARRAY'
+// The first loop needs no discovery. The second is checked early to resolve
+// the call. Neither that probe nor the full cross-check may publish its site.
+for (const [name, declarations, call] of [
+  ['overload', 'fun pick(i: int): int = i\nfun pick(s: string): int = s.size', 'pick(1)'],
+  ['generic', 'fun <T> keep(i: T): T = i', 'keep(1)']
+]) {
+  const file = 'warning-order-' + name + '.ab'
+  const source = `${declarations}
+fun early { val a = [1]; for (x in a) a.clear() }
+fun main { val b = [${call}]; for (x in b) b.clear() }
+`
+  write(file, source)
+  for (const enabled of ['0', '1']) {
+    const log = invoke(['--emit-llvm', file], undefined, { ABLA_OVERLOAD_CHECK: enabled }).stderr
+    assert.equal(log.split(shrink).length - 1, 2, log)
+    const first = log.indexOf(':' + source.indexOf('a.clear()') + ':')
+    const second = log.indexOf(':' + source.indexOf('b.clear()') + ':')
+    assert.ok(first >= 0 && second > first, log)
+  }
+}
 const loop = 'fun main { val a = [1, 2]; for (x in a) { if (x == 1) a.clear() } }\n'
 for (const [i, text] of [loop, loop.replace('a.clear()', '{ a.clear(); break }')].entries()) {
   edit(uri, 10 + i, text)
