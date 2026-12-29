@@ -66,6 +66,17 @@ for option in -o --emit --sidecar --debug --fast --visibility-report; do
     test "$status" = 2
     grep -Fq -- "$option" ../err
 done
+# Code generation for these goes through separate tools or keeps an object. A check
+# starts none of them and leaves no record that a build could take as its own.
+for target in x86_64-linux aarch64-linux riscv64-linux x86_64-windows arm64-macos wasm32-wasi; do
+    "$compiler" check main.ab --offline --target "$target" --cache-dir "$work/targets" >../out 2>&1 ||
+        { echo "check failed for $target" >&2; cat ../out >&2; exit 1; }
+    test ! -s ../out
+done
+"$compiler" check "$root/tests/cases/compiler-bitcode/prune.ab" --offline --cache-dir "$work/targets" >../out 2>&1 ||
+    { echo 'check failed for a program that links LLVM' >&2; cat ../out >&2; exit 1; }
+test -d ../targets
+test -z "$(find ../targets -name 'native-*.source' -print -quit)"
 # No link is attempted by check.
 if [[ $(uname -s) == Linux ]]; then
     env -u ABLA_MACOS_SDK "$compiler" check main.ab --target arm64-macos --no-cache
