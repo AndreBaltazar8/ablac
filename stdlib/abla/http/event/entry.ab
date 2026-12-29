@@ -584,63 +584,69 @@ fun httpEventFrame(
     peer: SocketPeerAddress? = null
 ): HttpEventFrame {
     val headerEnd = httpHeaderEnd(input)
+    val parsed = httpEventHead(input, headerEnd, maximumHeader, peer)
+        ?? return httpEventMissingHead(input, headerEnd, maximumHeader)
+    val version = httpRequestLineVersion(input, parsed, headerEnd)
+    val framing = httpRequestFraming(parsed, version == 0, maximumBody)
+    httpEventFinishFrame(input, headerEnd, maximumHeader, maximumBody,
+        httpRequestOriginForm(parsed), version, framing, peer)
+}
+
+private fun httpEventHead(input: string, headerEnd: int, maximumHeader: int,
+    peer: SocketPeerAddress?): HttpRequest? =
+    if (headerEnd >= 0 && headerEnd <= maximumHeader) httpParseRequestFrom(input, peer) else null
+
+private fun httpEventMissingHead(input: string, headerEnd: int, maximumHeader: int): HttpEventFrame =
+    HttpEventFrame(if (input.size > maximumHeader || headerEnd > maximumHeader) -1 else 0, null, false)
+
+// The same rejection, chunked, partial-body and pipeline handling for both callers.
+private fun httpEventFinishFrame(input: string, headerEnd: int, maximumHeader: int,
+    maximumBody: int, request: HttpRequest, version: int, framing: int,
+    peer: SocketPeerAddress?): HttpEventFrame {
     var length = 0
     var framedRequest: HttpRequest? = null
-    var http10 = false
+    val http10 = version == 0
     var need = 0
     var head: HttpRequest? = null
     var partial = ""
     var trim = 0
-    if ((headerEnd < 0 && input.size > maximumHeader) ||
-        headerEnd > maximumHeader) length = -1
-    if (headerEnd >= 0 && headerEnd <= maximumHeader) {
-        // Parse the request head once and retain it for dispatch. The previous
-        // event path parsed every complete request once to discover framing,
-        // discarded that graph, then parsed the same bytes again.
-        val parsed = httpParseRequestFrom(input, peer)
-        val version = httpRequestLineVersion(input, parsed, headerEnd)
-        http10 = version == 0
-        val framing = httpRequestFraming(parsed, http10, maximumBody)
-        // An absolute-form target is served by its path, with its authority as the host (RFC 9112 3.2.2).
-        val request = httpRequestOriginForm(parsed)
-        if (version < 0 || framing == -1) length = -1
-        else if (framing == -2) {
-            val decoded = httpDecodeChunked(
-                input.slice(headerEnd, input.size), maximumBody, maximumHeader
+    if (version < 0 || framing == -1) length = -1
+    else if (framing == -2) {
+        val decoded = httpDecodeChunked(
+            input.slice(headerEnd, input.size), maximumBody, maximumHeader
+        )
+        if (decoded.error != "") length = -1
+        else if (decoded.complete) {
+            length = headerEnd + decoded.consumed
+            framedRequest = HttpRequest(
+                request.method, request.path, request.query,
+                request.headers, decoded.body,
+                request.parameterNames, request.parameterValues, peer
             )
-            if (decoded.error != "") length = -1
-            else if (decoded.complete) {
-                length = headerEnd + decoded.consumed
-                framedRequest = HttpRequest(
-                    request.method, request.path, request.query,
-                    request.headers, decoded.body,
-                    request.parameterNames, request.parameterValues, peer
-                )
-            } else {
-                // Incomplete: hand back the head and what was decoded before the first incomplete chunk element, so that
-                // the server keeps them and decodes only what arrives next (a chunked body used to be decoded again whole
-                // on every read).
-                head = request
-                partial = decoded.body
-                trim = headerEnd + decoded.resume
-                if (decoded.need > 0) need = headerEnd + decoded.need
-            }
         } else {
-            val bodyLength = framing
-            if (input.size >= headerEnd + bodyLength) {
-                length = headerEnd + bodyLength
-                // The parsed body is the entire suffix. Reuse it only when
-                // the suffix is exactly this request, with no pipelined tail.
-                if (length == input.size && (bodyLength == 0 || request.body.size == bodyLength)) {
-                    framedRequest = request
-                } else framedRequest = HttpRequest(
-                    request.method, request.path, request.query,
-                    request.headers,
-                    input.slice(headerEnd, length),
-                    request.parameterNames, request.parameterValues, peer
-                )
-            } else need = headerEnd + bodyLength
+            // Incomplete: hand back the head and what was decoded before the first incomplete chunk element, so that
+            // the server keeps them and decodes only what arrives next (a chunked body used to be decoded again whole
+            // on every read).
+            head = request
+            partial = decoded.body
+            trim = headerEnd + decoded.resume
+            if (decoded.need > 0) need = headerEnd + decoded.need
         }
+    } else {
+        val bodyLength = framing
+        if (input.size >= headerEnd + bodyLength) {
+            length = headerEnd + bodyLength
+            // The parsed body is the entire suffix. Reuse it only when
+            // the suffix is exactly this request, with no pipelined tail.
+            if (length == input.size && (bodyLength == 0 || request.body.size == bodyLength)) {
+                framedRequest = request
+            } else framedRequest = HttpRequest(
+                request.method, request.path, request.query,
+                request.headers,
+                input.slice(headerEnd, length),
+                request.parameterNames, request.parameterValues, peer
+            )
+        } else need = headerEnd + bodyLength
     }
     HttpEventFrame(length, framedRequest, http10, need, head, partial, trim)
 }
@@ -1005,10 +1011,26 @@ fun HttpEventServer.processNoEscapeInputInRegion(
     var readyToWrite = false
     // A chunked request is being assembled: its state lives in the server, so it is framed outside the region (-3, nothing consumed).
     if (this.chunkStates[slot].head != null) return -3
-    // The stateless framing: what the chunked-request state keeps (a parsed head, a buffer that grows) must not be allocated in a region.
-    val frame = httpEventFrame(
-        input, this.options.maximumHeaderBytes, this.options.maximumBodyBytes, this.peerAddresses[slot]
-    )
+    val maximumHeader = this.options.maximumHeaderBytes
+    val maximumBody = this.options.maximumBodyBytes
+    val peer = this.peerAddresses[slot]
+    val headerEnd = httpHeaderEnd(input)
+    val parsed = httpEventHead(input, headerEnd, maximumHeader, peer)
+    val frame = if (parsed == null) httpEventMissingHead(input, headerEnd, maximumHeader)
+    else {
+        val version = httpRequestLineVersion(input, parsed, headerEnd)
+        val framing = httpRequestFraming(parsed, version == 0, maximumBody)
+        val request = httpRequestOriginForm(parsed)
+        // A complete, single fixed-length request needs no frame object.
+        if (version >= 0 && framing >= 0 && framing == input.size - headerEnd &&
+            (framing == 0 || request.body.size == framing)) {
+            this.needs[slot] = 0
+            this.dispatchNoEscape(slot, request, version == 0)
+            return input.size
+        }
+        httpEventFinishFrame(input, headerEnd, maximumHeader, maximumBody,
+            request, version, framing, peer)
+    }
     val length = frame.length
     // A chunked request that is not complete yet starts to be assembled outside the region.
     if (length == 0 && frame.head != null) return -3
