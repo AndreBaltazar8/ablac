@@ -312,3 +312,106 @@ fun main: int = twice(2, 1)`)
 check('symbol.lowered', `fun int.twice():int = this*2
 fun extension_int_twice(x:int):int = x
 fun main:int = 5.twice()`)
+
+// Interfaces
+check('interface.affine-into-plain', `interface I
+resource class T
+class C(val t:T): I
+fun main {}`, ['I', 'C'])
+
+check('interface.affine-into-plain', `interface Named { fun id():int }
+resource class Job
+class Holder(val job:Job):Named { fun id():int=0 }
+fun main {}`, ['Named', 'Holder'])
+
+check('interface.as-value', `interface I { fun size(): int }
+fun main { val x = I }`, ['I'])
+
+check('interface.as-value', `interface Shape
+fun main { val shape=Shape }`, ['Shape'])
+
+check('interface.cast', `class FileReadResult(val succeeded: bool, val errorCode: int)
+fun main: bool = FileReadResult(true, 0) is Err`)
+
+check('interface.cast-resource', `resource class File
+fun main { val file = File(); val again = file as? File }`)
+
+check('interface.default-ambiguous', `interface I { fun x(): int = 1 }
+interface J { fun x(): int = 2 }
+class C: I, J
+fun main {}`, ['x', 'C'])
+
+check('interface.default-ambiguous', `interface A { fun name():string="one" }
+interface B { fun name():string="two" }
+class User:A,B
+fun main {}`, ['name', 'User'])
+
+check('interface.drop-member', `interface I { fun drop(): void }
+fun main {}`, ['I'])
+
+check('interface.drop-member', `resource interface Handle { fun drop():void }
+fun main {}`, ['Handle'])
+
+check('interface.extend-unknown', `interface Shape {
+}
+extend Missing : Shape
+fun main: int = 0`, ['Missing'])
+
+check('interface.extend-unknown', `interface Named { fun id():int }
+extend Unknown : Named
+fun main {}`, ['Unknown'])
+
+check('interface.inheritance-cycle', `interface A: B
+interface B: A
+fun main {}`, ['A'])
+
+check('interface.inheritance-cycle', `interface Ring: Ring
+fun main {}`, ['Ring'])
+
+check('interface.inheritance-resource', `resource interface Handle {
+}
+interface Labeled : Handle {
+}
+fun main: int = 0`, ['Labeled', 'Handle'])
+
+check('interface.inheritance-resource', `interface Label
+resource interface Node:Label
+fun main {}`, ['Node', 'Label'])
+
+check('interface.member-conflict', `interface I { fun a(): int }
+interface J: I { fun a(): bool }
+fun main {}`, ['J.a', 'I'])
+
+check('interface.member-conflict', `interface Shape { fun size(n:int):int }
+interface View:Shape { fun size(n:bool):int }
+fun main {}`, ['View.size', 'Shape'])
+
+check('interface.member-untyped', `interface I { fun show() }
+fun main {}`, ['I.show'])
+
+check('interface.member-untyped', `interface Painter { fun draw(id:int) }
+fun main {}`, ['Painter.draw'])
+
+check('interface.plain-into-resource', `resource interface I { fun f(): int }
+class A: I { fun f(): int = 1 }
+fun main {}`, ['I', 'A'])
+
+check('interface.plain-into-resource', `resource interface Device
+class Camera:Device
+fun main {}`, ['Device', 'Camera'])
+
+check('interface.resource-into-plain', `interface I
+resource class C:I
+fun main {}`, ['I', 'C'])
+
+check('interface.resource-into-plain', `interface Named { fun id():int }
+resource class Job:Named { fun id():int=1 }
+fun main {}`, ['Named', 'Job'])
+
+check('interface.sealed-foreign', `import "./shapes.ab"
+class Circle(val radius: int) : Shape
+fun main: int = 0`, ['Shape', 'Circle'], {"shapes.ab": "sealed interface Shape\n\nclass Square(val side: int) : Shape\n"})
+
+check('interface.sealed-foreign', `import "./shapes.ab"
+class Point : Shape
+fun main {}`, ['Shape', 'Point'], {"shapes.ab": "sealed interface Shape\n\nclass Square(val side: int) : Shape\n"})
