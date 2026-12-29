@@ -47,6 +47,7 @@ check_rejected invalid-propagate-resource 'result.propagate-type:ResourceResult<
 check_rejected invalid-propagate-nullable 'result.propagate-subject:nullable:i64' strict
 check_rejected invalid-propagate-fake 'result.propagate-subject:Fake' one
 check_rejected invalid-propagate-lambda 'a lambda doesn'\''t count' one
+check_rejected invalid-propagate-lambda 'Inside a lambda, handle the `Result` with `when`'
 check_rejected invalid-ok-void-missing 'write `ok()` (abla/result)'
 
 # A step with no value (Result<void>, ok()), isOk/isErr/failureOrNull, withDetail on the way up (tests/cases/modules/result-unit.ab).
