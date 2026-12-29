@@ -3504,38 +3504,40 @@ fun JsonObjectReader.readString(): string {
     jsonObjectStringFallback(this)
 }
 
-// The opening quote is already in bounds. Each group consumes at most
-// four bytes. Resume at the first unconsumed byte, including escapes.
+// The opening quote is already in bounds. Probe eight bytes only on
+// little-endian targets with unaligned word loads. Resume at the first
+// unconsumed byte so the ordinary scanner sees escapes and UTF-8.
 private @inline trusted fun jsonShortPlainEnd(
     source: string, data: int, begin: int, size: int
 ): int {
-    var end = begin
-    val stop = if (size - begin > 16) begin + 16 else size
-    while (end <= stop - 4) {
-        val b0 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
-        if (b0 == 34) return end
-        if (b0 < 32 || b0 >= 128 || b0 == 92) break
-        end += 1
-        val b1 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
-        if (b1 == 34) return end
-        if (b1 < 32 || b1 >= 128 || b1 == 92) break
-        end += 1
-        val b2 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
-        if (b2 == 34) return end
-        if (b2 < 32 || b2 >= 128 || b2 == 92) break
-        end += 1
-        val b3 = ablaUnsafeLoadU8(nativePointerFromAddress(data + end))
-        if (b3 == 34) return end
-        if (b3 < 32 || b3 >= 128 || b3 == 92) break
-        end += 1
+    val arch = ablaSimdTargetArch()
+    if ((arch == 1 || arch == 2 || arch == 3) && size - begin >= 8) {
+        val word = ablaUnsafeLoadI64(nativePointerFromAddress(data + begin))
+        val quote = word ^ 0x2222222222222222
+        val slash = word ^ 0x5c5c5c5c5c5c5c5c
+        // Mark high bytes, controls, quotes and backslashes. A borrow
+        // can set later bits, but cannot move the first hit.
+        val hits = (word | (word - 0x2020202020202020) |
+            ((quote - 0x0101010101010101) & ~quote) |
+            ((slash - 0x0101010101010101) & ~slash)) & -9187201950435737472
+        if (hits == 0) {
+            if (size - begin > 8 && ablaUnsafeLoadU8(nativePointerFromAddress(data + begin + 8)) == 34) return begin + 8
+            return jsonPlainStringEnd(source, begin + 8, size)
+        }
+        // A single 1 in byte i shifts byte 7-i of the constant into
+        // the top byte of the product, giving the index i (0..7).
+        val first = ((hits & -hits) >> 7) & 0x0101010101010101
+        val offset = begin + ((first * 0x0001020304050607) >> 56)
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(data + offset)) == 34) return offset
+        return jsonPlainStringEnd(source, offset, size)
     }
-    return jsonPlainStringEnd(source, end, size)
+    return jsonPlainStringEnd(source, begin, size)
 }
 
 // Scan a bounded ASCII prefix without allocating. Resume at the first
 // unconsumed byte so the full scanner sees any escape or UTF-8 lead.
 // Keep the original quote and content offsets for limits and errors.
-private trusted fun jsonObjectReadCompact(var reader: JsonObjectReader): string {
+private @inline trusted fun jsonObjectReadCompact(var reader: JsonObjectReader): string {
     val source = reader.state.source
     val quote = reader.state.offset
     val size = source.size
