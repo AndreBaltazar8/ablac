@@ -159,6 +159,31 @@ incremental $'first 1\n2'
 cp "$cases/incremental/library-edited.ab" "$work/library.ab"
 incremental $'second 1\n3'
 
+# A constructor in a lambda can bind an open interface result. Where the
+# interface is ambiguous or its arguments are missing, do not guess.
+for name in main same-name; do
+    "$compiler" build "$cases/callback/$name.ab" -o "$output_directory/callback-$name" --no-cache
+    output=$(run "$output_directory/callback-$name")
+    [[ $output == 'status 42' ]] ||
+        { echo "generics, callback $name: $output" >&2; exit 1; }
+done
+for name in ambiguous err conflict overload reverse; do
+    log="$output_directory/callback-$name.err"
+    if "$compiler" --emit-llvm "$cases/callback/$name.ab" > /dev/null 2>"$log"; then
+        echo "generics: callback $name unexpectedly compiled" >&2
+        exit 1
+    fi
+    case "$name" in
+        ambiguous|err) expected='generic.cannot-infer:invoke:T' ;;
+        conflict) expected='function.argument:call<string>' ;;
+        overload|reverse) expected='generic.overload:choose' ;;
+    esac
+    grep -Fq "$expected" "$log" || { cat "$log" >&2; exit 1; }
+    if [[ $name == err ]]; then
+        grep -Fq 'generic.cannot-infer:Err:T' "$log" || { cat "$log" >&2; exit 1; }
+    fi
+done
+
 # A class's type parameter named like a program class and bound to it: the
 # lambda of a generic method or function still gets its parameter typed.
 "$compiler" build "$project_root/tests/cases/generic-type-parameter-capture/main.ab" \
