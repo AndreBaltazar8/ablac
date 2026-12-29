@@ -18,6 +18,11 @@ fail() { echo "gc lazy: $1" >&2; exit 1; }
 
 "$compiler" build tests/cases/gc-lazy/churn.ab -o "$out/churn" --no-cache > "$out/build.log" 2>&1 ||
     { cat "$out/build.log" >&2; fail "churn.ab did not build"; }
+# The sweep asks for coming headers early. Nothing else shows a lost prefetch: the program only gets slower.
+"$compiler" --emit-llvm tests/cases/gc-lazy/churn.ab > "$out/churn.ll" 2> "$out/churn.ll.log" ||
+    { cat "$out/churn.ll.log" >&2; fail "churn.ab has no LLVM output"; }
+grep -q 'call void @llvm.prefetch.p0(' "$out/churn.ll" || fail "the sweep does not prefetch"
+
 expected=$(ABLA_GC_BACKGROUND=0 tools/run-limited.sh "$out/churn") || fail "the eager run failed"
 [[ $expected == "lazy churn total "*" bounded true" ]] || fail "the eager run printed: $expected"
 
