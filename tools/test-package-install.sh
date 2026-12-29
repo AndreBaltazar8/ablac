@@ -19,6 +19,8 @@ dep=$test_root/dep
 mkdir -p "$dep/src"
 git -C "$dep" init --quiet --initial-branch=main
 printf 'name = "dep"\nversion = "0.1.0"\nentry = "src/dep.ab"\n' > "$dep/abla.toml"
+# Only the selected project's own near misses are reported.
+printf 'visiblity = "imports"\n' >> "$dep/abla.toml"
 echo 'fun depValue(): int = 1' > "$dep/src/dep.ab"
 commit "$dep"
 locked=$(git -C "$dep" rev-parse HEAD)
@@ -34,6 +36,9 @@ fun main: int = depValue() + 41
 T
 ABLA_PACKAGE_CACHE=$test_root/cache-update "$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 ||
     fail 'update failed' "$test_root/update.log"
+if grep -q W_MANIFEST_SPELLING "$test_root/update.log"; then
+    fail "reported a spelling warning from a dependency" "$test_root/update.log"
+fi
 grep -q "revision = \"$locked\"" "$app/abla.lock" || fail 'the lock does not name the first revision' "$app/abla.lock"
 cp "$app/abla.lock" "$test_root/lock.before"
 

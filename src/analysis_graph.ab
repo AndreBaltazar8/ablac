@@ -259,16 +259,34 @@ private fun bootstrapAnalysisManifestIssue(path: string, text: string): Json? {
     }
 }
 
+fun bootstrapAnalysisBlockingIssues(snapshot: Json): bool {
+    for (issue in snapshot.get("issues").values) {
+        if (issue.getString("severity") != "warning") return true
+    }
+    false
+}
+
+private fun graphManifestWarnings(path: string, text: string, var issues: array<Json>) {
+    for (warning in bootstrapManifestWarnings(text)) {
+        issues.append($json {
+            "code": "W_MANIFEST_SPELLING", "severity": "warning",
+            "message": warning.message, "uri": bootstrapAnalysisGraphUri(path),
+            "range": { "start": warning.begin, "end": warning.end }
+        })
+    }
+}
+
 // Use the root metadata observed for this revision, including the original UTF-8 bytes before TOML normalization.
 private fun BootstrapAnalysisService.graphProjectIssues(entry: string, diagnostics: string): array<Json> {
     val issues: array<Json> = []
     val missing = "error[E_PACKAGE_LOCK_MISSING]: "
     val denied = diagnostics.contains("error[E_PACKAGE_TRUSTED_DENIED]")
-    if (!denied && !diagnostics.contains("error[E_PACKAGE_MANIFEST]") && !diagnostics.contains(missing)) return issues
     val path = Path(bootstrapModuleIdentityProjectRoot(entry)).child("abla.toml").text
     for (index in 0 until this.graphInputPaths.size) {
         if (this.graphInputPaths[index] != "metadata:$path") continue
-        val issue = bootstrapAnalysisManifestIssue(path, this.graphInputValues[index])
+        val text = this.graphInputValues[index]
+        val issue = if (denied || diagnostics.contains("error[E_PACKAGE_MANIFEST]") || diagnostics.contains(missing))
+            bootstrapAnalysisManifestIssue(path, text) else null
         if (issue != null) issues.append(issue)
         if (issue == null && denied) {
             // Keep the explanation and its indented TOML together, without
@@ -291,7 +309,7 @@ private fun BootstrapAnalysisService.graphProjectIssues(entry: string, diagnosti
                 "uri": bootstrapAnalysisGraphUri(path), "range": { "start": 0, "end": 0 }
             })
         }
-        if (issue == null) for (line in diagnostics.split("\n")) {
+        if (issue == null && diagnostics.contains(missing)) for (line in diagnostics.split("\n")) {
             if (!line.startsWith(missing)) continue
             issues.append($json {
                 "code": "E_PACKAGE_LOCK_MISSING", "message": line.slice(missing.size, line.size),
@@ -299,6 +317,8 @@ private fun BootstrapAnalysisService.graphProjectIssues(entry: string, diagnosti
             })
             break
         }
+        // Clients may display just the first issue on a failed open.
+        graphManifestWarnings(path, text, issues)
         break
     }
     issues
@@ -2384,10 +2404,15 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         if (roots.size == 1) {
             val manifest = Path(bootstrapAnalysisGraphPath(roots[0])).child("abla.toml")
             if (manifest.info().isFile()) {
-                val issue = bootstrapAnalysisManifestIssue(manifest.text, manifest.readText())
-                if (issue != null) return $json {
+                val text = manifest.readText()
+                val issue = bootstrapAnalysisManifestIssue(manifest.text, text)
+                val issues: array<Json> = []
+                if (issue != null) issues.append(issue)
+                else issues.append($json { "code": "E_ANALYSIS_SCOPE", "message": "No project entry was found. Check `entry` in abla.toml." })
+                graphManifestWarnings(manifest.text, text, issues)
+                if (issue != null || issues.size > 1) return $json {
                     "revision": "${this.revision}", "analysisMode": this.graphModeName(),
-                    "complete": false, "documents": [], "issues": [issue]
+                    "complete": false, "documents": [], "issues": issues
                 }
             }
         }
@@ -3681,7 +3706,7 @@ private fun bootstrapNavigationProbe(var probe: BootstrapAnalysisService): Boots
     bootstrapAnalysisSampleAllocation("navigation probe")
     val answer = probe.graphSnapshotRun(false)
     if (!answer.get("complete").asBoolean() || bootstrapSubparserAppliedSources.size != 0 ||
-        answer.has("issues") || bootstrapAnalysisBudgetExpired()) return null
+        bootstrapAnalysisBlockingIssues(answer) || bootstrapAnalysisBudgetExpired()) return null
     probe.graphQueryIndex
 }
 

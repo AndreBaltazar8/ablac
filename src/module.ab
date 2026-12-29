@@ -11,6 +11,7 @@ import "package_hooks.ab"
 import "module_paths.ab"
 import "diagnostic_positions.ab"
 import "cli_arguments.ab"
+import "abla/sys/linux/io"
 import "abla/sys/linux/fs"
 import "manifest_grammar.ab"
 import "abla/sys/linux/process"
@@ -129,6 +130,24 @@ fun bootstrapActionsRegisterSubparser(
 // What bootstrapResolveImport appends to a standard-library file that isn't a module's entry, reached by path or remap from
 // outside the library: the name stays a file that doesn't exist, and its import is reported as E_IMPORT_INTERNAL.
 val BOOTSTRAP_IMPORT_INTERNAL_MARK = " (a file of the standard library's own implementation: import its module by name)"
+
+private fun bootstrapMissingFileHelp(importer: string, requested: string): string {
+    if (!bootstrapLegacyDiagnostics) {
+        if (requested.startsWith("package/"))
+            return "Check the package name in [dependencies] in abla.toml. After adding a dependency, run `ablac package update`."
+        if (requested.endsWith(".ab") && !Path(requested).isAbsolute()) {
+            val file = Path(requested).name()
+            if (bootstrapPackageRelativePathValid(file) && !file.contains("`")) {
+                for (candidate in [file, file.lowercase()]) {
+                    if (candidate == requested || candidate.startsWith(".")) continue
+                    val path = Path(bootstrapResolveImport(importer, candidate))
+                    if (path.linkInfo().isFile()) return "Did you mean `import \"$candidate\"`? Paths are relative to the importing file."
+                }
+            }
+        }
+    }
+    "check the path and spelling; a relative import starts from the directory of the importing file"
+}
 
 fun bootstrapResolveImport(importer: string, requested: string): string {
     var result = Path(importer).parent().child(requested).text
@@ -2865,6 +2884,84 @@ class BootstrapProjectDescriptor(
     val diagnostic: string
 )
 
+class BootstrapManifestWarning(val line: int, val column: int, val begin: int, val end: int, val message: string)
+
+// Only the selected project's own manifest. Never warn from the generic
+// manifest reader, which also reads dependencies and speculative inputs.
+fun bootstrapManifestWarnings(text: string): array<BootstrapManifestWarning> {
+    val result: array<BootstrapManifestWarning> = []
+    if (text == "" || bootstrapLegacyDiagnostics) return result
+    val canonical = bootstrapManifestSpellingText(text)
+    if (canonical == "") return result
+    val settings = bootstrapManifestSettings()
+    val tables = ["project", "package", "dependencies", "exports", "imports", "dependencyCompileCapabilities"]
+    val present: Map<string, bool> = Map()
+    val lines = canonical.split("\n")
+    val starts = bootstrapDiagnosticLineStarts(text)
+    // A correctly spelled key later in this table rules out a suggestion.
+    for (pass in 0 until 2) {
+        var table = ""
+        for (index in 0 until lines.size) {
+            val line = lines[index].trim()
+            if (line == "") continue
+            val header = line.startsWith("[") && line.endsWith("]")
+            var key = ""
+            if (header) {
+                table = line.slice(1, line.size - 1)
+                key = table
+            } else {
+                if (table != "" && table != "project" && table != "package") continue
+                val equals = line.indexOf("=")
+                if (equals <= 0 || line.startsWith("\"")) continue
+                key = line.slice(0, equals).trim()
+            }
+            if (!bootstrapManifestBareName(key)) continue
+            val scope = if (header) "[]" else table
+            if (pass == 0) {
+                present.set("$scope:$key", true)
+                continue
+            }
+            val candidates = if (header) tables else settings
+            if (bootstrapAffineNamesContain(candidates, key)) continue
+            var best = ""
+            var distance = 3
+            for (known in candidates) {
+                if (present.has("$scope:$known")) continue
+                val edits = bootstrapEditDistance(key, known, 2)
+                if (edits < distance) {
+                    best = known
+                    distance = edits
+                } else if (edits == distance) best = ""
+            }
+            if (best == "" || present.has("warn:$scope:$key")) continue
+            present.set("warn:$scope:$key", true)
+            val begin = starts[index] + lines[index].indexOf(line)
+            val shown = if (header) "[$key]" else key
+            val replacement = if (header) "[$best]" else best
+            val kind = if (header) "table" else "setting"
+            result.append(BootstrapManifestWarning(index + 1, begin - starts[index] + 1, begin, begin + shown.size,
+                "`$shown` isn't a $kind Abla knows. Did you mean `$replacement`?"))
+        }
+    }
+    result
+}
+
+fun bootstrapWarnProjectManifest(path: string) {
+    if (bootstrapLegacyDiagnostics || !Path(path).info().isFile()) return
+    val root = Path(path).parent()
+    if (root.parent().name() == "vendor" && root.child(".abla-revision").linkInfo().isFile() &&
+        root.child(".abla-digest").linkInfo().isFile()) return
+    val text = Path(path).readText()
+    for (warning in bootstrapManifestWarnings(text)) {
+        linuxPrintStandardError("warning[W_MANIFEST_SPELLING]: ${warning.message}\n  --> $path:${warning.line}:${warning.column}\n")
+    }
+}
+
+fun bootstrapCliProjectDescriptor(root: string): BootstrapProjectDescriptor {
+    bootstrapWarnProjectManifest(Path(root).child("abla.toml").text)
+    bootstrapProjectDescriptor(root)
+}
+
 fun bootstrapProjectDescriptor(root: string): BootstrapProjectDescriptor {
     val projectRoot = Path(root)
     val manifest = projectRoot.child("abla.toml")
@@ -2893,14 +2990,18 @@ fun bootstrapProjectDescriptor(root: string): BootstrapProjectDescriptor {
     if (valid && !bootstrapPackageNameValid(name)) {
         valid = false
         diagnostic = "invalid package name '$name'"
+        if (!bootstrapLegacyDiagnostics) diagnostic = "$diagnostic\n${bootstrapManifestKeyPlace(manifest.text, "name")}help: Use at most 128 letters, digits, hyphens or underscores for `name`."
     }
     if (valid && !bootstrapPackageRelativePathValid(relativeEntry)) {
         valid = false
         diagnostic = "package entry must be a safe relative path"
+        if (!bootstrapLegacyDiagnostics) diagnostic = "$diagnostic\n${bootstrapManifestKeyPlace(manifest.text, "entry")}help: Set `entry` to a file inside the project, for example `entry = \"src/main.ab\"`."
     }
     if (valid && !entry.exists()) {
         valid = false
-        diagnostic = "package entry does not exist: ${entry.text}\nhelp: set `entry` in ${manifest.text} to the source file relative to the project root (default: src/main.ab)"
+        val site = bootstrapManifestKeyPlace(manifest.text, "entry")
+        diagnostic = "package entry does not exist: ${entry.text}\n${site}help: set `entry` in ${manifest.text} to the source file relative to the project root (default: src/main.ab)"
+        if (!bootstrapLegacyDiagnostics && projectRoot.child("main.ab").info().isFile()) diagnostic = "$diagnostic\nTry `entry = \"main.ab\"`."
     }
     BootstrapProjectDescriptor(
         projectRoot.text,
@@ -7586,7 +7687,7 @@ class BootstrapModuleGraph(
                                 Path("$imported.ab").info().isFile() &&
                                 bootstrapResolveImport(identity, "${edge.source}.ab") == "$imported.ab")
                                 "Include the file extension: `import \"${edge.source}.ab\"`."
-                            else "check the path and spelling; a relative import starts from the directory of the importing file"
+                            else bootstrapMissingFileHelp(identity, edge.source)
                         this.diagnostics =
                             "${this.diagnostics}error[E_IMPORT_NOT_FOUND]: imported module `${edge.source}` doesn't exist (looked for $imported)\nsource[import]:$identity:${edge.begin}:${edge.end}\nhelp: $help\n"
                     } else if (edge.contractOnly) {

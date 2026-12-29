@@ -598,7 +598,9 @@ fun bootstrapPackageManifestDependencies(
     var diagnostic = ""
     var inDependencies = false
     var lineBegin = 0
+    var lineNumber = 0
     while (lineBegin < source.size) {
+        lineNumber = lineNumber + 1
         var lineEnd = lineBegin
         while (lineEnd < source.size && source[lineEnd] != 10 &&
                source[lineEnd] != 13) lineEnd = lineEnd + 1
@@ -656,8 +658,15 @@ fun bootstrapPackageManifestDependencies(
                 ))
             } else {
                 errors = errors + 1
-                diagnostic =
+                if (bootstrapLegacyDiagnostics) diagnostic =
                     "$diagnostic error[E_PACKAGE_MANIFEST]: invalid dependency '$name' in $manifestPath; expected one git source and exactly one rev, tag, or branch selector\n"
+                else {
+                    val reason = if (selectorCount == 0) "needs a nonempty revision, tag or branch"
+                        else if (selectorCount > 1) "has more than one revision, tag or branch"
+                        else "needs a valid name, Git source and selector"
+                    diagnostic = "${diagnostic}error[E_PACKAGE_MANIFEST]: Dependency '$name' $reason.\n  --> $manifestPath:$lineNumber:1\n" +
+                        "help: Use nonempty quoted strings for `git` and exactly one of `rev`, `tag` or `branch`.\n"
+                }
             }
         }
         lineBegin = lineEnd + 1
@@ -824,6 +833,7 @@ fun bootstrapPackageReadLock(lockPath: string): BootstrapPackageLock {
         diagnostic = if (badLine > 0)
             "error[E_PACKAGE_LOCK_INVALID]: invalid package lockfile $lockPath: the record at line $badLine has no valid `$badKey`\n  --> $lockPath:$badLine:1\n"
             else "error[E_PACKAGE_LOCK_INVALID]: invalid package lockfile $lockPath\n"
+        if (!bootstrapLegacyDiagnostics) diagnostic = "${diagnostic}help: Restore abla.lock or run `ablac package update` in the project directory and review the changes.\n"
     }
     BootstrapPackageLock(packages, valid, diagnostic)
 }
@@ -2197,6 +2207,14 @@ fun bootstrapPackageUpdateWithDependencies(
         )
         status = resolved.status
         diagnostic = resolved.diagnostic
+        if (status != 0 && !bootstrapLegacyDiagnostics) {
+            val dependency = dependencies.values[index]
+            if (dependency.provider == "git" && dependency.selectorKind == "rev" &&
+                !bootstrapPackageHexRevision(dependency.selector) && diagnostic.startsWith("error[E_PACKAGE_RESOLVE]")) {
+                val site = bootstrapManifestKeyPlace(manifest.text, dependency.name, true)
+                diagnostic = "error[E_PACKAGE_RESOLVE]: dependency '${dependency.name}' needs a full Git revision.\n${site}help: Set `rev` to the 40 hexadecimal digits of the commit, or use `tag` or `branch` for a name.\n"
+            }
+        }
         index = index + 1
     }
     if (status == 0) {
@@ -2749,6 +2767,19 @@ fun bootstrapPackagePrepareWithLock(
     if (status == 0 && direct.values.size > 0 && !lock.valid) {
         status = 1
         diagnostic = lock.diagnostic
+    }
+    // Materializing an obsolete selection can hide the actual mismatch
+    // behind an offline cache miss. Leave the legacy error order alone.
+    if (status == 0 && !bootstrapLegacyDiagnostics) {
+        for (dependency in direct.values) {
+            val index = bootstrapPackageLockIndex(lock.packages, dependency.name)
+            if (index < 0) continue
+            val locked = lock.packages[index]
+            if (bootstrapPackageSelectorDiagnostic(dependency, locked) != "") {
+                val site = bootstrapManifestKeyPlace(manifest.text, dependency.name, true)
+                return BootstrapPackageResult(1, bootstrapPackageSelectorDiagnostic(dependency, locked, site))
+            }
+        }
     }
     var packageIndex = 0
     while (status == 0 && direct.values.size > 0 &&
