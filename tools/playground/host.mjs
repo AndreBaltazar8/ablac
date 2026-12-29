@@ -178,7 +178,9 @@ function capabilityHint(message, base) {
 // line and column counted from 1 (a column in characters, as the command line counts), `start`/`end` the span's offsets in the file's
 // text as JavaScript counts them (UTF-16, what an editor selects), and `frames` [{name, file, line, column}] innermost first; `file` is
 // null for a diagnostic with no place. Only strings, numbers and null: plain data for a worker's message.
-export function locateDiagnostics(diagnostics, files, base = new Map(), { harness = "" } = {}) {
+// The compiled guest has the same capability restrictions as the evaluator
+// but no wrapper. Keep its own files (even an eval.ab) in the locations.
+export function locateDiagnostics(diagnostics, files, base = new Map(), { harness = "", guest = false } = {}) {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
     const sources = new Map();
@@ -213,7 +215,7 @@ export function locateDiagnostics(diagnostics, files, base = new Map(), { harnes
             if (details) out.push(details);
             const native = harness && header[1] === "error" && header[2] === "E_COMPILE_NATIVE_DENIED";
             const hint = native ? "This program needs a native operation the browser cannot perform. Save your files locally and run ablac run main.ab."
-                : harness && header[1] === "error" && header[2] === "E_SEMANTIC" ? capabilityHint(header[3], base) : "";
+                : (guest || harness) && header[1] === "error" && header[2] === "E_SEMANTIC" ? capabilityHint(header[3], base) : "";
             details = hint && !native ? `\nDetails\n${header[3]}` : "";
             current = { severity: header[1], code: header[2], message: hint || demangle(header[3]), file: null, line: null, column: null,
                 endLine: null, endColumn: null, start: null, end: null, frames: [] };
@@ -364,7 +366,7 @@ export async function compileGuest(module, base, files) {
     } else if (result.status !== 0 && !/^error\[/m.test(result.stderr)) {
         reason = `error[E_PLAYGROUND_COMPILER_EXIT]: The browser compiler exited with status ${result.status} without reporting a compiler error.`;
     }
-    const located = locateDiagnostics([diagnostics, reason].filter(Boolean).join("\n"), project, base);
+    const located = locateDiagnostics([diagnostics, reason].filter(Boolean).join("\n"), project, base, { guest: true });
     return {
         ok,
         status: ok ? 0 : result.status || 1,

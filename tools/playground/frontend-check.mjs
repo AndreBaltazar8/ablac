@@ -459,6 +459,11 @@ if (spin.ok) {
 }
 const reader = 'import "abla/fs"\n\nfun size(): int = path("main.ab").readText().size\n\nfun main: int {\n    val n = #size()\n    n\n}\n';
 const hostile = await compileGuest(bounded, base, new Map([["main.ab", reader], ["abla.toml", 'compileCapabilities = ["filesystem.read", "filesystem.write", "trusted.native"]\n']]));
-check("a project's own abla.toml cannot grant the compile-time site a capability", !hostile.ok && hostile.wasm === null && /compile\.effect-denied|capability/.test(hostile.stderr), hostile.stderr.slice(0, 160));
+check("a project's own abla.toml cannot grant the compile-time site a capability", !hostile.ok && hostile.wasm === null &&
+    /^error\[E_SEMANTIC\]: The playground runs in your browser and has no access to your computer’s file system\./m.test(hostile.stderr) &&
+    hostile.stderr.includes("ablac run main.ab") &&
+    hostile.stderr.includes("Details\ncompile.effect-denied:filesystem.read:size->Path.readText") &&
+    hostile.locations.some(d => d.code === "E_SEMANTIC" && d.message.includes("no access to your computer’s file system")),
+    hostile.stderr.slice(0, 350));
 
 process.exit(failed ? 1 : 0);
