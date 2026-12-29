@@ -2,7 +2,7 @@
 # Boxed float identity and compile-time lifting changed: every cache that keeps
 # compiled code names the layout's version, so no entry an older compiler left
 # (keyed by the older version) is reused, even by a compiler whose image hash
-# matched. The native build's entries name v18 (and its partitions v5); the
+# matched. The native build's entries name v19 (and its partitions v5); the
 # `ablac run` record names abla-run-object-v8, and a record with the older
 # header is a miss.
 set -euo pipefail
@@ -23,8 +23,8 @@ unset ABLA_CACHE_DIR
 (cd "$work/copy" && "$compiler" build main.ab -o out/main --fast --cache-dir "$work/cache" \
     > build.log 2>&1) || { cat "$work/copy/build.log" >&2; fail "the build failed"; }
 entries=$(ls "$work/cache")
-grep -q -- '-llvm21-v18-' <<<"$entries" || fail "no native entry names v18: $entries"
-if grep -q -- '-llvm21-v17-' <<<"$entries"; then fail "a native entry names v17"; fi
+grep -q -- '-llvm21-v19-' <<<"$entries" || fail "no native entry names v19: $entries"
+if grep -q -- '-llvm21-v18-' <<<"$entries"; then fail "a native entry names v18"; fi
 
 run() { # the run's cache decision, as ABLA_JIT_CACHE_TRACE reports it
     (cd "$work/copy" && ABLA_JIT_CACHE_TRACE=1 "$compiler" run --cache-dir "$work/cache" main.ab \
@@ -46,10 +46,10 @@ mv "$record.older" "$record"
 (
     cd "$work/copy"
     cache="$work/cache"
-    marker=$(find "$cache" -name 'native-*-llvm21-v18-*.source' -print -quit)
+    marker=$(find "$cache" -name 'native-*-llvm21-v19-*.source' -print -quit)
     [[ -s $marker ]] || fail 'missing native metadata'
     node --input-type=module - "$compiler" "$cache" "$marker" <<'JS'
-// The native metadata commit marker is a checksum line followed by seven
+// The native metadata commit marker is a checksum line followed by eight
 // byte-counted fields. Break each field, even when its contents aren't used
 // in this program. Check a real miss, the repaired bytes and a warm hit.
 import assert from 'node:assert/strict'
@@ -71,8 +71,10 @@ function damaged(bytes) {
 }
 build(false)
 let cursor = original.indexOf(10) + 1
+let legacyEnd
 damaged(original.subarray(0,0))
-for (let i=0; i<7; i++) {
+for (let i=0; i<8; i++) {
+    if (i===7) legacyEnd=cursor
     damaged(original.subarray(0,cursor))
     const start = original.indexOf(10,cursor) + 1
     const length = Number(original.toString('ascii',cursor,start-1))
@@ -97,6 +99,8 @@ function checked(data) {
 }
 const payload=original.subarray(original.indexOf(10)+1)
 assert.deepEqual(checked(payload),original)
+// A well-formed seven-field record from the old layout must miss too.
+damaged(checked(original.subarray(original.indexOf(10)+1,legacyEnd)))
 damaged(checked(Buffer.concat([payload,Buffer.from('x')])))
 // A wrapping parser would read the original length and accept the entry.
 const firstEnd = payload.indexOf(10)
@@ -161,4 +165,4 @@ AB
     check_edit 's/int = 3$/int = 6/' 19
     check_edit '' 16
 )
-echo "cache layout version: native v18 and run v8, corruption, concurrent writes and changed imports passed"
+echo "cache layout version: native v19 and run v8, corruption, concurrent writes and changed imports passed"

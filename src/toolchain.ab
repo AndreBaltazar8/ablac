@@ -4971,7 +4971,16 @@ fun bootstrapParseCacheInteger(text: string, var cursor: array<int>): int {
     if (valid) value else -1
 }
 
-// One synced commit marker for all seven fields. Lengths count bytes: paths,
+// Hash only the build's private object. The shared cache name may already
+// refer to another writer's object by the time the copy finishes.
+private fun bootstrapNativeObjectKey(path: string): string {
+    val info = Path(path).info()
+    if (!info.isFile() || info.size <= 0) return ""
+    val bytes = linuxReadFile(path, info.size)
+    if (bytes.size == info.size) ctContentKey(bytes) else ""
+}
+
+// One synced commit marker for all eight fields. Lengths count bytes: paths,
 // ABI text and warnings can contain newlines. Use the runtime cache's checksum
 // for accidental damage, never as a substitute for rechecking build inputs.
 private fun bootstrapEncodeNativeMetadata(fields: array<string>): string {
@@ -4991,7 +5000,7 @@ private fun bootstrapNativeMetadata(record: string, source: string): array<strin
     if (bootstrapFastRuntimeDigest(payload) != record.slice(0, end)) return []
     val fields: array<string> = []
     var cursor = 0
-    while (fields.size < 7) {
+    while (fields.size < 8) {
         val newline = payload.indexOf("\n", cursor)
         if (newline <= cursor) return []
         val length = payload.slice(cursor, newline).parseDigits() ?? -1
@@ -6249,13 +6258,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     val wasmMode = if (inProcessCodegen) "-wasm-held$unitMode"
         else if (bitcodeHandoff) "-wasm-bitcode" else ""
     val cacheStem =
-        "$cacheDirectory/native-${target.name}-llvm21-v18-$cacheProfile${if (bootstrapStrictImportsEagerAmbiguity) "-strict-eager" else if (bootstrapStrictImportsRequested) "-strict" else ""}$nativeMode$wasmMode-$compilerImageSize-$compilerFirstHash-$compilerSecondHash-${sourceIdentity.size}-$firstHash-$secondHash"
+        "$cacheDirectory/native-${target.name}-llvm21-v19-$cacheProfile${if (bootstrapStrictImportsEagerAmbiguity) "-strict-eager" else if (bootstrapStrictImportsRequested) "-strict" else ""}$nativeMode$wasmMode-$compilerImageSize-$compilerFirstHash-$compilerSecondHash-${sourceIdentity.size}-$firstHash-$secondHash"
     val cacheObjectPath = "$cacheStem.o"
     val cacheLlvmPath = "$cacheStem.ll"
     val cacheBitcodePath = "$cacheStem.bc"
     val cacheSourcePath = "$cacheStem.source"
-    // v18 fields in order: source identity, LLVM and host link flags, @hostImport
-    // symbols, compile inputs, ABI manifest, and warnings to replay on a hit.
+    // v19 fields in order: source identity, LLVM and host link flags, @hostImport
+    // symbols, compile inputs, ABI manifest, warnings and object content key.
     var metadata: array<string> = []
     var unusedWarnings = ""
     var cached = false
@@ -6302,6 +6311,14 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // Earlier files that no longer describe this build's artifact go once it is
     // published: a failed build leaves the earlier ones as they were.
     var staleLlvm = false
+    // Validate before discarding frontend state or replaying diagnostics.
+    if (cached && !wasmObjectUnused && !(sidecarDeclined && metadata[1] == "0")) {
+        val member = Path(cacheObjectPath).info()
+        cached = member.isFile() && member.size > 0 && metadata[7].startsWith("${member.size}-") &&
+            bootstrapPublishCacheFile(cacheObjectPath, objectPath) == 0 &&
+            bootstrapNativeObjectKey(objectPath) == metadata[7]
+        if (!cached) Path(objectPath).remove()
+    }
     if (cached) {
         // (A hit parses nothing: the tokens its graph's loading kept go now.)
         bootstrapLexMemoEnd()
@@ -6311,9 +6328,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         hostImportSymbols = metadata[3]
         abiManifest = metadata[5]
         if (metadata[6] != "") linuxPrintStandardError(bootstrapCommandLineDiagnostics(metadata[6]))
-        status = if (wasmObjectUnused || (sidecarDeclined && !linkLlvm)) 0
-            else bootstrapPublishCacheFile(cacheObjectPath, objectPath)
-        if (status == 0 && ltoEligible) {
+        status = 0
+        if (ltoEligible) {
             if (compilerBitcodeCandidate && linkLlvm && Path(cacheBitcodePath).exists()) {
                 // Its cached object is already built. No downstream stage
                 // needs the input module on this cache hit.
@@ -6744,13 +6760,14 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                         bootstrapPublishCacheFile(compilerBitcodePath, cacheBitcodePath)
                     else bootstrapPublishCacheFile(llvmPath, cacheLlvmPath)
                 if (cacheStatus == 0) {
+                    val objectKey = if (objectSkipped) "-" else bootstrapNativeObjectKey(objectPath)
                     val record = bootstrapEncodeNativeMetadata([
                         sourceIdentity, if (linkLlvm) "1" else "0", if (linkHost) "1" else "0",
                         hostImportSymbols,
                         bootstrapSerializeCompileInputs(compilation.compileInputPaths, compilation.compileInputContents),
-                        abiManifest, unusedWarnings
+                        abiManifest, unusedWarnings, objectKey
                     ])
-                    val published = Path(cacheSourcePath).writeTextAtomic(record)
+                    val published = objectKey != "" && Path(cacheSourcePath).writeTextAtomic(record)
                     if (!published) Path(cacheSourcePath).remove()
                 }
             }

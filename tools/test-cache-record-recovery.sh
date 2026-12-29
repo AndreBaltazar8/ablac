@@ -31,14 +31,16 @@ for version in 41 42; do
     native=${records[0]}
     cp "$discovery" "$work/discovery.$version"
     cp "$native" "$work/native.$version"
+    cp "${native%.source}.o" "$work/object.$version"
     if [[ $version == 41 ]]; then mv "$ABLA_CACHE_DIR" "$work/old"; fi
 done
-for kind in discovery native; do
+object=${native%.source}.o
+for kind in discovery native object; do
     record=${!kind}
     good=$work/$kind.42
     old=$work/$kind.41
     size=$(wc -c < "$good")
-    for mode in empty truncated zeros stale other concurrent; do
+    for mode in other empty truncated zeros stale flipped concurrent; do
         case $mode in
             empty|concurrent) : >"$record" ;;
             truncated) head -c "$((size - 1))" "$good" >"$record" ;;
@@ -46,6 +48,10 @@ for kind in discovery native; do
             stale)
                 # Overlay an interior block of old data without altering the file length.
                 dd if="$old" of="$record" bs=1 count=64 seek="$((size / 2 - 32))" conv=notrunc 2>/dev/null ;;
+            flipped)
+                offset=$((size / 2))
+                byte=$(od -An -tu1 -j "$offset" -N1 "$good")
+                printf "\\$(printf '%03o' "$((byte ^ 1))")" | dd of="$record" bs=1 seek="$offset" conv=notrunc 2>/dev/null ;;
             other) cp "$old" "$record" ;;
         esac
         ! cmp -s "$record" "$good" || fail "$kind $mode did not change the record"
@@ -63,4 +69,4 @@ for kind in discovery native; do
         cmp "$good" "$record" || fail "$kind $mode was not rebuilt"
     done
 done
-echo 'cache recovery: both readers rejected five kinds of damage and concurrent builds agreed'
+echo 'cache recovery: discovery, metadata and object rejected six kinds of damage and concurrent builds agreed'
