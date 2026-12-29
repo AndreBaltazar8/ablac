@@ -12368,16 +12368,32 @@ fun bootstrapLowerInlineAssembly(
 var bootstrapIrPrintInteger = false
 
 private fun bootstrapIntegerWriter(var lowerer: BootstrapLowerer, call: BootstrapExpression,
-    part: BootstrapExpression): string {
+    template: BootstrapExpression, at: int): string {
     val name = bootstrapCanonicalDeclarationSourceName(call.text)
     if (name != "print" && name != "println" && name != "print__string" && name != "println__string") return ""
     val index = lowerer.functionDeclarations.find(call.text)
     if (index < 0 || lowerer.isGlobal(call.text)) return ""
     val io = lowerer.declarations[index]
     if (io.extensionOwner != "" || bootstrapCompileProviderModule(io) != "io" ||
-        bootstrapBorrowElementType(lowerer.lowerExpressionType(part)) != "i64") return ""
+        bootstrapBorrowElementType(lowerer.lowerExpressionType(template.children[at])) != "i64") return ""
+    val mixed = template.children.size > 1
+    if (mixed) {
+        // Only text touching a delimiter is a literal part. An inserted
+        // string expression also has kind "string", but starts inside \${}.
+        var remaining = 64
+        for (i in 0 until template.children.size) {
+            if (i == at) continue
+            val part = template.children[i]
+            if (part.kind != "string" || part.text.size > remaining ||
+                (i < at && part.begin != template.begin + 1) ||
+                (i > at && (i != at + 1 || part.end != template.end - 1))) return ""
+            for (j in 0 until part.text.size) if (part.text[j] == 0) return ""
+            remaining -= part.text.size
+        }
+    }
     // Older libraries have no writer. Never select one supplied by the program.
-    val writer = bootstrapModuleCanonicalPrefix(io.sourceIdentity) + "writeDecimalOutput"
+    val writer = bootstrapModuleCanonicalPrefix(io.sourceIdentity) +
+        (if (mixed) "writeDecoratedDecimalOutput" else "writeDecimalOutput")
     val target = lowerer.functionDeclarations.find(writer)
     if (target < 0 || lowerer.declarations[target].sourceIdentity != io.sourceIdentity ||
         !lowerer.declarations[target].isPrivate) return ""
@@ -12423,14 +12439,21 @@ fun bootstrapLowerCall(
     var argument = 0
     while (argument < expression.children.size) {
         val child = expression.children[argument]
-        if (child.kind == "string.template" && child.children.size == 1 &&
+        if (child.kind == "string.template" && child.children.size >= 1 && child.children.size <= 3 &&
             expression.children.size == 1 && !localCallable && bootstrapIrPrintInteger) {
-            val writer = bootstrapIntegerWriter(lowerer, expression, child.children[0])
+            val at = if (child.children.size > 1 && child.children[0].kind == "string") 1 else 0
+            val writer = bootstrapIntegerWriter(lowerer, expression, child, at)
             if (writer != "") {
-                val value = lowerer.lowerExpression(child.children[0])
+                val value = lowerer.lowerExpression(child.children[at])
                 val line = bootstrapCanonicalDeclarationSourceName(expression.text).startsWith("println")
                 val flag = lowerer.emit("const.bool", -1, -1, if (line) "true" else "false")
-                val output = lowerer.emitMany("call", [value, flag], writer)
+                val args = [value, flag]
+                if (child.children.size > 1) {
+                    args.append(lowerer.emit("const.string", -1, -1, if (at == 1) child.children[0].text else ""))
+                    args.append(lowerer.emit("const.string", -1, -1,
+                        if (at + 1 < child.children.size) child.children[at + 1].text else ""))
+                }
+                val output = lowerer.emitMany("call", args, writer)
                 lowerer.callDone(temporaryMark)
                 return output
             }
