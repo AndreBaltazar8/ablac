@@ -158,11 +158,11 @@ fun main: int = check(true)
     const files = new Map([["main.ab", source("overload-member.ab")], ["overload-lib.ab", source("overload-lib.ab")]]);
     const result = await run(module, base, files);
     const errors = result.locations.map(l => l.message);
-    check("failed overloads do not also report missing methods",
+    const ok = result.diagnostics.includes("detail: call.overload-ambiguous:A.pick") &&
         errors.length === 9 && errors.filter(e => e.startsWith("No overload of `")).length === 5 &&
-        ["call.overload-ambiguous:A.pick", "No value called `noSuchReceiver`", "No value called `noSuchArg`", "No method called `readX` is visible on `P`"]
-            .every(prefix => errors.some(e => e.startsWith(prefix))),
-        errors.length === 9 ? "" : errors.join(", "));
+        ["The compiler cannot choose between these overloads.", "No value called `noSuchReceiver`", "No value called `noSuchArg`", "No method called `readX` is visible on `P`"]
+            .every(prefix => errors.some(e => e.startsWith(prefix)));
+    check("failed overloads do not also report missing methods", ok, ok ? "" : result.diagnostics);
 }
 // The compiler's library lives at /stdlib even when the program lives in /work.
 {
