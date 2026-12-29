@@ -74,6 +74,17 @@ expect_panic truncate "truncate to a negative size (-1)"
 expect_panic filled "filledArray with a negative size (-4)"
 [[ $("$out/bounds") == ok ]] || fail "bounds without a panic"
 
+# The fast runtime reads dense integer arrays directly. Both out-of-range
+# directions must use the same panic as the optimized reader.
+"$compiler" build "$cases/bounds.ab" --fast -o "$out/bounds-fast"
+for which in array-read array-negative; do
+    status=0
+    "$out/bounds-fast" "$which" > /dev/null 2> "$out/fast-$which.err" || status=$?
+    [[ $status == 101 ]] || fail "$which (--fast) exited $status"
+    head -n 1 "$out/bounds-$which.err" | cmp - <(head -n 1 "$out/fast-$which.err") ||
+        fail "$which (--fast) changed the panic message"
+done
+
 # A second file and a byte column too large for the low byte of the site.
 printf 'fun far(xs: array<int>, i: int): int =\n%300sxs[i]\n' '' > "$out/wide.ab"
 printf 'import "wide.ab"\nfun main: int = far([0], 1)\n' > "$out/caller.ab"
