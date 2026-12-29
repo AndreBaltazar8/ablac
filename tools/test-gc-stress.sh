@@ -75,9 +75,12 @@ build "$project_root/tests/cases/gc-stress/callbacks.ab" callbacks
 build "$project_root/tests/cases/gc-stress/process-arguments.ab" process-arguments
 build "$project_root/tests/cases/gc-stress/string-slices.ab" string-slices
 build "$project_root/tests/cases/gc-stress/large-ranges.ab" large-ranges
+build "$project_root/tests/cases/gc-stress/array-growth.ab" array-growth
 
 stress=ABLA_GC_STRESS=1
 expect callbacks 42 "" $stress
+expect array-growth 42 ""
+expect array-growth 42 "" $stress
 expect string-slices 42 "" $stress
 expect large-ranges 42 "" $stress
 expect process-arguments 42 "" $stress
