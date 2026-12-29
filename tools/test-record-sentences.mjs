@@ -415,3 +415,195 @@ fun main: int = 0`, ['Shape', 'Circle'], {"shapes.ab": "sealed interface Shape\n
 check('interface.sealed-foreign', `import "./shapes.ab"
 class Point : Shape
 fun main {}`, ['Shape', 'Point'], {"shapes.ab": "sealed interface Shape\n\nclass Square(val side: int) : Shape\n"})
+
+// GPU kernels, vectors and secrets
+check('kernel.array-index', `import "abla/kernel"
+@kernel
+fun sums(x: KernelF32Buffer, n: int) {
+val acc = KernelArray<f32>(4)
+for (k in 0 until 4) acc.set(k, x.load(k))
+x.store(0, acc.get(n))
+}
+fun main {}`)
+
+check('kernel.array-size', `import "abla/kernel"
+@kernel
+fun sums(x: KernelF32Buffer, n: int) {
+val acc = KernelArray<f32>(n)
+x.store(0, acc.get(0))
+}
+fun main {}`)
+
+check('kernel.buffers-index', `import "abla/kernel"
+@kernel
+fun pick(xs: KernelBuffers<KernelF32Buffer, 2>, n: int) {
+val i = kernelGlobalId()
+if (i < n) xs.get(0).store(i, xs.get(2).load(i))
+}
+fun main {}`)
+
+check('kernel.call', `import "abla/kernel"
+import "abla/sys/linux"
+@kernel
+fun pid(out: KernelU32Buffer, n: int) {
+val i = kernelGlobalId()
+if (i < n) out.store(i, linuxProcessId())
+}
+fun main {}`)
+
+check('kernel.launch-bounds', `@kernel
+@launchBounds(0)
+fun bad() {}
+fun main {}`, ['bad'])
+
+check('kernel.launch-bounds', `@kernel
+@launchBounds(1025)
+fun big(n:int) {}
+fun main {}`, ['big'])
+
+check('kernel.metal-unsupported', `import "abla/kernel"
+import "abla/io"
+@kernel
+fun device(out: KernelF32Buffer) {
+out.store(kernelGlobalId(), f32(1.0))
+}
+fun main {
+print(kernelMsl())
+}`)
+
+check('kernel.name', `import "abla/kernel"
+/** Would be the symbol of a helper named answer. */
+@kernel
+fun abla_k_answer(out: KernelU32Buffer) {
+out.store(kernelGlobalId(), 1)
+}
+fun main {}`, ['abla_k_answer'])
+
+check('kernel.name', `@kernel
+fun abla_other(n:int) {}
+fun main {}`, ['abla_other'])
+
+check('kernel.operation', `import "abla/kernel"
+@kernel
+fun named(out: KernelU32Buffer, n: int) {
+val i = kernelGlobalId()
+val label = "thread $i"
+if (i < n) out.store(i, label.size)
+}
+fun main {}`)
+
+check('kernel.recursion', `import "abla/kernel"
+fun depth(n: int): int = if (n <= 0) 0 else depth(n - 1) + 1
+@kernel
+fun deep(out: KernelU32Buffer, n: int) {
+val i = kernelGlobalId()
+if (i < n) out.store(i, depth(i))
+}
+fun main {}`)
+
+check('kernel.signature', `import "abla/kernel"
+@kernel
+fun answer(out: KernelU32Buffer): int = kernelGlobalId()
+fun main {}`)
+
+check('kernel.tile-stride', `import "abla/kernel"
+import "abla/io"
+@kernel
+fun narrowF32(x: KernelF32Buffer, out: KernelF32Buffer) {
+out.storeTile(0, 8, x.loadTile(0, 4, false))
+}
+fun main { print(kernelPtx()) }`)
+
+check('kernel.type', `import "abla/kernel"
+@kernel
+fun calc(out: KernelF32Buffer) {
+    val acc = KernelArray<bool>(4)
+    out.store(0, f32(1.0))
+}
+fun main {}`)
+
+check('secret.compare', `import "abla/ct"
+fun main: int { if (secretU32(1) < secretU32(2)) 1 else 0 }`)
+
+check('secret.template', `import "abla/ct"
+fun main: int = "\${secretU32(1)}".size`)
+
+check('secret.when', `import "abla/ct"
+fun main: int = when (secretU32(1)) {
+secretU32(1) -> 1
+else -> 0
+}`)
+
+check('simd.clmul-selector', `import "abla/simd"
+@target("clmul")
+fun product(s: int): u64x2 = clmul(u64x2Splat(u64(1)), u64x2Splat(u64(1)), s)
+fun main: int = product(0).bitmask()`)
+
+check('simd.equality', `import "abla/simd"
+fun main: int {
+val a = u32x4Splat(u32(1))
+if (a < a) 0 else 1
+}`)
+
+check('simd.export', `import "abla/simd"
+@export("twice")
+fun twice(a: u32x4): u32x4 = a + a
+fun main {}`, ['twice'])
+
+check('simd.export', `import "abla/simd"
+@export("first")
+fun first(a:u32x4):u32 = a.get(0)
+fun main {}`, ['first'])
+
+check('simd.shuffle-index', `import "abla/simd"
+fun main: int {
+val a = u32x4Splat(u32(1))
+u32x4Shuffle(a, a, 8, 0, 0, 0).bitmask()
+}`, ['u32x4Shuffle'])
+
+check('simd.shuffle-index', `import "abla/simd"
+fun mix(i:int):u32x4 { val x=u32x4Splat(u32(0)); u32x4Shuffle(x,x,0,i,1,2) }
+fun main {}`, ['u32x4Shuffle'])
+
+check('simd.target-arguments', `@target() fun f():int = 1
+fun main {}`, ['f'])
+
+check('simd.target-arguments', `@target(3) fun flip(b:bool):bool = !b
+fun main {}`, ['flip'])
+
+check('simd.target-function', `@target("aes") class A
+fun main {}`, ['A'])
+
+check('simd.target-function', `@target("clmul") class Item(val tag:int)
+fun main {}`, ['Item'])
+
+check('simd.target-feature', `@target("sse2") fun f() {}
+fun main {}`, ['f'])
+
+check('simd.target-feature', `@target("missing") fun test(n:int):int=n
+fun main {}`, ['test'])
+
+check('simd.target-inline', `import "abla/simd"
+@target("aes")
+@inline
+fun round(a: u8x16): u8x16 = a
+fun main: int = round(u8x16Splat(u8(1))).bitmask()`, ['round'])
+
+check('simd.target-inline', `@target("clmul") @inline fun inc(n:int):int=n+1
+fun main {}`, ['inc'])
+
+check('simd.target-required', `import "abla/simd"
+fun main: int = if (aesEncRound(u8x16Splat(u8(1)), u8x16Splat(u8(2))).get(0) == u8(0)) 1 else 0`)
+
+check('simd.template', `import "abla/simd"
+fun main: int {
+    val a = u32x4Splat(u32(1))
+    val text = "$a"
+    text.size
+}`)
+
+check('simd.type-name', `class u32x4(val a: int)
+fun main: int = u32x4(1).a`)
+
+check('wideint.import', `fun text(a:uint256):string = "$a"
+fun main {}`)
