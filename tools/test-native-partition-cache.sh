@@ -36,34 +36,18 @@ fi
 # reproducible artifacts only.
 find "$cache_directory" -mindepth 1 -maxdepth 1 -type f -delete || exit 1
 
-# Take each function's address so its boxed wrapper is actually demanded.
-# Direct-only calls no longer produce wrappers to populate partitions.
-write_source() {
-    {
-        printf 'fun partitionFunction0(value: int): int = value + %s\n' "$1"
-        for index in $(seq 1 71); do
-            printf 'fun partitionFunction%s(value: int): int = value * %s\n' \
-                "$index" "$index"
-        done
-        # (Each a function value, chosen in one place: a module past 2 MiB of LLVM text is not partitioned.)
-        printf 'fun partitionPick(index: int): (int) -> int = when (index) {\n'
-        for index in $(seq 1 70); do printf '    %s -> partitionFunction%s\n' "$index" "$index"; done
-        printf '    else -> partitionFunction71\n}\n'
-        printf 'fun partitionSum(value: int): int {\n    var sum = 0\n    for (index in 1 until 72) sum = sum + partitionPick(index)(value)\n    sum\n}\n'
-        printf '\nfun partitionCaller(value: int): int = partitionFunction0(value) + 40\n'
-        printf 'fun main: int = if (partitionSum(1) == 2556) partitionCaller(2 - %s) else 0\n' "$1"
-    } > "$source_file"
-}
+source "$project_root/tools/partition-fixture.sh"
 
 partition_count() {
     find "$cache_directory" -maxdepth 1 -type f \
         -name 'native-partition-x86_64-linux-llvm21-v5-*.o' | wc -l
 }
 
-write_source 1 || exit 1
+partitioned_source 1 > "$source_file" || exit 1
 before=$(partition_count)
 "$compiler" build "$source_file" -o "$program" --fast \
     ${target_flags[@]+"${target_flags[@]}"} || exit 1
+check_partition_size "$program.ll"
 after_first=$(partition_count)
 first_added=$((after_first - before))
 [[ $first_added -ge 3 ]] || { echo "expected at least three cached partitions, got $first_added" >&2; exit 1; }
@@ -77,9 +61,10 @@ recover_partition() {
 }
 check_cache_member "${parts[0]}" "${parts[1]}" recover_partition
 
-write_source 2 || exit 1
+partitioned_source 2 > "$source_file" || exit 1
 "$compiler" build "$source_file" -o "$program" --fast \
     ${target_flags[@]+"${target_flags[@]}"} || exit 1
+check_partition_size "$program.ll"
 after_second=$(partition_count)
 second_added=$((after_second - after_first))
 [[ $second_added -lt $first_added ]] || { echo "no partitions reused after edit: first=$first_added refreshed=$second_added" >&2; exit 1; }
