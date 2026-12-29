@@ -21787,6 +21787,8 @@ class BootstrapAnalyzer(
         // Probes may still have unresolved calls: choose origins only once
         // the concrete program is available, so shared-site counts are final.
         if (!probe && this.errors > 0) {
+            if (bootstrapCollectSentences && this.display == null && this.diagnostics.contains("__abla_const_"))
+                bootstrapConstDiagnostics(this)
             bootstrapGenericNameDiagnostics(this)
             this.diagnostics = bootstrapGenericOwnershipDiagnostics(this.diagnostics,
                 parsed.declarations, this.display)
@@ -25928,6 +25930,71 @@ fun bootstrapShownCodeType(type: string): string {
         index = index + 1
     }
     "$family($parameters) -> ${bootstrapShownCodeType(text.slice(close + 3, text.size))}"
+}
+
+// A const copy keeps the non-constant parameters in declaration order.
+// Its suffix encodes the others in that order (bootstrapConstCopyName).
+private fun bootstrapConstContext(template: BootstrapDeclaration, copy: BootstrapDeclaration): string {
+    val values = copy.name.slice(template.name.size + "__abla_const_".size, copy.name.size).split("_")
+    val bindings: array<string> = []
+    var kept = 0
+    for (name in template.parameters) {
+        if (kept < copy.parameters.size && copy.parameters[kept] == name) {
+            kept += 1
+        } else {
+            if (bindings.size >= values.size) return ""
+            val word = values[bindings.size]
+            val value = if (word.startsWith("m")) "-${word.slice(1, word.size)}" else word
+            bindings.append("$name = $value")
+        }
+    }
+    if (kept != copy.parameters.size || bindings.size != values.size) return ""
+    "context[generic-instance]: ${bootstrapCanonicalDeclarationSourceName(template.name)} with ${bindings.join(", ")}"
+}
+
+// Human output only. The const pass puts templates before their copies.
+// Never compare two copies to one another or drop a record without a
+// primary span and a rendered sentence.
+private fun bootstrapConstDiagnostics(var analyzer: BootstrapAnalyzer): void {
+    val lines = analyzer.diagnostics.split("\n")
+    val originals = bootstrapStringSet()
+    val kept: array<string> = []
+    var skipping = false
+    for (i in 0 until lines.size) {
+        val line = lines[i]
+        if (line.startsWith("error[") || line.startsWith("warning[")) skipping = false
+        if (skipping && !(i + 1 == lines.size && line == "")) continue
+        if (line.startsWith("error[E_SEMANTIC]: ") && i + 1 < lines.size && lines[i + 1].startsWith("source[semantic]:")) {
+            val place = lines[i + 1]
+            // Match the diagnostic code, not its payload. The payload
+            // may contain the generated name or different internal types.
+            val code = line.slice("error[E_SEMANTIC]: ".size, line.size).split(":")[0].split("@")[0]
+            val key = bootstrapSentenceKey("$line\n$place\n")
+            val instance = bootstrapConstRecordInstance(place)
+            val index = if (instance == "") -1 else analyzer.constantTemplateIndex(instance)
+            val stored = bootstrapCliSentences.get(if (instance == "") key else "$key\n$instance")
+            val sentence = bootstrapDisplaySentence(bootstrapRecordSentence(line, stored))
+            if (index >= 0) {
+                val template = analyzer.declarations[index]
+                val copy = analyzer.declarations[analyzer.functionDeclarations.find(instance)]
+                val context = bootstrapConstContext(template, copy)
+                val primary = bootstrapGenericSourceRecordPlace(place)
+                if (sentence != null && originals.contains("$code\n$primary\n${sentence.text}")) {
+                    analyzer.errors -= 1
+                    skipping = true
+                    continue
+                }
+                if (context != "") {
+                    lines[i + 1] = "$primary\n$context"
+                    if (stored != null) bootstrapCliSentences.set("$key\n$context", stored)
+                }
+            } else if (instance == "" && sentence != null) {
+                originals.add("$code\n$place\n${sentence.text}")
+            }
+        }
+        kept.append(line)
+    }
+    analyzer.diagnostics = kept.join("\n")
 }
 
 // A generator reports a problem of its own by calling a name that says what it is: nobody can check that name's spelling.

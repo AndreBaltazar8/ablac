@@ -235,7 +235,32 @@ fun bootstrapRememberSentence(record: string, sentence: BootstrapDiagnosticSente
     if (!record.startsWith("error[E_SEMANTIC]: ") && !record.startsWith("error[E_EXT_GENERATED_SEMANTIC]: ")) return
     val key = bootstrapSentenceKey(record)
     if (display != null) display.records.set(key, sentence)
-    else bootstrapCliSentences.set(key, sentence)
+    else {
+        // The instance and its template can fail at the very same span
+        // with different facts. Keep them distinct until comparison.
+        val instance = bootstrapConstRecordInstance(record)
+        if (instance == "") bootstrapCliSentences.set(key, sentence)
+        else bootstrapCliSentences.set("$key\n$instance", sentence)
+    }
+}
+
+fun bootstrapConstRecordInstance(record: string): string {
+    if (!record.contains("__abla_const_")) return ""
+    val tail = bootstrapGenericSourceInstance(record)
+    val end = tail.indexOf(":")
+    if (end > 0 && tail.slice(0, end).contains("__abla_const_")) tail.slice(0, end) else ""
+}
+
+private fun bootstrapCliSentence(lines: array<string>, at: int, key: string): BootstrapDiagnosticSentence? {
+    // The CLI has added a line and column after the source record.
+    // In a REPL the same rendering happens before that insertion.
+    var next = at + 2
+    if (next < lines.size && lines[next].startsWith("  --> ")) next += 1
+    if (next < lines.size && lines[next].startsWith("context[generic-instance]: ")) {
+        val specific = bootstrapCliSentences.get("$key\n${lines[next]}")
+        if (specific != null) return specific
+    }
+    bootstrapCliSentences.get(key)
 }
 
 private fun bootstrapHumanText(text: string): string =
@@ -682,7 +707,7 @@ fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagno
             line.startsWith("error[E_DEFINITE_ASSIGNMENT]: assignment.unassigned:")
         if (flow || semantic || line.startsWith("error[E_PARSE_")) {
             val place = if (at + 1 < lines.size && lines[at + 1].startsWith("source[")) lines[at + 1] else ""
-            val raw = if (semantic) bootstrapRecordSentence(line, bootstrapCliSentences.get("$line\n$place"))
+            val raw = if (semantic) bootstrapRecordSentence(line, bootstrapCliSentence(lines, at, "$line\n$place"))
                 else if (flow) bootstrapFlowSentence(line)
                 else bootstrapParserSentence(line, place, sources, tokenTables)
             val sentence = bootstrapDisplaySentence(raw)

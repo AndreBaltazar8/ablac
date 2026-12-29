@@ -87,4 +87,36 @@ for (const [i, [code, source, sentence, help]] of cases.entries()) {
     Array(1).fill('error[E_SEMANTIC]: ' + sentence.replaceAll('@', String.fromCharCode(96))), human)
   if (help) assert.ok(human.split('\n').some(line => line.startsWith('help: ') && line.includes(help)), human)
 }
+// Concrete copies follow their template. Only the human view can fold
+// an identical failure back into the original at the same source span.
+function copies(name, source, total, kept) {
+  const file = dir + '/const-' + name + '.ab'
+  writeFileSync(file, source + '\n')
+  const legacy = emit(file, true)
+  const human = emit(file, false)
+  const headers = legacy.match(/^error\[E_SEMANTIC\]: .*$/gm)
+  assert.equal(headers.length, total, legacy)
+  assert.ok(legacy.includes(total + ' semantic, 0 IR, ' + total + ' total error'), legacy)
+  assert.match(legacy, /^context\[generic-instance\]: .*__abla_const_/m)
+  assert.equal(human.match(/^error\[/gm)?.length, kept, human)
+  assert.ok(human.includes(kept + ' semantic, 0 IR, ' + kept + ' total error'), human)
+  assert.deepEqual(human.match(/^detail: .*$/gm), headers.slice(0, kept).map(h => h.replace('error[E_SEMANTIC]: ', 'detail: ')))
+  assert.deepEqual(human.match(/^source\[semantic\].*$/gm), legacy.match(/^source\[semantic\].*$/gm).slice(0, kept))
+  assert.doesNotMatch(human, /^(?:error\[|help:|context\[).*__abla_const_/m)
+  return human
+}
+const same = copies('same', 'fun times(const n:int,x:int):int="oops"\nfun main:int=times(2,1)', 2, 1)
+assert.ok(same.includes('`times` must return `int`, but its result is `string`.'), same)
+assert.doesNotMatch(same, /^context\[/m)
+const twice = copies('twice', 'fun check(const n:int):int { return "a" }\n' +
+  'fun main {check(2)\ncheck(4)\nabsent}', 4, 2)
+assert.ok(twice.includes('No value called `absent`'), twice)
+copies('missing', 'fun check(const n:int):int = absent\nfun main:int=check(1)', 2, 1)
+const moved = copies('moved', 'fun check(const n:int):int = if(n==2) "a" else "b"\nfun main:int=check(2)', 2, 2)
+assert.ok(moved.includes('check with n = 2'), moved)
+const different = copies('different', 'fun check(const n:int,const b:bool):int {\n' +
+  ' val x=if (b) "a" else 1.5\n return x\n}\nfun main {check(-2,true)\ncheck(1,false)}', 3, 3)
+const blocks = different.split(/^error\[/m)
+assert.ok(blocks[2].includes('`string`') && blocks[2].includes('check with n = -2, b = true'), different)
+assert.ok(blocks[3].includes('`f64`') && blocks[3].includes('check with n = 1, b = false'), different)
 console.log('diagnostic sentences: ' + cases.length + ' examples, including map writes and Result defaults')
