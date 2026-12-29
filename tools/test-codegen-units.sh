@@ -100,8 +100,13 @@ define i32 @main() {
 }
 EOF
     llvm-as "$release/input.ll" -o "$release/input.bc"
+    "$compiler" --aot-plan "$release/input.bc" 1 --sizes > "$release/sizes"
+    cmp <(printf '0\n4\n') "$release/sizes" || fail "expected the maximum function size in a shared unit"
     "$compiler" --aot-plan "$release/input.bc" 2
     cmp <(printf '1\n2\n') "$release/input.bc.plan" || fail "the release plan differs"
+    "$compiler" --aot-plan "$release/input.bc" 2 --sizes > "$release/sizes"
+    cmp <(printf '0\n3\n4\n') "$release/sizes" || fail "largest function sizes differ"
+    cmp <(printf '1\n2\n') "$release/input.bc.plan" || fail "launch hints changed unit ownership"
     for part in 0 1 2; do
         "$compiler" --aot-object "$release/input.bc" "$release/$part.o" "$release/input.bc.plan" "$part"
         "$compiler" --aot-object "$release/input.bc" "$release/again/$part.o" "$release/input.bc.plan" "$part"

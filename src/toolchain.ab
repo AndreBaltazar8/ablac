@@ -3748,16 +3748,22 @@ noescape extern:"c" fun LLVMCloneModule(module: i64*): i64*
 
 // Unit `index` of each function, 1 to `parts`: each to the part with the fewest
 // instructions so far, in the module's order.
-trusted fun bootstrapReleasePartPlan(module: i64*, parts: int): array<int> {
+trusted fun bootstrapReleasePartPlan(module: i64*, parts: int, var largest: array<int>): array<int> {
     val plan: array<int> = []
     val sizes: array<int> = []
-    for (part in 0 until parts) sizes.append(0)
+    largest.append(0) // Data unit.
+    for (part in 0 until parts) {
+        sizes.append(0)
+        largest.append(0)
+    }
     var function = LLVMGetFirstFunction(module)
     while (!pointerIsNull(function)) {
         if (LLVMIsDeclaration(function) == i32(0)) {
             var lightest = 0
             for (part in 1 until parts) if (sizes[part] < sizes[lightest]) lightest = part
-            sizes[lightest] = sizes[lightest] + bootstrapCodegenFunctionSize(function)
+            val size = bootstrapCodegenFunctionSize(function)
+            sizes[lightest] = sizes[lightest] + size
+            if (size > largest[lightest + 1]) largest[lightest + 1] = size
             plan.append(lightest + 1)
         }
         function = LLVMGetNextFunction(function)
@@ -3768,7 +3774,8 @@ trusted fun bootstrapReleasePartPlan(module: i64*, parts: int): array<int> {
 // Writes the parts of `module` as `<optimizedPath>.<unit>` (units 0 to `parts`).
 trusted fun bootstrapWriteReleaseParts(module: i64*, optimizedPath: string, parts: int): int {
     bootstrapCodegenUnitPromote(module)
-    var plan = bootstrapReleasePartPlan(module, parts)
+    val largest: array<int> = []
+    var plan = bootstrapReleasePartPlan(module, parts, largest)
     var status = 0
     // Clone only the code units. The caller disposes the module immediately
     // afterwards, so strip its bodies in place for the data unit last.
@@ -3802,10 +3809,36 @@ trusted fun bootstrapWriteReleaseParts(module: i64*, optimizedPath: string, part
     status
 }
 
+// A large function can dominate a unit even when total instructions are
+// balanced. Schedule those units early without changing ownership or the
+// order of objects at link time. Missing size hints keep numeric order.
+private fun bootstrapReleaseLaunchOrder(parts: int, hints: string): array<int> {
+    val largest: array<int> = []
+    for (line in hints.split("\n")) {
+        if (line != "") {
+            val size = bootstrapCodegenDigits(line)
+            if (size < 0) return []
+            largest.append(size)
+        }
+    }
+    if (largest.size != parts + 1) return []
+    val order: array<int> = []
+    for (unit in 0 .. parts) {
+        order.append(unit)
+        var at = unit
+        while (at > 0 && largest[order[at - 1]] < largest[unit]) {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = unit
+    }
+    order
+}
+
 // Runs llc on each part at once (at most a core each), then joins their objects into
 // `objectPath` (`ld.lld -r`) for the link and the cache, which keep one object.
 fun bootstrapEmitReleaseParts(optimizedPath: string, parts: int, objectPath: string,
-    compilerParts: bool = false, parallel: bool = false): int {
+    compilerParts: bool = false, parallel: bool = false, hints: string = ""): int {
     var jobs = if (compilerParts) bootstrapNativeParallelism() else bootstrapCodegenJobs(parts + 1)
     if (compilerParts) {
         // Bound resident LLVM contexts even when ABLA_NATIVE_JOBS asks for
@@ -3816,13 +3849,16 @@ fun bootstrapEmitReleaseParts(optimizedPath: string, parts: int, objectPath: str
         if (jobs < 1) jobs = 1
     }
     var status = 0
+    val order: array<int> = if (compilerParts && jobs >= 8 && hints != "")
+        bootstrapReleaseLaunchOrder(parts, hints) else []
     val running: array<int> = []
     var next = 0
     var active = 0
     while (next <= parts || active > 0) {
         while (status == 0 && next <= parts && active < jobs) {
+            val unit = if (order.size == 0) next else order[next]
             val process = if (compilerParts)
-                bootstrapStartCompilerPart(optimizedPath, "$objectPath.$next", next)
+                bootstrapStartCompilerPart(optimizedPath, "$objectPath.$unit", unit)
                 else if (parallel) bootstrapStartPartObject(optimizedPath, "$objectPath.$next", next)
                 else bootstrapStartPartObject("$optimizedPath.$next", "$objectPath.$next")
             if (process <= 0) status = 127
@@ -3871,13 +3907,24 @@ fun bootstrapEmitReleaseParts(optimizedPath: string, parts: int, objectPath: str
 
 noescape extern:"c" fun LLVMParseBitcodeInContext2(context: i64*, buffer: i64*, module: i64*): i32
 
-trusted fun bootstrapWriteReleasePlan(module: i64*, inputPath: string, parts: int): int {
+trusted fun bootstrapWriteReleasePlan(module: i64*, inputPath: string, parts: int,
+    reportSizes: bool = false): int {
     val plan = byteBuffer()
-    for (unit in bootstrapReleasePartPlan(module, parts)) {
+    val largest: array<int> = []
+    for (unit in bootstrapReleasePartPlan(module, parts, largest)) {
         plan.appendInt(unit)
         plan.appendText("\n")
     }
-    if (Path("$inputPath.plan").writeText(plan.toText())) 0 else 164
+    if (!Path("$inputPath.plan").writeText(plan.toText())) return 164
+    if (reportSizes) {
+        val hints = byteBuffer()
+        for (size in largest) {
+            hints.appendInt(size)
+            hints.appendText("\n")
+        }
+        linuxPrintStandardOutput(hints.toText())
+    }
+    0
 }
 
 // The module already has its final names. Materialize it in order so llc sees
@@ -3912,7 +3959,7 @@ trusted fun bootstrapEmitReleasePart(inputPath: string, outputPath: string, inde
 // once to balance functions by instruction count. The shared bitcode stays
 // unchanged: each worker promotes the same local names before stripping, so
 // planning needs neither serial clones nor another whole-module bitcode write.
-trusted fun bootstrapPrepareCompilerParts(inputPath: string, parts: int): int {
+trusted fun bootstrapPrepareCompilerParts(inputPath: string, parts: int, reportSizes: bool): int {
     if (parts <= 0 || parts > 256) return 2
     val buffer = nativePointerCell(nativeNullPointer())
     val message = nativePointerCell(nativeNullPointer())
@@ -3924,7 +3971,7 @@ trusted fun bootstrapPrepareCompilerParts(inputPath: string, parts: int): int {
         message.address) != 0) status = 145
     if (status == 0 && LLVMParseBitcodeInContext2(context, buffer.load(),
         module.address) != 0) status = 145
-    if (status == 0) status = bootstrapWriteReleasePlan(module.load(), inputPath, parts)
+    if (status == 0) status = bootstrapWriteReleasePlan(module.load(), inputPath, parts, reportSizes)
     if (!pointerIsNull(module.load())) LLVMDisposeModule(module.load())
     if (!pointerIsNull(buffer.load())) LLVMDisposeMemoryBuffer(buffer.load())
     LLVMContextDispose(context)
@@ -4315,6 +4362,7 @@ fun bootstrapEmitParallelObject(
 ): int {
     val preparedPath = "$objectPath.prepartition.bc"
     var status = 0
+    var hints = ""
     if (!bootstrapTryPreparedReleasePlan(llvmPath, preparedPath)) {
         status = bootstrapPrepareSplitLlvm(llvmPath, preparedPath)
         if (status == 0) status = bootstrapDefineBacktraceTableInBitcode(preparedPath)
@@ -4323,11 +4371,14 @@ fun bootstrapEmitParallelObject(
             plan.argument("--aot-plan")
             plan.argument(preparedPath)
             plan.argument("$BOOTSTRAP_NATIVE_PARTS")
-            status = bootstrapRunTool(plan)
+            plan.argument("--sizes")
+            val prepared = plan.capture()
+            status = prepared.status
+            hints = prepared.output
         }
     }
     if (status == 0) status = bootstrapEmitReleaseParts(
-        preparedPath, BOOTSTRAP_NATIVE_PARTS, outputPath, true
+        preparedPath, BOOTSTRAP_NATIVE_PARTS, outputPath, true, false, hints
     )
     Path(preparedPath).remove()
     Path("$preparedPath.plan").remove()
