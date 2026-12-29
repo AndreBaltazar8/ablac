@@ -149,6 +149,43 @@ assert.match(error.help.join(" "), /does not export this name/);
 assert.deepEqual(error.fixes ?? [], []);
 JS
 
+# The package is already imported in this project, but the use lives
+# in a sibling file. A public re-export works just like the direct subpath.
+for part in evm passed; do
+    project="$test_root/caller-$part"
+    provider="import github(\"owner/chain/$part\")"
+    new_app "caller-$part" <<AB
+$provider
+import "caller.ab"
+fun main: int = useValue()
+AB
+    printf 'fun useValue(): int = evmValue()\n' > "$project/src/caller.ab"
+    "$compiler" package update --project "$project"
+    if "$compiler" --emit-llvm "$project/src/main.ab" > /dev/null 2> "$project/fail"; then
+        fail 'a missing package import was accepted'
+    fi
+    grep -F 'help: import the package in ' "$project/fail" | grep -F 'caller.ab' | grep -Fq "$provider" ||
+        { cat "$project/fail" >&2; fail 'missing provider in caller advice'; }
+    if grep -E 'does not export|help: add:.*\.abla/packages' "$project/fail"; then fail 'wrong package advice'; fi
+    node - "$compiler" "$project" "$provider" <<'JS'
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const { pathToFileURL } = require("node:url");
+const [compiler, root, provider] = process.argv.slice(2);
+const input = [
+    ["initialize", {workspaceRoots: [root], analysisMode: "graph-v2", clientName: "subpaths", clientVersion: "1"}],
+    ["analyze", {roots: [root + "/src/main.ab"], fields: ["diagnostics"]}],
+    ["shutdown", {}],
+].map(([method, params], id) => JSON.stringify({schema: 1, id: id + 1, method, params}) + "\n").join("");
+const replies = execFileSync(compiler, ["analyze", "--stdio"], {input, encoding: "utf8", maxBuffer: 8 * 1024 * 1024}).trim().split("\n").map(JSON.parse);
+const doc = replies[1].result.documents.find(d => d.uri === pathToFileURL(root + "/src/caller.ab").href);
+const error = doc.diagnostics.find(d => d.code === "E_NAME_NOT_IMPORTED");
+assert.ok(error.help[0].includes(provider) && error.help[0].includes("caller.ab"), error.help);
+assert.deepEqual(error.fixes ?? [], []);
+JS
+    printf '%s\nfun useValue(): int = evmValue()\n' "$provider" > "$project/src/caller.ab"
+    "$compiler" --emit-llvm "$project/src/main.ab" >/dev/null || fail 'suggested import did not work'
+done
 
 # A strict package's module sees what a subpath declares and passes on, built by its
 # path from the project's directory too (the subpath's import is then a relative path).

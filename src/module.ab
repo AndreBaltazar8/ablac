@@ -5465,6 +5465,31 @@ fun bootstrapValidateWrittenFullNames(
     BootstrapImportAliasValidation(errors, diagnostics)
 }
 
+// A checkout path is not a source import. Prefer an actual provider in
+// the caller's project, including a public subpath that re-exports the
+// declaring file. Never suggest the dependency's own private imports.
+// Do not use "add:" here: the editor treats that as an automatic edit.
+private fun bootstrapStrictPackageHelp(caller: string, declaring: int,
+    aliases: array<BootstrapModuleAlias>, snapshots: array<BootstrapModuleSnapshot>,
+    strict: array<bool>): string {
+    val manifest = bootstrapNearestManifestOf(caller)
+    for (edge in aliases) {
+        if (edge.importer == caller || edge.contractOnly || edge.target == "" ||
+            !edge.target.contains(".abla/packages/") || edge.importer.contains(".abla/packages/")) continue
+        val importer = bootstrapSnapshotIndex(snapshots, edge.importer)
+        if (importer < 0 || bootstrapNearestManifestOf(edge.importer) != manifest) continue
+        for (written in snapshots[importer].importEdges) {
+            if (!written.provider || written.begin != edge.begin || written.source.contains("\n") ||
+                written.source.contains("\r")) continue
+            val target = bootstrapSnapshotIndex(snapshots, edge.target)
+            if (target < 0 || (target != declaring &&
+                !bootstrapStrictPassedOn(target, aliases, snapshots, strict)[declaring])) continue
+            return "help: import the package in `$caller`, where you use the name. `${edge.importer}` uses `import ${written.source}`.\n"
+        }
+    }
+    ""
+}
+
 // A test importing the public entry may be exposing a missing re-export.
 private fun bootstrapStrictEntryHelp(caller: string, provider: string, aliases: array<BootstrapModuleAlias>): string {
     val manifest = bootstrapNearestManifestOf(caller)
@@ -5701,7 +5726,12 @@ fun bootstrapValidateStrictImports(
                     val providers = declaring[names.indexOf(finding.name)]
                     var oneProvider = true
                     for (provider in providers) if (provider != finding.declaring) oneProvider = false
-                    "error[E_NAME_NOT_IMPORTED]: `${finding.name}` is declared in ${snapshots[finding.declaring].path}, which this module doesn't import\n${if (oneProvider) bootstrapStrictEntryHelp(snapshot.path, snapshots[finding.declaring].path, aliases) else ""}${bootstrapStrictAddImportHelp(importLine, oneProvider)}${bootstrapStrictOptOutHelp(snapshot.path)}source[strict-import]:${snapshot.path}:${finding.begin}:${finding.end}\n"
+                    val packageHelp = if (oneProvider && importLine.contains("/.abla/packages/"))
+                        bootstrapStrictPackageHelp(snapshot.path, finding.declaring, aliases, snapshots, strict) else ""
+                    val advice = if (packageHelp != "") packageHelp else
+                        (if (oneProvider) bootstrapStrictEntryHelp(snapshot.path, snapshots[finding.declaring].path, aliases) else "") +
+                        bootstrapStrictAddImportHelp(importLine, oneProvider)
+                    "error[E_NAME_NOT_IMPORTED]: `${finding.name}` is declared in ${snapshots[finding.declaring].path}, which this module doesn't import\n$advice${bootstrapStrictOptOutHelp(snapshot.path)}source[strict-import]:${snapshot.path}:${finding.begin}:${finding.end}\n"
                 }
                 val reportLine =
                     "${snapshot.path}\t${finding.line}\t${finding.column}\t${finding.name}\t${snapshots[finding.declaring].path}\timport \"$programSpelling\"\n"
