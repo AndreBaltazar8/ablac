@@ -36,6 +36,7 @@
 // A program without generics is returned as it is, without a probe.
 
 import "overload.ab"
+import "abla/sys/linux/process"
 import "generic_types.ab"
 import "json_records.ab"
 import "diagnostic_positions.ab"
@@ -960,8 +961,40 @@ fun bootstrapGenericUniqueDiagnostics(diagnostics: string): string {
     output
 }
 
-/** `parsed` with its generics replaced by their instances, and every use of
- *  one naming its instance. */
+// Look for the first repeated generic call key before making any copies. A
+// normalized default can put the same call in otherwise unrelated declarations.
+// The scan must include defaults, nested methods and the inherited source of a
+// method without its own. If a key repeats, the original walk numbers all copies.
+private fun bootstrapGenericRepeatedCall(expression: BootstrapExpression, identity: string,
+    free: BootstrapStringSet, extensions: BootstrapStringSet, var seen: BootstrapStringSet): bool {
+    val kind = expression.kind
+    if ((kind == "call" && free.contains(bootstrapGenericCalleeName(expression.text))) ||
+        (kind == "member.call" && extensions.contains(bootstrapGenericCalleeName(expression.text)))) {
+        val key = bootstrapGenericCopyKey(expression, identity)
+        if (seen.contains(key) || bootstrapGenericFind(key, BOOTSTRAP_GENERIC_COPY_MARK, 0) >= 0) return true
+        seen.add(key)
+    }
+    for (child in expression.children) {
+        if (bootstrapGenericRepeatedCall(child, identity, free, extensions, seen)) return true
+    }
+    false
+}
+
+private fun bootstrapGenericNeedsMarks(declaration: BootstrapDeclaration, identity: string,
+    free: BootstrapStringSet, extensions: BootstrapStringSet, var seen: BootstrapStringSet): bool {
+    val own = if (declaration.sourceIdentity != "") declaration.sourceIdentity else identity
+    for (method in declaration.methods) {
+        if (bootstrapGenericNeedsMarks(method, own, free, extensions, seen)) return true
+    }
+    for (value in declaration.parameterDefaults) {
+        if (bootstrapGenericRepeatedCall(value, own, free, extensions, seen)) return true
+    }
+    bootstrapGenericRepeatedCall(declaration.expression, own, free, extensions, seen)
+}
+
+private fun bootstrapGenericCopyKey(expression: BootstrapExpression, identity: string): string =
+    "$identity$BOOTSTRAP_GENERIC_SOURCE_MARK${expression.begin}:${expression.end}:${expression.kind}:${expression.text}"
+
 /** `expression` with each call of a generic (`free` names a function or
  *  class, `extensions` an extension) whose span, kind and text `seen` already
  *  holds for `identity` marked with its count (BOOTSTRAP_GENERIC_COPY_MARK). */
@@ -1003,8 +1036,7 @@ fun bootstrapGenericMarkCopies(
     var text = expression.text
     if ((kind == "call" && free.contains(bootstrapGenericCalleeName(text))) ||
         (kind == "member.call" && extensions.contains(bootstrapGenericCalleeName(text)))) {
-        val key =
-            "$identity$BOOTSTRAP_GENERIC_SOURCE_MARK${expression.begin}:${expression.end}:${expression.kind}:$text"
+        val key = bootstrapGenericCopyKey(expression, identity)
         if (seen.contains(key)) {
             var count = 1
             while (seen.contains("$key$BOOTSTRAP_GENERIC_COPY_MARK$count")) count = count + 1
@@ -1274,15 +1306,29 @@ fun bootstrapInstantiateGenericsIn(parsed: BootstrapParseResult, display: Bootst
             bootstrapGenericConcreteExtensions.add("${bootstrapGenericWrittenInstance(declaration.extensionOwner)}.${declaration.name}")
         }
     }
-    var seen = bootstrapStringSet()
+    var candidates = bootstrapStringSet()
+    var needed = false
+    for (declaration in parsed.declarations) {
+        if (bootstrapGenericNeedsMarks(declaration, "", free, extensions, candidates)) {
+            needed = true
+            break
+        }
+    }
+    // The following rewrite still gives each output its own mutable block and
+    // lambda parameter nodes (bootstrapGenericEditedInPlace).
     val source: array<BootstrapDeclaration> = []
-    for (declaration in parsed.declarations) source.append(
-        bootstrapGenericMarkDeclaration(declaration, declaration.sourceIdentity, free, extensions,
-            seen)
-    )
     var marked = false
-    for (key in seen.keys) if (bootstrapGenericFind(key, BOOTSTRAP_GENERIC_COPY_MARK,
-        0) >= 0) marked = true
+    val verify = linuxEnvironment("ABLA_GENERIC_COPY_CHECK").value == "1"
+    if (needed || verify) {
+        var seen = bootstrapStringSet()
+        val copies: array<BootstrapDeclaration> = []
+        for (declaration in parsed.declarations) copies.append(
+            bootstrapGenericMarkDeclaration(declaration, declaration.sourceIdentity, free, extensions, seen)
+        )
+        for (key in seen.keys) if (bootstrapGenericFind(key, BOOTSTRAP_GENERIC_COPY_MARK, 0) >= 0) marked = true
+        if (needed) for (copy in copies) source.append(copy)
+    }
+    if (!needed) for (declaration in parsed.declarations) source.append(declaration)
 
     // The generics: classes and interfaces first (an extension's receiver
     // may name one).
@@ -1325,6 +1371,8 @@ fun bootstrapInstantiateGenericsIn(parsed: BootstrapParseResult, display: Bootst
         [], bootstrapStringSet(), [], bootstrapStringSet(), bootstrapStringSet(),
         bootstrapStringSet(), "", [], display
     )
+    if (verify && marked != needed) state.diagnostics =
+        "error[E_INTERNAL]: generic.copy-check: copy marking disagrees with the scan\n"
     // What each declaration conforms to, as the analysis names it
     // (`: Ordered<Money>` is an instance), for whether a type argument
     // satisfies a bound.

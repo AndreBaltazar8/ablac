@@ -68,6 +68,8 @@ output=$(run "$output_directory/strict")
 # in a program with a copied call and in one without.
 expected='3 5 3 3 3 1 3 4 13 32 | 30 98 30 100 30 49 30 30 30 119 30 30 116 30 | true'
 for program in with-copy without-copy; do
+    # Compare the duplicate-key gate to full marking, including copied defaults.
+    ABLA_GENERIC_COPY_CHECK=1 "$compiler" --emit-llvm --offline "$cases/copy-mark/$program.ab" >/dev/null
     for flags in "" --fast; do
         "$compiler" build "$cases/copy-mark/$program.ab" -o "$output_directory/copy-mark-$program" --no-cache $flags
         output=$(run "$output_directory/copy-mark-$program")
