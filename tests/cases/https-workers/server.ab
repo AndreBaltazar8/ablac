@@ -1,6 +1,6 @@
-// The server for tools/test-https-workers.sh: <workers> threads, each with its own HttpsEventServer (abla/http/event/tls) and
-// router, all on one loopback port (SO_REUSEPORT, so the kernel spreads the connections). Cleartext: HTTP/1.1, and h2c with prior
-// knowledge. Prints "listening <port>", serves until a line or the end of its input, stops every worker and prints
+// The server for tools/test-https-workers.sh: <workers> [certificate.pem private-key.pem], as many threads, each with its own HttpsEventServer (abla/http/event/tls) and
+// router, all on one loopback port (SO_REUSEPORT, so the kernel spreads the connections). With a certificate, which each worker
+// loads itself, HTTPS (ALPN h2 and http/1.1); without, HTTP/1.1, and h2c with prior knowledge. Prints "listening <port>", serves until a line or the end of its input, stops every worker and prints
 // "served <requests of each worker>". Every answer names a header the request sent, so a field another worker's request held shows.
 import "abla/io"
 import "abla/channel"
@@ -21,11 +21,16 @@ fun answer(request: HttpRequest, var state: Served): HttpResponse {
     httpText("${state.requests} ${request.method} ${request.path} $client\n")
 }
 
-fun serve(port: int, ports: Channel<int>, stop: TVar<bool>): int {
+fun serve(port: int, certificate: string, key: string, ports: Channel<int>, stop: TVar<bool>): int {
+    val tls = if (certificate == "") null else httpsEventServerTls(certificate, key)
+    if (certificate != "" && tls == null) {
+        ports.send(-1)
+        return 0
+    }
     val state = Served(0)
     val router = httpContextRouter<Served>()
     router.get("/", answer)
-    val server = httpsEventServerContext(router, state, ipv4Loopback(port), null, HttpsEventServerOptions(), true)
+    val server = httpsEventServerContext(router, state, ipv4Loopback(port), tls, HttpsEventServerOptions(), true)
     ports.send(if (server.listenError() == 0) server.port() else -1)
     while (!atomic { stop.getValue() }) server.step(20)
     server.stop()
@@ -39,6 +44,8 @@ fun serve(port: int, ports: Channel<int>, stop: TVar<bool>): int {
 
 fun main: int {
     val workers = processArgument(0).parseInt() ?? 3
+    val certificate = if (processArgumentCount() > 2) processArgument(1) else ""
+    val key = if (processArgumentCount() > 2) processArgument(2) else ""
     val ports = Channel<int>(1)
     val stop = TVar(false)
     val threads: array<Thread<int>> = []
@@ -46,10 +53,10 @@ fun main: int {
     for (i in 0 until workers) {
         // The first worker takes a free port, the others the same one.
         val shared = port
-        threads.append(thread { serve(shared, ports, stop) })
+        threads.append(thread { serve(shared, certificate, key, ports, stop) })
         port = ports.receive() ?? -1
         if (port < 0) {
-            println("a worker could not listen")
+            println("a worker could not load the certificate or listen")
             return 1
         }
     }

@@ -1200,6 +1200,7 @@ fun main: int {
 ```
 
 Each connection handshakes without blocking (`handshakeTimeoutMilliseconds`, 5 s by default). With both protocols enabled, ALPN `h2` selects HTTP/2 and other connections use HTTP/1.1.
+To use several threads, make a server in each one, with `reusePort` true and the same port, and drive it with `step()`; each loads its own certificate and has its own router.
 Without a TLS configuration the server speaks plain TCP: HTTP/1.1, and h2c with prior knowledge for a connection that begins with the HTTP/2 preface (there is no
 `Upgrade: h2c`). For an HTTP/1.1-only TLS listener, set `http2 = false` both in `HttpsEventServerOptions` and when building the TLS configuration with `httpsEventServerTls`. Set `http1 = false` in the options for an HTTP/2-only port.
  A request that carries both `:authority` and `host` gets `host` set to the `:authority` value (RFC 9113 8.3.1), so a handler sees one origin; a request with only `:authority` gets `host` from it.

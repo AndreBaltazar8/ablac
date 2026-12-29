@@ -8,6 +8,7 @@ import "abla/crypto"
 import "../bignum/core.ab"
 import "raw.ab"
 import "abla/crypto/der"
+import "abla/process/exit"
 import "abla/random"
 import "abla/text"
 import "abla/unsafe/memory"
@@ -17,24 +18,63 @@ export import "abla/crypto/pbe"
 
 // --- Randomness: encryption and blinding need it, and refuse without it --------------------
 
-// Indicates whether a caller installed a random-byte provider.
-var cryptoRandomIsSet = false
-// The caller-supplied random-byte provider used when installed.
-var cryptoRandomSource: (int) -> string = { count: int -> "" }
+// The two operations the hook needs of abla/unsafe/mmio and abla/unsafe/native, without bringing in all their names.
+private trusted noescape extern:"intrinsic" fun ablaUnsafeVolatileLoadU32(address: int): int
+private trusted noescape extern:"intrinsic" fun ablaUnsafeAtomicCompareExchangeU32(address: int, expected: u32, replacement: u32): u32
 
-/** What gives `count` random bytes on a target with no getrandom here: Wasm (a host's
- *  crypto.getRandomValues), an ESP32's hardware RNG. Its quality is yours to answer for. */
-fun cryptoSetRandom(source: (int) -> string): void {
-    cryptoRandomSource = source
-    cryptoRandomIsSet = true
+// The source cryptoSetRandom was given, once `installed`: compile-time code can find the hook claimed by an earlier evaluation
+// and its fields new again.
+private class CryptoRandomHook(var source: (int) -> string, var installed: bool)
+
+// @threadShared although cryptoSetRandom writes its fields: only one thread ever reads or writes them, the one that claimed the hook
+// (cryptoRandomClaimCell) and so has the mark (cryptoRandomOwnerCell). Any other thread panics before it touches them. A global, so
+// that the collector sees the closure: it does not look into thread-local storage.
+private @threadShared val cryptoRandomHook: CryptoRandomHook = CryptoRandomHook({ count: int -> "" }, false)
+
+// 1 once a thread claimed the hook, for good. One static 32-bit word, not a `var`, which a thread could not reach.
+private trusted fun cryptoRandomClaimCell(): int = nativeStaticAllocate(4)
+
+// 1 on the thread that claimed the hook. Each thread's own starts at 0, so a thread started after the owner ended never has it.
+private trusted fun cryptoRandomOwnerCell(): i64* =
+    nativePointerFromAddress(nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00"))
+
+// Whether this thread may use the hook.
+private trusted fun cryptoRandomOwner(): bool = ablaUnsafeLoadI64(cryptoRandomOwnerCell()) != 0
+
+// Whether a thread claimed the hook. Nothing else is read on the strength of it but the caller's own mark, so it needs no ordering:
+// a volatile load, which is a plain one that is never split or left out.
+private trusted fun cryptoRandomClaimed(): bool = ablaUnsafeVolatileLoadU32(cryptoRandomClaimCell()) != 0
+
+// Makes this thread the hook's owner, or panics when another is: the compare-and-exchange lets one thread through.
+private trusted fun cryptoRandomClaim(): void {
+    if (cryptoRandomOwner()) return
+    val before: u32 = ablaUnsafeAtomicCompareExchangeU32(cryptoRandomClaimCell(), 0, 1)
+    if (before != 0) panic("another thread already set a random source")
+    ablaUnsafeStoreI64(cryptoRandomOwnerCell(), 1)
     return
 }
 
-// Returns `count` bytes from the configured random provider or the system source. A provider length mismatch or system entropy failure returns an empty string.
+/** What gives `count` random bytes on a target with no getrandom here: Wasm (a host's
+ *  crypto.getRandomValues), an ESP32's hardware RNG. Its quality is yours to answer for.
+ *  The source belongs to the thread that sets it, which may set another. From then on cryptoRandomBytes, and so whatever
+ *  needs random bytes, panics on any other thread instead of using a different source, and so does cryptoSetRandom. That
+ *  stays so after the thread ends. */
+fun cryptoSetRandom(source: (int) -> string): void {
+    cryptoRandomClaim()
+    cryptoRandomHook.source = source
+    cryptoRandomHook.installed = true
+    return
+}
+
+// Returns `count` bytes from the source this thread set with cryptoSetRandom, or the system's when no thread set one. A provider length mismatch or system entropy failure returns an empty string. Panics when another thread set the source.
 fun cryptoRandomBytes(count: int): string {
-    if (cryptoRandomIsSet) {
-        val given: string = cryptoRandomSource(count)
-        return if (given.size == count) given else ""
+    if (cryptoRandomClaimed()) {
+        if (!cryptoRandomOwner()) panic("a random source set with cryptoSetRandom can only be used by the thread that set it")
+        if (cryptoRandomHook.installed) {
+            val source = cryptoRandomHook.source
+            val given: string = source(count)
+            return if (given.size == count) given else ""
+        }
     }
     // getrandom by the number of the target (abla/sys/linux/random: x86-64, AArch64 Linux and macOS have one; Wasm and
     // Xtensa answer ENOSYS, so cryptoSetRandom is their way). A guard on x86-64 alone made every RSA private operation

@@ -1,0 +1,102 @@
+// The random source cryptoSetRandom gives (abla/crypto/rsa) belongs to one thread. The argument picks the case
+// (tools/test-https-workers.sh):
+//   system   no source set: workers get the system's bytes, all different ("ok")
+//   owner    the thread that set a source uses it, sets another and uses that ("ok")
+//   collect  a worker collects while only the hook holds the closure and the text it captured ("ok")
+//   other    a worker asks for bytes after the main thread set a source: a panic, status 101
+//   ended    the main thread asks after the worker that set a source ended: a panic, status 101
+//   second   a worker sets a source and says "set", then another worker sets one: a panic, status 101
+//   race     two threads set a source at once: never do both say "set", and one panics, status 101
+import "abla/io"
+import "abla/crypto/rsa"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/process/time"
+import "abla/sys/linux/process"
+import "abla/text"
+
+fun fixed(byte: string): (int) -> string = { count: int -> byte.repeat(count) }
+
+fun churn(): int {
+    var total = 0
+    for (round in 0 until 300) {
+        val junk: array<string> = []
+        for (i in 0 until 50) junk.append("junk $round $i")
+        if (round % 30 == 0) memoryCollect()
+        for (text in junk) total = total + text.size
+    }
+    total
+}
+
+fun set(start: int, byte: string): void {
+    val source = fixed(byte)
+    // All spin to the same moment, so that they meet within nanoseconds.
+    while (linuxMonotonicNanoseconds() < start) { }
+    cryptoSetRandom(source)
+    println("set")
+    if (cryptoRandomBytes(4) != byte.repeat(4)) println("another thread's source")
+    // The other thread's panic ends the process.
+    sleep(200)
+    return
+}
+
+fun main: int {
+    val mode = processArgument(0)
+    if (mode == "system") {
+        val threads = [thread { cryptoRandomBytes(32) }, thread { cryptoRandomBytes(32) }, thread { cryptoRandomBytes(32) }]
+        val seen = [cryptoRandomBytes(32)]
+        while (threads.size > 0) {
+            val worker = threads.takeAt(0)
+            val bytes = await worker
+            for (other in seen) if (other == bytes || bytes.size != 32) return 1
+            seen.append(bytes)
+        }
+        println("ok")
+        return 0
+    }
+    if (mode == "second") {
+        val first = thread { set(0, "1") }
+        await first
+        val second = thread { set(0, "2") }
+        await second
+        return 0
+    }
+    if (mode == "race") {
+        val start = linuxMonotonicNanoseconds() + 1000000
+        val threads: array<Thread<void>> = []
+        val count = processArgument(1).parseInt() ?? 2
+        for (i in 0 until count) {
+            val byte = "${i % 10}"
+            threads.append(thread { set(start, byte) })
+        }
+        while (threads.size > 0) {
+            val worker = threads.takeAt(0)
+            await worker
+        }
+        return 0
+    }
+    if (mode == "ended") {
+        val worker = thread {
+            cryptoSetRandom(fixed("w"))
+            if (cryptoRandomBytes(3) == "www") 0 else 1
+        }
+        if ((await worker) != 0) return 1
+        return cryptoRandomBytes(3).size
+    }
+    cryptoSetRandom(fixed("m"))
+    if (cryptoRandomBytes(3) != "mmm") return 1
+    if (mode == "other") {
+        val worker = thread { cryptoRandomBytes(3).size }
+        return await worker
+    }
+    // The captured text is made here, so nothing else holds it.
+    cryptoSetRandom(fixed("${processArgumentCount()}"))
+    if (mode == "collect") {
+        val worker = thread { churn() }
+        val own = churn()
+        if ((await worker) != own) return 1
+    }
+    if (cryptoRandomBytes(5) != "11111") return 1
+    println("ok")
+    0
+}
