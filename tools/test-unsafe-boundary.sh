@@ -6,7 +6,7 @@ project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output_directory="$project_root/build/unsafe-boundary"
 mkdir -p "$output_directory"
 
-"$compiler" build "$project_root/tests/cases/modules/unsafe-boundary.ab" \
+ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$project_root/tests/cases/modules/unsafe-boundary.ab" \
     -o "$output_directory/program"
 grep -Eq 'cmpxchg .* seq_cst seq_cst' "$output_directory/program.ll"
 grep -Eq 'cmpxchg .* monotonic monotonic' "$output_directory/program.ll"

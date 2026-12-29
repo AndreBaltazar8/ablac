@@ -114,9 +114,15 @@ recover_lto() {
 rm -rf build/.abla-cache
 build -o program
 members=(build/.abla-cache/*.lto-v2-*.o)
-modules=(build/.abla-cache/native-*.ll)
 check_cache_member "${members[0]}" program.first recover_lto
-check_cache_member "${modules[0]}" main.ab recover_lto
+# Verify text integrity on the path that requests and restores it.
+(
+    export ABLA_KEEP_LLVM_TEXT=1
+    build -o program
+    cp program program.first
+    modules=(build/.abla-cache/native-*.ll)
+    check_cache_member "${modules[0]}" main.ab recover_lto
+)
 
 if $darwin; then
     [[ $(count 'darwin-adapter-v1-*.o') == 1 ]] || fail "no cached Darwin adapter object"

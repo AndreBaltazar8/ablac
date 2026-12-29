@@ -21,6 +21,26 @@ fail() {
 "$compiler" build "$source" -o "$program" --no-cache
 [[ ! -e $program.o ]] || fail "a default release build wrote $program.o"
 cp "$program" "$output_directory/default"
+# A held Linux release links the LTO object on both a miss and a hit.
+# An unrelated file is not proof that we published IR at that path.
+if [[ $(uname -s) == Linux ]]; then
+    text_cache="$output_directory/text-cache"
+    ordinary="$output_directory/ordinary"
+    for pass in cold warm; do
+        "$compiler" build "$source" --cache-dir "$text_cache" -o "$ordinary"
+        [[ ! -e $ordinary.ll ]] || fail "$pass build published unsolicited IR"
+        [[ -z $(find "$text_cache" -name 'native-*.ll' -print -quit) ]] ||
+            fail "$pass build cached unsolicited IR"
+        cmp "$program" "$ordinary"
+    done
+    printf 'unrelated\n' >"$ordinary.ll"
+    "$compiler" build "$source" --cache-dir "$text_cache" -o "$ordinary"
+    grep -qx unrelated "$ordinary.ll" || fail "build changed an unrelated file"
+    ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$source" --cache-dir "$text_cache" -o "$ordinary"
+    ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$source" --cache-dir "$output_directory/cold" -o "$ordinary.cold"
+    grep -q '^define ' "$ordinary.ll" || fail "missing requested IR"
+    cmp "$ordinary.ll" "$ordinary.cold.ll"
+fi
 
 "$compiler" build "$source" -o "$program" --no-cache --sidecar
 [[ -s $program.o ]] || fail "--sidecar wrote no $program.o"

@@ -6278,7 +6278,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         !bootstrapLlvmOutOfProcess()
     var nativeHeld = nativeFastHeld || balancedHeldCandidate
     // A Linux release executable keeps its module too, optimized in process
-    // (bootstrapOptimizeHeldWholeProgram): its text is written only for the cache, or for
+    // (bootstrapOptimizeHeldWholeProgram): only a textual consumer needs the IR, such as
     // a program that links LLVM, which is built from the text in parts. A requested
     // sidecar object is made from the text as well, written for it, while the executable is
     // still optimized from the module: optimizing the text instead (opt) gave other code, so
@@ -6383,10 +6383,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     var metadata: array<string> = []
     var unusedWarnings = ""
     var cached = false
-    // Only LTO entries store the module text. An object alone cannot satisfy ABLA_KEEP_LLVM_TEXT.
+    // A held executable can reuse its validated LTO object without any
+    // module text. Missing or invalid objects already force a cold build.
+    // The link flag below excludes clients of LLVM itself.
+    val heldObjectOnly = wholeProgramHeld && sidecarDeclined
     if (cacheEnabled && compileInputsCacheable && (ltoEligible || !bootstrapKeepLlvmText()) &&
         (wasmObjectUnused || sidecarDeclined || Path(cacheObjectPath).exists()) &&
-        (!ltoEligible || Path(cacheLlvmPath).exists() ||
+        (!ltoEligible || heldObjectOnly || Path(cacheLlvmPath).exists() ||
             (compilerBitcodeCandidate && Path(cacheBitcodePath).exists())) &&
         Path(cacheSourcePath).exists()) {
         metadata = bootstrapNativeMetadata(Path(cacheSourcePath).readText(), sourceIdentity)
@@ -6416,7 +6419,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             bootstrapNativeObjectKey(objectPath) == metadata[7]
         if (!cached) Path(objectPath).remove()
     }
-    if (cached && ltoEligible) {
+    if (cached && ltoEligible && !(heldObjectOnly && metadata[1] == "0")) {
         if (compilerBitcodeCandidate && metadata[1] == "1" && Path(cacheBitcodePath).exists()) {
             // No downstream stage consumes the bitcode on this object hit.
             staleLlvm = true
@@ -6453,6 +6456,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // frontend state, so a failed read follows the original cold path.
     if (cached && wholeProgramHeld && metadata[1] == "0" && !ltoReused) cached = false
     if (cached) {
+        if (heldObjectOnly && metadata[1] == "0") staleLlvm = true
         // (A hit parses nothing: the tokens its graph's loading kept go now.)
         bootstrapLexMemoEnd()
         linkLlvm = metadata[1] == "1"
@@ -6546,7 +6550,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             else if (balancedProfile) llvmBalancedAotInlineThreshold() else 0
         bootstrapLlvmHoldModule = inProcessCodegen || nativeHeld || wholeProgramHeld
         // O1 measures named operands for section selection. A held O2 build
-        // can still print its module for a cache entry or sidecar. The prebuilt
+        // may need text for a sidecar or an external tool. The prebuilt
         // release runtime matches functions by their printed text.
         bootstrapLlvmOmitReleaseNames = compilerBitcodeCandidate && sidecarDeclined &&
             !(cacheEnabled && compileInputsCacheable) &&
@@ -6731,17 +6735,15 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                     bootstrapDisposeHeldModule()
                 }
                 optimizeHeld = wholeProgramHeld && !pointerIsNull(bootstrapLlvmHeldModule)
-                val cachedText = cacheEnabled && compileInputsCacheable
                 if (compilerBitcode) {
                     staleLlvm = true
-                } else if (bitcodeHandoff || nativeHeld || (optimizeHeld && !cachedText && sidecarDeclined)) {
+                } else if (bitcodeHandoff || nativeHeld || (optimizeHeld && sidecarDeclined)) {
                     // A text of an earlier build would no longer match the module.
                     staleLlvm = true
                     status = 0
                 } else if (optimizeHeld) {
-                    // The cache keeps the text, for a build that finds it without its object, and a
-                    // requested sidecar object is made from it (the module stays for the executable),
-                    // with a section per wrapper as the text path gives it.
+                    // A requested sidecar is built from text with a section per
+                    // wrapper. Keep the module itself for the executable.
                     val rendered = bootstrapRenderHeldModule()
                     val written = if (!sidecarDeclined && target.objectFormat == "elf" &&
                         rendered.size <= 4194304) bootstrapAddLlvmElfFunctionSections(rendered)
@@ -6883,7 +6885,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 // that wants the sidecar finds no object there and builds afresh.)
                 var cacheStatus = if (objectSkipped) 0
                     else bootstrapPublishCacheFile(objectPath, cacheObjectPath)
-                if (cacheStatus == 0 && ltoEligible) cacheStatus =
+                if (cacheStatus == 0 && ltoEligible && !(optimizeHeld && sidecarDeclined)) cacheStatus =
                     if (compilerBitcode)
                         bootstrapPublishCacheFile(compilerBitcodePath, cacheBitcodePath)
                     else if (bootstrapCachePublish(cacheLlvmPath, llvmPath)) 0 else 145
@@ -8040,7 +8042,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // Earlier files that don't describe the published artifact go after it.
     if (status == 0) {
         if (!sidecarKept) Path("$outputPath.o").remove()
-        if (staleLlvm) Path("$outputPath.ll").remove()
+        // A previous release's IR is indistinguishable from user input.
+        if (staleLlvm && !(heldObjectOnly && !linkLlvm)) Path("$outputPath.ll").remove()
         // (`.runtime.o`: what earlier compilers named the runtime's object.)
         Path("$outputPath.runtime.o").remove()
         if (!published.has("$outputPath.host.o")) Path("$outputPath.host.o").remove()

@@ -172,6 +172,12 @@ with your usual target options. Each successful build with this setting writes
 the current IR to `app.ll`. If a cache entry contains only the object, the
 compiler regenerates the IR.
 
+On Linux, ordinary optimized executables built in memory do not write or cache
+LLVM text by default. Some build paths still need it, including a requested
+object sidecar. An earlier `app.ll` may remain because the compiler cannot
+distinguish an old copy from your own file. Request the IR explicitly when
+you need it to match the current build.
+
 An x86-64 or AArch64 Linux executable without C-library dependencies links no C library. It is a static
 position-independent executable with its own entry point, memory routines,
 system calls and threads, and it imports nothing. The compiler links libc and
@@ -496,7 +502,7 @@ build that links the prebuilt fast runtime object (x86-64 Linux) links its progr
 object and the runtime's as two inputs, so its sidecar, the two merged by a second
 `ld.lld -r`, follows the same rule: only on request. Elsewhere a `--fast` build's
 ordinary object is the link's input and stays beside the executable.
-If linking fails, the previous executable stays in place, but `<output>.ll` and `<output>.o` may come from the failed build.
+If linking fails, the previous executable stays in place. A build that made LLVM text or a sidecar object may leave `<output>.ll` or `<output>.o` from the failed attempt.
 Use a separate `-o` path for each target to keep debug files from different builds apart.
 External cross targets run a bounded
 `default<O1>,globaldce` pass in fast mode, because target lowering must not
