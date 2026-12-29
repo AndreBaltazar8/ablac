@@ -101,7 +101,7 @@ else
     if $hit == 7 || $hit == 8
       printf "map %ld %ld\n", key, value
     else
-      if $hit == 19 || $hit == 20
+      if $hit == 19 || $hit == 20 || $hit == 22 || $hit == 23
         printf "indexed %ld %ld\n", pos, element
       else
         printf "range or nested %ld\n", i
@@ -142,6 +142,8 @@ after
 indexed 0 11
 indexed 1 12
 after
+indexed 0 11
+indexed 1 12
 EXPECTED
     echo 'debug variables (gdb): loop bindings, shadowing and scope passed'
 fi
