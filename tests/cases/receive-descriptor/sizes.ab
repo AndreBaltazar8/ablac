@@ -1,0 +1,162 @@
+// Reads around the 17408-byte stack area of linuxTcpReceiveDescriptor and httpAsyncPlainRead: what fits it, what follows it in the same
+// call, and what must be left for the next one (a wait, EOF, the error of a reset connection). On loopback, blocking sockets. With an
+// argument the same reads run in a worker thread (tools/test-receive-descriptor.sh runs that under a 64 KiB stack limit).
+import "abla/io"
+import "abla/http/async"
+import "abla/net"
+import "abla/process"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+class Read(val status: int, val text: string)
+
+trusted fun read(kind: string, descriptor: int, capacity: int): Read {
+    if (kind == "async") {
+        val result = HttpAsyncRead("stale", 0)
+        httpAsyncPlainRead(descriptor, result)
+        return Read(result.status, result.text)
+    }
+    val result = SocketReceiveResult("", 0)
+    linuxTcpReceiveDescriptor(descriptor, capacity, result)
+    Read(result.status, result.text)
+}
+
+fun pattern(size: int): string = "0123456789abcdefghijklmnopqrstuvwxyz-".repeat(size / 37 +
+    1).slice(0, size)
+
+fun report(name: string, good: bool, got: Read): int {
+    if (good) return 0
+    println("$name: status ${got.status} size ${got.text.size}")
+    1
+}
+
+// Waits until `count` bytes are in the receive queue of `descriptor` (FIONREAD), 5 s at most.
+trusted fun arrived(descriptor: int, count: int): bool {
+    val word = nativeByteBuffer(8)
+    var there = false
+    for (i in 0 until 2500) {
+        ablaUnsafeStoreI64(word.address, 0)
+        linuxSyscall3(16, descriptor, 21531, nativePointerAddress(word.address))
+        there = ablaUnsafeLoadI64(word.address) >= count
+        if (there) break
+        linuxSleepMillisecondsChecked(2)
+    }
+    word.close()
+    there
+}
+
+trusted fun exchange(kind: string, size: int, ending: string): int {
+    val name = "$kind $size $ending"
+    val listener = tcpListen(0)
+    val client = tcpConnect(ipv4Loopback(listener.localPort()), 5000)
+    val server = listener.accept()
+    val sent = pattern(size)
+    var offset = 0
+    while (offset < size) offset = offset + client.write(sent.slice(offset, size))
+    if (!arrived(server.descriptor, size)) {
+        println("$name: the bytes did not arrive")
+        return 1
+    }
+    if (ending == "reset") {
+        // SO_LINGER on with 0 seconds: the close is an RST.
+        val linger = nativeByteBuffer(8)
+        ablaUnsafeStoreI64(linger.address, 1)
+        linuxSyscall5(54, client.descriptor, 1, 13, nativePointerAddress(linger.address), 8)
+        linger.close()
+    }
+    if (ending != "open") {
+        client.close()
+        linuxSleepMillisecondsChecked(20)
+    }
+    var failed = 0
+    val first = read(kind, server.descriptor, 1048576)
+    val expected = if (size > 65536) 65536 else size
+    failed += report(name, first.status == expected && first.text == sent.slice(0, expected), first)
+    if (size > expected) {
+        val second = read(kind, server.descriptor, 1048576)
+        failed += report("$name rest",
+            second.status == size - expected && second.text == sent.slice(expected, size), second)
+    }
+    if (ending == "open") {
+        // The connection still works, and the next bytes are the next read's.
+        client.write("next")
+        val next = read(kind, server.descriptor, 1048576)
+        failed += report("$name next", next.status == 4 && next.text == "next", next)
+        client.close()
+    } else {
+        val last = read(kind, server.descriptor, 1048576)
+        failed += report("$name end",
+            last.status == (if (ending == "reset") -104 else 0) && last.text == "", last)
+    }
+    server.close()
+    listener.close()
+    failed
+}
+
+// A capacity just above the area takes just that much.
+trusted fun capacities(): int {
+    var failed = 0
+    for (capacity in [16384, 17407, 17408, 17409, 20000]) {
+        val listener = tcpListen(0)
+        val client = tcpConnect(ipv4Loopback(listener.localPort()), 5000)
+        val server = listener.accept()
+        val sent = pattern(30000)
+        var offset = 0
+        while (offset < 30000) offset = offset + client.write(sent.slice(offset, 30000))
+        if (!arrived(server.descriptor, 30000)) return 1
+        val got = read("descriptor", server.descriptor, capacity)
+        failed += report("capacity $capacity", got.status == capacity && got.text == sent.slice(0,
+            capacity), got)
+        client.close()
+        server.close()
+        listener.close()
+    }
+    failed
+}
+
+// A full first read of a descriptor that is no socket: /dev/zero answers the count with an error, a pipe gives a count and refuses the
+// receive. The text is the 17408 bytes read, and the pipe's other bytes are the next read's.
+trusted fun others(kind: string): int {
+    val zero = linuxOpen("/dev/zero")
+    val first = read(kind, zero.descriptor, 65536)
+    var failed = report("$kind /dev/zero",
+        first.status == 17408 && first.text == "\x00".repeat(17408), first)
+    linuxSyscall1(3, zero.descriptor)
+    val ends = nativeByteBuffer(8)
+    linuxSyscall2(293, nativePointerAddress(ends.address), 0)
+    val reading = ablaUnsafeLoadU32(ends.address)
+    val writing = ablaUnsafeLoadU32(nativePointerFromAddress(nativePointerAddress(ends.address) +
+        4))
+    ends.close()
+    val sent = pattern(20000)
+    linuxWrite(writing, sent)
+    val piped = read(kind, reading, 65536)
+    failed += report("$kind pipe", piped.status == 17408 && piped.text == sent.slice(0, 17408),
+        piped)
+    val rest = read(kind, reading, 65536)
+    failed += report("$kind pipe rest", rest.status == 2592 && rest.text == sent.slice(17408,
+        20000), rest)
+    linuxSyscall1(3, reading)
+    linuxSyscall1(3, writing)
+    failed
+}
+
+fun every(): int {
+    var failed = capacities()
+    for (kind in ["descriptor", "async"]) {
+        failed += others(kind)
+        for (size in [1, 16384, 17407, 17408, 17409, 40000, 65536, 70000]) {
+            for (ending in ["open", "eof", "reset"]) failed += exchange(kind, size, ending)
+        }
+    }
+    failed
+}
+
+fun main: int {
+    val failed = if (processArgument(0) == "thread") await thread { every() } else every()
+    if (failed == 0) println("receive-sizes: ok")
+    failed
+}

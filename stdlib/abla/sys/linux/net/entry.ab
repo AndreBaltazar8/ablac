@@ -5,6 +5,7 @@ import "abla/sys/linux"
 import "abla/sys/linux/process"
 export import "abla/sys/linux/descriptor-result"
 import "abla/net/contracts"
+import "abla/sys/linux/net/received" as received
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "abla/runtime/memory"
@@ -25,7 +26,7 @@ class Ipv6SocketAddress(
 // Reads once from a descriptor, without waiting when it is nonblocking, into the reusable `result`. `capacity` is the
 // most it takes: 1 to 1048576, and no more than 65536 are read at once (a bigger value is read as 65536); a value
 // outside 1..1048576 sets `status` to -22 (EINVAL) and reads nothing. `status` holds the byte count (the received bytes
-// are in `text`, copied into an exactly sized string, so a small message never pins a read-sized block), zero at EOF,
+// are in `text`, in a block at most twice their size, so a small message never pins a read-sized block), zero at EOF,
 // or a negative errno (-11 when the descriptor would block). An interrupted read is retried. The descriptor stays open.
 @__abla_trusted_only("error: a descriptor number is a capability: to read into a SocketReceiveResult, use a small trusted wrapper that owns the connection")
 trusted fun linuxTcpReceiveDescriptor(descriptor: int, capacity: int, var result: SocketReceiveResult): void {
@@ -34,12 +35,16 @@ trusted fun linuxTcpReceiveDescriptor(descriptor: int, capacity: int, var result
         result.status = -22
         return
     }
-    val stack = nativeStackAllocate(65536)
-    var maximum = capacity
-    if (maximum > 65536) maximum = 65536
-    var measured = linuxSyscall3(0, descriptor, stack, maximum)
-    while (measured == -4) measured = linuxSyscall3(0, descriptor, stack, maximum)
-    linuxCheckCount(measured, maximum)
+    val stack = nativeStackAllocate(17408)
+    val first = if (capacity < 17408) capacity else 17408
+    var measured = linuxSyscall3(0, descriptor, stack, first)
+    while (measured == -4) measured = linuxSyscall3(0, descriptor, stack, first)
+    linuxCheckCount(measured, first)
+    if (measured == 17408 && capacity > 17408) {
+        result.text = received.linuxReceivedMore(descriptor, stack, if (capacity < 65536) capacity else 65536)
+        result.status = result.text.size
+        return
+    }
     result.status = measured
     if (measured > 0) {
         // A raw allocation adopted as the string, not a NativeByteBuffer around it (one allocation fewer a read).

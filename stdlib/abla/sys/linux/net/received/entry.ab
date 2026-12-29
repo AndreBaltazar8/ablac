@@ -1,0 +1,37 @@
+// The string of a socket read that starts in a small stack area, for abla/sys/linux/net and abla/http/async. They import it under a name, so
+// a program that imports them gets no new name.
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+// The text of a read that filled its 17408-byte stack area, at `start`, when the caller takes up to `maximum`, which is more: those bytes, and
+// the ones that already wait in the socket, received straight into the string's own block. (The area is small enough for the stack of a
+// thread under a 64 KiB limit, and a 16 KiB chunk or a full TLS record does not fill it, so neither pays for asking what else waits.)
+// First how many bytes wait (ioctl FIONREAD, 21531), then one receive of no more than those. The kernel gives waiting bytes before a
+// pending error, so the error of a reset connection stays for the next read; a receive with no bytes to give would take it, and the next
+// read would look like EOF. With none waiting, a negative count, or a descriptor that cannot tell, the text is the area's bytes. The count
+// alone keeps the receive from waiting; MSG_DONTWAIT (64) also covers a second reader that takes the bytes in between. The string is as
+// long as what was received: nothing of the block past that shows.
+@noinline
+@__abla_trusted_only("error: a descriptor number is a capability: to read into a SocketReceiveResult or an HttpAsyncRead, use a small trusted wrapper that owns the connection")
+trusted fun linuxReceivedMore(descriptor: int, start: int, maximum: int): string {
+    val waiting = nativeStackAllocate(8)
+    ablaUnsafeStoreI64(nativePointerFromAddress(waiting), 0)
+    val asked = linuxSyscall3(16, descriptor, 21531, waiting)
+    // The kernel's count is a 32-bit int: one above 2147483647 here is negative.
+    val count = ablaUnsafeLoadU32(nativePointerFromAddress(waiting))
+    var more = if (asked != 0 || count > 2147483647) 0 else count
+    if (more > maximum - 17408) more = maximum - 17408
+    // (A NativeByteBuffer, not a raw block: allocating its object lets a collection run. A loop of reads that allocated only raw blocks
+    // kept every text it dropped.)
+    var target = nativeByteBuffer(17408 + more + 1)
+    val address = nativePointerAddress(target.address)
+    ablaUnsafeCopyMemory(address, start, 17408)
+    var size = 17408
+    if (more > 0) {
+        val measured = linuxSyscall6(45, descriptor, address + 17408, more, 64, 0, 0)
+        linuxCheckCount(measured, more)
+        if (measured > 0) size = 17408 + measured
+    }
+    linuxExactString(target, size, 17408 + more + 1)
+}

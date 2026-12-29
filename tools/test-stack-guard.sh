@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A thread's stack has a one-page guard, so a frame larger than a page could step over it and write into the memory below the stack (#1139
-# area 7): here a function whose frame is a few KiB calls httpAsyncPlainRead, whose 64 KiB stack buffer a socket read fills from its low end,
+# area 7): here a function whose frame is a few KiB calls httpAsyncPlainRead, whose 17 KiB stack buffer a socket read fills from its low end,
 # at depths of recursion that put that buffer across the guard; the memory below belongs to another thread. The compiler's stack probes (every page of
 # a large frame is touched in order) make every such overflow hit the guard: the program must end with `panic: stack overflow` (exit 101)
 # or finish, never die of a SIGSEGV elsewhere (exit 139) or with the other thread's data overwritten. The script finds the depth at which the
