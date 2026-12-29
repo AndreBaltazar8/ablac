@@ -254,6 +254,56 @@ for (const [i, suffix] of ['', '; val _value = await job'].entries()) {
 }
 const loopVersion = calls.length
 const shrink = 'W_LOOP_SHRINKS_ARRAY'
+// The generic body check is the only visit to an unused template. Its sites
+// must survive discovery, and concrete instances must not duplicate them.
+{
+  const body = `    val b = [1, 2]
+    for (x in b) b.clear()
+    val dead = int(n)
+    n == 4
+    i`
+  const generic = `fun <T> middle(i: T, n: int, spare: int): T {
+${body}
+}
+`
+  const ordinary = name => `fun ${name}(i: int, n: int, spare: int): int {
+${body}
+}
+`
+  const samples = {
+    unused: generic + 'fun main { }',
+    once: generic + 'fun main { val _a = middle(1, 2, 3) }',
+    twice: generic + 'fun main { val _a = middle(1, 2, 3); val _b = middle("a", 2, 3) }',
+    method: `class Box<T>(val value: T) { fun middle(i: T, n: int, spare: int): T {
+${body}
+} }
+fun main { }`,
+    mixed: ordinary('first') + generic + ordinary('last') + 'fun main { }'
+  }
+  for (const [name, text] of Object.entries(samples)) {
+    const file = 'warning-body-' + name + '.ab'
+    write(file, text)
+    const expected = name === 'mixed' ? 3 : 1
+    const emit = invoke(['--emit-llvm', file]).stderr
+    const lint = invoke(['build', '--fast', '--offline', '--no-cache', '--warn-unused-locals',
+      '--warn-unused-parameters', '--warn-redundant-conversions', file, '-o', 'warning-body']).stderr
+    for (const [log, kinds] of [[emit, ['loop', 'comparison']],
+      [lint, ['loop', 'comparison', 'local', 'parameter', 'conversion']]]) {
+      for (const kind of kinds) {
+        const offsets = [...log.matchAll(/^source\[(\w+)\]:[^:]+:(\d+):/gm)]
+          .filter(m => m[1] === kind).map(m => Number(m[2]))
+        assert.equal(offsets.length, expected, log)
+        assert.deepEqual(offsets, [...new Set(offsets)].sort((a, b) => a - b), log)
+      }
+    }
+    // fix reports statement warnings, with line numbers instead of offsets.
+    const fix = spawnSync(compiler, ['fix', '--check', file], { cwd, env, encoding: 'utf8' })
+    assert.equal(fix.status, 1, fix.stdout + fix.stderr)
+    assert.equal(fix.stderr.split(shrink).length - 1, expected, fix.stderr)
+    const lines = [...fix.stderr.matchAll(/--> .*?:(\d+):\d+/g)].map(m => Number(m[1]))
+    assert.deepEqual(lines, [...text.matchAll(/b\.clear\(\)/g)].map(m => text.slice(0, m.index).split('\n').length), fix.stderr)
+  }
+}
 // The first loop needs no discovery. The second is checked early to resolve
 // the call. Neither that probe nor the full cross-check may publish its site.
 for (const [name, declarations, call] of [
