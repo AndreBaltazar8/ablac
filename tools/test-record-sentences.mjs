@@ -24,6 +24,7 @@ function check(code, source, names = [], extra = {}) {
     const found = /^\w+$/.test(name) ? line.split(/\W+/).includes(name) : line.includes(name)
     assert.ok(found, code + ' missing ' + name + '\n' + line)
   }
+  return r.stderr
 }
 
 // Regions, transactions and workers
@@ -268,6 +269,29 @@ fun main: int = bad(1)`, ['Box'])
 check('generic.cast-arguments', `class Item<T>(val data:T)
 fun test(s:string):bool=s is Item
 fun main {}`, ['Item'])
+
+// A failed initializer can leave a bare test without its type arguments.
+// Keep the original failure first, and keep an independent cast diagnostic.
+const failed = check('generic.cast-arguments', `import "abla/result"
+class Request()
+fun main {
+    val parsed = Request().parseJsonAs()
+    if (parsed is Err) return
+}`, ['parsed'])
+assert.match(failed, /^error\[E_SEMANTIC\]: .*parseJsonAs/m)
+assert.ok(failed.indexOf('detail: method.unknown:') < failed.indexOf('detail: generic.cast-arguments:Err'), failed)
+
+const independent = check('generic.cast-arguments', `import "abla/result"
+class Box<T>(val item:T)
+class Request()
+fun other(n:int):bool = n is Box
+fun main {
+    val parsed = Request().parseJsonAs()
+    if (parsed is Err) return
+}`)
+assert.match(independent, /cannot infer the type arguments of `Box`/)
+assert.match(independent, /^detail: generic\.cast-arguments:Box$/m)
+assert.match(independent, /^detail: generic\.cast-arguments:Err$/m)
 
 check('generic.instantiation-depth', `class Box<T>(val value: T)
 fun <T> deep(value: T, n: int): int = if (n == 0) 0 else deep(Box(value), n - 1)

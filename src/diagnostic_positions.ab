@@ -205,7 +205,8 @@ fun bootstrapCommandLineDiagnostics(raw: string): string {
 // The checker supplies the sentence and any redundant help to replace. Match
 // both the exact canonical error and its source record. A probe that reports
 // nothing must never shift the association of the following errors.
-class BootstrapDiagnosticSentence(val text: string, val replaces: string = "", val repair: string = "")
+class BootstrapDiagnosticSentence(val text: string, val replaces: string = "", val repair: string = "",
+    val afterCause: bool = false)
 
 // Context that survives a failed generic call for this editor check.
 class BootstrapSentenceSink(
@@ -686,14 +687,25 @@ fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagno
     val prefix = "error[E_SEMANTIC]: "
     val generated = "error[E_EXT_GENERATED_SEMANTIC]: "
     val lines = output.split("\n")
+    // The generic probe runs before the pass that reports a bad initializer.
+    // Move the entire dependent record, including its locations and help.
     val pieces: array<string> = []
+    val deferred: array<string> = []
+    var deferFrom = -1
     var detail = ""
     var replaces = ""
     var repair = ""
-    for (at in 0 until lines.size) {
-        val line = bootstrapDiagnosticSourceNames(lines[at])
-        if (line.startsWith("error[") || line.startsWith("warning[") || (at == lines.size - 1 && line == "")) {
+    val count = if (output.endsWith("\n")) lines.size - 1 else lines.size
+    for (at in 0 until count + 1) {
+        val line = if (at == count) "" else bootstrapDiagnosticSourceNames(lines[at])
+        if (line.startsWith("error[") || line.startsWith("warning[") || at == count) {
             if (detail != "") pieces.append("detail: $detail")
+            if (deferFrom >= 0) {
+                for (i in deferFrom until pieces.size) deferred.append(pieces[i])
+                pieces.truncate(deferFrom)
+                deferFrom = -1
+            }
+            if (at == count) break
             detail = ""
             replaces = ""
             repair = ""
@@ -717,6 +729,7 @@ fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagno
                 else bootstrapParserSentence(line, place, sources, tokenTables)
             val sentence = bootstrapDisplaySentence(raw)
             if (sentence != null) {
+                if (raw != null && raw.afterCause) deferFrom = pieces.size
                 val label = line.slice(0, line.indexOf("]: ") + 3)
                 if (semantic || flow) detail = line.slice(label.size, line.size)
                 replaces = sentence.replaces
@@ -737,8 +750,9 @@ fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagno
         // strips private prefixes. Keep unconverted records intact there.
         pieces.append(if (keepRawNames) lines[at] else line)
     }
-    if (detail != "") pieces.append("detail: $detail")
     bootstrapCliSentences = Map()
+    for (line in deferred) pieces.append(line)
+    if (count < lines.size) pieces.append("")
     pieces.join("\n")
 }
 
