@@ -7372,6 +7372,46 @@ async function aliasOffsets(mode) {
 }
 tests.alias_offsets = () => aliasOffsets('graph-v1');
 tests.alias_offsets_v2 = () => aliasOffsets('graph-v2');
+// The matching parameters have the same range in different files. Each parameter's
+// range also equals its selection range. Changing the first file must leave the
+// second symbol and the published snapshot intact.
+tests.shared_symbol_ranges = async () => {
+    const left = 'fun first(x: int): int {\n    42\n}\nfun answer: int {\n    42\n}\n';
+    const right = left.replace('first', 'other').replace('answer', 'second');
+    const main = 'import "left.ab"\nimport "right.ab"\nfun main: int = answer() + second()\n';
+    const p = fixture('shared-symbol-ranges', { 'main.ab': main, 'left.ab': left, 'right.ab': right });
+    const file = path.join(p, 'left.ab');
+    const peer = path.join(p, 'right.ab');
+    const env = { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' };
+    delete env.ABLA_ANALYSIS_INCREMENTAL_TYPING;
+    const s = await start(p, { mode: 'graph-v2', env });
+    const parameter = (snapshot, filePath) => doc(snapshot, filePath).symbols.find(x => x.kind === 'parameter');
+    try {
+        const original = await s.analyze();
+        noErrors(original);
+        const other = parameter(original, peer);
+        assert.deepEqual(parameter(original, file).range, other.range);
+        assert.deepEqual(other.range, other.selectionRange);
+        const startOffset = left.indexOf('x:');
+        const edits = [{ uri: uri(file), start: startOffset, end: startOffset + 1, newText: 'renamed' }];
+        const rename = (await s.rpc('refactor/validate', {
+            baseRevision: original.revision, edits, invariants: ['no-new-errors']
+        })).result;
+        assert.equal(rename.valid, true, rename.reason);
+        assert.equal(parameter(rename.snapshot, file).name, 'renamed');
+        assert.deepEqual(parameter(rename.snapshot, peer), other);
+        assert.deepEqual(parameter(await s.analyze(), file), parameter(original, file));
+        await succeeded(s, 'document/open', { uri: uri(file), version: 1, text: left.replace('42', '43') });
+        const replay = await s.analyze();
+        assert.match(fs.readFileSync(s.log, 'utf8'), /replayed a type-inert/);
+        assert.deepEqual(parameter(replay, peer), other);
+        await succeeded(s, 'document/change', { uri: uri(file), version: 2, text: left.replace(': int {\n    42\n}', ' = x > 0') });
+        const inferred = await s.analyze();
+        noErrors(inferred);
+        assert.equal(doc(inferred, file).symbols.find(x => x.name === 'first').detail, 'fun bool');
+        assert.deepEqual(doc(inferred, peer).symbols, doc(original, peer).symbols);
+    } finally { await s.close(); }
+};
 
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
