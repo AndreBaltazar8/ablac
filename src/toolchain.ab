@@ -3719,11 +3719,15 @@ trusted fun bootstrapOptimizeHeldWholeProgram(
         Path(optimizedPath).remove()
         Path("$optimizedPath.plan").remove()
     }
-    // (The record last: bootstrapReleaseRuntimeComplete reads a directory with a record as finished. The empty
+    // (The record last: bootstrapReleaseRuntimePin checks the completed directory. The empty
     // program's own link then fails, without `main`: its object is the producer's output, not a program.)
     if (status == 0 && produced != "" &&
         bootstrapCopyNativeObject(objectPath, Path(producing).child("runtime.o").text) == 0) {
-        if (!Path(producing).child("record").writeText(produced)) return 145
+        val directory = Path(producing)
+        if (!directory.child("record").writeText(produced)) return 145
+        val manifest = bootstrapCacheManifest(directory, bootstrapReleaseRuntimeHeader(llvmTriple),
+            ["runtime.o", "inline.bc", "record"])
+        if (manifest == "" || !directory.child("complete").writeTextAtomic(manifest)) return 145
     }
     status
 }
@@ -5019,6 +5023,19 @@ private fun bootstrapCacheRecord(entry: string, local: string): string {
     if (key == "") "" else "abla-cache-member-1\n${Path(entry).name()}\n$key\n"
 }
 
+// Publish a directory of related members with one synced commit record.
+// Callers either hold a lease or validate their private snapshot.
+private fun bootstrapCacheManifest(directory: Path, key: string, names: array<string>): string {
+    var record = "$key\n"
+    for (name in names) {
+        val path = directory.child(name).text
+        val member = bootstrapCacheRecord(path, path)
+        if (member == "") return ""
+        record = "$record$member"
+    }
+    record
+}
+
 private fun bootstrapCacheTransfer(source: string, destination: string, pin: bool): bool {
     Path(destination).remove()
     if (pin && bootstrapCodegenLink(source, destination)) return true
@@ -5382,7 +5399,7 @@ trusted fun bootstrapReleaseRuntimeHeader(target: string): string {
 
 /** The record directory for a build (bootstrapReleaseRuntimeDirectory), made by a producer child when the cache has
  *  none; "" when the build is not one that takes from it or no object can be made. */
-private fun bootstrapReleaseRuntimePlan(target: BootstrapTargetDescriptor, artifact: string, profile: string): string {
+private fun bootstrapReleaseRuntimePlan(target: BootstrapTargetDescriptor, artifact: string, profile: string, build: Path): string {
     if (linuxEnvironment("ABLA_RELEASE_RUNTIME_OBJECT").value != "1" || artifact != "executable" ||
         profile != "inprocess-o2" || !target.hosted || target.libcFree ||
         !bootstrapLlvmTargetIsX8664Linux(target.llvmTriple) || ablaHostIsMacOS() ||
@@ -5391,7 +5408,8 @@ private fun bootstrapReleaseRuntimePlan(target: BootstrapTargetDescriptor, artif
     val header = bootstrapReleaseRuntimeHeader(target.llvmTriple)
     if (header == "") return ""
     val directory = Path(bootstrapCacheDirectory()).child("release-runtime-v1").child(header.slice(header.lastIndexOf(" ") + 1, header.size))
-    if (bootstrapReleaseRuntimeComplete(directory, header)) return directory.text
+    val snapshot = build.child("release-runtime").child(directory.name())
+    if (bootstrapReleaseRuntimePin(directory, snapshot, header)) return snapshot.text
     // The producer writes into a directory of its own, renamed into place once complete (a concurrent build's
     // producer may get there first: then its directory is the one kept).
     val scratch = Path("${directory.text}.${linuxProcessId()}")
@@ -5405,19 +5423,34 @@ private fun bootstrapReleaseRuntimePlan(target: BootstrapTargetDescriptor, artif
         .argument("-o").argument(scratch.child("empty").text).argument("--no-cache")
         .environment("ABLA_RELEASE_RUNTIME_PRODUCE", scratch.text).environment("ABLA_RELEASE_RUNTIME_OBJECT", "0")
         .output(scratch.child("log").text).errors(scratch.child("log").text).run()
-    if (bootstrapReleaseRuntimeComplete(scratch, header) && !bootstrapReleaseRuntimeComplete(directory, header)) {
+    var pinned = bootstrapReleaseRuntimePin(directory, snapshot, header)
+    if (!pinned &&
+        bootstrapReleaseRuntimePin(scratch, snapshot, header)) {
+        pinned = true
         directory.removeTree()
         scratch.moveTo(directory)
     }
     scratch.removeTree()
-    if (bootstrapReleaseRuntimeComplete(directory, header)) directory.text else ""
+    if (pinned) snapshot.text else ""
 }
 
-/** Whether `directory` holds a producer's three files and its record is this compiler's (the record is written last). */
-private fun bootstrapReleaseRuntimeComplete(directory: Path, header: string): bool {
-    if (!directory.child("runtime.o").info().isFile() || !directory.child("inline.bc").info().isFile()) return false
-    val record = bootstrapReleaseCollectorFile(directory.child("record"), 16777216)
-    record.startsWith("$header\n")
+// Pin all three inputs, including the optimizer's function digests, before
+// checking the producer's commit record. A concurrent rename is harmless.
+private fun bootstrapReleaseRuntimePin(directory: Path, snapshot: Path, header: string): bool {
+    snapshot.removeTree()
+    val expected = directory.child("complete").readText()
+    if (expected == "" || !snapshot.createDirectories()) return false
+    val names = ["runtime.o", "inline.bc", "record"]
+    for (name in names) {
+        if (!bootstrapCacheTransfer(directory.child(name).text, snapshot.child(name).text, true)) {
+            snapshot.removeTree()
+            return false
+        }
+    }
+    if (bootstrapCacheManifest(snapshot, header, names) == expected &&
+        bootstrapReleaseCollectorFile(snapshot.child("record"), 16777216).startsWith("$header\n")) return true
+    snapshot.removeTree()
+    false
 }
 
 private trusted fun bootstrapSeedReleaseCollector(
@@ -6080,10 +6113,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     var collector = if (!importsRuntimePlatform && !linkOpenSsl && nativeLibraries.size == 0)
         bootstrapReleaseCollectorPlan(target, artifact, cacheProfile, orderedSnapshots)
         else BootstrapReleaseCollector()
-    // (Not beside the collector: where both would apply, the collector's split is the one made.)
-    bootstrapReleaseRuntimeLinkObject = ""
-    bootstrapReleaseRuntimeDirectory = if (collector.directory == "" && !importsRuntimePlatform && !linkOpenSsl &&
-        nativeLibraries.size == 0) bootstrapReleaseRuntimePlan(target, artifact, cacheProfile) else ""
     val paths = bootstrapModulePaths(graph)
     // Everything this build writes goes in a directory of its own beside the output (so on its file system), and is
     // renamed over its published name once the whole build is done: a build that is stopped or fails leaves every
@@ -6102,6 +6131,10 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         bootstrapFloatBridgeAvailable = enclosingFloatAvailable
         return BootstrapNativeBuild(145, [], false, 0, 0, 0, 0, 0, 0, 0, 0)
     }
+    // (Not beside the collector: where both would apply, the collector's split is the one made.)
+    bootstrapReleaseRuntimeLinkObject = ""
+    bootstrapReleaseRuntimeDirectory = if (collector.directory == "" && !importsRuntimePlatform && !linkOpenSsl &&
+        nativeLibraries.size == 0) bootstrapReleaseRuntimePlan(target, artifact, cacheProfile, Path(scratch.directory)) else ""
     // The build's files are named after the artifact's final name in its own directory: Darwin's linker signs an image
     // with its file name as the identifier, and a Wasm module's name section records it.
     val enclosingWasmThreads = bootstrapLlvmWasmThreads
