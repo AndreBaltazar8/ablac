@@ -934,7 +934,7 @@ class BootstrapModuleHeldExpansion(
     val payload: string
 )
 
-// What the editor holds of a module's prepared snapshot (bootstrapPrepareModuleSnapshot, syntax-only), across analyses
+// What the editor or watcher holds of a prepared snapshot across requests
 // while its source, host source and the names its rewrite gives a prefix (bootstrapModuleRewriteKey) stay the same: the
 // rewritten source and its edits, its discovery and fingerprints, so an unchanged module is not lexed, rewritten and
 // discovered again. One per module path of the last graph, like BootstrapModuleHeldParse.
@@ -1195,9 +1195,10 @@ class BootstrapModuleState(
     // the module again (a cold analysis parsed each module twice). Dropped with the paths of heldParses.
     val discoveredParses: Map<string, BootstrapModuleHeldParse> = Map(),
     var discoveredReused: int = 0,
-    // The editor's held prepared snapshots by module path (BootstrapModuleHeldPrepare), and how many this build reused.
+    // Prepared snapshots retained by the editor and watched builds, indexed by path.
     val heldPrepares: Map<string, BootstrapModuleHeldPrepare> = Map(),
     var reusedPrepares: int = 0,
+    var watchPrepares: bool = false,
     val rawDiscoveredIn: Map<string, int> = Map(),
     var syntaxInputs: BootstrapModuleSyntaxInputs = BootstrapModuleSyntaxInputs(),
     var captureSyntaxInputs: bool = false,
@@ -1225,7 +1226,7 @@ class BootstrapModuleState(
         return
     }
 
-    // bootstrapPrepareModuleSnapshot; in the editor (syntax-only), held across analyses (BootstrapModuleHeldPrepare).
+    // bootstrapPrepareModuleSnapshot, with optional process-local reuse (BootstrapModuleHeldPrepare).
     fun prepareSnapshot(
         snapshot: BootstrapModuleSnapshot,
         aliases: array<BootstrapModuleAlias>,
@@ -1234,15 +1235,29 @@ class BootstrapModuleState(
         summary: BootstrapAliasSummary,
         typesOnly: bool
     ): BootstrapModuleSnapshot {
-        var none: Map<string, BootstrapModuleHeldParse>? = null
-        if (!this.syntaxOnly) return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, none)
+        var parses: Map<string, BootstrapModuleHeldParse>? = null
+        // A watched build can retain the compact discovery of a rewritten library
+        // source. Keep staged parsing, package grants and compile inputs downstream.
+        if (!this.syntaxOnly && (!this.watchPrepares || !bootstrapStandardLibraryModuleSource(snapshot.path) ||
+            !snapshot.exists || snapshot.hostSource != "" || snapshot.rawChunks.size != 0 ||
+            snapshot.rawSites.size != 0 || snapshot.mayUseRawProvider || snapshot.importErrors != 0 ||
+            snapshot.discovery.errors != 0 || summary.isContractTarget(snapshot.path))) {
+            return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, parses)
+        }
+        if (this.watchPrepares && !this.syntaxOnly) {
+            // Generated runtime bridges can replace a snapshot under the same path.
+            val original = this.indexOf(snapshot.path)
+            if (original < 0 || this.snapshots[original].source != snapshot.source)
+                return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, parses)
+        }
+        if (this.syntaxOnly) parses = this.discoveredParses
         val key = bootstrapModuleRewriteKey(snapshot, aliases, snapshots, shadows, summary)
-        if (key == "") return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly,
-            this.discoveredParses)
+        if (key == "") return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, parses)
         val contractOnly = summary.isContractTarget(snapshot.path)
         val held = this.heldPrepares.get(snapshot.path)
         if (held != null && held.source == snapshot.source && held.hostSource == snapshot.hostSource && held.key == key &&
-            held.contractOnly == contractOnly && held.typesOnly == typesOnly) {
+            held.contractOnly == contractOnly && held.typesOnly == typesOnly &&
+            (this.syntaxOnly || held.rewrite.aliasPrefix == summary.targetPrefix(snapshot.path))) {
             this.reusedPrepares = this.reusedPrepares + 1
             bootstrapRecordSourceRewrite(held.rewrite)
             val kept = held.prepared
@@ -1252,8 +1267,8 @@ class BootstrapModuleState(
                 kept.hostSource, snapshot.rawSites, snapshot.mayUseRawProvider
             )
         }
-        val prepared = bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly,
-            this.discoveredParses)
+        val prepared = bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, parses)
+        if (!this.syntaxOnly && (prepared.source == snapshot.source || prepared.discovery.errors != 0)) return prepared
         this.heldPrepares.set(snapshot.path, bootstrapModuleHeldPrepareFrozen(BootstrapModuleHeldPrepare(
             snapshot.source, snapshot.hostSource, key, contractOnly, typesOnly, bootstrapSourceRewriteOf(snapshot.path),
             prepared
@@ -7834,8 +7849,8 @@ class BootstrapModuleGraph(
             }
             preparedIndex = preparedIndex + 1
         }
-        // The editor's held tokens keep only this graph's modules: a module no longer imported, or a file removed, goes.
-        if (this.state.syntaxOnly) {
+        // Keep only this graph’s modules. A module no longer imported, or a file removed, goes.
+        if (this.state.syntaxOnly || this.state.watchPrepares) {
             val present: Map<string, bool> = Map()
             for (prepared in preparedSnapshots) present.set(prepared.path, true)
             for (path in this.state.heldParses.keys()) {
