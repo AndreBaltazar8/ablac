@@ -506,7 +506,8 @@ class BootstrapLlvmConstantTables(
     val elided: array<bool>,
     val producer: array<int>,
     val strings: array<i64*>,
-    val checkStores: array<int>
+    val checkStores: array<int>,
+    val snapshots: array<bool>
 )
 
 fun bootstrapLlvmIsTableConstant(opcode: string): bool =
@@ -551,6 +552,50 @@ private fun bootstrapLlvmReadsReceiver(use: BootstrapInstruction, scalars: array
         opcode == "field.get.indexed.f64"
 }
 
+// A direct word argument or return consumes only the payload. Keep it in
+// SSA at the original load, never re-read the source at the use. Require
+// exactly one definition and one later consumer in the same block. In
+// particular, no other use can take the address. Leave every GC root in
+// its original slot, including arguments live across another argument's call.
+private fun bootstrapLlvmWordSnapshots(
+    function: BootstrapIrFunction, functions: array<BootstrapIrFunction>,
+    functionIndex: BootstrapLlvmNameIndex, definitions: array<int>,
+    uses: array<int>, roots: array<bool>, scalars: array<string>
+): array<bool> {
+    val snapshots = filledArray(uses.size, false)
+    val loads = filledArray(uses.size, -1)
+    var first = 0
+    for (index in 0 until function.instructions.size) {
+        val op = function.instructions[index]
+        if (op.opcode == "label") first = index
+        if (op.opcode == "local.load" || op.opcode == "parameter.load" ||
+            op.opcode == "place.root" || op.opcode == "const.string") {
+            val value = op.result
+            if (value >= 0 && value < uses.size && value != function.result &&
+                definitions[value] == 1 && (value >= roots.size || !roots[value]) &&
+                value < scalars.size && scalars[value] == "") loads[value] = index
+        } else if (op.opcode == "call") {
+            var called = -1
+            for (p in 0 until op.operands.size) {
+                val value = op.operands[p]
+                if (value < 0 || value >= loads.size || loads[value] < first) continue
+                // The operand list may repeat the first two values in left/right.
+                val references = 1 + (if (op.left == value) 1 else 0) +
+                    (if (op.right == value) 1 else 0)
+                if (uses[value] != references) continue
+                if (called < 0) called = functionIndex.find(op.text)
+                if (called >= 0 && p < bootstrapLlvmDirectParameterCount(functions[called]) &&
+                    bootstrapLlvmDirectParameterWords(functions[called], p) > 0) snapshots[value] = true
+            }
+        } else if (op.opcode == "return") {
+            val value = op.left
+            if (value >= 0 && value < loads.size && loads[value] >= first &&
+                uses[value] == 1 && bootstrapLlvmDirectResultWords(function) > 0) snapshots[value] = true
+        }
+    }
+    snapshots
+}
+
 fun bootstrapLlvmConstantTables(
     function: BootstrapIrFunction,
     valueCount: int,
@@ -558,7 +603,9 @@ fun bootstrapLlvmConstantTables(
     roots: array<bool>,
     forwardReads: bool,
     checkEmpty: bool,
-    scalars: array<string>
+    scalars: array<string>,
+    functions: array<BootstrapIrFunction>,
+    functionIndex: BootstrapLlvmNameIndex
 ): BootstrapLlvmConstantTables {
     // Made whole (filledArray), not grown an element at a time: this runs for every function.
     val producer: array<int> = filledArray(valueCount, 0 - 1)
@@ -681,7 +728,10 @@ fun bootstrapLlvmConstantTables(
         val references = if (next.operands.size == 1 && next.operands[0] == receiver) 2 else 1
         if (definitions[receiver] == 1 && uses[receiver] == references) elided[receiver] = true
     }
-    BootstrapLlvmConstantTables(table, elided, producer, strings, checkStores)
+    val snapshots: array<bool> = if (forwardReads)
+        bootstrapLlvmWordSnapshots(function, functions, functionIndex, definitions, uses, roots, scalars)
+        else []
+    BootstrapLlvmConstantTables(table, elided, producer, strings, checkStores, snapshots)
 }
 
 // Some instructions produce an unused void box, and a string passed in
@@ -1393,6 +1443,7 @@ fun bootstrapLlvmValueHasSlot(
     scalarPlan: BootstrapLlvmScalarPlan
 ): bool =
     !(index < tables.elided.size && tables.elided[index]) &&
+    !(index < tables.snapshots.size && tables.snapshots[index]) &&
     (index >= scalarPlan.valueTypes.size ||
      scalarPlan.valueTypes[index] == "" ||
      (index < scalarPlan.boxedValues.size && scalarPlan.boxedValues[index]))
@@ -2098,6 +2149,13 @@ fun bootstrapLlvmRepeatsOperand(operands: array<int>): bool {
     false
 }
 
+private fun bootstrapLlvmSnapshotPayload(backend: BootstrapLlvmBackend, source: i64*): i64* {
+    val payload = LLVMBuildStructGEP2(backend.builder, backend.valueType, source, 2, "snapshot.address")
+    val words = LLVMBuildLoad2(backend.builder, backend.payloadType, payload, "snapshot")
+    LLVMSetAlignment(words, 8)
+    words
+}
+
 fun bootstrapLlvmDirectCallArguments(
     backend: BootstrapLlvmBackend,
     storage: BootstrapLlvmFunctionStorage,
@@ -2124,7 +2182,12 @@ fun bootstrapLlvmDirectCallArguments(
         if (parameter < operands.size) {
             val words = if (scalar == "") bootstrapLlvmDirectParameterWords(function, parameter) else 0
             if (words > 0) {
-                bootstrapLlvmAppendBoxedWords(backend, arguments, storage.values[operands[parameter]], words)
+                val value = operands[parameter]
+                if (pointerIsNull(storage.values[value])) {
+                    for (word in 0 until words) arguments.append(LLVMBuildExtractValue(
+                        backend.builder, storage.nativeValues[value], i32(word), "snapshot.argument"
+                    ))
+                } else bootstrapLlvmAppendBoxedWords(backend, arguments, storage.values[value], words)
             } else if (scalar == "") {
                 var slot = storage.values[operands[parameter]]
                 var repeated = false
@@ -8346,10 +8409,16 @@ fun bootstrapLlvmEmitFunctionReturn(
         val words = bootstrapLlvmDirectResultWords(function)
         var native = LLVMConstNull(bootstrapLlvmDirectResultWordsType(backend, words))
         if (value >= 0) {
-            val first = bootstrapLlvmBoxedWord(backend, storage.values[value], 0)
-            native = if (words == 1) first else LLVMBuildInsertValue(backend.builder,
-                LLVMBuildInsertValue(backend.builder, native, first, 0, "result.word"),
-                bootstrapLlvmBoxedWord(backend, storage.values[value], 1), 1, "result.word")
+            if (pointerIsNull(storage.values[value])) {
+                native = if (words == 2) storage.nativeValues[value] else LLVMBuildExtractValue(
+                    backend.builder, storage.nativeValues[value], 0, "snapshot.return"
+                )
+            } else {
+                val first = bootstrapLlvmBoxedWord(backend, storage.values[value], 0)
+                native = if (words == 1) first else LLVMBuildInsertValue(backend.builder,
+                    LLVMBuildInsertValue(backend.builder, native, first, 0, "result.word"),
+                    bootstrapLlvmBoxedWord(backend, storage.values[value], 1), 1, "result.word")
+            }
         }
         bootstrapLlvmPopRoots(backend, storage, pushed)
         LLVMBuildRet(backend.builder, native)
@@ -8884,7 +8953,7 @@ fun bootstrapLlvmEmitFunction(
         bootstrapLlvmDetectReleaseOptimizations && !runtimeImplementation &&
             functionIndex.find("__ablaRuntimeStringLengthI64") >= 0 &&
             bootstrapLlvmRuntimeBridgeUsed(program, "abla_string_length_i64"),
-        scalarPlan.valueTypes
+        scalarPlan.valueTypes, program.functions, functionIndex
     )
     bootstrapLlvmStackClosureFlags =
         if (functionId < bootstrapLlvmStackClosureSitesAll.size)
@@ -9103,8 +9172,12 @@ fun bootstrapLlvmEmitFunction(
             val pointer = bootstrapLlvmConstStringPointer(
                 backend, literal, name
             )
-            // A string only a constant table holds is made there, from this address.
-            if (instruction.result < tables.elided.size &&
+            if (instruction.result < tables.snapshots.size && tables.snapshots[instruction.result]) {
+                val first = LLVMBuildInsertValue(backend.builder, LLVMConstNull(backend.payloadType),
+                    LLVMConstPtrToInt(pointer, backend.i64Type), 0, "")
+                storage.nativeValues[instruction.result] = LLVMBuildInsertValue(backend.builder, first,
+                    LLVMConstInt(backend.i64Type, literal.size, 0), 1, "")
+            } else if (instruction.result < tables.elided.size &&
                 tables.elided[instruction.result]) {
                 tables.strings[instruction.result] = pointer
             } else bootstrapLlvmCallNamed(
@@ -9153,6 +9226,8 @@ fun bootstrapLlvmEmitFunction(
                             "parameter.load"
                         )
                     )
+                } else if (instruction.result < tables.snapshots.size && tables.snapshots[instruction.result]) {
+                    storage.nativeValues[instruction.result] = bootstrapLlvmSnapshotPayload(backend, storage.parameters[found])
                 } else bootstrapLlvmCopyValue(
                     backend, storage.parameters[found],
                     storage.values[instruction.result], "parameter.load"
@@ -9291,6 +9366,8 @@ fun bootstrapLlvmEmitFunction(
                     bootstrapLlvmStoreLocal(
                         backend, storage, function, tables, instruction.left, local, "local.set"
                     )
+                } else if (instruction.result < tables.snapshots.size && tables.snapshots[instruction.result]) {
+                    storage.nativeValues[instruction.result] = bootstrapLlvmSnapshotPayload(backend, local)
                 } else if (tables.elided[instruction.result]) {
                     storage.values[instruction.result] = local
                 } else bootstrapLlvmCopyValue(
