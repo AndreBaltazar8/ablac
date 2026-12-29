@@ -901,8 +901,8 @@ fun main { val number=Count }`, ['Count'])
 check('type.constructor-argument', `import "abla/ct"
 fun main: int = int((secretU32(1) + 1).declassify())`)
 
-check('type.constructor-arity', `enum A { X, Y }
-fun f { A() }
+check('type.constructor-arity', `type Age = int
+fun f { Age() }
 fun main {}`)
 
 check('unroll.trip-count', `fun f(n: int): int {

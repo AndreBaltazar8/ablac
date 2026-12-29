@@ -101,4 +101,13 @@ printf "enum E : %0300d { A }\nfun main: int = 0\n" 0 | sed "s/: 0/: A0/" > "$ou
 "$compiler" build "$output_directory/long-type.ab" -o "$output_directory/long-type" > "$output_directory/long-type.out" 2>&1 || true
 longest=$(grep "^error\[E_PARSE_ENUM_UNDERLYING\]" "$output_directory/long-type.out" | awk "{ if (length(\$0) > m) m = length(\$0) } END { print m + 0 }")
 [[ $longest -gt 0 && $longest -lt 200 ]] || { echo "enums: the refusal of a long type is $longest characters" >&2; sed -n "1,6p" "$output_directory/long-type.out" >&2; exit 1; }
+
+# Preserve both machine records in order, even though only one explanation
+# makes sense to a reader.
+printf 'enum A { X, Y }\nfun main { A() }\n' > "$output_directory/call.ab"
+status=0
+"$compiler" --diagnostic-format=legacy --emit-llvm "$output_directory/call.ab" \
+    > /dev/null 2> "$output_directory/call.log" || status=$?
+[[ $status == 1 ]]
+[[ $(grep '^error\[' "$output_directory/call.log") == $'error[E_SEMANTIC]: type.constructor-arity:A\nerror[E_SEMANTIC]: enum.construct:A' ]]
 echo "enums: ${#fixtures[@]} refused forms rejected"

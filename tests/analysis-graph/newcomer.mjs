@@ -180,7 +180,11 @@ check('fill-element', 'fun main { val a = filledArray(0, []) }', ['needs a fill 
 check('bare-class', 'class Point(val x: int)\nfun main { val a = Point }', ['Call its constructor'], 'enum name');
 const enumA = 'enum A { X, Y }\nfun main { val a = ';
 check('bare-enum', enumA + 'A }', ['Choose one of its variants'], 'class name');
-check('enum-call', enumA + 'A(1) }', ['An enum has no constructor']);
+check('enum-call', enumA + 'A(1) }', ['`A` is an enum. Choose a case such as `A.X`.']);
+check('enum-empty-call', enumA + 'A() }', ['`A` is an enum. Choose a case such as `A.X`.']);
+check('enum-extra-args', 'enum Color { Red = 3, Green }\nfun main { val c = Color(1, 2) }',
+    ['`Color` is an enum. Choose a case such as `Color.Red`.']);
+check('enum-independent', enumA + 'A(); val i = int() }', ['`A` is an enum.', 'does not accept that number'], undefined, 2);
 check('enum-number', enumA + 'A.fromValue() }', ['`A.fromValue` expects one argument']);
 check('enum-order', enumA + 'A.X < A.Y }', ['no implicit order'], 'Equality requires');
 check('enum-compare', enumA + 'A.X == 1 }', ['variants of the same enum'], 'implicit order');
