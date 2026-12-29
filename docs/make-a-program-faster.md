@@ -40,6 +40,13 @@ perf report --stdio --no-children >report
 grep -E '^ *[0-9.]+%' report | head -7
 ```
 
+Check the sample count printed by `perf record`. If you got only a few
+dozen samples, repeat the work more times in the program and record again.
+When a hot symbol looks unfamiliar, try `perf script -F +srcline` and
+search the stacks for your source file, such as `ledger.ab`. For the
+[allocation count](#count-what-the-loop-creates), go back to a small
+batch so a collection cannot erase what you want to count.
+
 On this run, 21% of samples landed in `__ablaRuntimeHostLazyStep`
 (deferred sweeping), 18% in `CsvReader.nextRow`, 17% in `ledger.summarize`
 and 13% in `__ablaRuntimeAllocateOutOfLine`. These are samples in each

@@ -18,6 +18,7 @@
 #   ```abla run driver=sales, count or https-total  check success and error exits
 #   ```abla run driver=tcp-lines   run the turn-based server with two loopback clients
 #   ```abla run driver=http-workers  check two Linux workers sharing a port
+#   ```abla run driver=request-log   check access records from a loopback server
 #   ```abla build      a complete program that is compiled but not run
 #                      (servers, programs that read input)
 #   ```abla error      a program that must NOT compile; each `// error: TEXT`
@@ -143,7 +144,7 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
         echo pass >"$dir/result"
         return
     fi
-    if [[ $mode == tcp-lines || $mode == http-workers ]]; then
+    if [[ $mode == tcp-lines || $mode == http-workers || $mode == request-log ]]; then
         if ! node "$project_root/tools/test-doc-$mode.mjs" "$binary" >"$dir/clients.log" 2>&1; then
             verdict_fail "$dir" "$mode exchange failed" "$dir/clients.log"
             return
@@ -304,8 +305,8 @@ for doc in "$@"; do
         if [[ $info == "abla run driver=private-dir" ]]; then mode=private-dir; fi
         if [[ $info == "abla run driver=web-service" ]]; then mode=web-service; fi
         if [[ $info == "abla run driver=tcp-lines" ]]; then mode=tcp-lines; fi
-        if [[ $info == "abla run driver=http-workers" ]]; then
-            mode=http-workers
+        if [[ $info == "abla run driver=http-workers" || $info == "abla run driver=request-log" ]]; then
+            mode=${info#*=}
             if [[ $(uname -s) != Linux ]]; then mode=build; fi
         fi
         dir=$doc_dir/run-$n

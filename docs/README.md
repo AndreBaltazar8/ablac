@@ -23,10 +23,11 @@ with `ablac doc` to look up a signature. Otherwise start here.
 | Collections | [Sort by two fields](stdlib/arrays.md#sort-by-two-fields) · [Remove duplicates from an array](stdlib/arrays.md#hash-sets) · [Group by key](coming-from-python.md#group-values-under-a-key) · [Check if a map contains a key](language.md#maps) |
 | CSV and JSON | [Read CSV with quoted fields](stdlib/csv.md) · [Write CSV](stdlib/csv.md#write-one-record) · [Read a JSON file](json.md#serve-a-count-from-a-json-file) · [Parse JSON arrays](json.md#read-an-array-of-records) · [Convert to JSON](json.md#pretty-print-an-object) |
 | HTTP clients | [Make an HTTP GET request](networking.md#check-a-json-response-before-reading-it) · [Post JSON](networking.md#send-file-names-to-a-json-api) · [Request timeout](networking.md#request-timeouts) · [Retry a request](networking.md#limit-concurrent-gets-and-retry-once) |
-| Servers | [Serve static files](networking.md#serve-one-small-text-file) · [Read a cookie](networking.md#reading-and-setting-a-session-cookie) · [Handle form data](networking.md#reading-a-submitted-html-form) · [Connect to PostgreSQL](networking.md#share-one-postgresql-connection) |
+| Servers | [Log each request](web-service.md#log-each-request) · [Serve static files](networking.md#serve-one-small-text-file) · [Read a cookie](networking.md#reading-and-setting-a-session-cookie) · [Handle form data](networking.md#reading-a-submitted-html-form) · [Connect to PostgreSQL](networking.md#share-one-postgresql-connection) |
 | Binary data | [Hash a file](stdlib/system.md#hash-a-file-in-chunks) · [Encode Base64](stdlib/security-and-dates.md#ablacrypto) · [Gzip a string](standard-library.md#gzip-a-string) |
 | Concurrency | [Split work across threads](concurrency.md#two-workers-ordered-results) · [Wait for all tasks](concurrency.md#tasks) · [Stop on Ctrl-C](concurrency.md#ctrl-c-while-waiting-for-input) |
-| Tests and debugging | [Run one test](stdlib/testing.md) · [Repeat a flaky test](stdlib/testing.md#reproduce-an-intermittent-failure) · [Debug a panic](debugging.md#where-to-start) · [Measure memory usage](stdlib/system.md#resource-use-ablaprocessmetrics) |
+| Editing | [Rename a function across files](editors.md#rename-a-function-across-files) · [Format a project](formatter.md) |
+| Tests and debugging | [Run one test](stdlib/testing.md#run-one-test-on-save) · [Repeat a flaky test](stdlib/testing.md#reproduce-an-intermittent-failure) · [Debug a panic](debugging.md#where-to-start) · [Measure memory usage](stdlib/system.md#resource-use-ablaprocessmetrics) |
 
 ## Writing Abla
 
@@ -40,7 +41,7 @@ with `ablac doc` to look up a signature. Otherwise start here.
 | [Coming from Python](coming-from-python.md) | CSV grouping, columns, division, rounding, slices and a recursive directory walk |
 | [Coming from JavaScript](coming-from-javascript.md) | TypeScript and Node, optional JSON fields, parallel requests, sorting, dates and strings |
 | [ownership.md](ownership.md) | Who may change a value and who cleans it up: `var`/`own` parameters, `move`, resources, borrows, `Shared`/`Mutex`, closures |
-| [editors.md](editors.md) | What the editor checks when you save |
+| [editors.md](editors.md) | Save checks and renaming a function across files |
 | [concurrency.md](concurrency.md) | `defer`, generators, tasks and threads |
 | [regions.md](regions.md) | `region { ... }`: scoped allocation and its escape rules |
 | [security.md](security.md) | What Abla checks for you and what your program still must do: trusted code, regions, dependencies, compile-time grants, `$html`, HTTP, TLS, signed releases |

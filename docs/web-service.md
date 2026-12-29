@@ -342,6 +342,49 @@ The count must be nonnegative, so `-1` makes a missing or mistyped field
 fail the check even when the expected count is zero. Keep the free-port
 test to check startup and shutdown.
 
+## Log each request
+
+For a plain `HttpRouter`, log the response after dispatch so early returns
+and the router's own 404 get a line too. This standalone Linux example
+registers routes once. It prints its port on stdout and one JSON record
+per returned response on stderr.
+
+```abla run driver=request-log
+import "abla/http"
+import "abla/http/event"
+import "abla/io"
+import "abla/json"
+import "abla/net"
+
+fun ping(req: HttpRequest): HttpResponse = httpText("ok")
+
+fun routes(): HttpRouter {
+    val router = httpRouter()
+    router.get("/ping", ping)
+    router
+}
+
+val endpoints = routes()
+
+fun logged(req: HttpRequest): HttpResponse {
+    val reply = endpoints.dispatch(req)
+    eprintln(jsonStringify($json {"method": req.method, "path": req.path, "status": reply.status}))
+    reply
+}
+
+fun main: int {
+    val server = httpEventServerHandler(logged, ipv4Loopback(0))
+    if (server.listenError() != 0) return 1
+    println("${server.localPort()}")
+    server.run()
+}
+```
+
+Try `/ping` and then `/missing`. The log omits query strings, headers
+and bodies. If paths can contain private data, log a route label instead.
+Malformed requests rejected before dispatch and handlers that panic before
+returning never reach this log line.
+
 ## Keep serving through a database restart
 
 When you [give the server a PostgreSQL connection](networking.md#share-one-postgresql-connection),

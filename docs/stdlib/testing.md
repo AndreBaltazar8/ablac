@@ -42,6 +42,30 @@ with an `int`. The [stock test](../web-service.md#test-a-handler-without-a-socke
 uses `-1` for a missing count. If every integer is valid, check for null
 separately before comparing the value.
 
+## Run one test on save
+
+`ablac test` selects whole files. To run just one check, put it in its own
+file. Save this as `zero.test.ab` and run `ablac test zero.test.ab --fast`.
+
+```abla
+import "abla/test"
+
+fun doubleIt(n: int): int = n * 2
+
+fun main: int {
+    expectEqual(doubleIt(0), 0, "zero")
+    testsPassed()
+}
+// output:
+// 1 check, 0 failed
+```
+
+Run `ablac test zero.test.ab --watch --fast` and change the expected
+answer to 1. Save to see the failure, then put 0 back and save again.
+In a project, import the function under test instead of defining it here.
+The [watcher](../toolchain.md) also reruns the test when an imported
+module changes. A fixture read at runtime needs a manual rerun.
+
 ## Reproduce an intermittent failure
 
 Run `ablac test first.test.ab --repeat 20`. Each selected file is built

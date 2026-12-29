@@ -242,6 +242,8 @@ From the app directory, run `ablac package update` without a package
 name. It checks the whole project. Review the changes in `abla.lock`,
 run `ablac test tests` and `ablac build --project . --offline`, then
 commit the import and lock together if you used a shared URL.
+To roll back, restore the previous import and `abla.lock` together, or
+change the tag back, run `ablac package update` and check the lock before testing.
 
 ## Subpaths
 
