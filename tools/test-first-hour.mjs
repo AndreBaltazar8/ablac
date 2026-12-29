@@ -66,3 +66,54 @@ for (const header of ['for (i = 0; i < 3; i++)', 'for (int i = 0; i < limit(3); 
 }
 check(main('for (i in 0 until 3) { }'))
 check(main('for i in range(3):\n    println(i)'), 'for (i in 0 until 3)', 1)
+
+for (const name of ['nil', 'None', 'undefined', 'True', 'False']) {
+  const hint = name === 'True' || name === 'False' ? 'boolean literals' : 'nullable type'
+  check(main('val x = ' + name), hint, 1)
+  check(main('val ' + name + ' = 1; val x = ' + name))
+  const log = check('fun other(' + name + ': int) {}\n' + main('val x = ' + name), 'visible here')
+  assert.ok(!log.includes(hint), log)
+}
+for (const [source, hint] of [['Some(1)', 'holds a value directly'], ['len("x")', 'for bytes'],
+  ['console.log("hi")', 'println("hello")'], ['fmt.Println("hi")', 'println("hello")'],
+  ['"3".parse()', 'parseInt()']]) check(main('val x = ' + source), hint)
+check(main('val values: int[] = [1, 2]'), 'Write this array type')
+check(`import "abla/io"
+import "abla/integer"
+import "abla/text"
+fun main {
+    val n: int? = 3
+    val absent: int? = null
+    val values: array<int> = [1, 2]
+    val length = "x".size
+    val points = "é".codePointCount()
+    val count = values.size
+    val yes = true
+    val no = false
+    val number = "3".parseInt()
+    println("hello")
+}`)
+const alias = check('import "abla/io" as console\nfun main { console.log("hi") }', 'error[')
+assert.ok(!alias.includes('println("hello")'), alias)
+for (const [name, expr, hint] of [
+  ['Some', 'Some(3)', 'holds a value directly'], ['len', 'len("x")', 'for bytes'],
+  ['console', 'console.log("hi")', 'println("hello")'], ['fmt', 'fmt.Println("hi")', 'println("hello")'],
+  ['parse', '"3".parse()', 'parseInt()']
+]) {
+  const log = check('fun other() { val ' + name + ' = 1 }\n' + main('val x = ' + expr), 'error[')
+  assert.ok(!log.includes(hint), log)
+}
+check(`class Printer {
+    fun log(s: string) {}
+    fun Println(s: string) {}
+}
+fun Some(n: int): int = n
+fun len(s: string): int = s.size
+fun string.parse(): int = this.size
+fun main {
+    val fmt = Printer()
+    val console = fmt
+    fmt.Println("ok")
+    console.log("ok")
+    val n = Some(len("x")) + "x".parse()
+}`)

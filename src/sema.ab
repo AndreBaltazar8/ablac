@@ -22282,7 +22282,6 @@ fun bootstrapInferIdentifier(
         else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No value called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
             bootstrapIdentifierHelp(expression.text), if (implicit) bootstrapLambdaNameRepair()
-            else if (expression.text == "None") "Use `null` for a missing value."
             else bootstrapIdentifierRepair(analyzer, expression))
         analyzer.fail(
             if (privateModule != "")
@@ -26089,9 +26088,45 @@ private fun bootstrapStaticCall(tree: BootstrapExpression, receiver: BootstrapEx
 private fun bootstrapRandomIntRepair(): string =
     "Import `abla/random/integer` and use `secureRandomInt(1, 6)` for a die roll. Both ends are included. Handle the `Result<int>`."
 
+// A familiar spelling is only a guess about intent. On the missing-name
+// path, err on the side of keeping normal scope advice if the project
+// defines that name, even in another body or through an import alias.
+private fun bootstrapForeignNameTaken(analyzer: BootstrapAnalyzer, name: string): bool {
+    for (declaration in analyzer.declarations) {
+        if (declaration.name == name || declaration.name.endsWith("__$name")) return true
+        for (method in declaration.methods) if (method.name == name) return true
+    }
+    for (file in analyzer.moduleImports.sources.keys()) {
+        val source = analyzer.moduleImports.sources.get(file) ?? ""
+        if (!source.contains(name)) continue
+        val tokens = bootstrapLex(source)
+        for (i in 1 until tokens.size - 1) {
+            if (tokens[i].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+                !bootstrapRegionEquals(source, tokens[i].begin(), tokens[i].end(), name)) continue
+            val before = tokens[i - 1]
+            val after = tokens[i + 1].kind()
+            if (before.kind() == BOOTSTRAP_TOKEN_VAL || before.kind() == BOOTSTRAP_TOKEN_VAR ||
+                before.kind() == BOOTSTRAP_TOKEN_FUN || before.kind() == BOOTSTRAP_TOKEN_CLASS ||
+                (before.kind() == BOOTSTRAP_TOKEN_IDENTIFIER && bootstrapTokenText(source, before) == "as") ||
+                after == BOOTSTRAP_TOKEN_COLON || after == BOOTSTRAP_TOKEN_IN ||
+                after == BOOTSTRAP_TOKEN_ARROW) return true
+        }
+    }
+    false
+}
+
 private fun bootstrapIdentifierRepair(analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
     val name = expression.text
-    if (name == "undefined") return "Use `null` with a nullable type for a missing value."
+    if ((name == "None" || name == "nil" || name == "undefined") && !bootstrapForeignNameTaken(analyzer, name))
+        return "Use `null` with a nullable type for a missing value."
+    if ((name == "True" || name == "False") && !bootstrapForeignNameTaken(analyzer, name))
+        return "The boolean literals are `true` and `false`."
+    if (name == "console" || name == "fmt") {
+        val member = bootstrapStaticCall(analyzer.currentBody, expression)?.text ?? ""
+        if (((name == "console" && member == "log") || (name == "fmt" && member == "Println")) &&
+            !bootstrapForeignNameTaken(analyzer, name))
+            return "To print a line, import `\"abla/io\"` and call `println(\"hello\")`."
+    }
     if (name == "Math" && bootstrapStaticCall(analyzer.currentBody, expression, 0)?.text == "random")
         return bootstrapRandomIntRepair()
     if (name == "Date" && bootstrapStaticCall(analyzer.currentBody, expression, 0)?.text == "now")
@@ -26234,7 +26269,10 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
                     return "For a small text file, use `Path` from `abla/fs` and call `readTextResult()`. Check `succeeded` before passing `text` to `httpText`."
             }
         }
-        if (name == "len" && (array || type == "string" || bootstrapIsMapType(type)))
+        if (name == "Some" && !bootstrapForeignNameTaken(analyzer, name))
+            return "A nullable type holds a value directly, for example `val n: int? = 3`. Use `null` for absence."
+        if (name == "len" && (array || type == "string" || bootstrapIsMapType(type)) &&
+            !bootstrapForeignNameTaken(analyzer, name))
             return if (type == "string") "Use `$input.size` for bytes or `$input.codePointCount()` from `abla/text` for Unicode code points." else "Use `$input.size` for the number of elements."
         if (array) {
             val element = bootstrapArrayElementType(type)
@@ -26353,6 +26391,9 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
     val arg = if (call.children.size == 2) bootstrapRepairSource(analyzer, call.children[1]) else ""
     val wrapped = bootstrapWrappedMember(analyzer, receiver, call, true)
     if (wrapped != "") return wrapped
+    if (method == "parse" && receiver == "string" && call.children.size == 1 &&
+        !bootstrapForeignNameTaken(analyzer, method))
+        return "To read an integer, import `\"abla/integer\"` and use `\"3\".parseInt()`. Handle `null` for invalid input or overflow."
     if (method == "isDigit" && receiver == "i64" && call.children.size == 1) {
         val help = bootstrapIndexedByteHelp(analyzer, target, null)
         if (help != "") return help
@@ -26925,6 +26966,8 @@ private fun bootstrapAsTemplate(expr: BootstrapExpression, text: string): string
 
 private fun bootstrapConversionRepair(var analyzer: BootstrapAnalyzer, expr: BootstrapExpression,
     expected: string, actual: string): string {
+    if (expected == "int[]" && actual == "array:i64" && !bootstrapForeignNameTaken(analyzer, "int"))
+        return "Write this array type as `array<int>`, for example `val values: array<int> = [1, 2]`."
     if (bootstrapIsTaskType(actual) && bootstrapTaskResultType(actual) == expected) {
         val name = if (expr.kind == "identifier") bootstrapRepairSource(analyzer, expr) else ""
         if (name != "") return "Use `await $name` to run the task and get its result."
