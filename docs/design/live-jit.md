@@ -394,3 +394,43 @@ stopped thread, or in any live heap object that holds an address inside G's memo
 
 Probe A first: if RuntimeDyld cannot run the live, run and compile-time JIT tests, the ranges need another
 source (a C++ shim is not an option: the compiler only uses LLVM's C API), and B and C wait.
+
+## Session runtime in a profiled Linux x86-64 compiler
+
+A live `run --fast` can link a precompiled runtime. This saves compilation
+work on startup and on each edit. The static release compiler owns its
+immutable object bytes for the entire process. The ordinary dynamic compiler,
+other targets, watch, REPL and runs without live dispatch use the original
+single module. The compiler checks the host template against the embedded
+SHA-256 before use. If the template is missing or damaged at launch, it
+compiles the whole program as usual. Set `ABLA_LIVE_TRACE=1` to see the choice.
+
+If a reload returns `E_LIVE_RUNTIME`, the runtime files changed during the
+session. The old code is still running. Stop the program and restart your
+`run --live` command to apply the edits. The program can display the message
+from `liveReload().message`. A reload never switches runtime implementations.
+
+### Ownership
+
+The session registers one runtime object on its own tracker, with PIC and
+emulated TLS. Its LLVM memory buffer borrows the static bytes directly. The
+session keeps the native address and tracker. The object transform recognizes
+that address and captures only the application object. Its cache key includes
+the template and object digests. Both objects use one application heap.
+
+Generation zero provides the environment, root-frame and STM accessors. Their
+definitions and per-thread controls stay outside live dispatch. The base
+global frame includes the runtime globals once. Later generations import the
+existing runtime and register only their additional globals. Published
+trackers, dispatch tables, closure call targets and drop targets survive for
+the session. A rejected initializer restores the provisional frame and table.
+The base frame remains installed until the user main returns. Structured
+threads cannot outlive their scope. Await joins them and the compiler emits
+`thread.drop` on scope exit for a remaining handle. Its runtime implementation
+`__ablaRuntimeThreadDrop` joins before freeing the control. This guarantee
+does not cover foreign threads. As in ordinary live mode, the session and
+code survive until process exit.
+
+Run `tools/test-live-runtime.sh build/ablac-static build/orc-profile/host.ab`
+for the release checks. Add `--long` to exercise 50 edits while a worker holds
+old closures and updates a transactional variable under GC stress.

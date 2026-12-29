@@ -34,6 +34,20 @@ normal compiler link.
 
 ## Deriving a release profile
 
+The profiled entry requires a runtime payload. First run
+`tools/compiler-profile/runtime.sh build/gate/stage2 build/orc-profile`
+with the verified dynamic compiler from this source tree. It builds the
+fast runtime in an empty private cache, keeps the transformed host, and
+compiles the runtime bitcode with the pinned LLVM at O2 with PIC and
+emulated TLS. The generated entry uses immutable native storage. Its
+manifest covers the entry and the host template.
+
+Use the same generated input for the static artifact and both self-builds.
+The release check regenerates it from the independently compared dynamic
+stage 2. A static pass never produces its own payload. The dynamic stages
+and historical bootstrap routes do not import the generated entry.
+The package reuses a host template from its seeded fast runtime.
+
 Run `tools/compiler-profile/build.sh COMPILER OUTPUT` with the static
 archives and real lld shim inputs selected by `tools/static-llvm-env.sh`.
 Use the same invocation for every profiled self-build. Only the private opt
