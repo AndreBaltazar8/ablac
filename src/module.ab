@@ -1879,6 +1879,48 @@ fun bootstrapPlaceUnplacedErrors(diagnostics: string, position: string): string 
     return result
 }
 
+// Explain only failed imports with an unmistakable foreign spelling.
+// A parenthesized provider call is still an ordinary provider.
+private fun bootstrapForeignImportHelp(source: string, edge: BootstrapImportEdge): string {
+    if (bootstrapLegacyDiagnostics || edge.begin < 0 || edge.begin >= source.size) return ""
+    val tokens = bootstrapLex(edge.source)
+    val n = tokens.size - 1
+    if (n <= 0) return ""
+    val example = "Use a quoted module path, for example `import \"abla/io\"`."
+    if (n == 5 && tokens[0].kind() == BOOTSTRAP_TOKEN_LPAREN &&
+        tokens[1].kind() == BOOTSTRAP_TOKEN_STRING_START && tokens[2].kind() == BOOTSTRAP_TOKEN_STRING_TEXT &&
+        tokens[3].kind() == BOOTSTRAP_TOKEN_STRING_END && tokens[4].kind() == BOOTSTRAP_TOKEN_RPAREN) {
+        return "help: Write a separate import for each module without parentheses. $example\n"
+    }
+    if (n == 7 && tokens[0].kind() == BOOTSTRAP_TOKEN_LBRACE &&
+        tokens[1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER && tokens[2].kind() == BOOTSTRAP_TOKEN_RBRACE &&
+        bootstrapTokenText(edge.source, tokens[3]) == "from" && tokens[4].kind() == BOOTSTRAP_TOKEN_STRING_START &&
+        tokens[5].kind() == BOOTSTRAP_TOKEN_STRING_TEXT && tokens[6].kind() == BOOTSTRAP_TOKEN_STRING_END) {
+        return "help: Import the module without a list of names. $example\n"
+    }
+    if (n >= 3 && n % 2 == 1 && tokens[n - 1].kind() == BOOTSTRAP_TOKEN_STAR) {
+        for (i in 0 until n - 1) {
+            val kind = if (i % 2 == 0) BOOTSTRAP_TOKEN_IDENTIFIER else BOOTSTRAP_TOKEN_DOT
+            if (tokens[i].kind() != kind) return ""
+        }
+        return "help: Write slashes between module names and leave out the wildcard. $example\n"
+    }
+    if (n == 1 && tokens[0].kind() == BOOTSTRAP_TOKEN_IDENTIFIER) {
+        var line = edge.begin
+        while (line > 0 && source[line - 1] != 10 && source[line - 1] != 13) line -= 1
+        val prefix = source.slice(line, edge.begin)
+        val before = bootstrapLex(prefix)
+        if (before.size >= 3 && before.size % 2 == 1 && bootstrapTokenText(prefix, before[0]) == "from") {
+            for (i in 1 until before.size - 1) {
+                val kind = if (i % 2 == 1) BOOTSTRAP_TOKEN_IDENTIFIER else BOOTSTRAP_TOKEN_DOT
+                if (before[i].kind() != kind) return ""
+            }
+            return "help: Import the module directly instead of using `from`. $example\n"
+        }
+    }
+    ""
+}
+
 fun bootstrapEvaluateImportProvider(
     expression: string,
     ordered: array<BootstrapModuleSnapshot>,
@@ -7558,7 +7600,7 @@ class BootstrapModuleGraph(
                     } else {
                         this.errors = this.errors + provider.errors
                         this.diagnostics =
-                            "${this.diagnostics}${provider.diagnostic}${if (this.state.syntaxOnly) "source[import]:$identity:${edge.begin}:${edge.end}\n" else ""}"
+                            "${this.diagnostics}${provider.diagnostic}${if (this.state.syntaxOnly) "source[import]:$identity:${edge.begin}:${edge.end}\n" else ""}${bootstrapForeignImportHelp(snapshot.source, edge)}"
                     }
                 }
                 index = index + 1

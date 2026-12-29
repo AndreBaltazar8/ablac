@@ -48,3 +48,12 @@ fun main {
 check(main('val ok = 1 === 1'), 'Abla has no `===`. Use `==`.', 1)
 check(main('val ok = 1 !== 2'), 'Abla has no `!==`. Use `!=`.', 1)
 check(main('val same = 1 == 1; val different = 1 != 2'))
+
+for (const line of ['import { println } from "abla/io"', 'from abla.io import println',
+  'import abla.io.*', 'import ( "abla/io" )', 'use abla::io::println;']) {
+  check(line + '\nfun main {}', 'import "abla/io"')
+}
+const provider = check('import (missing())\nfun main {}', 'ImportSource')
+assert.ok(!provider.includes('quoted module path'))
+check('func twice(n int) int { return n * 2 }\nfun main {}', 'fun twice(n: int): int')
+check('import "abla/io"\nfun twice(n: int): int = n * 2\nfun main { println("hello") }')
