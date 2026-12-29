@@ -38,6 +38,22 @@ for name in scalars globals globals-exchange codec reach delegates; do
         fail "$name's units did not load" "$output_directory/$name.trace"
 done
 
+# Each unit is loaded wherever there is room, which can be more than 2 GB from another: no unit reaches a symbol of
+# another with a 32-bit offset (x86-64: only R_X86_64_PC32 does; calls go through a stub and data through the GOT).
+objects=0
+while IFS= read -r object; do
+    objects=$((objects + 1))
+    [[ $(head -c 4 "$object" | tail -c 3) == ELF ]] || continue
+    llvm-readelf --symbols --relocations --wide "$object" > "$output_directory/unit.elf"
+    grep -q 'X86-64\|R_X86_64' "$output_directory/unit.elf" || continue
+    awk '$7 == "UND" && $8 != "" { undefined[$8] = 1 }
+        $3 == "R_X86_64_PC32" { reached[$5] = 1 }
+        END { for (name in reached) if (name in undefined) { print name; found = 1 } exit found }' \
+        "$output_directory/unit.elf" > "$output_directory/near" ||
+        fail "$object reaches symbols of other units with a 32-bit offset" "$output_directory/near"
+done < <(find "$ABLA_CACHE_DIR/codegen" -name '*.o')
+[[ $objects -gt 1 ]] || fail "the code generation cache holds $objects units" /dev/null
+
 # The same generation again: every unit comes from the cache.
 build_and_run scalars scalars-again
 units=$(sed -n 's/^codegen units: [0-9]* units and the data, \([0-9]*\) with code, .*/\1/p' \

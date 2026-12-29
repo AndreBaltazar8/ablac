@@ -428,9 +428,13 @@ trusted fun bootstrapCodegenDropStringAttributes(function: i64*): void {
 /** `function` as a declaration: where it stands when this compiler can drop its body (bootstrapCodegenDropBody), else a
  *  new declaration standing for it (and `function` is deleted). Either way its name,
  *  type, calling convention, visibility and attributes (not the string ones,
- *  which describe a body). */
-trusted fun bootstrapCodegenDeclareFunction(module: i64*, function: i64*): void {
-    if (bootstrapCodegenDropBody(function)) {
+ *  which describe a body).
+ *  `far`: the definition may be loaded more than 2 GB away (a unit of a compile-time generation). The declaration is
+ *  then a new one with default visibility: a hidden one, or one that was a definition, is dso_local, and code
+ *  reaches it with a 32-bit offset. This one is called through a stub and its address loaded from the GOT, which
+ *  JITLink makes beside the code, or relaxes away when the definition is near. */
+trusted fun bootstrapCodegenDeclareFunction(module: i64*, function: i64*, far: bool = false): void {
+    if (!far && bootstrapCodegenDropBody(function)) {
         // As the new declaration would be: external, with no section, alignment, comdat or unnamed_addr.
         LLVMSetLinkage(function, i32(0))
         LLVMSetSection(function, "")
@@ -444,7 +448,7 @@ trusted fun bootstrapCodegenDeclareFunction(module: i64*, function: i64*): void 
     LLVMSetValueName2(function, "", 0)
     val declaration = LLVMAddFunction(module, name, LLVMGlobalGetValueType(function))
     LLVMSetFunctionCallConv(declaration, LLVMGetFunctionCallConv(function))
-    LLVMSetVisibility(declaration, LLVMGetVisibility(function))
+    if (!far) LLVMSetVisibility(declaration, LLVMGetVisibility(function))
     var index = -1
     val parameters = int(LLVMCountParams(function))
     while (index <= parameters) {
@@ -469,6 +473,19 @@ trusted fun bootstrapCodegenDeclareFunction(module: i64*, function: i64*): void 
     return
 }
 
+/** A new declaration standing for the global variable `global` of another unit, whose definition may be loaded more than
+ *  2 GB away (bootstrapCodegenDeclareFunction's `far`). */
+trusted fun bootstrapCodegenDeclareFarGlobal(module: i64*, global: i64*): void {
+    val name = bootstrapLlvmDebugValueName(global)
+    LLVMSetValueName2(global, "", 0)
+    val declaration = LLVMAddGlobal(module, LLVMGlobalGetValueType(global), name)
+    LLVMSetGlobalConstant(declaration, LLVMIsGlobalConstant(global))
+    LLVMSetAlignment(declaration, LLVMGetAlignment(global))
+    LLVMReplaceAllUsesWith(global, declaration)
+    LLVMDeleteGlobal(global)
+    return
+}
+
 /** A private function that never returns: what a dropped alias points at. */
 trusted fun bootstrapCodegenAliasStub(module: i64*): i64* {
     val context = LLVMGetModuleContext(module)
@@ -490,7 +507,8 @@ trusted fun bootstrapCodegenAliasStub(module: i64*): i64* {
  *  dropped (its uses name the alias's symbol, which its own unit defines).
  *  `threadLocals` says where the thread-local globals are defined: 0, in unit 0 with the other data; 1, in no unit
  *  (an object unit of a compile-time generation: unit 0 declares them); 2, in this unit (the generation's
- *  in-session unit, which declares every other global).
+ *  in-session unit, which declares every other global). A generation's units (1 and 2) are loaded one by one, wherever
+ *  there is room, so what they declare of each other can be any distance away.
  *  False when the plan doesn't fit the module. */
 trusted fun bootstrapCodegenUnitStrip(module: i64*, plan: array<int>, index: int, threadLocals: int = 0): bool {
     // (Addresses: a function's handle stays valid until it is replaced.)
@@ -506,7 +524,8 @@ trusted fun bootstrapCodegenUnitStrip(module: i64*, plan: array<int>, index: int
         function = LLVMGetNextFunction(function)
     }
     if (defined != plan.size) return false
-    for (other in others) bootstrapCodegenDeclareFunction(module, nativePointerFromAddress(other))
+    val far = threadLocals != 0
+    for (other in others) bootstrapCodegenDeclareFunction(module, nativePointerFromAddress(other), far)
     if (index == 0 && threadLocals == 1) {
         var global = LLVMGetFirstGlobal(module)
         while (!pointerIsNull(global)) {
@@ -520,12 +539,14 @@ trusted fun bootstrapCodegenUnitStrip(module: i64*, plan: array<int>, index: int
     }
     if (index != 0) {
         val arrays: array<int> = []
+        val farGlobals: array<int> = []
         var global = LLVMGetFirstGlobal(module)
         while (!pointerIsNull(global)) {
             if (bootstrapCodegenLlvmName(bootstrapLlvmDebugValueName(global))) {
                 arrays.append(nativePointerAddress(global))
             } else if (LLVMIsDeclaration(global) == i32(0) &&
                 !(threadLocals == 2 && LLVMIsThreadLocal(global) != i32(0))) {
+                if (far && LLVMIsThreadLocal(global) == i32(0)) farGlobals.append(nativePointerAddress(global))
                 LLVMSetInitializer(global, nativeNullPointer())
                 LLVMSetLinkage(global, i32(0))
                 LLVMGlobalClearMetadata(global)
@@ -533,6 +554,7 @@ trusted fun bootstrapCodegenUnitStrip(module: i64*, plan: array<int>, index: int
             global = LLVMGetNextGlobal(global)
         }
         for (array in arrays) LLVMDeleteGlobal(nativePointerFromAddress(array))
+        for (other in farGlobals) bootstrapCodegenDeclareFarGlobal(module, nativePointerFromAddress(other))
         LLVMSetModuleInlineAsm2(module, "", 0)
     }
     var stub = nativeNullPointer()
@@ -554,7 +576,7 @@ trusted fun bootstrapCodegenUnitStrip(module: i64*, plan: array<int>, index: int
             val declaration = if (LLVMGetTypeKind(type) == i32(9))
                 LLVMAddFunction(module, name, type)
                 else LLVMAddGlobal(module, type, name)
-            LLVMSetVisibility(declaration, LLVMGetVisibility(alias))
+            if (!far) LLVMSetVisibility(declaration, LLVMGetVisibility(alias))
             // An ordinary declaration is a distinct global to LLVM, which
             // can fold alias == aliasee to false after the relation is lost.
             // A weak reference keeps the address comparison unresolved; the
