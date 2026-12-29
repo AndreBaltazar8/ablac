@@ -109,6 +109,12 @@ if $darwin; then
     [[ $(count 'darwin-adapter-v1-*.o') == 1 ]] || fail "no cached Darwin adapter object"
     adapter=$(find build/.abla-cache -maxdepth 1 -name 'darwin-adapter-v1-*.o')
     cmp -s program.host.o "$adapter" || fail "the build did not link the cached adapter"
+    source "$project_root/tools/cache-member-recovery.sh"
+    recover_adapter() {
+        build -o program
+        [[ ! -s build.log ]] && cmp program.first program
+    }
+    check_cache_member "$adapter" "$(find build/.abla-cache -name '*.lto-v2-*.o' -print -quit)" recover_adapter
     # An edited adapter (another sysroot's) is another key.
     edited="$work/sysroot"
     mkdir -p "$edited"

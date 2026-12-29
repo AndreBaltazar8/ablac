@@ -7,7 +7,8 @@ set -euo pipefail
 # (These checks read the default cache, build/.abla-cache under the working directory.)
 unset ABLA_CACHE_DIR
 # This exercises the text partition fallback; held native builds cache units.
-export ABLA_KEEP_LLVM_TEXT=1
+# Debug locations alone push this fixture past the 2 MiB cutoff.
+export ABLA_KEEP_LLVM_TEXT=1 ABLA_DEBUG=0
 
 compiler=${1:-build/ablac.bin}
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -66,6 +67,15 @@ before=$(partition_count)
 after_first=$(partition_count)
 first_added=$((after_first - before))
 [[ $first_added -ge 3 ]] || { echo "expected at least three cached partitions, got $first_added" >&2; exit 1; }
+
+source "$project_root/tools/cache-member-recovery.sh"
+parts=("$cache_directory"/native-partition-*.o)
+cp "$program" "$directory/reference"
+recover_partition() {
+    "$compiler" build "$source_file" -o "$program" --fast "${target_flags[@]}" &&
+        cmp "$directory/reference" "$program"
+}
+check_cache_member "${parts[0]}" "${parts[1]}" recover_partition
 
 write_source 2 || exit 1
 "$compiler" build "$source_file" -o "$program" --fast \
