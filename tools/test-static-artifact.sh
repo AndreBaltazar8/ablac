@@ -109,7 +109,7 @@ if ((${#runner[@]} == 0)) || ((empty_path)); then
         for capability in $denied; do
             [[ " ${capabilities[*]} " == *" $capability "* ]] || { capabilities+=("$capability"); added=1; }
         done
-        ((added)) || { tail -5 "$out/ct-jit/build.log" >&2; fail "the compile-time JIT case did not build"; }
+        ((added)) || { { grep -E "^error|^panic|interpreted at" "$out/ct-jit/build.log" | head -10; tail -5 "$out/ct-jit/build.log"; } >&2; fail "the compile-time JIT case did not build"; }
     done
     ((status == 0)) || fail "the compile-time JIT case did not build after granting ${capabilities[*]}"
     ! grep 'note\[ct-jit\]: interpreted at' "$out/ct-jit/build.log" > /dev/null ||
