@@ -11,6 +11,7 @@ import "abla/crypto"
 import "abla/crypto/aes"
 import "abla/crypto/chacha20poly1305"
 import "abla/crypto/result"
+import "abla/unsafe/memory"
 
 // TLS record type for a ChangeCipherSpec message.
 val TLS_CHANGE_CIPHER_SPEC = 20
@@ -83,18 +84,19 @@ fun tlsAeadKeyLength(aead: int): int =
     else if (aead == TLS_AEAD_AES_256_GCM || aead == TLS_AEAD_CHACHA20_POLY1305) 32 else 0
 
 /** The per-record nonce: the IV with the sequence number (big-endian, left-padded to 12 bytes) xored in. */
-fun tlsRecordNonce(iv: string, sequence: int): string {
-    // Written into a byte buffer as it is computed: an array of the bytes, then a string made from it, were a record's most
-    // costly part outside the cipher. The same bytes; no branch on the IV.
-    val bytes = byteBuffer()
+trusted fun tlsRecordNonce(iv: string, sequence: int): string {
+    // Written into storage of its size as it is computed: a growing buffer was a record's most costly part outside the
+    // cipher. The same bytes; no branch on the IV.
+    val size = iv.size
+    val bytes = nativeByteBuffer(size + 1)
     var index = 0
-    while (index < iv.size) {
-        val shift = (iv.size - 1 - index) * 8
+    while (index < size) {
+        val shift = (size - 1 - index) * 8
         val sequenceByte = if (shift < 64) (sequence >>> shift) & 255 else 0
-        bytes.appendByteValue(iv[index] ^ sequenceByte)
+        bytes.store(index, iv[index] ^ sequenceByte)
         index = index + 1
     }
-    bytes.toText()
+    bytes.adoptString(size)
 }
 
 // `count` zero bytes (a record's padding).
@@ -107,14 +109,14 @@ private fun tlsZeros(count: int): string {
 /** A record header: type, legacy version, payload length. */
 class TlsRecordHeader(val ok: bool, val type: int, val version: int, val length: int)
 
-private fun tlsHeaderBytes(type: int, version: int, length: int): string {
-    val bytes = byteBuffer()
-    bytes.appendByteValue(type & 255)
-    bytes.appendByteValue((version >> 8) & 255)
-    bytes.appendByteValue(version & 255)
-    bytes.appendByteValue((length >> 8) & 255)
-    bytes.appendByteValue(length & 255)
-    bytes.toText()
+private trusted fun tlsHeaderBytes(type: int, version: int, length: int): string {
+    val bytes = nativeByteBuffer(6)
+    bytes.store(0, type & 255)
+    bytes.store(1, (version >> 8) & 255)
+    bytes.store(2, version & 255)
+    bytes.store(3, (length >> 8) & 255)
+    bytes.store(4, length & 255)
+    bytes.adoptString(5)
 }
 
 /** A plaintext record (used before the handshake keys exist): a header with the legacy version
