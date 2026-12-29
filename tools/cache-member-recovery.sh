@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Exercise the reader through its real command. Each callback must force
 # the outer caches to miss and compare the rebuilt output with its reference.
 check_cache_member() (
