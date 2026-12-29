@@ -66,6 +66,14 @@ raw_input=$(find "$cache" -maxdepth 1 -name '*.bc' -print -quit)
 [[ -s $raw_input ]]
 [[ $(find "$cache/codegen" -name 'release-object-v1-*.o' -print | wc -l) == 1 ]]
 cp "$work/base.o" "$work/expected.o"
+source tools/cache-member-recovery.sh
+release_entries=("$cache"/codegen/release-object-v1-*.o)
+recover_release() {
+    rm -f "$cache"/native-*.source
+    "$compiler" build "$work/main.ab" -o "$work/repaired" --cache-dir "$cache" &&
+        cmp "$work/base" "$work/repaired" && cmp "$work/expected.o" "$work/repaired.o"
+}
+check_cache_member "${release_entries[0]}" "$work/base" recover_release
 printf 'caller changed the published object\n' > "$work/base.o"
 
 sed 's,// Baseline,// Comment edit,' "$work/base.ab" > "$work/main.ab"
