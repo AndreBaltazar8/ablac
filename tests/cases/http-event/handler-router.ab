@@ -1,0 +1,54 @@
+// A handler replaces the router's reply, but not its callbacks.
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+import "abla/io"
+import "abla/text"
+
+var calls = ""
+
+fun before(request: HttpRequest): HttpResponse {
+    calls += "route"
+    httpText("discarded")
+}
+
+fun missing(request: HttpRequest): HttpResponse {
+    calls += "fallback"
+    httpText("discarded", 404)
+}
+
+fun answer(request: HttpRequest): HttpResponse {
+    calls += "handler"
+    httpText(calls)
+}
+
+fun check(var server: HttpEventServer, expected: string): bool {
+    calls = ""
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    server.step(1000)
+    client.write("GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+    server.step(1000)
+    val reply = client.readWithTimeoutResult(4096, 2000).bytes
+    client.close()
+    calls == expected && reply.startsWith("HTTP/1.1 200 ") && reply.endsWith("\r\n\r\n$expected")
+}
+
+fun main: int {
+    val early = httpEventServerHandler(answer, ipv4Loopback(0))
+    early.router.get("/", before)
+    if (!check(early, "routehandler")) return 1
+    early.stop()
+
+    val late = httpEventServerHandler(answer, ipv4Loopback(0))
+    if (!check(late, "handler")) return 2
+    late.router.get("/", before)
+    if (!check(late, "routehandler")) return 3
+    late.stop()
+
+    val fallback = httpEventServerHandler(answer, ipv4Loopback(0))
+    fallback.router.notFound(missing)
+    if (!check(fallback, "fallbackhandler")) return 4
+    fallback.stop()
+    println("http-event handler router ok")
+    0
+}
