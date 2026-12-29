@@ -8,6 +8,7 @@
 //   - a response the client does not read (the server's send buffer is made small) is closed by the response deadline.
 // On a second server with the three deadlines off, the same three connections are all still open after 3 s. Prints "http-event-tls deadlines ok".
 import "abla/io"
+import "abla/process/arguments"
 import "abla/text"
 import "abla/http"
 import "abla/http/event"
@@ -82,7 +83,40 @@ fun scenario(headMs: int, requestMs: int, responseMs: int, duration: int): Outco
     Outcome(closedHead, closedBody, answered, server.activeConnections() <= expectedOpen)
 }
 
+// The TLS client writes two requests together. A drained response
+// immediately exposes the next one in writeSlot, before timers runs.
+private fun pipeline(): int {
+    val tls = httpsEventServerTls(processArgument(0), processArgument(1), false) ?? return 1
+    val router = httpRouter()
+    router.get("/big", big)
+    val opts = httpEventServerOptions().copy(maximumPendingBytes = 2097152,
+        gzipMinimumBytes = 2000000, responseTimeoutMilliseconds = 10000)
+    val server = httpsEventServer(router, ipv4Loopback(0), tls, HttpsEventServerOptions(opts, false))
+    smallSendBuffer(server.listener.descriptor)
+    println("listening ${server.listener.localPort()}")
+    var first = 0
+    val start = linuxMonotonicMilliseconds()
+    while (linuxMonotonicMilliseconds() - start < 15000) {
+        server.step(50)
+        if (server.requestCounts.size == 0) continue
+        val clock = server.deadlines.outputStarted[0]
+        if (server.requestCounts[0] == 1) {
+            if (clock == 0 || server.inputs[0].size == 0) return 2
+            if (first == 0) {
+                first = clock
+                println("queued")
+            }
+            if (clock != first) return 3
+        }
+        if (server.requestCounts[0] == 2) {
+            return if (first > 0 && clock > first && clock == server.pass) 0 else 4
+        }
+    }
+    5
+}
+
 fun main: int {
+    if (processArgumentCount() == 2) return pipeline()
     val timed = scenario(600, 1500, 800, 4000)
     if (timed.head < 400 || timed.head > 2500) {
         println("FAIL a head sent a byte at a time was closed at ${timed.head} ms (deadline 600)")

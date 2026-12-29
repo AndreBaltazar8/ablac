@@ -39,4 +39,16 @@ for case in "replies:http-event replies ok" "short-receive:http-event short rece
     ) || { echo "http-event-drip: $name: $result" >&2; exit 1; }
     [[ $result == "$expected" ]] || { echo "http-event-drip: $name: $result" >&2; exit 1; }
     echo "$result"
+    if [[ $name == deadlines-https ]]; then
+        # Both requests arrive together on one real TLS connection.
+        (
+            umask 077
+            keys=$(mktemp -d "$out/identity.XXXXXX")
+            trap 'rm -rf "$keys"' EXIT
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+                -keyout "$keys/key" -out "$keys/cert" -subj /CN=localhost \
+                -addext subjectAltName=DNS:localhost -days 2
+            node tests/cases/http-event/pipeline.mjs "$out/$name" "$keys/cert" "$keys/key"
+        )
+    fi
 done
