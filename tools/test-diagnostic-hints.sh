@@ -82,8 +82,12 @@ check invalid-native-denied 1 "E_COMPILE_NATIVE_DENIED" "needs the \`transform.l
     { echo "invalid-native-denied: an error without a place"; echo "$diagnostics"; exit 1; }
 
 # A #compilerGrant the build did not authorize, and one that names no capability, say where they are.
-check invalid-grant-positions 2 "compile.capability-not-authorized:trusted.native" "compile.capability-unknown:no.such.capability"
-[[ $(grep -A1 "^error\\[E_SEMANTIC\\]: compile.capability-" <<<"$diagnostics" | grep -c "^source\\[semantic\\]:") -eq 2 ]] ||
+check invalid-grant-positions 2 \
+    'error[E_SEMANTIC]: This project has not authorized `trusted.native` at compile time.' \
+    'detail: compile.capability-not-authorized:trusted.native' \
+    'error[E_SEMANTIC]: The compiler does not recognize `no.such.capability` as a capability.' \
+    'detail: compile.capability-unknown:no.such.capability'
+[[ $(grep -A1 '^error\[E_SEMANTIC\]:' <<<"$diagnostics" | grep -c '^source\[semantic\]:') -eq 2 ]] ||
     { echo "invalid-grant-positions: an error without a place"; echo "$diagnostics"; exit 1; }
 
 # A grant in an imported file names that file (it named the entry file and an offset of the other).
