@@ -364,7 +364,7 @@ fun bootstrapOwnershipPlacesConflict(
 // this.nodes)`): mutating through them mutates the receiver.
 fun bootstrapReceiverPlaceRoot(
     expression: BootstrapExpression,
-    fields: BootstrapSummaryFields,
+    var fields: BootstrapSummaryFields,
     owner: string,
     shadowed: array<string>,
     aliases: array<string>
@@ -372,7 +372,7 @@ fun bootstrapReceiverPlaceRoot(
     val root = bootstrapPlaceRootName(expression)
     root == "this" || (!bootstrapAffineNamesContain(shadowed, root) &&
         (bootstrapAffineNamesContain(aliases, root) ||
-         fields.stored.contains("$owner\n$root")))
+         fields.has(owner, root)))
 }
 
 fun bootstrapNamesWith(names: array<string>, more: array<string>): array<string> {
@@ -382,62 +382,71 @@ fun bootstrapNamesWith(names: array<string>, more: array<string>): array<string>
     result
 }
 
-// The fields of every declaration by `owner\nfield`: the normalized type of
-// the field (the last declaration and field of the name decide) and whether a
-// declaration of that name has it as a `val`/`var` field. The receiver-mutation
-// summary asks for every member of every body, every pass.
+// Receiver analysis usually asks about very few owners. Index their fields on first use,
+// following the declaration chains in source order. As in the full scan, the last typed
+// parameter wins and any val/var of the same name counts as stored.
 class BootstrapSummaryFields(
+    val declarations: array<BootstrapDeclaration>,
+    val names: BootstrapDeclarationNameIndex,
+    val indexed: BootstrapStringSet,
     val typed: BootstrapStringSet,
     val types: array<string>,
-    val stored: BootstrapStringSet
-)
-
-fun bootstrapSummaryFields(
-    declarations: array<BootstrapDeclaration>
-): BootstrapSummaryFields {
-    val typed = bootstrapStringSet()
-    val types: array<string> = []
-    val stored = bootstrapStringSet()
-    for (candidate in declarations) {
-        var index = 0
-        while (index < candidate.parameters.size) {
-            val key = "${candidate.name}\n${candidate.parameters[index]}"
-            if (index < candidate.parameterTypes.size) {
-                val known = typed.keys.size
-                typed.add(key)
-                if (typed.keys.size > known) types.append("")
-                types[typed.indexOf(key)] = bootstrapNormalizeType(
-                    candidate.parameterTypes[index]
-                )
+    val stored: BootstrapStringSet,
+    val callers: BootstrapCallers,
+    var collecting: int = -1
+) {
+    fun ensure(owner: string): void {
+        if (this.indexed.contains(owner)) return
+        this.indexed.add(owner)
+        var node = this.names.first(owner)
+        while (node >= 0) {
+            val candidate = this.declarations[this.names.nodeDeclarations[node]]
+            var index = 0
+            while (index < candidate.parameters.size) {
+                val key = "${candidate.name}\n${candidate.parameters[index]}"
+                if (index < candidate.parameterTypes.size) {
+                    val known = this.typed.keys.size
+                    this.typed.add(key)
+                    if (this.typed.keys.size > known) this.types.append("")
+                    this.types[this.typed.indexOf(key)] = bootstrapNormalizeType(
+                        candidate.parameterTypes[index]
+                    )
+                }
+                if (index < candidate.parameterKinds.size &&
+                    (candidate.parameterKinds[index] == "val" ||
+                     candidate.parameterKinds[index] == "var")) this.stored.add(key)
+                index = index + 1
             }
-            if (index < candidate.parameterKinds.size &&
-                (candidate.parameterKinds[index] == "val" ||
-                 candidate.parameterKinds[index] == "var")) stored.add(key)
-            index = index + 1
+            node = this.names.nodeNexts[node]
         }
     }
-    BootstrapSummaryFields(typed, types, stored)
+
+    fun has(owner: string, field: string): bool {
+        this.ensure(owner)
+        this.stored.contains("$owner\n$field")
+    }
 }
 
 fun bootstrapSummaryFieldType(
-    fields: BootstrapSummaryFields,
+    var fields: BootstrapSummaryFields,
     owner: string,
     field: string
 ): string {
+    fields.ensure(owner)
     val key = fields.typed.indexOf("$owner\n$field")
     if (key >= 0) fields.types[key] else "unknown"
 }
 
 fun bootstrapSummaryReceiverType(
     expression: BootstrapExpression,
-    fields: BootstrapSummaryFields,
+    var fields: BootstrapSummaryFields,
     owner: string
 ): string {
     var result = "unknown"
     if (expression.kind == "identifier" && expression.text == "this") {
         result = owner
     } else if (expression.kind == "identifier" &&
-        fields.stored.contains("$owner\n${expression.text}")) {
+        fields.has(owner, expression.text)) {
         // A field named without `this.` (a local of its name is the
         // caller's to rule out: bootstrapReceiverPlaceRoot).
         result = bootstrapSummaryFieldType(fields, owner, expression.text)
@@ -726,7 +735,7 @@ fun bootstrapExpressionMayMutateReceiver(
     owner: string,
     summary: BootstrapMutableReceiverSummary,
     exclusive: BootstrapExclusiveArguments,
-    fields: BootstrapSummaryFields,
+    var fields: BootstrapSummaryFields,
     // The names in scope that shadow a field, and those aliasing the
     // receiver's array: each node adds its own and takes them out again.
     var shadowed: array<string>,
@@ -734,7 +743,7 @@ fun bootstrapExpressionMayMutateReceiver(
 ): bool {
     var mutates = expression.kind == "assign" &&
         !bootstrapAffineNamesContain(shadowed, expression.text) &&
-        fields.stored.contains("$owner\n${expression.text}")
+        fields.has(owner, expression.text)
     if (!mutates && expression.kind == "member.assign" &&
         expression.children.size > 0) {
         mutates = bootstrapReceiverPlaceRoot(
@@ -757,6 +766,9 @@ fun bootstrapExpressionMayMutateReceiver(
     }
     if (!mutates && expression.kind == "member.call" &&
         expression.children.size > 0) {
+        // Only this test depends on another receiver becoming mutable. In a probe
+        // record its edge on the first visit, before the callee can change.
+        if (fields.collecting >= 0) fields.callers.add(expression.text, fields.collecting)
         val receiverType = bootstrapSummaryReceiverType(
             expression.children[0],
             fields,
@@ -865,7 +877,8 @@ fun bootstrapExpressionMayMutateReceiver(
 fun bootstrapBuildMutableReceiverSummary(
     declarations: array<BootstrapDeclaration>,
     affineTypes: array<string>,
-    bodies: BootstrapBodyCalls
+    bodies: BootstrapBodyCalls,
+    names: BootstrapDeclarationNameIndex
 ): BootstrapMutableReceiverSummary {
     val check = linuxEnvironment("ABLA_RECEIVER_INDEX_CHECK")
     val summary = BootstrapMutableReceiverSummary(
@@ -876,7 +889,8 @@ fun bootstrapBuildMutableReceiverSummary(
     // and the exclusive argument positions once.
     val managedTypes = bootstrapManagedTypeIndex(declarations)
     val exclusive = bootstrapExclusiveArgumentsOf(declarations)
-    val fields = bootstrapSummaryFields(declarations)
+    var fields = BootstrapSummaryFields(declarations, names, bootstrapStringSet(),
+        bootstrapStringSet(), [], bootstrapStringSet(), bodies.callers)
     // A body is walked again only once a method it calls joins the summary
     // (BootstrapBodySchedule).
     val declarationOf = bodies.declarationOf
@@ -893,10 +907,12 @@ fun bootstrapBuildMutableReceiverSummary(
     var schedule = BootstrapBodySchedule(
         filledArray(declarationOf.size, true), receiverBodies, [], -1
     )
+    var collect = bodies.receiversOnly
     var round = true
     while (round) {
         var body = schedule.take()
         while (body >= 0) {
+            if (collect) fields.collecting = body
             val candidate = declarations[declarationOf[body]]
             val method = methodOf[body]
             if (method < 0) {
@@ -958,6 +974,8 @@ fun bootstrapBuildMutableReceiverSummary(
             }
             body = schedule.take()
         }
+        collect = false
+        fields.collecting = -1
         round = schedule.nextRound()
     }
     summary
@@ -6547,7 +6565,8 @@ fun bootstrapCallers(): BootstrapCallers =
 class BootstrapBodyCalls(
     val callers: BootstrapCallers,
     val declarationOf: array<int>,
-    val methodOf: array<int>
+    val methodOf: array<int>,
+    val receiversOnly: bool
 )
 
 // Both fixed-point summaries use the same body numbers, in declaration
@@ -6565,20 +6584,22 @@ fun bootstrapCallersOf(
         // Only extension bodies can mutate a receiver; ordinary functions and
         // class initializers never join that summary or need its dependencies.
         if (!receiversOnly || declaration.extensionOwner != "") {
-            callers.collect(declaration.expression, declarationOf.size)
+            // The region pass needs all calls. Without it the receiver walk records
+            // its own dependencies, and bootstrapProgramUsesStm scans for atomic.
+            if (!receiversOnly) callers.collect(declaration.expression, declarationOf.size)
             declarationOf.append(declarationIndex)
             methodOf.append(-1)
         }
         var method = 0
         while (method < declaration.methods.size) {
-            callers.collect(declaration.methods[method].expression, declarationOf.size)
+            if (!receiversOnly) callers.collect(declaration.methods[method].expression, declarationOf.size)
             declarationOf.append(declarationIndex)
             methodOf.append(method)
             method = method + 1
         }
         declarationIndex = declarationIndex + 1
     }
-    BootstrapBodyCalls(callers, declarationOf, methodOf)
+    BootstrapBodyCalls(callers, declarationOf, methodOf, receiversOnly)
 }
 
 // The names lists keep their order; the sets beside them answer membership:
@@ -11452,7 +11473,8 @@ fun bootstrapMethodDeclarationKey(owner: string, name: string): string =
     "${owner.size}:$owner$name"
 
 fun bootstrapMethodDeclarationIndex(
-    declarations: array<BootstrapDeclaration>
+    declarations: array<BootstrapDeclaration>,
+    names: BootstrapDeclarationNameIndex? = null
 ): BootstrapMethodDeclarationIndex {
     val keys: array<string> = []
     val owners: array<string> = []
@@ -11542,7 +11564,7 @@ fun bootstrapMethodDeclarationIndex(
     }
     if (defaulted) {
         var known = bootstrapStringSetOf(keys)
-        val declarationNames = bootstrapDeclarationNameIndex(declarations)
+        val declarationNames = names ?? bootstrapDeclarationNameIndex(declarations)
         for (candidate in declarations) {
             if (candidate.kind != "class") continue
             val owner = bootstrapNormalizeType(candidate.name)
@@ -11583,7 +11605,7 @@ fun bootstrapMethodDeclarationIndex(
     }
     if (interfaceExtensions.keys.size > 0) {
         var known = bootstrapStringSetOf(keys)
-        val declarationNames = bootstrapDeclarationNameIndex(declarations)
+        val declarationNames = names ?? bootstrapDeclarationNameIndex(declarations)
         val extensionCount = keys.size
         for (candidate in declarations) {
             if (candidate.kind != "class") continue
@@ -29098,8 +29120,9 @@ fun bootstrapAnalyzer(
     val locals: array<BootstrapSymbol> = []
     val affineTypes = bootstrapBuildAffineTypeNames(parsed.declarations)
     val bodies = bootstrapCallersOf(parsed.declarations, !regions)
+    val declarationNames = bootstrapDeclarationNameIndex(parsed.declarations)
     val mutableReceivers = bootstrapBuildMutableReceiverSummary(
-        parsed.declarations, affineTypes, bodies
+        parsed.declarations, affineTypes, bodies, declarationNames
     )
     val topLevelNames = bootstrapTopLevelNameIndex(parsed.declarations)
     val regionCalls = if (regions) bootstrapBuildRegionCallSummary(parsed.declarations, bodies, topLevelNames)
@@ -29121,9 +29144,8 @@ fun bootstrapAnalyzer(
         parsed.declarations
     )
     val methodDeclarations = bootstrapMethodDeclarationIndex(
-        parsed.declarations
+        parsed.declarations, declarationNames
     )
-    val declarationNames = bootstrapDeclarationNameIndex(parsed.declarations)
     val borrowIndexCheck = linuxEnvironment("ABLA_BORROW_INDEX_CHECK")
     BootstrapAnalyzer(
         symbols,
