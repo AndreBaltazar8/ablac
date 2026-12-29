@@ -316,7 +316,32 @@ fun accountingH2(): int {
     server.heldRequestBytes()
 }
 
+// Inspect the delta before budgetEnforce can repair an overcount. Then
+// drain with an unfinished body: closing the slot releases the held bytes.
+private fun splitBudget(): void {
+    val router = httpRouter()
+    router.post("/", answer)
+    val server = httpEventServer(router, ipv4Loopback(0), eventOptions(BUDGET, 30000))
+    val client = connect(server.localPort())
+    server.step(100)
+    val prefix = postHead(12) + "ab"
+    client.write(prefix)
+    server.readReady(0)
+    if (server.budget.held != prefix.size) fail("first read from zero")
+    client.write("cd")
+    server.readReady(0)
+    if (server.budget.held != prefix.size + 2 || server.budget.held != server.heldRequestBytes())
+        fail("split body counted twice")
+    server.beginDrain()
+    if (server.heldRequestBytes() != 0) fail("drain kept incomplete input")
+    server.step(0)
+    if (server.budget.held != 0) fail("drain left a stale budget")
+    client.close()
+    return
+}
+
 fun main: int {
+    splitBudget()
     val slack = CONNECTIONS * HTTP_EVENT_HEAD_ALLOWANCE
     val plain = plainFlood(BUDGET)
     if (plain.held > BUDGET + slack) fail("h1 plain: ${plain.held} bytes held, the budget is $BUDGET (+$slack)")
