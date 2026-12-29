@@ -25,6 +25,7 @@
 // marked line.
 import "abla/io"
 import "abla/live"
+import "abla/process/exit"
 import "abla/text"
 import "abla/sys/linux/fs"
 import "abla/sys/linux/process"
@@ -290,5 +291,22 @@ fun main: int {
     val calling = liveReload()
     check("its initializer calls it", calling.applied() && fromGlobals() == 42,
         "${calling.message}: ${fromGlobals()}")
+    // Both the library writer and the backend's zero-divisor edge
+    // must reach the recovery frame, including after an earlier refusal.
+    val before = Path(path).readText()
+    for (message in ["initializer stopped", "division by zero"]) {
+        val expression = if (message == "division by zero") "84 / (counter - 40)"
+            else "if (counter == 40) panic(\"initializer stopped\") else 0"
+        val changed = before.replace("// new-globals-" + "marker", "val trouble: int = $expression")
+            .replace("+ sevens - 42 // fromglobals-" + "marker", "+ sevens - 42 + trouble")
+        check("write $message", Path(path).writeText(changed), path)
+        val stopped = liveReload()
+        check("recover $message", stopped.failed() && stopped.message.contains("E_LIVE_PANIC") &&
+            stopped.message.contains("trouble") && stopped.message.contains(message) && fromGlobals() == 42,
+            stopped.message)
+        check("restore after $message", Path(path).writeText(before), path)
+        val restored = liveReload()
+        check("apply after $message", restored.applied() && fromGlobals() == 42, restored.message)
+    }
     if (failures == 0) 42 else 1
 }
