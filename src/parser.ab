@@ -109,8 +109,14 @@ private fun bootstrapPortSyntax(var parser: BootstrapParser, code: string, token
         return true
     }
     if (code == "PARAMETER_COLON" && previous.kind() == BOOTSTRAP_TOKEN_IDENTIFIER) {
-        val type = bootstrapTokenText(parser.source, previous)
-        if (type == "int" || type == "string" || type == "bool" || type == "float") {
+        val type = when (bootstrapTokenText(parser.source, previous)) {
+            "float", "double" -> "f64"
+            "boolean", "bool" -> "bool"
+            "String", "string" -> "string"
+            "number", "int" -> "int"
+            else -> ""
+        }
+        if (type != "") {
             val name = bootstrapParserShown(bootstrapTokenText(parser.source, token))
             parser.failAt(code, "The parameter name comes before its type.", previous.begin(), token.end(),
                 "Write `$name: $type`.")
@@ -1828,6 +1834,48 @@ class BootstrapParser(
         this.failAt(code, message, token.begin(), token.end(), help)
     }
 
+    // A rejected Go header can own a multiline body. Stop at a new
+    // declaration if the closing brace is missing. Never rescan a prefix.
+    fun skipForeignBraces() {
+        var depth = 0
+        while (!this.at(BOOTSTRAP_TOKEN_END)) {
+            if (this.at(BOOTSTRAP_TOKEN_NEWLINE)) {
+                if (depth == 0 || this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_FUN) return
+            }
+            if (this.at(BOOTSTRAP_TOKEN_LBRACE)) depth += 1
+            if (this.at(BOOTSTRAP_TOKEN_RBRACE)) {
+                if (depth == 0) return
+                depth -= 1
+                if (depth == 0) {
+                    this.position += 1
+                    return
+                }
+            }
+            this.position += 1
+        }
+    }
+
+    // Leave the newline before the first dedented statement for the
+    // caller. Blank and comment-only lines do not end an indented body.
+    fun skipIndentedBody(index: int): bool {
+        if (this.position != index || index + 2 >= this.tokens.size ||
+            this.tokens[index + 2].kind() != BOOTSTRAP_TOKEN_LPAREN) return false
+        val close = bootstrapRecoveryClose(this.tokens, index + 2, BOOTSTRAP_TOKEN_RPAREN)
+        if (close < 0 || close + 2 >= this.tokens.size || this.tokens[close + 1].kind() != BOOTSTRAP_TOKEN_COLON ||
+            this.tokens[close + 2].kind() != BOOTSTRAP_TOKEN_NEWLINE) return false
+        val indent = this.tokens[index].begin() - (if (index == 0) 0 else this.tokens[index - 1].end())
+        this.position = close + 2
+        while (!this.at(BOOTSTRAP_TOKEN_END)) {
+            if (this.at(BOOTSTRAP_TOKEN_NEWLINE)) {
+                val next = this.tokens[this.position + 1]
+                if (next.kind() != BOOTSTRAP_TOKEN_NEWLINE &&
+                    next.begin() - this.tokens[this.position].end() <= indent) break
+            }
+            this.position += 1
+        }
+        true
+    }
+
     // Only on a path that already failed, and only two adjacent names.
     // These words are ordinary identifiers in valid programs.
     fun foreignDeclaration(index: int): bool {
@@ -1848,6 +1896,7 @@ class BootstrapParser(
             this.tokens[index + 2].kind() == BOOTSTRAP_TOKEN_LPAREN && (bootstrapCollectSentences || bootstrapEditorRecovery)) {
             this.failAt("TOP_LEVEL_DECLARATION", "Start a function with `fun` and write the type after the parameter name.",
                 token.begin(), token.end(), "For example, `fun twice(n: int): int = n * 2`.")
+            if (this.position == index) this.skipForeignBraces()
         } else if (word == "use" && index + 4 < this.tokens.size &&
             this.tokens[index + 2].kind() == BOOTSTRAP_TOKEN_COLON && this.tokens[index + 3].kind() == BOOTSTRAP_TOKEN_COLON &&
             this.tokens[index + 4].kind() == BOOTSTRAP_TOKEN_IDENTIFIER && (bootstrapCollectSentences || bootstrapEditorRecovery)) {
@@ -1857,13 +1906,9 @@ class BootstrapParser(
             this.failAt("BINDING_KEYWORD", "a binding starts with `val` or `var`",
                 token.begin(), token.end(), "use `val` instead of `$word`, or `var` for a mutable binding")
         } else if (word == "def" && (bootstrapCollectSentences || bootstrapEditorRecovery) &&
-            index + 6 < this.tokens.size && this.tokens[index + 2].kind() == BOOTSTRAP_TOKEN_LPAREN &&
-            this.tokens[index + 3].kind() == BOOTSTRAP_TOKEN_RPAREN && this.tokens[index + 4].kind() == BOOTSTRAP_TOKEN_COLON &&
-            this.tokens[index + 5].kind() == BOOTSTRAP_TOKEN_NEWLINE &&
-            bootstrapTokenText(this.source, this.tokens[index + 6]) == "pass") {
+            this.skipIndentedBody(index)) {
             this.failAt("TOP_LEVEL_DECLARATION", "A function starts with `fun` and uses braces for its body.",
-                token.begin(), token.end(), "An empty function looks like `fun main { }`.")
-            this.position = index + 7
+                token.begin(), token.end(), "Write `fun main { ... }` with the body inside the braces.")
         } else if (word == "function" || word == "def") {
             this.failAt("TOP_LEVEL_DECLARATION", "a function starts with `fun`",
                 token.begin(), token.end(), "use `fun` instead of `$word`")
@@ -3319,6 +3364,17 @@ class BootstrapParser(
         this.parseForHeader(start)
     }
 
+    // Called only on a failed binding or missing `in`. Both `let` and
+    // `const` are legal iteration names in a well-formed loop.
+    fun forOfBinding(i: int): bool {
+        if (!(bootstrapCollectSentences || bootstrapEditorRecovery) || i + 3 >= this.tokens.size ||
+            this.tokens[i + 1].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+            this.tokens[i + 2].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+            bootstrapTokenText(this.source, this.tokens[i + 2]) != "of") return false
+        val prefix = bootstrapTokenText(this.source, this.tokens[i])
+        prefix == "let" || prefix == "const" || prefix == "var"
+    }
+
     fun parseForHeader(start: BootstrapToken): BootstrapExpression {
         // `for (x in xs)`, `for ((a, b) in xs)` (the element taken apart), `for (i, x in xs)` and `for (i, (a, b) in xs)`.
         var name = this.tokens[this.position]
@@ -3327,7 +3383,12 @@ class BootstrapParser(
         if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
             pattern = true
             names = this.parseDestructureNames()
-        } else this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+        } else if (!this.consume(BOOTSTRAP_TOKEN_IDENTIFIER)) {
+            // `var` is a keyword. Consume it like `let` so the same
+            // missing-`in` recovery below diagnoses the whole binding.
+            if (this.forOfBinding(this.position)) this.position += 1
+            else this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+        }
         val indexToken = name
         var indexed = false
         if (this.at(BOOTSTRAP_TOKEN_COMMA)) {
@@ -3355,11 +3416,23 @@ class BootstrapParser(
             }
         }
         if (!this.consume(BOOTSTRAP_TOKEN_IN)) {
-            if (!indexed && !pattern) {
-                val recovered = this.foreignFor(start, true)
-                if (recovered != null) return recovered
+            if (!indexed && !pattern && this.forOfBinding(this.position - 1)) {
+                val prefix = name
+                name = this.tokens[this.position]
+                val item = bootstrapParserShown(bootstrapTokenText(this.source, name))
+                val collection = this.tokens[this.position + 2]
+                val items = if (collection.kind() == BOOTSTRAP_TOKEN_IDENTIFIER)
+                    bootstrapParserShown(bootstrapTokenText(this.source, collection)) else "items"
+                this.failAt("EXPECTED_TOKEN", "A `for` loop binds the element name directly with `in`.",
+                    prefix.begin(), this.tokens[this.position + 1].end(), "Write `for ($item in $items)`.")
+                this.position += 2
+            } else {
+                if (!indexed && !pattern) {
+                    val recovered = this.foreignFor(start, true)
+                    if (recovered != null) return recovered
+                }
+                this.expect(BOOTSTRAP_TOKEN_IN)
             }
-            this.expect(BOOTSTRAP_TOKEN_IN)
         }
         this.skipSeparators()
         val source = this.parseExpression()

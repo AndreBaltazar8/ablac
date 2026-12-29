@@ -65,10 +65,43 @@ for (const [index, [source, place, repair, original]] of cases.entries()) {
   assert.equal(legacy.split('\n')[0], original, legacy)
 }
 
+// The suggested types are themselves valid. A broken declaration after
+// a rejected body must still get its own diagnostic.
+for (const [written, expected] of [['float', 'f64'], ['double', 'f64'], ['boolean', 'bool'], ['String', 'string'], ['number', 'int']]) {
+  const file = dir + '/' + written + '.ab'
+  writeFileSync(file, 'fun f(' + written + ' x) {}\n')
+  const human = check(file, 'human', 1)
+  assert.ok(human.includes('Write `x: ' + expected + '`.'), human)
+  writeFileSync(file, 'fun f(x: ' + expected + ') {}\nfun main {}\n')
+  check(file, 'human', 0)
+}
+for (const keyword of ['const', 'let', 'var']) {
+  const file = dir + '/' + keyword + '.ab'
+  writeFileSync(file, 'fun main { for (' + keyword + ' x of xs) {} }\n')
+  const human = check(file, 'human', 1)
+  assert.equal(human.match(/^error\[/gm)?.length, 1, human)
+  assert.ok(human.includes('for (x in xs)'), human)
+}
+for (const [name, source] of [
+  ['func', 'func add(a int, b int) int {\n    if a > 0 {\n        return a + b\n    }\n    return b\n}'],
+  ['def', 'def main():\n    print("hello")\n\n    if ok:\n        print("bye")'],
+  ['tabs', 'def run(x):\n\tprint(x)\n\tprint(x)']
+]) {
+  const file = dir + '/' + name + '.ab'
+  writeFileSync(file, source + '\nfun broken() -> int { 1 }\n')
+  const human = check(file, 'human', 1)
+  assert.equal(human.match(/^error\[/gm)?.length, 2, human)
+  assert.ok(human.includes('Replace `->`'), human)
+}
+
 const valid = dir + '/valid.ab'
 writeFileSync(valid, `fun fn(and: bool, or: bool): bool = and && or
 fun main: int {
     val not = fn(true, false)
+    val xs = [1]
+    for (let in xs) {}
+    for (const in xs) {}
+    for (of in xs) {}
     val x = 1; val y = ++x
     if (not) 0 else y
 }
