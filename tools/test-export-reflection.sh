@@ -45,5 +45,18 @@ if "$compiler" build "$out/invalid.ab" -o "$out/invalid" > "$out/invalid.log" 2>
     echo 'export reflection: a non-string module identity was accepted' >&2
     exit 1
 fi
+# An export of a function nothing declares names the call, as a value and as a top-level action.
+for call in 'val e = #' '#'; do
+    printf '%s\n' 'import "abla/build"' "${call}exportFunction(\"missing\", \"missing_entry\")" 'fun main: int = 0' > "$out/missing.ab"
+    if "$compiler" --emit-llvm "$out/missing.ab" > /dev/null 2> "$out/missing.log"; then
+        echo 'export reflection: an export of an undeclared function was accepted' >&2
+        exit 1
+    fi
+    grep -A2 'E_EXPORT_SIGNATURE_UNSUPPORTED' "$out/missing.log" | grep -Fq "  --> $out/missing.ab:2:" || {
+        echo "export reflection: ${call}exportFunction has no place" >&2
+        cat "$out/missing.log" >&2
+        exit 1
+    }
+done
 tools/gen-static-libc-symbols.sh "$compiler" --check
 echo 'export reflection: annotation arrays, module sets, aliases, reachability, tiers, cache invalidation and snapshot passed'

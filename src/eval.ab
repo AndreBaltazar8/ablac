@@ -150,7 +150,9 @@ class BootstrapDefinedTarget(
     val sdk: string = "",
     // Extra inputs of the target's shared-library link (absolute paths, one per line), found by the target's build
     // extension at build time (defineTargetLinkInput): an Android extension's NDK archives, for one.
-    val linkInputs: string = ""
+    val linkInputs: string = "",
+    // The `#` call that defined it, as a `source[eval]` line: an error found when the build's targets are put together names it.
+    val place: string = ""
 )
 
 var bootstrapCompileProgramRequestCount: int = 0
@@ -1038,6 +1040,7 @@ fun bootstrapStageDefinedTarget(target: BootstrapDefinedTarget): bool {
     )
     if (valid) valid = Path("$root/$targetIndex.sdk").writeText(target.sdk)
     if (valid) valid = Path("$root/$targetIndex.inputs").writeText(target.linkInputs)
+    if (valid) valid = Path("$root/$targetIndex.place").writeText(target.place)
     if (valid) bootstrapDefinedTargetCount = targetIndex + 1
     if (!valid) {
         Path("$root/$targetIndex.name").remove()
@@ -1049,6 +1052,7 @@ fun bootstrapStageDefinedTarget(target: BootstrapDefinedTarget): bool {
         Path("$root/$targetIndex.libc-free").remove()
         Path("$root/$targetIndex.sdk").remove()
         Path("$root/$targetIndex.inputs").remove()
+        Path("$root/$targetIndex.place").remove()
     }
     valid
 }
@@ -1116,7 +1120,8 @@ fun bootstrapTakeDefinedTargets(): array<BootstrapDefinedTarget> {
             Path("$root/$index.hosted").readText() == "1",
             Path("$root/$index.libc-free").readText() == "1",
             Path("$root/$index.sdk").readText(),
-            Path("$root/$index.inputs").readText()
+            Path("$root/$index.inputs").readText(),
+            Path("$root/$index.place").readText()
         ))
         Path("$root/$index.name").remove()
         Path("$root/$index.triple").remove()
@@ -1127,6 +1132,7 @@ fun bootstrapTakeDefinedTargets(): array<BootstrapDefinedTarget> {
         Path("$root/$index.libc-free").remove()
         Path("$root/$index.sdk").remove()
         Path("$root/$index.inputs").remove()
+        Path("$root/$index.place").remove()
         index = index + 1
     }
     bootstrapDefinedTargetCount = 0
@@ -7953,8 +7959,8 @@ fun bootstrapEvalAtRange(
 }
 
 // What a compiler API call reported without saying where (an error line and no `source[` line after it) is at the call: the places of each
-// operation of compiler.* and the typed queries are many, and this is the one that covers what they leave out. (A call that reports two errors,
-// neither with a place, gives them both the call's one; if the first has a place and the second has none, the second goes without.)
+// operation of compiler.* and the typed queries are many, and this is the one that covers what they leave out. (Only the
+// last error counts: one of its arguments' has its own place before it.)
 @noinline
 fun bootstrapEvalPlaceNewDiagnostics(
     var evaluator: BootstrapEvaluator,
@@ -7962,7 +7968,14 @@ fun bootstrapEvalPlaceNewDiagnostics(
     before: int
 ): void {
     val added = evaluator.diagnostics.slice(before, evaluator.diagnostics.size)
-    if (!bootstrapTextContains(added, "error[") || bootstrapTextContains(added, "source[")) return
+    var last = added.size
+    var found = false
+    while (last > 0 && !found) {
+        last = last - 1
+        found = (last == 0 || added[last - 1] == 10) && last + 6 <= added.size &&
+            added.slice(last, last + 6) == "error["
+    }
+    if (!found || bootstrapTextContains(added.slice(last, added.size), "source[")) return
     bootstrapEvalAtExpression(evaluator, expression)
 }
 
@@ -13890,7 +13903,8 @@ fun bootstrapEvaluateCallCompiler(
                     linker.text,
                     emulation.text,
                     hosted.boolean,
-                    libcFree.boolean
+                    libcFree.boolean,
+                    place = bootstrapCompileSitePlace()
                 )
             )
         }
@@ -14002,7 +14016,8 @@ fun bootstrapEvaluateCallCompiler(
                 // No such function (a name nothing declares): the call that asked for it.
                 else if (evaluator.sourceIdentity != "")
                 "source[export]:${evaluator.sourceIdentity}:${expression.begin}:${if (expression.end > expression.begin) expression.end else expression.begin + 1}\n"
-                else ""
+                // (A top-level action's native code has no source of its own: the action.)
+                else bootstrapCompileSitePlace()
             val problem = if (reflected.integer >= 0 && reflected.integer < evaluator.declarations.size)
                 bootstrapExportTypeProblem(evaluator.declarations, evaluator.declarations[reflected.integer]) else ""
             if (declarationPath == "" && problem != "") {

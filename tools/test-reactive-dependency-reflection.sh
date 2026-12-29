@@ -67,5 +67,23 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     index=$((index + 1))
 done
 
+# A query whose own argument failed, with a place of its own, is placed too.
+cat > "$output_directory/argument.ab" <<'AB'
+import "abla/compiler"
+import "abla/compiler/parser"
+compile fun early(cursor: ParserCursor): SyntaxExpression {
+    val else = parserParseAblaExpression(cursor)
+    typedExpressionReadCount(expression)
+    expression
+}
+#compilerRegisterSubparser("early", early)
+fun main: int = $early(1)
+AB
+if "$compiler" --emit-llvm "$output_directory/argument.ab" >/dev/null 2>"$output_directory/argument.err"; then exit 1; fi
+grep -A2 'E_REACTIVE_DEPENDENCY_UNAVAILABLE' "$output_directory/argument.err" | grep -Fqx "  --> $output_directory/argument.ab:5:5" || {
+    echo 'reactive dependency reflection: a query with a failed argument has no place' >&2
+    cat "$output_directory/argument.err" >&2
+    exit 1
+}
 printf '%s\n' \
     'reactive dependency reflection: direct/transitive paths, aliases, indexes, cells, lifting, diagnostics, and determinism passed'

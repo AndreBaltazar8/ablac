@@ -64,4 +64,14 @@ if "$compiler" --emit-llvm "$directory/action.ab" >/dev/null 2>"$directory/actio
 fi
 grep -F -A2 'error[E_BUILD_TARGET_DEFINITION]' "$directory/action.log" | grep -Fqx "  --> $directory/action.ab:2:2" ||
     { echo 'iOS target: the action has no place' >&2; cat "$directory/action.log" >&2; exit 1; }
+# Two refusals come only once the build's targets are put together, after the call returned.
+for case in 'unsupported object format|"t", "arm64-apple-ios17.0", "macho", "gnu"' "duplicate target|\"x86_64-linux\", \"x86_64-unknown-linux-gnu\", \"elf\", \"none\""; do
+    printf '%s\n' 'import "abla/build"' "#defineTarget(${case#*|}, \"none\", false, false)" 'fun main(): int = 0' > "$directory/late.ab"
+    if "$compiler" build "$directory/late.ab" -o "$directory/late" --no-cache >"$directory/late.log" 2>&1; then
+        echo "iOS target: accepted ${case%%|*}" >&2
+        exit 1
+    fi
+    grep -F -A2 "${case%%|*}" "$directory/late.log" | grep -Fqx "  --> $directory/late.ab:2:2" ||
+        { echo "iOS target: ${case%%|*} has no place" >&2; cat "$directory/late.log" >&2; exit 1; }
+done
 echo 'iOS target: SDK-free device/simulator objects and SDK refusals passed'
