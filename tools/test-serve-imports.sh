@@ -25,10 +25,16 @@ echo 'fun kept(): int = 3' > helper.ab
 printf 'import "helper.ab"\nfun relay(): int = kept()\n' > relay.ab
 
 generation=0
+# The removed module contributes an imported overload set. Keep both
+# providers but resolve the same spelling in a different module afterwards.
+echo 'fun pick(x: int): int = x + 1' > left.ab
+echo 'fun pick(x: string): int = x.size' > right.ab
+both=$'import "left.ab"\nimport "right.ab"'
+printf '%s\nfun choose(): int = pick(2)\n' "$both" > chooser.ab
 first=1
 check_generation() {
     local expression=$1
-    printf 'import "dep.ab"\nimport "relay.ab"\nfun main: int = relay() + %s\n' "$expression" > next
+    printf 'import "dep.ab"\nimport "relay.ab"\n%s\nfun main: int = relay() + %s\n' "${2:-}" "$expression" > next
     mv next main.ab
     if [[ -z $server ]]; then
         setsid env ABLA_CACHE_DIR="$work/watch" "$compiler" serve main.ab >stdout 2>log &
@@ -46,6 +52,7 @@ check_generation() {
     first=$(( $(wc -l <log) + 1 ))
     ABLA_CACHE_DIR="$work/fresh-$generation" ABLA_FAST_PRUNE=0 "$compiler" build --fast --offline main.ab -o fresh 2>expected
     diff -u expected watched
+    cmp fresh build/.abla-serve-*-"$((generation-1))"
 }
 
 check_generation 'value()'
@@ -54,4 +61,6 @@ check_generation '1'
 grep -F 'warning[W_UNUSED_IMPORT]' watched | grep -q 'dep.ab'
 check_generation 'value() + 2'
 test ! -s watched
+check_generation 'value() + choose()' 'import "chooser.ab"'
+check_generation 'value() + pick("text")' "$both"
 echo 'serve import warnings agree with a fresh build'
