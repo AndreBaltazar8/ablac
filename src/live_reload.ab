@@ -133,6 +133,28 @@ trusted fun bootstrapLiveDisposeHeld(): void {
     return
 }
 
+// ORC lowers a JIT-compiled thread-local to a call of `__emutls_get_address`, by that name, and takes a definition in
+// the program before the host's. A program may define it: the compiler's own sources do (emutls_export.ab). That copy
+// cannot serve the JIT: it finds the calling thread's table through a thread-local of its own, which is native in a
+// built program but here is one more call of `__emutls_get_address`, so it would call itself without end. The program's
+// function gets another name instead: its own callers follow, and the thread-locals reach the host's, whose own are
+// native. A reload declares what the program already defines (bootstrapLlvmLiveCut), so its declaration is renamed
+// too; one the program never defined is left alone, as it means the host's. The same holds on macOS: these are LLVM
+// names, to which LLVM adds the platform's leading underscore later, for the call it makes as well.
+private trusted fun bootstrapRunRenameEmutls(module: i64*): void {
+    val name = "__emutls_get_address"
+    // An `@export` is an alias of its function; a reload's declaration is a function.
+    var own = LLVMGetNamedGlobalAlias(module, name, name.size)
+    if (pointerIsNull(own)) {
+        own = LLVMGetNamedFunction(module, name)
+        if (pointerIsNull(own)) return
+        if (LLVMIsDeclaration(own) != 0 && !bootstrapLlvmLiveIsDefined(name)) return
+    }
+    val renamed = "abla_program_emutls_get_address"
+    LLVMSetValueName2(own, renamed, renamed.size)
+    return
+}
+
 // Keep LLJIT's default target machine. A template built through LLVM's C API
 // loses emulated TLS and JITLink cannot load the resulting TLS relocations.
 // For explicit --fast only, request fast instruction selection per definition
@@ -188,6 +210,7 @@ private fun bootstrapLiveKeepGeneration(): void {
 trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string): LlvmOrcGeneration {
     val context = bootstrapLlvmHeldContext
     val module = bootstrapLlvmHeldModule
+    bootstrapRunRenameEmutls(module)
     val fast = passes == llvmPassesFast()
     if (fast) {
         val options = LLVMCreatePassBuilderOptions()

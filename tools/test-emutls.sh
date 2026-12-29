@@ -38,6 +38,25 @@ for round in compiled cached; do
     [[ $result == *"jit emutls threads ok"* ]] || { echo "emutls (run, threads, $round): $result" >&2; exit 1; }
     printf '%s\n' "$result" | grep 'jit threads' || true
 done
+# A program that exports its own __emutls_get_address, as the compiler does (`ablac run src/orc_main.ab`): the JIT's
+# thread-locals still take the host's. The program edits and reloads its own copy; twice from the same source, so the second
+# run starts from the object cache. Two forms of the export: an alias of the function, and a function of its own (jit-own.ab).
+own=$out/jit-own.ab
+cp tests/cases/emutls/jit-own.ab "$out/jit-own-alias.ab"
+sed 's|(control) // form-marker$|(control + lateZero) // form-marker|' tests/cases/emutls/jit-own.ab > "$out/jit-own-function.ab"
+! cmp -s "$out/jit-own-alias.ab" "$out/jit-own-function.ab" || { echo "emutls: no form-marker in jit-own.ab" >&2; exit 1; }
+for mode in "--live --o1" "--live --fast" "--no-live --o1" "--no-live --fast"; do
+    expected="jit own emutls ok (reloaded)"
+    [[ $mode != --no-live* ]] || expected="jit own emutls ok (no reload)"
+    for round in alias-compiled alias-cached function-compiled function-cached; do
+        cp "$out/jit-own-${round%-*}.ab" "$own"
+        status=0
+        # shellcheck disable=SC2086
+        result=$("$compiler" run $mode "$own" -- "$own" 2>&1) || status=$?
+        [[ $status -eq 42 && $result == *"$expected"* ]] ||
+            { echo "emutls (run, own export, $mode, $round): exit $status: $result" >&2; exit 1; }
+    done
+done
 # Threads the runtime did not start: waves of 8 short-lived pthreads of a C driver call an export that uses the emulated
 # thread-locals; the library's live heap bytes after the waves and a sweep (abla_emutls_reclaim) must be those before them
 # (0 left). On macOS a pthread key's destructor frees each thread's table as the thread ends (0 waiting before the sweep too);

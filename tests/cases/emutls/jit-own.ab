@@ -1,0 +1,90 @@
+// Run with `ablac run`: a program that exports its own `__emutls_get_address`, as the compiler's own sources do. The
+// JIT's thread-locals must be served by the host's: this program's copy reads a thread-local itself, and would call
+// itself without end (the run died with "stack overflow" before main). Checked from main and from a second thread:
+// - an ordinary thread-local of the program holds each thread's own value;
+// - the program's calls of its own export still reach its own copy (the count of its indexes moves), by the function
+//   and by the C name;
+// - both again after a live reload that redefines the function using them (tools/test-emutls.sh passes the path of a
+//   copy of this file, which the program edits). A run without live mode checks the first two only.
+// Exits 42 when every check passed.
+import "abla/io"
+import "abla/live"
+import "abla/runtime/emutls"
+import "abla/runtime/scalar"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/process"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+private noescape extern:"c" fun __emutls_get_address(control: int): int
+
+@export("__emutls_get_address")
+trusted fun ownGetAddress(control: int): int = emutlsGetAddress(control) // form-marker
+
+// Not known before main. tools/test-emutls.sh also runs a copy whose export reads it: that export needs the program's
+// initialization, so it is a function of its own, which calls by the C name reach, and not an alias of ownGetAddress.
+val lateZero: int = linuxArgumentCount() / 1000000
+
+trusted fun ownCell(): int = nativeThreadLocalBytes("\x05\x00\x00\x00\x00\x00\x00\x00")
+
+// A control block of eight zero bytes (never freed: the test is short).
+trusted fun makeControl(): int {
+    val control = ablaRuntimePointerAddress(ablaUnsafeAllocate(32))
+    ablaUnsafeSetMemory(nativePointerFromAddress(control), 0, 32)
+    ablaRuntimeStoreI64(control, 8)
+    ablaRuntimeStoreI64(control + 8, 8)
+    control
+}
+
+// 0, or the number of the check that failed.
+trusted fun visit(tag: int, expected: int): int {
+    val generation = 1 // generation-marker
+    // The cell starts at 5 in every thread and then keeps what this thread's last visit left.
+    val before = ablaRuntimeLoadI64(ownCell())
+    if (before != 5 && before != tag) return 1
+    ablaRuntimeStoreI64(ownCell(), tag)
+    if (ablaRuntimeLoadI64(ownCell()) != tag) return 2
+    val indexes = emutlsIndexCount()
+    val first = makeControl()
+    val address = ownGetAddress(first)
+    if (address == 0 || ownGetAddress(first) != address) return 3
+    val second = makeControl()
+    val named = __emutls_get_address(second)
+    if (named == 0 || named == address || ownGetAddress(second) != named) return 4
+    // The host's copy counts in the host's memory: only calls of the program's own move this one.
+    if (emutlsIndexCount() != indexes + 2) return 5
+    if (generation != expected) return 6
+    0
+}
+
+fun both(name: string, generation: int): bool {
+    val own = visit(7, generation)
+    val shared = generation
+    val other = thread { visit(9, shared) }
+    val second = await other
+    // The second thread wrote its own cell, not this one's.
+    val again = visit(7, generation)
+    println("$name: main $own, thread $second, main again $again")
+    own == 0 && second == 0 && again == 0
+}
+
+fun main: int {
+    if (!both("first", 1)) return 1
+    if (!liveAvailable()) {
+        println("jit own emutls ok (no reload)")
+        return 42
+    }
+    val path = linuxArgument(linuxArgumentCount() - 1)
+    val source = Path(path).readText()
+    val marker = "// generation-" + "marker"
+    if (!Path(path).writeText(source.replace("= 1 $marker", "= 2 $marker"))) return 2
+    val applied = liveReload()
+    if (!applied.applied() || !applied.message.contains("visit")) {
+        println("reload: ${applied.message}")
+        return 3
+    }
+    if (!both("reloaded", 2)) return 4
+    println("jit own emutls ok (reloaded)")
+    42
+}
