@@ -58,7 +58,8 @@ twice fast "$json" --fast
 twice keep-text "$json" ABLA_KEEP_LLVM_TEXT=1 --fast
 twice out-of-process "$json" ABLA_LLVM_OUT_OF_PROCESS=1 --fast
 twice partitioned "$work/partitioned.ab" ABLA_KEEP_LLVM_TEXT=1 --fast --sidecar
-compgen -G "partitioned.1/app.o.part.*.o" > /dev/null || fail "the partitioned build made no partitions"
+# (The parts' objects are private to the build; their text stays beside the output.)
+compgen -G "partitioned.1/app.o.part.*.ll" > /dev/null || fail "the partitioned build made no partitions"
 
 # The same output again after one function changes: the unchanged partitions come from the cache.
 count() { find "$work/cache" -name 'native-partition-*.o' | wc -l; }
