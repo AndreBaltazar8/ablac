@@ -76,9 +76,35 @@ fun main {
 
 `Html.render()` emits the tree as HTML. It escapes ordinary text and dynamic
 attribute values. Literal text and quoted attributes retain authored character
-references. A child expression of type `Html` inserts its subtree. Use
-`ablaHtmlRaw(markup)` to insert a trusted, already-rendered fragment verbatim;
-it is the only way to.
+references. A child expression of type `Html` inserts its subtree.
+
+For a list of children, pass the `array<Html>` to `ablaHtmlElement` and
+insert the parent as one child. The rows stay in the tree and each cell's
+text is escaped when you render the table.
+
+```abla run
+import "abla/html"
+import "abla/test"
+
+fun table(rows: array<Html>): Html {
+    val body = ablaHtmlElement("tbody", rows)
+    $html <table>{body}</table>
+}
+
+fun main: int {
+    val rows: array<Html> = []
+    expectEqual(table(rows).render(), "<table><tbody></tbody></table>")
+    for (name in ["A&B", "<b>"]) rows.append($html <tr><td>{name}</td></tr>)
+    val page = table(rows)
+    expectEqual(page.render(), "<table><tbody><tr><td>A&amp;B</td></tr><tr><td>&lt;b&gt;</td></tr></tbody></table>")
+    expectEqual(page.querySelector("td").render(), "<td>A&amp;B</td>")
+    testsPassed()
+}
+// output:
+// 3 checks, 0 failed
+```
+
+Use `ablaHtmlRaw(markup)` only for trusted, already-rendered markup.
 Void elements such as `img` and `meta` have no closing tag. SVG and MathML elements
 can use the self-closing syntax inside their corresponding roots.
 
