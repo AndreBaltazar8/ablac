@@ -18,17 +18,14 @@ fail() {
     echo "build same bytes: $1" >&2
     exit 1
 }
-# The 72-function program of tools/test-native-partition-cache.sh, with its first function's constant.
 partitioned_source() {
-    printf 'fun partitionFunction0(value: int): int = value + %s\n' "$1"
-    for index in $(seq 1 71); do printf 'fun partitionFunction%s(value: int): int = value * %s\n' "$index" "$index"; done
-    # (Each a function value, chosen in one place: a module past 2 MiB of LLVM text is not partitioned.)
-    printf 'fun partitionPick(index: int): (int) -> int = when (index) {\n'
-    for index in $(seq 1 70); do printf '    %s -> partitionFunction%s\n' "$index" "$index"; done
-    printf '    else -> partitionFunction71\n}\n'
-    printf 'fun partitionSum(value: int): int {\n    var sum = 0\n    for (index in 1 until 72) sum = sum + partitionPick(index)(value)\n    sum\n}\n'
-    printf '\nfun partitionCaller(value: int): int = partitionFunction0(value) + 40\n'
-    printf 'fun main: int = if (partitionSum(1) == 2556) partitionCaller(2 - %s) else 0\n' "$1"
+    # Give the partitioner more than 64 boxed wrappers (32 per bucket).
+    # Nullary function values keep the LLVM text below the 2 MiB limit.
+    for index in $(seq 1 66); do printf 'fun f%s: int = %s\n' "$index" "$index"; done
+    printf 'fun pick(i: int): () -> int = when (i) {\n'
+    for index in $(seq 1 65); do printf '    %s -> f%s\n' "$index" "$index"; done
+    printf '    else -> f66\n}\n'
+    printf 'fun main: int {\n    var sum = %s\n    for (i in 1 until 67) sum += pick(i)()\n    sum - 2170\n}\n' "$1"
 }
 partitioned_source 1 > partitioned.ab
 
