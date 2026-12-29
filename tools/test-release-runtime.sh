@@ -58,10 +58,18 @@ taken=$(grep -o 'release-runtime.hit:[0-9]*' "$scratch/a.bin.trace" | cut -d: -f
 objects=("$scratch"/a/release-runtime-v1/*/runtime.o)
 [[ ${#objects[@]} == 1 && -s ${objects[0]} ]] || fail 'no runtime object in the cache'
 
+source "$root/tools/cache-member-recovery.sh"
+recover_runtime() {
+    ABLA_CACHE_DIR="$scratch/a" ABLA_RELEASE_RUNTIME_OBJECT=1 \
+        "$compiler" build "$scratch/main.ab" -o "$scratch/repaired" &&
+        cmp "$scratch/a.bin" "$scratch/repaired"
+}
+
 # One definition each: the program's object (the cached whole-program object that links the runtime) defines none of the
 # runtime variables the runtime object defines, and uses some of them.
 programs=("$scratch"/a/*.release-runtime.o)
 [[ ${#programs[@]} == 1 && -s ${programs[0]} ]] || fail "expected one program object built against the runtime, found ${#programs[@]}"
+check_cache_member "${programs[0]}" "${objects[0]}" recover_runtime
 writable() { nm --defined-only "$1" | awk '$2 ~ /^[dDbB]$/ && $3 ~ /^abla_global_/ { print $3 }' | sort -u; }
 writable "${objects[0]}" > "$scratch/object.globals"
 writable "${programs[0]}" > "$scratch/program.globals"

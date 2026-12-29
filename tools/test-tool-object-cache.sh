@@ -105,11 +105,23 @@ runs program
 [[ $(llc_runs) == 3 ]] || fail "another llc reused the first llc's LTO object"
 [[ $(count '*.lto-v2-*.o') == 2 ]] || fail "another llc kept no LTO object of its own"
 
+source "$project_root/tools/cache-member-recovery.sh"
+recover_lto() {
+    build -o program
+    [[ ! -s build.log ]] && cmp program.first program
+}
+# Use a fresh cache to select just the current tool's entry.
+rm -rf build/.abla-cache
+build -o program
+members=(build/.abla-cache/*.lto-v2-*.o)
+modules=(build/.abla-cache/native-*.ll)
+check_cache_member "${members[0]}" program.first recover_lto
+check_cache_member "${modules[0]}" main.ab recover_lto
+
 if $darwin; then
     [[ $(count 'darwin-adapter-v1-*.o') == 1 ]] || fail "no cached Darwin adapter object"
     adapter=$(find build/.abla-cache -maxdepth 1 -name 'darwin-adapter-v1-*.o')
     cmp -s program.host.o "$adapter" || fail "the build did not link the cached adapter"
-    source "$project_root/tools/cache-member-recovery.sh"
     recover_adapter() {
         build -o program
         [[ ! -s build.log ]] && cmp program.first program

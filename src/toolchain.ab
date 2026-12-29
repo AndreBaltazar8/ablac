@@ -6351,24 +6351,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         metadata = bootstrapNativeMetadata(Path(cacheSourcePath).readText(), sourceIdentity)
         cached = metadata.size != 0
     }
-    if (cached && wholeProgramHeld && metadata[1] == "0") {
-        // A frontend record alone would rebuild through textual opt instead
-        // of the original held-module optimizer. Require its compiled LTO
-        // member; a failed/interrupted build or a missing member starts over.
-        val compiled = bootstrapToolObjectCachePath(
-            "$cacheStem.lto-v2",
-            "${target.llvmTriple}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("opt"))}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("llc"))}\n${bootstrapToolIdentity(if (macTarget) macClang else "clang")}\n$macSdkRoot"
-        )
-        var compiledInfo = Path(compiled).info()
-        if ((!compiledInfo.isFile() || compiledInfo.size <= 0) &&
-            collector.directory != "" && !collector.seed) {
-            compiledInfo = Path("$compiled.release-collector.o").info()
-        }
-        if ((!compiledInfo.isFile() || compiledInfo.size <= 0) && bootstrapReleaseRuntimeDirectory != "") {
-            compiledInfo = Path("$compiled.release-runtime.o").info()
-        }
-        if (!compiledInfo.isFile() || compiledInfo.size <= 0) cached = false
-    }
     var status = 1
     // Empty means an external compiler, linker, or archiver owns the status.
     // Compiler, capability, and filesystem failures already have a more
@@ -6393,6 +6375,42 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             bootstrapNativeObjectKey(objectPath) == metadata[7]
         if (!cached) Path(objectPath).remove()
     }
+    if (cached && ltoEligible) {
+        if (compilerBitcodeCandidate && metadata[1] == "1" && Path(cacheBitcodePath).exists()) {
+            // No downstream stage consumes the bitcode on this object hit.
+            staleLlvm = true
+        } else cached = bootstrapCacheRead(cacheLlvmPath, llvmPath)
+    }
+    // The LTO object is a function of the cached module and the tools that prepare
+    // and compile it: a cache hit takes the one its entry's first build made
+    // instead of preparing and compiling the module again.
+    var ltoCache = ""
+    if (ltoEligible && cacheEnabled && compileInputsCacheable) {
+        ltoCache = bootstrapToolObjectCachePath(
+            "$cacheStem.lto-v2",
+            "${target.llvmTriple}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("opt"))}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("llc"))}\n${bootstrapToolIdentity(if (macTarget) macClang else "clang")}\n$macSdkRoot"
+        )
+    }
+    // A split module's object needs the collector at the final link. A
+    // separate filename restores that decision on an atomic cache hit.
+    val collectorCache = "$ltoCache.release-collector.o"
+    var ltoReused = false
+    if (cached && metadata[1] == "0" && ltoCache != "") {
+        if (collector.directory != "" && !collector.seed) {
+            collector.used = bootstrapCacheRead(collectorCache, ltoObjectPath)
+            ltoReused = collector.used
+        }
+        // A module that took from the prebuilt release runtime links its object: so named in the cache too.
+        if (!ltoReused && bootstrapReleaseRuntimeDirectory != "") {
+            ltoReused = bootstrapCacheRead("$ltoCache.release-runtime.o", ltoObjectPath)
+            if (ltoReused) bootstrapReleaseRuntimeLinkObject = Path(bootstrapReleaseRuntimeDirectory).child("runtime.o").text
+        }
+        if (!ltoReused) ltoReused = bootstrapCacheRead(ltoCache, ltoObjectPath)
+    }
+    // A held build cannot fall back to textual optimization without
+    // changing the emitted bytes. Check the actual object before dropping
+    // frontend state, so a failed read follows the original cold path.
+    if (cached && wholeProgramHeld && metadata[1] == "0" && !ltoReused) cached = false
     if (cached) {
         // (A hit parses nothing: the tokens its graph's loading kept go now.)
         bootstrapLexMemoEnd()
@@ -6403,14 +6421,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         abiManifest = metadata[5]
         if (metadata[6] != "") linuxPrintStandardError(bootstrapCommandLineDiagnostics(metadata[6]))
         status = 0
-        if (ltoEligible) {
-            if (compilerBitcodeCandidate && linkLlvm && Path(cacheBitcodePath).exists()) {
-                // Its cached object is already built. No downstream stage
-                // needs the input module on this cache hit.
-                staleLlvm = true
-            } else status = bootstrapPublishCacheFile(cacheLlvmPath, llvmPath)
-        }
-        if (status != 0) failureKind = "io"
     }
     if (!cached) {
         // The runtime key identifies the transformed source. A program
@@ -6830,7 +6840,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 if (cacheStatus == 0 && ltoEligible) cacheStatus =
                     if (compilerBitcode)
                         bootstrapPublishCacheFile(compilerBitcodePath, cacheBitcodePath)
-                    else bootstrapPublishCacheFile(llvmPath, cacheLlvmPath)
+                    else if (bootstrapCachePublish(cacheLlvmPath, llvmPath)) 0 else 145
                 if (cacheStatus == 0) {
                     val objectKey = if (objectSkipped) "-" else bootstrapNativeObjectKey(objectPath)
                     val record = bootstrapEncodeNativeMetadata([
@@ -7066,40 +7076,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             }
         }
     }
-    // The LTO object is a function of the cached module and the tools that prepare
-    // and compile it: a cache hit takes the one its entry's first build made
-    // instead of preparing and compiling the module again.
-    var ltoCache = ""
-    if (ltoEligible && !linkLlvm && cacheEnabled && compileInputsCacheable) {
-        ltoCache = bootstrapToolObjectCachePath(
-            "$cacheStem.lto-v2",
-            "${target.llvmTriple}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("opt"))}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("llc"))}\n${bootstrapToolIdentity(if (macTarget) macClang else "clang")}\n$macSdkRoot"
-        )
-    }
-    // A split module's object needs the collector at the final link. A
-    // separate filename restores that decision on an atomic cache hit.
-    val collectorCache = "$ltoCache.release-collector.o"
-    var ltoReused = false
-    if (status == 0 && cached && ltoCache != "") {
-        if (collector.directory != "" && !collector.seed && !hostImports) {
-            val splitInfo = Path(collectorCache).info()
-            collector.used = splitInfo.isFile() && splitInfo.size > 0 &&
-                bootstrapCopyNativeObject(collectorCache, ltoObjectPath) == 0
-            ltoReused = collector.used
-        }
-        // A module that took from the prebuilt release runtime links its object: so named in the cache too.
-        if (!ltoReused && bootstrapReleaseRuntimeDirectory != "") {
-            val runtimeInfo = Path("$ltoCache.release-runtime.o").info()
-            ltoReused = runtimeInfo.isFile() && runtimeInfo.size > 0 &&
-                bootstrapCopyNativeObject("$ltoCache.release-runtime.o", ltoObjectPath) == 0
-            if (ltoReused) bootstrapReleaseRuntimeLinkObject = Path(bootstrapReleaseRuntimeDirectory).child("runtime.o").text
-        }
-        if (!ltoReused) {
-            val ltoCacheInfo = Path(ltoCache).info()
-            ltoReused = ltoCacheInfo.isFile() && ltoCacheInfo.size > 0 &&
-                bootstrapCopyNativeObject(ltoCache, ltoObjectPath) == 0
-        }
-    }
     // A Linux executable is one module holding the runtime, so optimizing it as a whole
     // program needs no linker: see bootstrapOptimizeWholeProgram.
     val wholeProgram = ltoEligible && !linkLlvm && target.objectFormat == "elf"
@@ -7108,8 +7084,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             target.llvmTriple, ltoPreparedPath, ltoObjectPath, abiManifest, collector, !hostImports
         ) else bootstrapOptimizeWholeProgram(llvmPath, ltoPreparedPath, ltoObjectPath, abiManifest)
         if (status == 0 && ltoCache != "" && Path(cacheDirectory).createDirectories()) {
-            bootstrapPublishCacheFile(ltoObjectPath, if (collector.used) collectorCache
-                else if (bootstrapReleaseRuntimeLinkObject != "") "$ltoCache.release-runtime.o" else ltoCache)
+            bootstrapCachePublish(if (collector.used) collectorCache
+                else if (bootstrapReleaseRuntimeLinkObject != "") "$ltoCache.release-runtime.o" else ltoCache, ltoObjectPath)
         }
     }
     if (status == 0 && collector.used) bootstrapFrontendTraceMemory("release-collector.hit")
@@ -7153,7 +7129,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         compileLtoProgram.argument(ltoObjectPath)
         status = bootstrapRunTool(compileLtoProgram)
         if (status == 0 && ltoCache != "" && Path(cacheDirectory).createDirectories()) {
-            bootstrapPublishCacheFile(ltoObjectPath, ltoCache)
+            bootstrapCachePublish(ltoCache, ltoObjectPath)
         }
     }
     // A Mach-O image has no DWARF of its own: its debug map names the object it was linked from (N_OSO), which debuggers

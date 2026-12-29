@@ -66,6 +66,14 @@ grep -Fq "release-collector.hit" "$out/hello1.log" || fail "hello did not use th
 [[ $("$out/hello1") == hello ]] || fail "hello did not print hello"
 hello hello2 cache2
 cmp -s "$out/hello1" "$out/hello2" || fail "two builds of hello differ"
+source tools/cache-member-recovery.sh
+recover_collector() {
+    env -i PATH="$PWD/$out/empty" HOME="$PWD/$out" ABLA_CACHE_DIR="$PWD/$out/cache1" \
+        "$PWD/$pkg/bin/ablac" build tests/cases/libc-imports/hello.ab -o "$out/repaired" &&
+        cmp "$out/hello1" "$out/repaired"
+}
+collector_members=("$out"/cache1/*.release-collector.o)
+check_cache_member "${collector_members[0]}" "$pkg/share/abla/release-collector-v1/collector.o" recover_collector
 hello hello-hit cache1
 cmp "$out/hello1" "$out/hello-hit"
 grep -Fq "release-collector.hit" "$out/hello-hit.log" || fail "cached hello did not use the packaged collector"
