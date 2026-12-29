@@ -7047,24 +7047,32 @@ class BootstrapLowerer(
             result = "void"
         }
         if (expression.kind == "identifier") {
-            if (this.isParameter(expression.text)) {
-                result = this.lowerParameterType(expression.text)
-            } else if (this.isLocal(expression.text)) {
-                result = this.lowerLocalType(expression.text)
-            } else if (this.isGlobal(expression.text)) {
-                result = this.lowerGlobalValueType(expression.text)
-            } else if (this.isField(expression.text)) {
-                result = this.lowerFieldType(this.currentOwner, expression.text)
-            } else if (this.isFunction(expression.text)) {
-                result = this.lowerFunctionType(expression.text)
-            } else if (expression.text == "retry") {
+            val name = expression.text
+            val local = this.visibleLocal(name, false)
+            if (local >= 0 || this.parameterNamed(name)) {
+                val metadata = if (local >= 0) this.lowerLocalMetadataType(name, local)
+                    else this.lowerParameterMetadataType(name)
+                // Delegation takes precedence over a binding refinement.
+                val storage = if (local >= 0) this.localStorage[local] else name
+                val refined = this.lowerRefinedType(storage)
+                result = if (bootstrapIsDelegatedType(metadata))
+                    bootstrapDelegatedExposedType(metadata)
+                    else if (refined != "unknown") refined else metadata
+            } else if (this.isGlobal(name)) {
+                result = this.lowerGlobalValueType(name)
+                if (!this.isField(name)) {
+                    val metadata = this.lowerGlobalMetadataType(name)
+                    if (bootstrapIsDelegatedType(metadata)) {
+                        result = bootstrapDelegatedExposedType(metadata)
+                    }
+                }
+            } else if (this.isField(name)) {
+                result = this.lowerFieldType(this.currentOwner, name)
+            } else if (this.isFunction(name)) {
+                result = this.lowerFunctionType(name)
+            } else if (name == "retry") {
                 result = "never"
-            } else result = this.lowerFunctionResultType(expression.text)
-            if (this.lowerNameIsDelegated(expression.text)) {
-                result = bootstrapDelegatedExposedType(
-                    this.lowerDelegatedMetadataType(expression.text)
-                )
-            }
+            } else result = this.lowerFunctionResultType(name)
         }
         if (expression.kind == "delegate.project" &&
             expression.children.size == 1 &&
@@ -7581,17 +7589,16 @@ class BootstrapLowerer(
         this.currentScope = previous
     }
 
-    // A parameter is the name's binding unless a local of a nested block,
-    // still in scope, shadows it.
-    fun isParameter(name: string): bool {
-        var found = false
-        var index = 0
-        while (index < this.parameters.size) {
-            if (this.parameters[index] == name) found = true
-            index = index + 1
+    // Raw membership for callers that already looked for a shadowing local.
+    fun parameterNamed(name: string): bool {
+        for (parameter in this.parameters) {
+            if (parameter == name) return true
         }
-        found && !this.isLocal(name)
+        false
     }
+
+    fun isParameter(name: string): bool =
+        this.parameterNamed(name) && !this.isLocal(name)
 
     fun isCapturedParameter(name: string): bool {
         var found = false
@@ -11162,7 +11169,16 @@ fun bootstrapLowerIdentifier(
     initial: int
 ): int {
     var result = initial
-    if (lowerer.lowerNameIsDelegated(expression.text)) {
+    val name = expression.text
+    val local = lowerer.visibleLocal(name, false)
+    val parameter = local < 0 && lowerer.parameterNamed(name)
+    val field = local < 0 && !parameter && lowerer.isField(name)
+    val global = local < 0 && !parameter && !field && lowerer.isGlobal(name)
+    val metadata = if (local >= 0) lowerer.lowerLocalMetadataType(name, local)
+        else if (parameter) lowerer.lowerParameterMetadataType(name)
+        else if (global) lowerer.lowerGlobalMetadataType(name)
+        else "unknown"
+    if (bootstrapIsDelegatedType(metadata)) {
         result = if (bootstrapLazyReadCached(lowerer, expression.text)) bootstrapLowerLazyRead(lowerer, expression)
         else lowerer.emitDelegatedMethod(
             expression.text,
@@ -11171,9 +11187,7 @@ fun bootstrapLowerIdentifier(
             expression.begin,
             expression.end
         )
-    } else if (lowerer.isField(expression.text) &&
-        !lowerer.isParameter(expression.text) &&
-        !lowerer.isLocal(expression.text)) {
+    } else if (field) {
         val receiver = lowerer.emit(
             "parameter.load",
             -1,
@@ -11190,23 +11204,19 @@ fun bootstrapLowerIdentifier(
             expression.text,
             expression
         )
-    } else if (lowerer.isParameter(expression.text) ||
-               lowerer.isLocal(expression.text) ||
-               lowerer.isGlobal(expression.text)) {
-        val opcode =
-            if (lowerer.isParameter(expression.text)) "parameter.load"
-            else if (lowerer.isLocal(expression.text)) "local.load"
-            else "global.load"
-        val storage =
-            if (opcode == "local.load") lowerer.storageFor(expression.text)
-            else expression.text
-        result = lowerer.emit(opcode, -1, -1, storage)
-        if ((opcode == "local.load" &&
-             lowerer.localIsCell(expression.text)) ||
-            (opcode == "parameter.load" &&
-             lowerer.isCapturedParameter(expression.text))) {
+    } else if (local >= 0) {
+        result = lowerer.emit("local.load", -1, -1, lowerer.localStorage[local])
+        if (local < lowerer.localTypes.size &&
+            bootstrapIsCaptureCellType(lowerer.localTypes[local])) {
             result = lowerer.emit("cell.get", result, -1, "")
-        } else result = result
+        }
+    } else if (parameter) {
+        result = lowerer.emit("parameter.load", -1, -1, name)
+        if (lowerer.isCapturedParameter(name)) {
+            result = lowerer.emit("cell.get", result, -1, "")
+        }
+    } else if (global) {
+        result = lowerer.emit("global.load", -1, -1, name)
     } else if (lowerer.isFunction(expression.text)) {
         result = lowerer.emit("function.ref", -1, -1, expression.text)
     } else if (expression.text == "retry") {
