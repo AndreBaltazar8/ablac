@@ -21,9 +21,10 @@ class NativeDownload(val bytes: string, val error: string)
 /// Carries a parsed download host and request target, or a URL validation error.
 class NativeUrl(val host: string, val target: string, val error: string)
 /// Adds archive download guidance to generic download failure and timeout messages and returns other errors unchanged.
-fun nativeDownloadDiagnostic(error: string): string = if (error == "download failed" ||
-    error ==
-    "download timeout") "$error; proxies are not supported. Download the archive by other means and use --archive PATH" else error
+fun nativeDownloadDiagnostic(error: string): string = if (error.startsWith("download failed") ||
+    error == "download timeout")
+    "$error. One possible cause is a network that requires a proxy. Download the archive separately and use --archive PATH."
+    else error
 /// Formats a cleanup error with the temporary download and remaining installation artifacts.
 fun nativeDownloadCleanupError(temporary: string, installed: CompanionExtractResult): string {
     var details = "download cleanup: $temporary"
@@ -227,19 +228,23 @@ fun nativeDownloadTo(url: string, output: SecureFile, timeoutMilliseconds: int =
     val deadline = linuxMonotonicMilliseconds() + timeoutMilliseconds
     var current = url
     var redirects = 0
+    var retries = 0
     while (redirects <= 5) {
         val parsed = nativeDownloadUrl(current, redirects == 0)
         if (parsed.error != "") return parsed.error
         val remaining = deadline - linuxMonotonicMilliseconds()
         if (remaining <= 0) return "download timeout"
         val result = installerHttpsResponse(parsed.host, parsed.target, output, 536870912,
-            if (remaining < 5000) remaining else 5000, deadline)
+            if (remaining < 5000) remaining else 5000, deadline, retriesUsed = retries)
         if (result.error != "") {
             if (result.error == "disk_full") return "disk_full"
             if (result.error == "timeout") return "download timeout"
             if (result.error == "limit") return "download limit"
-            return "download failed"
+            if (result.error == "write") return "download temporary write"
+            if (result.error == "invalid") return "invalid download response"
+            return result.error
         }
+        retries = result.retries
         if (result.status == 200) return ""
         if (result.status != 301 && result.status != 302 && result.status != 303 &&
             result.status != 307 && result.status != 308) return "HTTP ${result.status}"

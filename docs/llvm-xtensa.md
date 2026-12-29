@@ -100,6 +100,11 @@ From a packaged toolchain use its absolute path, without adding the companion's
 /path/to/abla-toolchain/bin/abla-install-xtensa --verify
 ```
 
+If a connection or TLS handshake fails or the transfer is interrupted, the
+installer retries up to twice within the original 30 seconds. Each retry
+starts with an empty file. A refused certificate, an HTTP error, a size
+limit or a hash mismatch stops the download without a retry.
+
 HTTP proxies are not supported. If `HTTPS_PROXY`, `https_proxy` or `ALL_PROXY`
 is set, download the host archive by other means and add
 `--archive /path/to/the-host-archive.tar.gz`. The

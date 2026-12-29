@@ -4,6 +4,8 @@ import "abla/http"
 import "abla/tls/pure"
 import "abla/fs/secure"
 import "abla/text"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
 
 /// Carries stream bytes, end-of-input status or a read error.
 class InstallerHttpChunk(val data: string, val eof: bool, val error: string = "")
@@ -13,9 +15,10 @@ resource interface InstallerHttpSource {
     fun readChunk(maximum: int): InstallerHttpChunk
 }
 /// Carries the HTTP response status, redirect location and any streaming error.
-class InstallerHttpResult(val status: int, val location: string, val error: string)
+class InstallerHttpResult(val status: int, val location: string, val error: string,
+    val retries: int = 0)
 private class InstallerHttpCursor(var input: string = "", var position: int = 0,
-    var eof: bool = false, var error: string = "")
+    var eof: bool = false, var error: string = "", var shortRead: bool = false, var status: int = 0)
 
 private fun InstallerHttpCursor.fill(var source: InstallerHttpSource): bool {
     if (this.position < this.input.size) return true
@@ -32,7 +35,7 @@ private fun InstallerHttpCursor.fill(var source: InstallerHttpSource): bool {
     part.data.size > 0
 }
 private fun InstallerHttpCursor.byte(var source: InstallerHttpSource): int {
-    if (!this.fill(source)) return -1
+    if (!this.fill(source)) { this.shortRead = true; return -1 }
     val result = int(this.input[this.position])
     this.position += 1
     result
@@ -99,7 +102,10 @@ private fun installerWriteBody(var cursor: InstallerHttpCursor, var source: Inst
     var left = count
     while (left > 0) {
         val part = cursor.take(source, if (left < 65536) left else 65536)
-        if (part.size == 0) return if (cursor.error == "") "invalid" else cursor.error
+        if (part.size == 0) {
+            cursor.shortRead = true
+            return if (cursor.error == "") "invalid" else cursor.error
+        }
         val error = output.writeChecked(part)
         if (error != "") return error
         left -= part.size
@@ -112,7 +118,11 @@ private fun installerWriteBody(var cursor: InstallerHttpCursor, var source: Inst
 fun installerHttpResponse(var source: InstallerHttpSource, output: SecureFile,
     maximumBody: int): InstallerHttpResult {
     if (maximumBody < 0 || output.descriptor < 0) return InstallerHttpResult(0, "", "invalid")
-    val cursor = InstallerHttpCursor()
+    installerReadResponse(source, output, maximumBody, InstallerHttpCursor())
+}
+
+private fun installerReadResponse(var source: InstallerHttpSource, output: SecureFile,
+    maximumBody: int, var cursor: InstallerHttpCursor): InstallerHttpResult {
     var status = 0
     var location = ""
     var length = -1
@@ -126,6 +136,7 @@ fun installerHttpResponse(var source: InstallerHttpSource, output: SecureFile,
             !first.startsWith("HTTP/1.0 "))) return InstallerHttpResult(0, "", "invalid")
         status = httpResponseStatusAt(first + "\r\n", 0)
         if (status < 100 || status > 599) return InstallerHttpResult(0, "", "invalid")
+        cursor.status = status
         length = -1
         transfer = ""
         location = ""
@@ -229,21 +240,76 @@ private resource class InstallerTlsInput(val connection: TlsConnection, val time
     }
 }
 
-// The production caller supplies no custom CA. A custom CA and port also
-// permit a loopback TLS fixture to exercise framing without public network.
-fun installerHttpsResponse(host: string, target: string, output: SecureFile, maximumBody: int,
-    timeout: int, deadline: int, caPath: string = "", port: int = 443): InstallerHttpResult {
+// Each call owns one connection. Release it before the pause or next attempt.
+private fun installerAttempt(host: string, request: string, output: SecureFile, maximumBody: int,
+    timeout: int, deadline: int, caPath: string, port: int): InstallerHttpResult {
     val wait = httpExchangeWait(deadline, timeout)
     if (wait <= 0) return InstallerHttpResult(0, "", "timeout")
-    val request = httpGet(target, [HttpHeader("User-Agent",
-        "abla-install-xtensa")]).renderForClient(host)
-    if (request == "") return InstallerHttpResult(0, "", "invalid")
     val connection = if (caPath == "") tlsConnect(host, port, wait, wait, deadline) else
         tlsConnectWithCa(host, caPath, port, wait, wait)
-    if (connection.handle == -1) return InstallerHttpResult(0, "", "source")
+    if (connection.handle == -1) {
+        val stage = connection.inner.stage
+        if (stage == 2) {
+            val code = connection.inner.socketError
+            // tcpConnectHost uses 110 for either a DNS or a TCP timeout.
+            if (code == 110) return InstallerHttpResult(0, "", "name lookup or connection timed out")
+            return InstallerHttpResult(0, "", if (code == 2) "name lookup failed" else "connection failed")
+        }
+        if (stage == 10) return InstallerHttpResult(0, "", "TLS certificate refused")
+        if (stage == 4) return InstallerHttpResult(0, "", "TLS trust store unavailable")
+        if (stage == 9 || stage == 13) return InstallerHttpResult(0, "", "TLS handshake failed")
+        return InstallerHttpResult(0, "", "TLS setup failed")
+    }
     val writing = httpExchangeWait(deadline, timeout)
     if (writing <= 0 || !connection.setTimeouts(writing, writing) ||
-        connection.write(request) != request.size) return InstallerHttpResult(0, "", "source")
+        connection.write(request) != request.size) return InstallerHttpResult(0, "", "connection failed")
     val source = InstallerTlsInput(move(connection), timeout, deadline)
-    installerHttpResponse(source, output, maximumBody)
+    val cursor = InstallerHttpCursor()
+    val result = installerReadResponse(source, output, maximumBody, cursor)
+    // A clean EOF is valid for a close-delimited body. A missing required
+    // byte is different from a malformed byte, even in a chunk trailer.
+    if (cursor.shortRead || result.error == "source" || result.error == "timeout") {
+        if (cursor.status >= 400 && cursor.status < 500)
+            return InstallerHttpResult(cursor.status, "", "")
+        return InstallerHttpResult(0, "", "interrupted")
+    }
+    result
+}
+
+// The descriptor stays open in the private directory. Rewinding alone
+// would leave the old suffix if the next response were shorter.
+private trusted fun installerRestart(output: SecureFile): bool =
+    linuxSyscall2(77, output.descriptor, 0) == 0 && output.rewind()
+
+// Retries belong to the whole download, including all redirects. The
+// production caller supplies no custom CA. A CA and port allow local tests.
+fun installerHttpsResponse(host: string, target: string, output: SecureFile, maximumBody: int,
+    timeout: int, deadline: int, caPath: string = "", port: int = 443, retriesUsed: int = 0): InstallerHttpResult {
+    val request = httpGet(target, [HttpHeader("User-Agent",
+        "abla-install-xtensa")]).renderForClient(host)
+    if (request == "" || maximumBody < 0 || retriesUsed < 0 || retriesUsed > 2 ||
+        output.size() != 0) return InstallerHttpResult(0, "", "invalid")
+    var retries = retriesUsed
+    while (true) {
+        val result = installerAttempt(host, request, output, maximumBody, timeout, deadline, caPath, port)
+        if (result.error == "") return InstallerHttpResult(result.status, result.location, "", retries)
+        val error = result.error
+        val transient = error == "name lookup failed" || error == "name lookup or connection timed out" ||
+            error == "connection failed" || error == "TLS handshake failed" || error == "interrupted"
+        if (!transient && !error.startsWith("TLS ") && error != "timeout") return result
+        val pause = if (retries == 0) 100 else 200
+        val remaining = deadline - linuxMonotonicMilliseconds()
+        if (transient && retries < 2 && remaining > pause) {
+            linuxSleep(pause)
+            if (linuxMonotonicMilliseconds() < deadline) {
+                if (!installerRestart(output)) return InstallerHttpResult(0, "", "write")
+                retries += 1
+                continue
+            }
+        }
+        val tries = if (retries == 0) "1 try" else "${retries + 1} tries"
+        val reason = if (error == "interrupted") "interrupted after ${output.size()} bytes" else error
+        val expired = if (linuxMonotonicMilliseconds() >= deadline) " (deadline reached)" else ""
+        return InstallerHttpResult(0, "", "download failed: $reason ($tries)$expired")
+    }
 }

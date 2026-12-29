@@ -133,7 +133,8 @@ if [[ $(uname -s) == Linux ]] && command -v strace >/dev/null; then
         --catalog "$catalog" --version "$version" > "$base/connect.out" 2>&1; then
         echo 'injected connection failure was accepted' >&2; exit 1
     fi
-    grep -q 'proxies are not supported' "$base/connect.out"
+    grep -Eq 'download failed: (name lookup failed|connection failed|name lookup or connection timed out) \([123] tr(y|ies)\)' "$base/connect.out"
+    grep -q 'possible cause.*proxy' "$base/connect.out"
     grep -q -- '--archive PATH' "$base/connect.out"
     [[ -z $(find "$target" -name '.download-*' -print) ]]
 fi
