@@ -1857,6 +1857,70 @@ class BootstrapParser(
         "Start with `val $name = Map<string,$type>()`, then `$name.set($key, $first)`."
     }
 
+    // Look only at a separator the parser has already rejected. In particular,
+    // none of these spellings reserves a name in an ordinary expression.
+    fun foreignOperand(index: int): bool {
+        if (index >= this.tokens.size) return false
+        when (this.tokens[index].kind()) {
+            BOOTSTRAP_TOKEN_IDENTIFIER, BOOTSTRAP_TOKEN_INTEGER, BOOTSTRAP_TOKEN_FLOAT,
+            BOOTSTRAP_TOKEN_TRUE, BOOTSTRAP_TOKEN_FALSE, BOOTSTRAP_TOKEN_NULL,
+            BOOTSTRAP_TOKEN_LPAREN, BOOTSTRAP_TOKEN_STRING_START -> true
+            else -> false
+        }
+    }
+
+    fun foreignSeparator(): string {
+        val i = this.position
+        if (i == 0 || i + 1 >= this.tokens.size) return ""
+        val prior = this.tokens[i - 1]
+        val named = prior.kind() == BOOTSTRAP_TOKEN_IDENTIFIER
+        val next = this.tokens[i + 1].kind()
+        if (named && this.at(BOOTSTRAP_TOKEN_COLON) && next == BOOTSTRAP_TOKEN_EQUAL &&
+            this.tokens[i].end() == this.tokens[i + 1].begin()) {
+            return "Abla uses `val` or `var` for a new binding. Write `val n = 2` or `var n = 2` instead of `n := 2`."
+        }
+        if (named && this.at(BOOTSTRAP_TOKEN_BANG) && next == BOOTSTRAP_TOKEN_LPAREN) {
+            return "Call a function without `!` before the arguments. For example, import `\"abla/io\"` and write `println(\"hello\")`."
+        }
+        if (prior.kind() == BOOTSTRAP_TOKEN_RBRACE && this.atWord("elif") && next == BOOTSTRAP_TOKEN_LPAREN) {
+            return "Write `else if` instead of `elif`."
+        }
+        if (this.at(BOOTSTRAP_TOKEN_QUESTION) || this.at(BOOTSTRAP_TOKEN_IF)) {
+            val end = if (this.at(BOOTSTRAP_TOKEN_IF)) BOOTSTRAP_TOKEN_ELSE else BOOTSTRAP_TOKEN_COLON
+            if (!this.foreignOperand(i + 1)) return ""
+            var depth = 0
+            for (j in i + 1 until this.tokens.size) {
+                val kind = this.tokens[j].kind()
+                if (kind == BOOTSTRAP_TOKEN_NEWLINE || kind == BOOTSTRAP_TOKEN_SEMICOLON ||
+                    kind == BOOTSTRAP_TOKEN_LBRACE || kind == BOOTSTRAP_TOKEN_RBRACE) break
+                if (kind == BOOTSTRAP_TOKEN_LPAREN) depth += 1
+                if (kind == BOOTSTRAP_TOKEN_RPAREN) depth -= 1
+                if (depth < 0) break
+                if (depth == 0 && kind == end) {
+                    if (this.foreignOperand(j + 1))
+                        return "Put the condition first and use `if` as an expression, for example `val n = if (true) 1 else 0`."
+                    break
+                }
+            }
+        }
+        if ((this.atWord("and") || this.atWord("or")) && this.foreignOperand(i + 1)) {
+            return if (this.atWord("and")) "Use `&&` for logical AND, as in `true && false`."
+                else "Use `||` for logical OR, as in `true || false`."
+        }
+        if (!named) return ""
+        val word = bootstrapTokenText(this.source, prior)
+        if (word == "not" && this.foreignOperand(i)) return "Use `!` for logical negation, as in `!false`."
+        if (word == "throw" && this.foreignOperand(i) && next != BOOTSTRAP_TOKEN_LPAREN) {
+            return "Abla uses `Result` for recoverable errors instead of `throw`. Return a failure with `failed` from `abla/result` and handle it with `when`."
+        }
+        if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) && next == BOOTSTRAP_TOKEN_EQUAL &&
+            (word == "int" || word == "float" || word == "bool" || word == "string" ||
+                (word.size > 0 && word[0] >= 65 && word[0] <= 90))) {
+            return "Start a declaration with `val` or `var` and put the type after the name, as in `val n: int = 1`."
+        }
+        ""
+    }
+
     fun failStatementSeparator() {
         if (bootstrapCollectSentences || bootstrapEditorRecovery) {
             val advice = this.mapLiteralAdvice()
@@ -1870,6 +1934,13 @@ class BootstrapParser(
         if ((bootstrapCollectSentences || bootstrapEditorRecovery) && this.position > 0 &&
             this.tokens[this.position - 1].kind() == BOOTSTRAP_TOKEN_DEFER) return
         if (this.foreignDeclaration(this.position - 1)) return
+        if (bootstrapCollectSentences || bootstrapEditorRecovery) {
+            val hint = this.foreignSeparator()
+            if (hint != "") {
+                this.fail("STATEMENT_SEPARATOR", hint)
+                return
+            }
+        }
         if (this.position > 0 && this.at(BOOTSTRAP_TOKEN_IDENTIFIER) &&
             this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_LPAREN) {
             val previous = this.tokens[this.position - 1]

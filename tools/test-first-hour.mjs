@@ -1,0 +1,46 @@
+// Exercise the failing token boundaries and compile the suggested alternatives.
+import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
+import {mkdirSync, writeFileSync} from 'node:fs'
+import {resolve} from 'node:path'
+
+const compiler = resolve(process.argv[2] ?? 'build/ablac')
+const cwd = resolve('build/first-hour')
+mkdirSync(cwd, {recursive:true})
+function check(source, expected, count) {
+  writeFileSync(cwd + '/main.ab', source + '\n')
+  const r = spawnSync(compiler, ['--emit-llvm', 'main.ab'], {cwd, encoding:'utf8', stdio:['ignore','ignore','pipe']})
+  const log = r.stderr
+  assert.equal(r.status, expected ? 1 : 0, source + '\n' + log)
+  if (expected) assert.ok(log.includes(expected), source + '\n' + log)
+  if (count !== undefined) assert.equal(log.match(/^error\[/gm)?.length, count, log)
+  return log
+}
+const main = body => 'fun main { ' + body + ' }'
+for (const [body, hint] of [
+  ['total := 3', 'for a new binding'], ['println!("yes")', 'without `!`'],
+  ['if (true) {} elif (false) {}', 'instead of `elif`'],
+  ['val n = true ? 1 : 0', 'condition first'], ['val n = 1 if true else 0', 'condition first'],
+  ['val n = true and false', 'logical AND'], ['val n = true or false', 'logical OR'],
+  ['val n = not false', 'logical negation'], ['throw new Exception("oops")', 'recoverable errors'],
+  ['val s = true ? "x" : "y"', 'condition first'], ['val s = x if ok(x) else y', 'condition first'],
+  ['print!("hi")', 'without `!`'], ['Ticket t = make()', 'put the type after the name'],
+  ['int number = 1', 'put the type after the name'],
+  ['val x = 1 other = 2', 'after statement']
+]) check(main(body), hint)
+check(`import "abla/io"
+import "abla/result"
+fun fail(): Result<int> = failed<int>("bad", "failed")
+fun main {
+    val and = true
+    val or = false
+    val elif = 2
+    val not = 3
+    val throw = 4
+    val n: int = 1
+    var m = 2
+    val result = if (true) 1 else 0
+    if (true && false) {} else if (true || !false) { println("hello") }
+    val r = fail()
+    when (r) { is Ok<int> -> println("ok"); is Err<int> -> println(r.error.message) }
+}`)
