@@ -10,6 +10,7 @@ mkdirSync(dir, { recursive: true })
 const map = 'fun main {\n    val m: Map<string, int> = Map()\n    '
 const result = 'import "abla/result"\nfun get(): Result<int> = Ok<int>(1)\n'
 const update = 'A map is updated with @m.set("key", 1)@.'
+const handle = 'Use @when@ to handle the @Result@ here, or move this call into a helper that returns a @Result@.'
 const cases = [
   ['when.non-exhaustive', 'enum Button { Sm, Md }\nfun f(b: Button): int = when (b) { Button.Sm -> 1 }', 'This @when@ on @Button@ is missing @Button.Md@.', 'no arm for Md'],
   ['when.non-exhaustive', 'enum Light { A, B, C, D, E, F }\nfun f(x: Light?): int = when (x) { Light.A -> 2 }',
@@ -45,7 +46,8 @@ const cases = [
   ['global.immutable', 'val answer = 41\nfun main { answer = 42 }', '@answer@ was declared with @val@ and cannot be reassigned.'],
   ['result.propagate-subject', result + 'fun first(xs: array<int>): Result<int> { val a = xs.first() ?? return\nOk<int>(a) }', '@?? return@ needs a @Result@ on its left, but this value is @int?@.'],
   ['result.propagate-type', result + 'fun main: int = get() ?? 0', '@??@ cannot supply a default for a @Result<int>@.'],
-  ['result.propagate-type', result + 'fun main: int = get() ?? return', '@?? return@ needs a function that returns a @Result@.'],
+  ['result.propagate-type', result + 'fun main: int = get() ?? return', handle, 'Only a function returning'],
+  ['result.propagate-type', result + 'fun main: int { val x = get() ?? return 1\nx }', handle, 'Only a function returning'],
   ['local.uninitialized-val', 'fun main { val x: int\nreturn }', '@x@ is declared with @val@, so it needs a value here.'],
   ['local.uninitialized-type', 'fun main { var x\nreturn }', 'Declare a type for @x@ or give it an initial value.'],
   ['range.bound-type', 'fun main { for (i in 1..true) {} }', 'The end of this range must be @int@, but it is @bool@.'],
