@@ -40,4 +40,28 @@ for fixture in unknown-sdk mismatched-sdk; do
     grep -Fq "error[$code]" "$directory/$fixture.log"
     if [[ $fixture == unknown-sdk ]]; then [[ ! -e "$directory/$fixture" ]]; fi
 done
+# A refused call's place comes with the error itself, not only with the evaluation failure after it.
+cat > "$directory/places.ab" <<'AB'
+import "abla/build"
+val target = #defineTarget("t", "apple-static", "macho", "arm64-apple-ios17.0", "", false, false)
+val sdk = #defineTargetSdk("t", "iphoneos")
+val input = #defineTargetLinkInput("t", "relative.so")
+fun main(): int = 0
+AB
+if "$compiler" --emit-llvm "$directory/places.ab" >/dev/null 2>"$directory/places.log"; then
+    echo 'iOS target: accepted places' >&2
+    exit 1
+fi
+for place in E_BUILD_TARGET_DEFINITION:2:15 E_BUILD_TARGET_SDK:3:12 E_BUILD_TARGET_LINK_INPUT:4:14; do
+    grep -F -A2 "error[${place%%:*}]" "$directory/places.log" | grep -Fqx "  --> $directory/places.ab:${place#*:}" ||
+        { echo "iOS target: ${place%%:*} is not placed at ${place#*:}" >&2; cat "$directory/places.log" >&2; exit 1; }
+done
+# The same call as a top-level action, which is evaluated elsewhere.
+printf '%s\n' 'import "abla/build"' '#defineTarget("t", "apple-static", "macho", "arm64-apple-ios17.0", "", false, false)' 'fun main(): int = 0' > "$directory/action.ab"
+if "$compiler" --emit-llvm "$directory/action.ab" >/dev/null 2>"$directory/action.log"; then
+    echo 'iOS target: accepted action' >&2
+    exit 1
+fi
+grep -F -A2 'error[E_BUILD_TARGET_DEFINITION]' "$directory/action.log" | grep -Fqx "  --> $directory/action.ab:2:2" ||
+    { echo 'iOS target: the action has no place' >&2; cat "$directory/action.log" >&2; exit 1; }
 echo 'iOS target: SDK-free device/simulator objects and SDK refusals passed'
