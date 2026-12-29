@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Each line also checks shortest text for the double and a widened binary32.
 # abla/float/fixed's f64Fixed against JavaScript's Number#toFixed (tools/fuzz/fixed-differential.mjs): any bit pattern, halves and other
 # exact ties, decimal fractions that round badly (1.005, 8.345), integers, subnormals, the range's ends and the values around 1e21, with 0 to
 # 20 decimals; NaN, the infinities and 1e21 and more as f64Text writes them.

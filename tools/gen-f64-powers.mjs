@@ -5,8 +5,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const source = new URL("../stdlib/abla/float/text/entry.ab", import.meta.url);
 const text = readFileSync(source, "utf8");
-const bytes = Buffer.alloc(651 * 16);
-for (let q = -342; q <= 308; ++q) {
+const bytes = Buffer.alloc(667 * 16);
+for (let q = -342; q <= 324; ++q) {
     const exponent = (q * 217706) >> 16;
     const numerator = 10n ** BigInt(Math.max(q, 0)) << BigInt(Math.max(127 - exponent, 0));
     const denominator = 10n ** BigInt(Math.max(-q, 0)) << BigInt(Math.max(exponent - 127, 0));
@@ -16,6 +16,13 @@ for (let q = -342; q <= 308; ++q) {
     const offset = (q + 342) * 16;
     bytes.writeBigUInt64LE(value >> 64n, offset);
     bytes.writeBigUInt64LE(BigInt.asUintN(64, value), offset + 8);
+}
+// Verify the formatter’s floor(log10(2^e)) and table range with exact ratios.
+for (let e = -1076; e <= 969; ++e) {
+    const k = (e * 78913) >> 18;
+    const a = 10n ** BigInt(Math.max(-k, 0)) << BigInt(Math.max(e, 0));
+    const b = 10n ** BigInt(Math.max(k, 0)) << BigInt(Math.max(-e, 0));
+    if (a < b || a >= 10n * b || -k < -342 || -k > 324) throw new Error(`bad decimal scale at ${e}`);
 }
 const literal = Array.from(bytes, b => "\\x" + b.toString(16).padStart(2, "0")).join("");
 const pattern = /^private fun f64ParsePowers\(\): string = ".*"$/m;

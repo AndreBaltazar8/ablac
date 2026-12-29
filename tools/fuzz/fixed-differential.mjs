@@ -1,4 +1,5 @@
 import fs from "node:fs";
+// Also check shortest output for the double and the low 32 bits interpreted as a float.
 // Randomized cases for abla/float/fixed's f64Fixed (tests/cases/fixed-differential) with JavaScript's Number#toFixed's answers: a double (as its
 // bits, in hex) and a count of decimals (0 to 20), answered by toFixed's text (exact binary value, a tie to the larger magnitude, "-0.00" for a
 // small negative, "0.00" for -0, f64Text's text for NaN, the infinities and magnitudes of 1e21 and more). The doubles: any bit pattern, values
@@ -43,5 +44,7 @@ const count = Number(countText);
 for (let i = 0; i < count; i++) {
     const x = value(), d = below(21);
     // The decimals are drawn after the value; both modes draw the same stream.
-    console.log(mode === "cases" ? `${bitsOf(x).toString(16)} ${d}` : x.toFixed(d));
+    const bits = bitsOf(x);
+    const widened = view.getFloat32(4); // Low 32 bits of the big-endian pattern.
+    console.log(mode === "cases" ? `${bits.toString(16)} ${d}` : `${x.toFixed(d)} ${x} ${widened}`);
 }
