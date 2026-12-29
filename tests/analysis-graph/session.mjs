@@ -6770,6 +6770,7 @@ async function ownershipOnSave(mode) {
         assert.deepEqual(result, { ...params, phase: 'ownership', checked: true, diagnostics: [finding] });
         assert.equal(finding.code, 'E_OWNERSHIP');
         assert.match(finding.message, /ownership.use-after-move:item/);
+        assert.match(finding.display.sentence, /^In `main`, `item` is used after it was moved\.$/);
         assert.equal(finding.range.start, Buffer.from(source).indexOf('item.n'));
         assert.equal(finding.related[0].range.start, Buffer.from(source).indexOf('move(item)'));
         assert.equal(finding.related[0].uri, target);
@@ -6808,6 +6809,7 @@ async function ownershipOnSave(mode) {
         const other = await save({ ...current, uri: dependency, version: 1 });
         assert.equal(other.diagnostics.length, 1);
         assert.match(other.diagnostics[0].message, /ownership.once-called-again/);
+        assert.match(other.diagnostics[0].display.sentence, /`cb` can run only once/);
         assert.equal(other.diagnostics[0].range.start, bytes(changed.slice(0, changed.lastIndexOf('cb()'))));
         assert.equal((await save(current)).diagnostics.length, 1);
         // Even a function the executable prunes is useful to check while writing it.

@@ -126,3 +126,12 @@ assert.match(badCase[0].display.help.join(' '), /Did you mean `Thread`/)
 assert.equal(badAwait.length, 1)
 assert.match(badAwait[0].message, /missing/)
 assert.equal(fixedCase.length, 0)
+
+const [[alias], [owned]] = snapshots([
+  ['class B(var n:int)\nfun grow(var b:B) {}\nfun main { val a=B(0); val b=a; grow(b) }'],
+  ['class B(var n:int)\nfun grow(var b:B) {}\nfun main { val a=B(0); grow(a) }']
+])
+assert.equal(alias.length, 1)
+assert.equal(alias[0].display.detail, 'ownership.borrow-exclusive:grow')
+assert.match(alias[0].display.sentence, /`b` is borrowed for reading, but `grow` needs writable access/)
+assert.equal(owned.length, 0)

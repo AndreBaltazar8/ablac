@@ -3291,6 +3291,68 @@ fun bootstrapUserNamesInCode(code: string): string {
     text
 }
 
+private fun bootstrapBorrowResultSentence(subject: string, declared: string, source: string): string {
+    if (source == "") return "$subject needs a named source for its borrowed result, as in `borrow(owner) T`."
+    val type = bootstrapShownCodeType(bootstrapBorrowElementType(declared))
+    "$subject declares a result of type `borrow($source) $type`, but this return does not match it."
+}
+
+// Canonical ownership records are also used by tools. Only the display
+// path needs to unpack the names, and a more specific local sentence wins.
+private fun bootstrapOwnershipSentence(code: string, analyzer: BootstrapAnalyzer): string {
+    val parts = code.split(":")
+    val first = if (parts.size > 1) parts[1] else ""
+    val second = if (parts.size > 2) parts[2] else ""
+    val name = if (first == "" || first.contains("__abla_")) "this value" else "`$first`"
+    val argument = if (second == "" || second.contains("__abla_")) "the source" else "`$second`"
+    val target = bootstrapDiagnosticMethod(first.slice(first.lastIndexOf(".") + 1, first.size))
+    val call = if (first == "return") {
+        val body = analyzer.diagnosticBodyDeclaration()
+        if (body == null || body.name.contains("__abla_")) "this function" else "`${body.name}`"
+    } else if (target == "" || target.contains("__abla_")) "this call" else "`$target`"
+    when (parts[0]) {
+        "ownership.borrow-mutable-local" -> "The initializer for $name is borrowed. Use `val` to read it or create a separate value to change."
+        "ownership.mutable-borrow" -> "The argument to $call must be writable. Pass a value you can change."
+        "ownership.affine-callable-global" -> "A global like $name cannot hold an `FnMut` or `FnOnce` callback. Keep it in a local variable."
+        "ownership.affine-drop" -> "Calling $name would discard owned elements. Remove and handle them individually."
+        "ownership.assignment-value" -> "The assignment already gives this value an owner. Finish the assignment before using the destination."
+        "ownership.await-borrow" -> "This use of $name only borrows the handle. `await` needs ownership of it."
+        "ownership.borrow-annotation" -> "The type written for $name does not match the borrowed value. Let `val` infer the type."
+        "ownership.borrow-capture" -> "This closure cannot keep a borrow of $name. Capture an independent value instead."
+        "ownership.borrow-move" -> "You cannot move $name because it is borrowed. Read it without `move`."
+        "ownership.borrow-own-alias" -> "Arguments to $call overlap while the call takes ownership. Pass separate values."
+        "ownership.borrow-return-contract" -> "The borrowed result of $call needs a source and a type, as in `borrow(owner) T`."
+        "ownership.borrow-return-extern" -> "The compiler cannot verify the lifetime of a borrowed result from external function $call."
+        "ownership.borrow-return-indirect-mode" -> "The result of $call borrows from a parameter that must be read-only. Remove its `own` or `var` modifier."
+        "ownership.borrow-return-indirect-source" -> "The result of $call names a missing parameter. Use a valid zero-based index in `borrow(…)`."
+        "ownership.borrow-return-source" -> "The compiler cannot verify that this result of $call satisfies the promise to borrow from $argument."
+        "ownership.borrow-return-source-default" -> "The result of $call borrows from $argument. Remove the default and require callers to pass it."
+        "ownership.borrow-return-source-mode" -> "The result of $call cannot borrow from $argument in this mode. Make the parameter read-only."
+        "ownership.borrow-return-source-name" -> "The result of $call names an unknown source, $argument. Name the parameter it borrows from."
+        "ownership.borrow-source" -> "The compiler cannot identify an owner for the value borrowed by $name. Keep the owner in a local variable."
+        "ownership.capture-move-required" -> "This closure needs ownership of $name. Use a `move` closure to transfer it."
+        "ownership.fnmut-parameter-mode" -> "The `FnMut` parameter of $call needs writable access. Declare it with `var`."
+        "ownership.fnonce-parameter-mode" -> "The `FnOnce` parameter of $call needs ownership. Declare it with `own`."
+        "ownership.global-move" -> "This would transfer ownership of the global $argument. Borrow it or create a new value."
+        "ownership.managed-return-borrow-contract" -> if (second == "nonfresh")
+            "The compiler cannot verify that this reference is safe to return from $call. Return a fresh value or a view of one known owner."
+            else "This result of $call borrows from $argument. Declare the source of the borrow or return an independent value."
+        "ownership.mutable-alias" -> "Arguments to $call overlap while one needs writable access. Pass separate values."
+        "ownership.mutable-borrow-default" -> "A `var` parameter of $call has a default. Remove the default and pass a writable value at each call."
+        "ownership.mutable-borrow-extern" -> "External function $call cannot take a `var` parameter."
+        "ownership.mutable-borrow-type" -> "This parameter of $call cannot be borrowed for writing. Remove `var` and return the changed value if needed."
+        "ownership.owned-constructor-parameter" -> "The constructor for $name cannot declare a parameter with `own`."
+        "ownership.owned-parameter-type" -> "This parameter of $call does not transfer ownership. Remove `own`."
+        "ownership.place-drop" -> "Moving part of $name would leave it incomplete when its drop function runs. Move the whole value instead."
+        "ownership.place-move-required" -> "Reading this field or element does not transfer ownership. Borrow it or explicitly take it from its owner."
+        "ownership.place-non-affine" -> "This field or element does not need an ownership transfer. Read it without `move`."
+        "ownership.place-owner" -> "You cannot move a field or element out of $name here. Move it from a local you own."
+        "ownership.stored-reference-multiple" -> "The new $name would keep references from several sources. Use fresh values or borrow from one owner."
+        "ownership.stored-reference-provenance" -> "The compiler cannot trace a reference stored in the new $name. Pass a fresh value or a reference to one known owner."
+        else -> ""
+    }
+}
+
 fun bootstrapSemanticHelp(code: string): string {
     var colon = 0
     while (colon < code.size && code[colon] != 58) colon = colon + 1
@@ -13067,7 +13129,11 @@ class BootstrapAnalyzer(
     fun argumentSentence(expr: BootstrapExpression, name: string, number: int, expected: string, actual: string, indirect: bool = false) {
         val target = if (indirect) "this function" else "`$name`"
         val argument = if (number == 1) "The first argument" else "Argument $number"
-        this.headline("$argument to $target must be `${bootstrapShownCodeType(expected)}`, but this value is `${bootstrapShownCodeType(actual)}`.",
+        val required = bootstrapShownCodeType(expected)
+        val given = bootstrapShownCodeType(actual)
+        if (required == given)
+            this.headline("$argument to $target does not match the declared parameter. Check its type and how it is passed.")
+        else this.headline("$argument to $target must be `$required`, but this value is `$given`.",
             bootstrapArgumentHelp(name, expected, actual), bootstrapConversionRepair(this, expr, expected, actual))
     }
 
@@ -13102,6 +13168,11 @@ class BootstrapAnalyzer(
             this.headline("This target cannot be updated with `&&=` or `||=`.")
         if (code.startsWith("logical.assignment.bool:"))
             this.headline("Logical assignment needs boolean values on both sides.")
+        if (this.nextSentence == null && (bootstrapCollectSentences || this.display != null) &&
+            code.startsWith("ownership.")) {
+            val text = bootstrapOwnershipSentence(code, this)
+            if (text != "") this.headline(text)
+        }
         val sentence = this.nextSentence
         if ((bootstrapCollectSentences || this.display != null) &&
             (code.startsWith("interface.affine-into-plain:HttpContextDispatcher:") ||
@@ -17768,20 +17839,30 @@ class BootstrapAnalyzer(
                 expression.kind == "identifier" && this.visibleLocalKind(expression.text) == "parameter" &&
                 this.typeIsBorrowTracked(expected) && this.findType(expression.text) == expected)
                 this.borrowedReceiverSentence(expression.text, expected)
+            if (this.nextSentence == null && expression.kind == "identifier" && !expression.text.contains("__abla_")) {
+                val name = bootstrapDiagnosticMethod(context.slice(context.lastIndexOf(".") + 1, context.size))
+                this.headline("`$name` needs writable access to `${expression.text}`. Pass a value you can change.")
+            }
             this.fail("ownership.mutable-borrow:$context")
         }
     }
 
-    // A defaulted parameter cannot be changed to a mutable borrow. Check the
-    // declaration of this body, never an outer parameter captured by a lambda.
-    fun borrowedReceiverSentence(name: string, type: string): void {
+    // Only the declaration of this body, never an enclosing lambda's owner.
+    fun diagnosticBodyDeclaration(): BootstrapDeclaration? {
         val handle = this.initEdges.owner
         val ordinal = handle - this.declarations.size
         if (handle < 0 || ordinal >= this.methodDeclarations.inherentEntries.size ||
-            name.contains("__") || this.currentGeneratedNamespace != "") return
+            this.currentGeneratedNamespace != "") return null
         val owner = if (ordinal < 0) this.declarations[handle]
             else this.methodDeclarations.declarations[this.methodDeclarations.inherentEntries[ordinal]]
-        if (owner.expression.begin != this.currentBody.begin || owner.expression.end != this.currentBody.end) return
+        if (owner.expression.begin != this.currentBody.begin || owner.expression.end != this.currentBody.end) return null
+        owner
+    }
+
+    // A defaulted parameter cannot be changed to a mutable borrow.
+    fun borrowedReceiverSentence(name: string, type: string): void {
+        if (name.contains("__")) return
+        val owner = this.diagnosticBodyDeclaration() ?? return
         for (i in 0 until owner.parameters.size) {
             if (owner.parameters[i] != name) continue
             if (i < owner.parameterDefaults.size && owner.parameterDefaults[i].kind != "missing") return
@@ -20928,7 +21009,9 @@ class BootstrapAnalyzer(
                         val declared = bootstrapNormalizeType(declaration.resultType)
                         val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
                         val subject = if (declaration.generatedNamespace != "") "This generated function" else "`${declaration.name}`"
-                        this.headline("$subject must return `${bootstrapShownCodeType(declared)}`, but $result.",
+                        if (bootstrapIsBorrowType(declared))
+                            this.headline(bootstrapBorrowResultSentence(subject, declared, this.currentBorrowResultSource))
+                        else this.headline("$subject must return `${bootstrapShownCodeType(declared)}`, but $result.",
                             bootstrapResultHelp(declaration.name, declared, actual), bootstrapConversionRepair(this, declaration.expression, declared, actual))
                     }
                     if (binding >= 0) this.failAtOffset(code, binding) else this.fail(code)
@@ -21149,7 +21232,9 @@ class BootstrapAnalyzer(
                         method.expression
                     )) {
                     val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
-                    if (!bootstrapDiagnosticTypeUnavailable(actual))
+                    if (bootstrapIsBorrowType(this.currentResultType))
+                        this.headline(bootstrapBorrowResultSentence("`${method.name}`", this.currentResultType, this.currentBorrowResultSource))
+                    else if (!bootstrapDiagnosticTypeUnavailable(actual))
                         this.headline("`${bootstrapShownCodeType(owner.name)}.${method.name}` must return `${bootstrapShownCodeType(bootstrapNormalizeType(method.resultType))}`, but $result.")
                     this.fail("method.result:${owner.name}.${method.name}")
                 }
@@ -27251,6 +27336,7 @@ fun bootstrapInferReturn(
         !analyzer.borrowResultAccepts(analyzer.currentResultType, returned, expression.children[0])) {
         val expected = analyzer.currentResultType
         val sentence = if (expected == "void") "This function returns no value, but this `return` gives it `${bootstrapShownCodeType(returned)}`."
+            else if (bootstrapIsBorrowType(expected)) bootstrapBorrowResultSentence("This function", expected, analyzer.currentBorrowResultSource)
             else if (returned == "void") "This `return` must provide `${bootstrapShownCodeType(expected)}`, but gives no value."
             else "This `return` must provide `${bootstrapShownCodeType(expected)}`, but the value is `${bootstrapShownCodeType(returned)}`."
         analyzer.headline(sentence, bootstrapReturnValueHelp(expected, returned), bootstrapConversionRepair(analyzer, expression.children[0], expected, returned))
