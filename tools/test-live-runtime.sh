@@ -14,6 +14,12 @@ ln -s "$PWD/runtime" "$work/runtime"
 mkdir "$work/orc-runtime-v1"
 host=$work/orc-runtime-v1/host.ab
 hello=tests/cases/tour/01-hello.ab
+require_split() {
+    if ! grep -Fxq "live: verified split runtime" "$1" || grep -q "unsplit fallback" "$1"; then
+        cat "$1" >&2
+        exit 1
+    fi
+}
 run_hello() {
     "$compiler" run --fast --offline "$hello" >"$work/out" 2>"$work/err" || { cat "$work/err"; exit 1; }
     [[ $(cat "$work/out") == 'Hello, Abla!' ]]
@@ -35,7 +41,7 @@ grep -q 'missing or damaged ORC payload' "$work/log"
 cp "$template" "$host"
 for trace in stored hit; do
     run_hello
-    grep -q 'verified split runtime' "$work/err"
+    require_split "$work/err"
     grep -q "\[jit-cache\] $trace " "$work/err"
 done
 printf '!' | dd of="$host" bs=1 seek=8192 conv=notrunc status=none
@@ -47,6 +53,7 @@ grep -q 'unsplit fallback' "$work/err"
 cp "$template" "$host"
 cp tests/cases/live-runtime/identity.ab.in "$work/identity.ab"
 "$compiler" run --fast --offline "$work/identity.ab" -- "$host" >"$work/result" 2>"$work/log"
+require_split "$work/log"
 grep -q 'E_LIVE_RUNTIME:' "$work/result"
 cmp "$host" "$template"
 # The existing fixture includes a failed initializer, recovery, globals under
@@ -58,7 +65,7 @@ for trace in stored hit; do
     if [[ $status != 42 ]] || grep -q ': FAIL' "$work/result"; then
         tail -n 10 "$work/result" "$work/log"; exit 1
     fi
-    grep -q 'verified split runtime' "$work/log"
+    require_split "$work/log"
     grep -q "\[jit-cache\] $trace " "$work/log"
     grep -q 'the next reload applies: ok' "$work/result"
 done
@@ -67,6 +74,6 @@ if [[ ${3:-} == --long ]]; then edits=50; fi
 sed "s/i < 50/i < $edits/;s/result == 67/result == $((edits+17))/" tests/cases/live-runtime/worker.ab.in >"$work/worker.ab"
 "$compiler" run --fast --offline "$work/worker.ab" -- "$work/worker.ab" >"$work/result" 2>"$work/log" ||
     { tail -n 10 "$work/result" "$work/log"; exit 1; }
-grep -q 'verified split runtime' "$work/log"
+require_split "$work/log"
 grep -q "worker $((edits+17)) drops 1" "$work/result"
 echo "live runtime: startup, fallback, restart, rollback and $edits edits with a worker passed"
