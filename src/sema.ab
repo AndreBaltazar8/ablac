@@ -17655,6 +17655,24 @@ class BootstrapAnalyzer(
         }
     }
 
+    fun receiverBorrowSentence(target: BootstrapExpression, name: string) {
+        if (target.kind == "identifier" && !target.text.contains("__abla_") && !name.contains("__abla_"))
+            this.headline("`${target.text}` is borrowed, so `$name` cannot change it.",
+                bootstrapSemanticHelp("ownership.borrow-exclusive"), "Call the method on the owner instead.")
+        else this.headline("This method needs writable access to a borrowed value. Call it on the owner instead.",
+            bootstrapSemanticHelp("ownership.borrow-exclusive"))
+    }
+
+    fun exclusiveSentence(target: BootstrapExpression, name: string, owns: bool) {
+        val subject = if (target.kind == "identifier" && !target.text.contains("__abla_"))
+            "`${target.text}`" else "This value"
+        val method = bootstrapDiagnosticMethod(name)
+        val callee = if (method.contains("__abla_")) "this call" else "`$method`"
+        val old = bootstrapSemanticHelp("ownership.borrow-exclusive")
+        if (owns) this.headline("$subject is borrowed, but $callee takes ownership. Pass a value you own instead.", old)
+        else this.headline("$subject is borrowed for reading, but $callee needs writable access. Pass the owner or a separate copy.", old)
+    }
+
     fun validateMutableBorrowArgument(
         expression: BootstrapExpression,
         expected: string,
@@ -23232,6 +23250,7 @@ fun bootstrapInferCall(
             }
             if (parameterKind == "own") {
                 if (bootstrapIsBorrowType(actual)) {
+                    analyzer.exclusiveSentence(expression.children[argument], expression.text, true)
                     analyzer.fail("ownership.borrow-exclusive:${expression.text}")
                 }
                 analyzer.validateOwnershipTransfer(
@@ -23241,13 +23260,15 @@ fun bootstrapInferCall(
                 )
             }
             if (parameterKind == "var") {
-                if (bootstrapIsBorrowType(actual)) {
+                val borrowed = bootstrapIsBorrowType(actual)
+                if (borrowed) {
+                    analyzer.exclusiveSentence(expression.children[argument], expression.text, false)
                     analyzer.fail("ownership.borrow-exclusive:${expression.text}")
                 }
                 analyzer.validateMutableBorrowArgument(
                     expression.children[argument],
                     expected,
-                    "function.${expression.text}"
+                    "function.${expression.text}", borrowed
                 )
             }
             // (An overloaded function takes the conversion to choose: `f(int(b))` is not `f(b)`; overload.ab names each of the set `f__<types>`.)
@@ -24311,10 +24332,7 @@ fun bootstrapInferMemberCall(
                 !analyzer.isExclusiveReceiverChain(expression.children[0])
             if (borrowed) {
                 val target = expression.children[0]
-                if (target.kind == "identifier")
-                    analyzer.headline("`${target.text}` is borrowed, so `${expression.text}` cannot change it.",
-                        bootstrapSemanticHelp("ownership.borrow-exclusive"),
-                        "Call the method on the owner instead.")
+                analyzer.receiverBorrowSentence(target, expression.text)
                 analyzer.fail(
                     "ownership.borrow-exclusive:${receiver}.${expression.text}"
                 )
@@ -24543,6 +24561,7 @@ fun bootstrapInferMemberCall(
                     argument - 1
                 ) == "own") {
                 if (bootstrapIsBorrowType(actual)) {
+                    analyzer.exclusiveSentence(expression.children[argument], expression.text, true)
                     analyzer.fail(
                         "ownership.borrow-exclusive:${receiver}.${expression.text}"
                     )
@@ -24558,7 +24577,9 @@ fun bootstrapInferMemberCall(
                     expression.text,
                     argument - 1
                 ) == "var") {
-                if (bootstrapIsBorrowType(actual)) {
+                val borrowed = bootstrapIsBorrowType(actual)
+                if (borrowed) {
+                    analyzer.exclusiveSentence(expression.children[argument], expression.text, false)
                     analyzer.fail(
                         "ownership.borrow-exclusive:${receiver}.${expression.text}"
                     )
@@ -24566,7 +24587,7 @@ fun bootstrapInferMemberCall(
                 analyzer.validateMutableBorrowArgument(
                     expression.children[argument],
                     expected,
-                    "method.${receiver}.${expression.text}"
+                    "method.${receiver}.${expression.text}", borrowed
                 )
             }
             methodArguments.append(expression.children[argument])

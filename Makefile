@@ -491,6 +491,7 @@ test-serial: ablac
 	node tools/test-diagnostic-format.mjs $(COMPILER)
 	node tools/test-more-sentences.mjs $(COMPILER)
 	node tools/test-relocated-sentences.mjs $(COMPILER)
+	node tools/test-exclusive-sentences.mjs $(COMPILER)
 	node tools/test-analysis-display.mjs $(COMPILER)
 	tools/test-fix-imports.sh $(COMPILER)
 	tools/test-ct-grant-help.sh $(COMPILER)
