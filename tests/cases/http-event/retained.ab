@@ -1,0 +1,64 @@
+// Split a pair of fixed-length requests at every byte. Keep the first
+// body across the second read and check the responses and byte budget.
+import "abla/io"
+import "abla/net"
+import "abla/http"
+import "abla/http/event"
+import "abla/memory"
+import "abla/bytes"
+
+var view = ""
+var saved = ""
+
+fun keep(request: HttpRequest): HttpResponse {
+    if (request.path == "/one") {
+        view = request.body.slice(1, 4)
+        val copy = byteBuffer()
+        copy.appendText(request.body)
+        saved = copy.toText()
+    }
+    httpText(request.body)
+}
+
+// No-escape handlers may return a reply backed by a request slice
+// but cannot keep request data in global variables.
+noescape fun promote(request: HttpRequest): HttpResponse =
+    if (request.path == "/one") httpText(request.body.slice(1, 4))
+    else httpText(memoryPromoteString(request.body))
+
+fun main: int {
+    val first = "POST /one HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\nxabcx"
+    val next = "POST /two HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\nConnection: close\r\n\r\nxdefx"
+    val wire = first + next
+    for (local in [true, false]) {
+        val expected = httpEventResponsePortable(httpParseRequest(first), httpText(if (local) "abc" else "xabcx"), true) +
+            httpEventResponsePortable(httpParseRequest(next), httpText("xdefx"), false)
+        val server = if (local) httpEventServerNoEscapeHandler(promote, ipv4Loopback(0))
+            else httpEventServerHandler(keep, ipv4Loopback(0))
+        for (cut in 0 until (wire.size + 1)) {
+            view = ""
+            saved = ""
+            val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+            server.step(1000)
+            if (cut > 0) {
+                client.write(wire.slice(0, cut))
+                server.step(1000)
+            }
+            if (cut < wire.size) client.write(wire.slice(cut))
+            client.setNonblocking()
+            var got = ""
+            for (attempt in 0 until 40) {
+                got = got + client.readCompact(4096)
+                if (got.size >= expected.size) break
+                server.step(5)
+            }
+            client.close()
+            if (cut == first.size) memoryCollect()
+            if (got != expected || (!local && (view != "abc" || saved != "xabcx")) ||
+                server.heldRequestBytes() != 0 || server.budget.held != 0) return 1
+        }
+        server.stop()
+    }
+    println("http-event retained ok")
+    0
+}
