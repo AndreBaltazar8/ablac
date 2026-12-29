@@ -6943,6 +6943,31 @@ trusted fun __ablaRuntimePlatformRegionEnd(regionAddress: int): void {
 trusted fun __ablaRuntimePlatformRegionActive(): bool =
     __ablaRuntimeHostRegionLoad() != 0
 
+/// Gives back the end of the raw block at `address`, keeping its first `keep` bytes, when it is the last block of the active
+/// region: the region's next block starts there. False, changing nothing, for any other block (an ordinary one, another
+/// region's, one with a block after it) or a `keep` outside 1 to its size. The caller owns the block and nobody else has its address.
+trusted fun __ablaRuntimePlatformRegionShrink(address: int, keep: int): bool {
+    val mutex = __ablaRuntimeHostHeapLock()
+    val region = __ablaRuntimeHostRegionLoad()
+    var shrunk = false
+    if (region != 0 && (ablaRuntimeLoadI64(address - 8) & 63) == 63 && ablaRuntimeLoadI64(address - 24) == region) {
+        val size = ablaRuntimeLoadI64(address - 16)
+        val page = ablaRuntimeLoadI64(region + 8)
+        // A region's own block implies a page; its end is where the page's next block would start, before rounding.
+        if (keep > 0 && keep <= size && address + size == page + 32 + ablaRuntimeLoadI64(page + 16)) {
+            val freed = size - keep
+            ablaRuntimeStoreI64(address - 16, keep)
+            ablaRuntimeStoreI64(page + 16, ablaRuntimeLoadI64(page + 16) - freed)
+            ablaRuntimeStoreI64(region + 16, ablaRuntimeLoadI64(region + 16) - freed)
+            __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes - freed
+            __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - freed
+            shrunk = true
+        }
+    }
+    __ablaRuntimeHostHeapUnlock(mutex)
+    shrunk
+}
+
 /// Leaves the current thread's allocation region for a while (a `by lazy` value's first computation, which must outlive
 /// the region it was first read in): allocations go to the ordinary heap until __ablaRuntimePlatformRegionResume(saved)
 /// with the value this returns (0 when no region was active).

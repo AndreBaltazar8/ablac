@@ -1,0 +1,79 @@
+// A region's last raw block gives its unused end back in place (runtimeMemoryRegionShrink); any other block is left alone.
+import "abla/io"
+import "abla/memory"
+import "abla/runtime/memory"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+trusted fun block(size: int): int = nativePointerAddress(ablaUnsafeAllocate(size))
+trusted fun byteAt(address: int): int = ablaUnsafeLoadU8(nativePointerFromAddress(address))
+trusted fun setByte(address: int, value: int): void = ablaUnsafeStoreU8(nativePointerFromAddress(address), value)
+trusted fun release(address: int): void = ablaUnsafeFree(nativePointerFromAddress(address))
+trusted fun shrink(address: int, keep: int): bool = runtimeMemoryRegionShrink(address, keep)
+
+// Every size kept: the bytes stay, the next block starts after them, and the counts fall by what was given back.
+trusted fun sizes(): int = region {
+    var wrong = 0
+    for (keep in 1..130) {
+        val before = memoryLiveBytes()
+        val first = block(5000)
+        for (at in 0 until keep) setByte(first + at, (at * 7 + keep) & 255)
+        if (!shrink(first, keep) || memoryLiveBytes() - before != keep) wrong = 1
+        val second = block(64)
+        // A block's 32-byte header, at a 16-byte boundary.
+        if (second != ((first + keep + 15) & -16) + 32 || (second & 15) != 0) wrong = 2
+        for (at in 0 until 64) setByte(second + at, 255)
+        for (at in 0 until keep) if (byteAt(first + at) != ((at * 7 + keep) & 255)) wrong = 3
+        // Not the last block any more.
+        if (shrink(first, 1)) wrong = 4
+    }
+    wrong
+}
+
+trusted fun refused(): int = region {
+    var wrong = 0
+    val held = block(100)
+    val before = memoryLiveBytes()
+    if (shrink(held, 0) || shrink(held, -1) || shrink(held, 101)) wrong = 1
+    // Another region's block, though it is the last of its own.
+    val inner = region { if (shrink(held, 10)) 1 else 0 }
+    if (inner != 0) wrong = 2
+    // The region is left for a while: its block is not the current region's.
+    val saved = runtimeMemoryRegionSuspend()
+    val ordinary = block(100)
+    if (shrink(held, 10) || shrink(ordinary, 10)) wrong = 3
+    release(ordinary)
+    runtimeMemoryRegionResume(saved)
+    if (memoryLiveBytes() != before) wrong = 4
+    // The whole block kept, then a real shrink, twice.
+    if (!shrink(held, 100) || !shrink(held, 50) || !shrink(held, 50) || shrink(held, 51)) wrong = 5
+    if (memoryLiveBytes() != before - 50) wrong = 6
+    release(held)
+    if (shrink(held, 10) || memoryLiveBytes() != before - 100) wrong = 7
+    // A block with a page of its own.
+    val large = block(3000000)
+    setByte(large, 9)
+    if (!shrink(large, 1) || byteAt(large) != 9) wrong = 8
+    val after = block(1000)
+    if (after != ((large + 16) & -16) + 32) wrong = 9
+    wrong
+}
+
+trusted fun main: int {
+    val ordinary = block(100)
+    if (shrink(ordinary, 10)) return 1
+    release(ordinary)
+    val before = memoryLiveBytes()
+    for (round in 0 until 20) {
+        val size = sizes()
+        if (size != 0) { println("sizes $size"); return 1 }
+        val kept = refused()
+        if (kept != 0) { println("refused $kept"); return 1 }
+    }
+    if (memoryLiveBytes() != before) { println("live ${memoryLiveBytes() - before}"); return 1 }
+    println("region shrink ok")
+    0
+}
+
+// output:
+// region shrink ok
