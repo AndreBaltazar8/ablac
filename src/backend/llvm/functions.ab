@@ -287,7 +287,7 @@ fun bootstrapLlvmDeclareDirectFunction(
         )
         parameter = parameter + 1
     }
-    val site = bootstrapLlvmBoundsFiles != "" && bootstrapLlvmForwardsBounds(function.name)
+    val site = bootstrapLlvmBoundsFiles != "" && (bootstrapLlvmForwardsBounds(function.name) || bootstrapLlvmTakesCallerSite(function.name))
     if (site) parameters.append(backend.i64Type)
     val declared = bootstrapLlvmDeclare(
         backend, bootstrapLlvmDirectFunctionSymbol(name),
@@ -9191,7 +9191,7 @@ fun bootstrapLlvmEmitFunction(
     var errors = 0
     var terminated = false
     val locating = bootstrapLlvmBoundsFiles != ""
-    val forwarded = if (locating && bootstrapLlvmForwardsBounds(function.name))
+    val forwarded = if (locating && (bootstrapLlvmForwardsBounds(function.name) || bootstrapLlvmTakesCallerSite(function.name)))
         LLVMGetParam(llvmFunction, i32(int(LLVMCountParams(llvmFunction)) - 1)) else nativeNullPointer()
     val unlocated = LLVMConstInt(backend.i64Type, 0, 0)
     val chunk = bootstrapLlvmInitializerChunkFor(backend, function)
@@ -10034,6 +10034,8 @@ fun bootstrapLlvmEmitFunction(
                     instruction.operands, callOutput,
                     storage.scratch[instructionIndex]
                 )
+                if (locating && bootstrapLlvmTakesCallerSite(instruction.text))
+                    bootstrapLlvmAddBounds(backend, debug, instruction.position, arguments)
                 if (locating && instruction.text.startsWith("__ablaRuntime") && bootstrapLlvmForwardsBounds(instruction.text))
                     arguments.append(if (pointerIsNull(forwarded)) unlocated else forwarded)
                 if (!pointerIsNull(forwarded) && bootstrapLlvmRunPanicHint != "" &&
@@ -10052,16 +10054,21 @@ fun bootstrapLlvmEmitFunction(
                         if (op.opcode == "call" && bootstrapLlvmDeclaredName(op.text) == "__ablaPanicAt")
                             writer = functionIndex.find(op.text)
                     }
-                    if (site != "" && writer >= 0 && declaration >= 0 &&
+                    val caller = !pointerIsNull(forwarded) && bootstrapLlvmTakesCallerSite(function.name) &&
+                        (bootstrapLlvmLiveRun || bootstrapLlvmLocationDecoder >= 0)
+                    if ((site != "" || caller) && writer >= 0 && declaration >= 0 &&
                         bootstrapIrSourcePositionFile(program.functions[writer].position) == declaration &&
                         bootstrapIrSourceFiles[declaration].endsWith("abla/process/exit/entry.ab")) {
                         // Only the never-returning edge builds the extra line.
                         val suffix = LLVMBuildAlloca(backend.builder, backend.valueType, "panic.site")
-                        val location = if (bootstrapLlvmRunPanicHint != "") bootstrapLlvmRunText(backend, site, instruction.position)
-                            else [bootstrapLlvmConstStringPointer(backend, site, "abla.panic.site"),
-                                  LLVMConstInt(backend.i64Type, site.size, 0)]
-                        bootstrapLlvmCallNamed(backend, "abla_string_static",
-                            [suffix, location[0], location[1]], "", true, [false, false, false])
+                        if (caller) bootstrapLlvmCallerLocation(backend, llvmFunction, program, identities, forwarded, suffix)
+                        else {
+                            val location = if (bootstrapLlvmRunPanicHint != "") bootstrapLlvmRunText(backend, site, instruction.position)
+                                else [bootstrapLlvmConstStringPointer(backend, site, "abla.panic.site"),
+                                      LLVMConstInt(backend.i64Type, site.size, 0)]
+                            bootstrapLlvmCallNamed(backend, "abla_string_static",
+                                [suffix, location[0], location[1]], "", true, [false, false, false])
+                        }
                         val line = program.functions[writer]
                         val words = bootstrapLlvmDirectParameterWords(line, line.parameters.size - 1)
                         if (words > 0) bootstrapLlvmAppendBoxedWords(backend, arguments, suffix, words)
@@ -10846,4 +10853,32 @@ private fun bootstrapLlvmRunIndexFailure(
     bootstrapLlvmRunExit(backend)
     LLVMBuildUnreachable(backend.builder)
     LLVMPositionBuilderAtEnd(backend.builder, fallback)
+}
+
+// Only the failing branch decodes the caller's packed position or live row.
+private fun bootstrapLlvmCallerLocation(
+    backend: BootstrapLlvmBackend, function: i64*, program: BootstrapIrProgram,
+    identities: BootstrapLlvmFunctionIdentities, site: i64*, suffix: i64*
+) {
+    if (!bootstrapLlvmLiveRun) {
+        val decoder = bootstrapLlvmLocationDecoder
+        val target = LLVMGetNamedFunction(backend.module, bootstrapLlvmDirectFunctionSymbol(identities.symbols[decoder]))
+        bootstrapLlvmEmitDirectCall(backend, program.functions[decoder], target, [suffix, site], suffix)
+        return
+    }
+    val missing = LLVMBuildICmp(backend.builder, llvmIntEqual(), site, LLVMConstInt(backend.i64Type, 0, 0), "")
+    val empty = LLVMAppendBasicBlockInContext(backend.context, function, "site.empty")
+    val read = LLVMAppendBasicBlockInContext(backend.context, function, "site.read")
+    val ready = LLVMAppendBasicBlockInContext(backend.context, function, "site.ready")
+    LLVMBuildCondBr(backend.builder, missing, empty, read)
+    LLVMPositionBuilderAtEnd(backend.builder, empty)
+    bootstrapLlvmCallNamed(backend, "abla_string_static",
+        [suffix, LLVMConstNull(backend.pointerType), LLVMConstInt(backend.i64Type, 0, 0)], "", true, [false, false, false])
+    LLVMBuildBr(backend.builder, ready)
+    LLVMPositionBuilderAtEnd(backend.builder, read)
+    val location = bootstrapLlvmReadSite(backend, LLVMBuildIntToPtr(backend.builder, site, backend.pointerType, ""))
+    bootstrapLlvmCallNamed(backend, "abla_string_static",
+        [suffix, location[0], location[1]], "", true, [false, false, false])
+    LLVMBuildBr(backend.builder, ready)
+    LLVMPositionBuilderAtEnd(backend.builder, ready)
 }

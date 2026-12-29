@@ -353,6 +353,27 @@ for old in false true; do
     cmp expected err
 done
 
+cat >array-slice.ab <<'AB'
+import "abla/array/slice"
+
+fun main: int {
+    val a = [1, 2]
+    a.slice(1, 5).size
+}
+AB
+located array-slice 5:5
+sed 's/slice(1, 5)/slice(3)/' array-slice.ab >default-end.ab
+located default-end 5:5
+for old in false true; do
+    line=10
+    if [[ $old == true ]]; then line=9; fi
+    sed "5cimport \"abla/array/slice\"
+s/OLD/$old/g; s/panic(\"live\")/[42].slice(3).size/" live.in >live.ab
+    check "$compiler" run --live live.ab -- live.ab
+    printf 'panic: slice 3..1 out of bounds for array of size 1\nat live.ab:%s:5\n' "$line" >expected
+    cmp expected err
+done
+
 # A failure in a library helper has no known application site.
 mkdir -p stdlib
 sed 's/fun main/fun invalidSlice/' string-slice.ab >stdlib/inner.ab

@@ -535,7 +535,28 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     bootstrapLlvmBoundsFiles = ""
     if (plain && bootstrapLlvmRunPanicHint == "" && !bootstrapLlvmStoreBoxes &&
         bootstrapLlvmFastRuntimeObjectGlobals.size == 0) bootstrapLlvmPrepareBounds()
-    if (bootstrapLlvmRunPanicHint != "" && bootstrapLlvmHasRunIndex(program)) {
+    bootstrapLlvmLocationDecoder = -1
+    bootstrapLlvmCallerSites = Map()
+    if (bootstrapLlvmBoundsFiles != "" || bootstrapLlvmRunPanicHint != "") {
+        val root = bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot())
+        val prefix = if (root.endsWith("/")) root else root + "/"
+        for (i in 0 until program.functions.size) {
+            if (!emittedFunctions[i]) continue
+            val function = program.functions[i]
+            val decoder = function.name.endsWith("__ablaRuntimeIndexLocation")
+            if (!decoder && !function.name.contains("_slice__abla_on_")) continue
+            val file = bootstrapIrSourcePositionFile(function.position)
+            if (file < 0 || file >= bootstrapIrSourceFiles.size) continue
+            val path = bootstrapNormalizeModulePath(bootstrapIrSourceFiles[file])
+            if (decoder && path == prefix + "abla/runtime/self/entry.ab" &&
+                bootstrapLlvmDeclaredName(function.name) == "__ablaRuntimeIndexLocation")
+                bootstrapLlvmLocationDecoder = i
+            if (function.name.startsWith("extension_array<") && path == prefix + "abla/array/slice/entry.ab")
+                bootstrapLlvmCallerSites.set(function.name, true)
+        }
+    }
+    if (bootstrapLlvmRunPanicHint != "" &&
+        (bootstrapLlvmCallerSites.size > 0 || bootstrapLlvmHasRunIndex(program))) {
         // Live code passes the address of a site pair instead of a packed
         // line number. No file names are needed in the decoder.
         if (bootstrapLlvmLiveRun) bootstrapLlvmBoundsFiles = "\n"
@@ -813,7 +834,8 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
             settled = settled + bootstrapLlvmSettleText(program.functions[index].name)
             for (instruction in program.functions[index].instructions) {
                 if (bootstrapLlvmLiveRun && (instruction.opcode == "/" || instruction.opcode == "%" ||
-                    (instruction.opcode == "call" && instruction.text == "panic") ||
+                    (instruction.opcode == "call" && (instruction.text == "panic" ||
+                        bootstrapLlvmTakesCallerSite(instruction.text))) ||
                     (bootstrapLlvmBoundsFiles != "" && bootstrapLlvmIndexOpcode(instruction.opcode)))) {
                     bootstrapLiveSiteKeys.append(0)
                     bootstrapLiveSiteOwners.append(0)
