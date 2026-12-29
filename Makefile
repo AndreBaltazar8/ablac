@@ -493,6 +493,7 @@ test-serial: ablac
 	node tools/test-relocated-sentences.mjs $(COMPILER)
 	node tools/test-exclusive-sentences.mjs $(COMPILER)
 	node tools/test-ownership-sentences.mjs $(COMPILER)
+	node tools/test-record-sentences.mjs $(COMPILER)
 	node tools/test-analysis-display.mjs $(COMPILER)
 	tools/test-fix-imports.sh $(COMPILER)
 	tools/test-ct-grant-help.sh $(COMPILER)

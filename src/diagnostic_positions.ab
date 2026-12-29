@@ -438,6 +438,70 @@ fun bootstrapDisplayHelp(detail: string, line: string, replaces: string, repair:
     if (replaces != "" && line == replaces) repair else line
 }
 
+// Some passes (including the region and transaction summaries) emit
+// records directly. Give the CLI and editor the same fallback only when
+// the producing check did not supply a more specific explanation.
+private fun bootstrapRecordWord(parts: array<string>, index: int, fallback: string): string {
+    if (index >= parts.size) return fallback
+    val part = parts[index]
+    var end = part.size
+    for (separator in ["@", "#", "__abla_const_"]) {
+        val marker = part.indexOf(separator)
+        if (marker >= 0 && marker < end) end = marker
+    }
+    val word = part.slice(0, end)
+    if (word == "" || word.contains("__abla_")) fallback else "`$word`"
+}
+
+private fun bootstrapRecordText(parts: array<string>): string {
+    val first = bootstrapRecordWord(parts, 1, "this value")
+    when (parts[0]) {
+        "cell.arity" -> "`Cell` needs one initial value. Pass it as the only argument."
+        "cell.element-copy" -> "`Cell` must be able to copy its contents on each read. Store a scalar such as an integer."
+        "cell.get.arity" -> "`Cell.get` takes no arguments. Call `get()`."
+        "cell.set.arity" -> "`Cell.set` needs one replacement value. Call `set(value)`."
+        "cell.set.value" -> "The value passed to `set` must have the same type as the contents of the cell."
+        "mutex.arity" -> "`Mutex` needs one initial value. Pass it as the only argument."
+        "mutex.clone.arity" -> "`Mutex.clone` takes no arguments. Call `clone()`."
+        "mutex.with.result" -> "This result cannot leave a `Mutex.with` callback. Return an independent scalar such as an integer."
+        "shared.arity" -> "`Shared` needs one initial value. Pass it as the only argument."
+        "shared.clone.arity" -> "`Shared.clone` takes no arguments. Call `clone()`."
+        "shared.downgrade.arity" -> "`Shared.downgrade` takes no arguments. Call `downgrade()`."
+        "shared.get.arity" -> "`Shared.get` takes no arguments. Call `get()`."
+        "weak.upgrade.arity" -> "`Weak.upgrade` takes no arguments. Call `upgrade()`."
+        "region.call-retention" -> "Calling $first could keep a value past the end of the region. Make the call outside the region."
+        "region.indirect-call-retention" -> "The compiler cannot verify what $first keeps. Call it outside the region."
+        "region.noescape-effect" -> "The compiler cannot verify the `noescape` promise on $first. Check where its arguments are stored or passed on."
+        "region.parameter-retention" -> "Calling $first could store region data through an argument. Keep the destination inside the region."
+        "region.receiver-retention" -> "This method could keep region data in its receiver. Keep the receiver inside the region."
+        "region.control" -> "$first would leave the region early. Finish the region before transferring control."
+        "region.escape" -> "This store could let a value outlive its region. Create the value outside the region or keep the destination inside it."
+        "region.result" -> "This result cannot leave the region. Use it inside the region and return an independent scalar."
+        "stm.control" -> "$first would leave the transaction early. Finish `atomic` before transferring control."
+        "stm.effect" -> "A transaction may run more than once. Move this operation outside `atomic`."
+        "stm.orElse-type" -> "The two branches of `orElse` must give the same result type."
+        "stm.outside-atomic" -> "This operation needs a transaction. Use it inside `atomic { … }`."
+        "stm.resource" -> "A transaction cannot safely retry with this owned value. Keep it outside the transaction."
+        "task.affine-result" -> "A task cannot return this borrowed or owned value. Use it inside the task and return a copyable result."
+        "thread.affine-result" -> "A thread cannot return this borrowed or owned value. Use it inside the thread and return a copyable result."
+        "thread.shared-global" -> "This worker cannot safely share the global $first. Pass immutable data or protect changes with a mutex."
+        "threadShared.library" -> "`@threadShared` is reserved for the standard library. Remove it from $first and share the data explicitly."
+        "threadShared.val" -> "`@threadShared` requires a `val`. Remove the annotation from $first and protect shared updates with a mutex."
+        else -> ""
+    }
+}
+
+fun bootstrapRecordSentence(line: string, specific: BootstrapDiagnosticSentence?): BootstrapDiagnosticSentence? {
+    if (specific != null && !specific.text.contains("__abla_")) return specific
+    val start = line.indexOf("]: ")
+    if (start < 0) return specific
+    val parts = bootstrapDiagnosticSpelling(line.slice(start + 3, line.size)).split(":")
+    val at = parts[0].indexOf("@")
+    if (at >= 0) parts[0] = parts[0].slice(0, at)
+    val text = bootstrapRecordText(parts)
+    if (text == "") specific else BootstrapDiagnosticSentence(text)
+}
+
 // The flow checker already writes the explanation after the stable key.
 // Keep the original payload intact for tools and the detail line.
 fun bootstrapFlowSentence(line: string): BootstrapDiagnosticSentence? {
@@ -447,8 +511,7 @@ fun bootstrapFlowSentence(line: string): BootstrapDiagnosticSentence? {
 }
 
 fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagnosticSources, keepRawNames: bool = false): string {
-    if (bootstrapCliSentences.size == 0 && !output.contains("error[E_PARSE_") &&
-        !output.contains("error[E_OWNERSHIP]: ownership.")) return output
+    if (bootstrapCliSentences.size == 0 && !output.contains("error[")) return output
     val tokenTables: array<array<BootstrapToken>> = []
     val prefix = "error[E_SEMANTIC]: "
     val generated = "error[E_EXT_GENERATED_SEMANTIC]: "
@@ -469,7 +532,7 @@ fun bootstrapRenderHumanDiagnostics(output: string, var sources: BootstrapDiagno
         val flow = line.startsWith("error[E_OWNERSHIP]: ownership.")
         if (flow || semantic || line.startsWith("error[E_PARSE_")) {
             val place = if (at + 1 < lines.size && lines[at + 1].startsWith("source[")) lines[at + 1] else ""
-            val raw = if (semantic) bootstrapCliSentences.get("$line\n$place")
+            val raw = if (semantic) bootstrapRecordSentence(line, bootstrapCliSentences.get("$line\n$place"))
                 else if (flow) bootstrapFlowSentence(line)
                 else bootstrapParserSentence(line, place, sources, tokenTables)
             val sentence = bootstrapDisplaySentence(raw)

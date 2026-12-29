@@ -24,7 +24,7 @@ if "$compiler" build "$cases/refused.ab" -o "$output_directory/refused" \
     echo "region member names: refused.ab compiled" >&2; exit 1
 fi
 for member in dispatch store storeParameter shadowed storeDynamic storeFromFactory shadowedFactory storeThroughGlobal shadowGlobal storeInField storeThroughExtensionField; do
-    count=$(grep -cxF "error[E_SEMANTIC]: region.call-retention:$member" "$output_directory/refused.err" || true)
+    count=$(grep -cxF "detail: region.call-retention:$member" "$output_directory/refused.err" || true)
     [[ $count == 1 ]] ||
         { echo "region member names: expected one refusal of $member, got $count" >&2
           cat "$output_directory/refused.err" >&2; exit 1; }

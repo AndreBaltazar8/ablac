@@ -53,7 +53,7 @@ if "$compiler" build "$output_directory/filename.ab" -o "$output_directory/filen
     echo "mutex: a callback returning a filename was accepted" >&2
     exit 1
 fi
-grep -Fq 'error[E_SEMANTIC]: mutex.with.result:string' "$output_directory/filename.log"
+grep -Fq 'detail: mutex.with.result:string' "$output_directory/filename.log"
 grep -Fq 'Return a scalar such as a job index and do I/O after `with` releases the lock' "$output_directory/filename.log"
 
 

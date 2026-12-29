@@ -25,7 +25,7 @@ if "$compiler" build "$cases/refused.ab" -o "$output_directory/refused" \
     > "$output_directory/refused.err" 2>&1; then
     echo "region extension names: refused.ab compiled" >&2; exit 1
 fi
-grep -qxF 'error[E_SEMANTIC]: region.call-retention:floor' "$output_directory/refused.err" ||
+grep -qxF 'detail: region.call-retention:floor' "$output_directory/refused.err" ||
     { echo "region extension names: Node.floor not refused" >&2; cat "$output_directory/refused.err" >&2; exit 1; }
 
 (cd "$project_root" && "$compiler" build "$cases/build.ab" \

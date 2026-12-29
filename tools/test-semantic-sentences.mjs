@@ -8,6 +8,12 @@ import {fileURLToPath} from 'node:url';
 
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 const list = 'tools/semantic-sentence-debt.txt';
+// Exact keys only. A matching prefix does not cover a new subcode.
+const renderer = readFileSync('src/diagnostic_positions.ab', 'utf8');
+const records = renderer.match(/private fun bootstrapRecordText\([^]*?\n\}/)?.[0] ?? '';
+const explained = new Set(renderer.includes('bootstrapRecordSentence(line, bootstrapCliSentences.get(') &&
+    renderer.includes('val text = bootstrapRecordText(parts)') ?
+    Array.from(records.matchAll(/^        "([\w.-]+)" -> "[^"]+/gm), m => m[1]) : []);
 function inventory(source) {
     const sites = [];
     // Some families set the sentence once inside BootstrapAnalyzer.fail.
@@ -36,7 +42,7 @@ function inventory(source) {
         for (const match of statement.matchAll(/\b(fail|failAtOffset|failScalarExpression)\s*\(\s*"([^":@]+)/g)) {
             const code = match[2];
             if (!/^[\w.${}-]*\.[\w.${}-]+$/.test(code)) continue;
-            if (ownership.has(code)) continue;
+            if (ownership.has(code) || explained.has(code)) continue;
             if (central.has(code) && statement[match.index + match[0].length] === ":") continue;
             const receiver = statement.slice(0, match.index);
             if (indent === previousIndent && /^\w+\.$/.test(receiver) && previous.startsWith(receiver) &&
