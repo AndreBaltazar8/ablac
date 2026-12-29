@@ -116,6 +116,40 @@ if [[ $(uname -sm) == 'Linux x86_64' ]]; then
     }
     check_cache_member "${lookups[0]}" "${lookups[1]}" recover_lookup
     echo 'cache recovery: compiler runtime lookup repaired'
+
+    # Keep two valid clang probes. The second explicitly suppresses the
+    # build ID, so a misplaced command could link successfully.
+    export ABLA_LINK_BUILTIN=0 ABLA_CACHE_DIR=$work/probes
+    real_clang=$(command -v clang)
+    for index in first second; do
+        rm "$work/$index-bin/clang"
+        cat >"$work/$index-bin/clang" <<'SH'
+#!/usr/bin/env bash
+for arg; do
+    if [[ $arg == '-###' ]]; then
+        echo probe >> "$PROBE_LOG"
+        if [[ $0 == */second-bin/* ]]; then set -- "$@" -Wl,--build-id=none; fi
+        break
+    fi
+done
+exec "$REAL_CLANG" "$@"
+SH
+        chmod +x "$work/$index-bin/clang"
+        export REAL_CLANG=$real_clang PROBE_LOG=$work/clang.calls
+        PATH="$work/$index-bin:$PATH" compile "$index-probe"
+    done
+    probes=("$ABLA_CACHE_DIR"/link/[0-9]*)
+    [[ ${#probes[@]} == 2 && $(wc -l <"$PROBE_LOG") == 2 ]] || fail 'missing link probes'
+    recover_probe() {
+        PATH="$work/first-bin:$PATH" compile first-retry &&
+            PATH="$work/second-bin:$PATH" compile second-retry &&
+            cmp "$work/first-probe" "$work/first-retry" && cmp "$work/second-probe" "$work/second-retry"
+    }
+    recover_probe
+    [[ $(wc -l <"$PROBE_LOG") == 2 ]] || fail 'warm links asked clang again'
+    check_cache_member "${probes[0]}" "${probes[1]}" recover_probe
+    [[ $(wc -l <"$PROBE_LOG") == 8 ]] || fail 'a damaged command did not reprobe exactly once'
+    echo 'cache recovery: damaged and swapped linker commands reprobed'
 fi
 
 # Compare streamed and in-memory keys for binary data on both sides of

@@ -514,10 +514,10 @@ fun bootstrapRunHostLink(link: LinuxCommand, objectPath: string, outputPath: str
     }
     val directory = Path(bootstrapCacheDirectory()).child("link")
     val probe = directory.child(bootstrapHostLinkKey(link.arguments, objectPath, outputPath))
-    var kept = probe.readText()
+    var kept = bootstrapReadLinkRecord(probe)
     if (kept == "" && directory.createDirectories()) {
         kept = bootstrapProbeHostLink(link, objectPath, outputPath)
-        if (kept != "") { val _ignoredCache = probe.writeTextAtomic(kept) }
+        if (kept != "") { val _ignoredCache = bootstrapWriteBuildFile(probe, bootstrapLinkRecord(probe, kept)) }
     }
     if (kept != "") {
         val lines = kept.split("\n")
@@ -572,6 +572,22 @@ fun bootstrapToolchainBuiltins(): string {
     ""
 }
 
+// Bind the exact bytes (including argument separators) to the lookup key.
+// A record from a different environment must miss even when its command
+// would still succeed here.
+private fun bootstrapLinkRecord(entry: Path, text: string): string {
+    val digest = ctContentKey("${entry.name()}\n$text")
+    "$digest\n$text"
+}
+
+private fun bootstrapReadLinkRecord(entry: Path): string {
+    val record = entry.readText()
+    val newline = record.indexOf("\n")
+    if (newline <= 0) return ""
+    val text = record.slice(newline + 1, record.size)
+    if (record == bootstrapLinkRecord(entry, text)) text else ""
+}
+
 fun bootstrapLibcFreeRuntimeLibrary(): string {
     val packaged = bootstrapToolchainBuiltins()
     if (packaged != "") return packaged
@@ -581,13 +597,8 @@ fun bootstrapLibcFreeRuntimeLibrary(): string {
     }
     val directory = Path(bootstrapCacheDirectory()).child("link")
     val kept = directory.child("runtime-library-${bootstrapNativeCacheHash(key, 17, 257, 1000000007)}-${bootstrapNativeCacheHash(key, 31, 263, 1000000009)}")
-    val record = kept.readText()
-    val newline = record.indexOf("\n")
-    if (newline > 0) {
-        val path = record.slice(newline + 1, record.size)
-        if (path.startsWith("/") && record.slice(0, newline) == ctContentKey("${kept.name()}\n$path") &&
-            Path(path).info().isFile()) return path
-    }
+    val remembered = bootstrapReadLinkRecord(kept)
+    if (remembered.startsWith("/") && Path(remembered).info().isFile()) return remembered
     for (runtime in ["compiler-rt", "libgcc"]) {
         val query = bootstrapLinkTool("clang")
         query.argument("--rtlib=$runtime")
@@ -595,8 +606,7 @@ fun bootstrapLibcFreeRuntimeLibrary(): string {
         val path = query.captureText().trim()
         if (path.startsWith("/") && Path(path).info().isFile()) {
             if (directory.createDirectories()) {
-                val digest = ctContentKey("${kept.name()}\n$path")
-                val _ignoredCache = kept.writeTextAtomic("$digest\n$path")
+                val _ignoredCache = kept.writeTextAtomic(bootstrapLinkRecord(kept, path))
             }
             return path
         }
