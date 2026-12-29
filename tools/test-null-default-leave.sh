@@ -31,6 +31,10 @@ check_product() {
         { echo "expected native i64 multiplication in $1" >&2; exit 1; }
 }
 check_product defaultProduct
+check_product ifProduct
+check_product whenProduct
+check_product returnProduct
+check_product failProduct
 
 for tier in interp jit; do
     ABLA_COMPILE_EVAL=$tier "$compiler" build "$cases/native.ab" \
