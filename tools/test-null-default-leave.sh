@@ -14,6 +14,24 @@ output_directory="$project_root/build/null-default-leave"
 rm -rf "$output_directory"
 mkdir -p "$output_directory"
 
+# Check the lowering before LLVM can fold the product away. The backend
+# records source names in attribute groups on the mangled definitions.
+"$compiler" --emit-llvm "$cases/native.ab" > "$output_directory/native.ll"
+check_product() {
+    awk -v name="$1" '
+        /^define / { group = $(NF - 1) }
+        /^}/ { group = "" }
+        group && / = mul i64 / { native[group] = 1 }
+        group && /call .*@abla_multiply\(/ { boxed[group] = 1 }
+        /^attributes / && index($0, "\"abla.source\"=\"" name "\"") {
+            if (native[$2] && !boxed[$2]) found = 1
+        }
+        END { exit !found }
+    ' "$output_directory/native.ll" ||
+        { echo "expected native i64 multiplication in $1" >&2; exit 1; }
+}
+check_product defaultProduct
+
 for tier in interp jit; do
     ABLA_COMPILE_EVAL=$tier "$compiler" build "$cases/native.ab" \
         -o "$output_directory/native-$tier" --no-cache
