@@ -133,9 +133,10 @@ trusted fun bootstrapRequireStandardLibrary(): void {
 }
 
 // The module graph of `sourcePath` with the host runtime, loaded (not yet parsed).
-fun bootstrapLoadHostModuleGraph(sourcePath: string): BootstrapModuleGraph {
+fun bootstrapLoadHostModuleGraph(sourcePath: string, runtimeSource: string = ""): BootstrapModuleGraph {
+    val snapshots: array<BootstrapModuleSnapshot> = []
     val state = bootstrapModuleState()
-    val graph = BootstrapModuleGraph([], 0, state, [], [], "", [], bootstrapModuleGraphIndex())
+    val graph = BootstrapModuleGraph([], 0, state, snapshots, [], "", [], bootstrapModuleGraphIndex())
     val standardLibrary = Path(bootstrapStandardLibraryRoot())
     bootstrapRequireStandardLibrary()
     graph.index.runtimeSimdScan = bootstrapTripleArchitecture(ctNativeDefaultTriple()) == "x86_64"
@@ -158,6 +159,7 @@ fun bootstrapLoadHostModuleGraph(sourcePath: string): BootstrapModuleGraph {
     bootstrapFloatBridgeAvailable = bootstrapFloatBridgeMustPreload(graph)
     bootstrapFloatFormattingRequested = false
     if (bootstrapFloatBridgeAvailable) graph.load(bootstrapFloatBridgeSource(graph, sourcePath))
+    if (runtimeSource != "") bootstrapFastRuntimeApply(snapshots, bootstrapNormalizeModulePath(standardLibrary.child("abla/runtime/platform/host.ab").text), runtimeSource, state)
     graph
 }
 
@@ -8229,7 +8231,7 @@ class BootstrapRunIr(
     val warnings: string
 )
 
-fun bootstrapPrepareRun(sourcePath: string, hold: bool = false): BootstrapRunIr {
+fun bootstrapPrepareRun(sourcePath: string, hold: bool = false, runtimeSource: string = ""): BootstrapRunIr {
     val outerResults = bootstrapStatementWarnings
     val outerEntry = bootstrapUnusedImportEntry
     defer {
@@ -8243,7 +8245,17 @@ fun bootstrapPrepareRun(sourcePath: string, hold: bool = false): BootstrapRunIr 
     val enclosingFloatAvailable = bootstrapFloatBridgeAvailable
     bootstrapBeginCompileOutputs()
     val llvmPath = "build/.abla-run-${linuxProcessId()}.ll"
-    val graph = bootstrapLoadHostModuleGraph(sourcePath)
+    val savedGlobals = bootstrapLlvmFastRuntimeObjectGlobals
+    val savedFault = bootstrapLlvmFaultLibraryExternal
+    defer {
+        bootstrapLlvmFastRuntimeObjectGlobals = savedGlobals
+        bootstrapLlvmFaultLibraryExternal = savedFault
+    }
+    val graph = bootstrapLoadHostModuleGraph(sourcePath, runtimeSource)
+    if (runtimeSource != "") {
+        bootstrapLlvmFastRuntimeObjectGlobals = bootstrapFastRuntimeObjectGlobals(runtimeSource)
+        bootstrapLlvmFaultLibraryExternal = true
+    }
     var parsed = graph.parse()
     val baseSnapshots = graph.orderedSnapshots.size
     val enclosingHold = bootstrapLlvmHoldModule

@@ -299,7 +299,7 @@ trusted fun llvmDefaultTargetTriple(): string {
 /// Holds the native JIT, its main dylib and the session lifecycle status.
 // (Its native handles and holds only trusted code reads: a copy of the list, or an address added to it, would let close
 // release a tracker twice, or one of your choosing.)
-@__abla_trusted_fields("jit, dylib, holds")
+@__abla_trusted_fields("jit, dylib, holds, runtimeAddress")
 @__abla_trusted_only("error: create a session with llvmOrcCreateSession(); a hand-made one would dispose a JIT of your choosing")
 class LlvmOrcSession(
     val jit: i64*,
@@ -308,7 +308,9 @@ class LlvmOrcSession(
     var closed: bool,
     // The holds of the generations it made that may still be open (see llvmOrcHoldDrop): close releases their trackers
     // while the JIT they belong to is still there (a tracker released after it would reach its freed state).
-    var holds: array<i64*> = []
+    var holds: array<i64*> = [],
+    // Borrowed process-lifetime native storage. This never points into a managed heap.
+    var runtimeAddress: int = 0
 )
 
 /// Tracks resources installed as one JIT generation and their lifetime.
@@ -701,6 +703,7 @@ trusted fun LlvmOrcSession.addObjectFile(path: string): LlvmOrcGeneration {
 // their bytes. Every session's object layer passes what it links through
 // llvmOrcCaptureObject, so a capture sees exactly the code LLJIT generated.
 private var llvmOrcCapturing: bool = false
+private var llvmOrcSkipAddress: int = 0
 private var llvmOrcCaptured: array<string> = []
 // The bytes of the objects compiled while `lookupMeasuring` runs (no copy is kept).
 private var llvmOrcMeasuring: bool = false
@@ -716,6 +719,8 @@ trusted fun llvmOrcCaptureObject(context: i64, objectInOut: i64): i64 {
     }
     if (llvmOrcCapturing) {
         val buffer = NativePointerCell(nativePointerFromAddress(objectInOut), false, false).load()
+        // Lazy linking can supply the prebuilt object here too. Only capture the program.
+        if (llvmOrcSkipAddress != 0 && nativePointerAddress(LLVMGetBufferStart(buffer)) == llvmOrcSkipAddress) return 0
         val size = LLVMGetBufferSize(buffer)
         val copy = nativeByteBuffer(size + 1)
         ablaUnsafeCopyMemory(
@@ -736,9 +741,11 @@ trusted fun llvmOrcCaptureObject(context: i64, objectInOut: i64): i64 {
 @__abla_trusted_only("error: abla/llvm/orc compiles and runs native code: call it from a trusted fun (decision #192)")
 trusted fun LlvmOrcSession.lookupCapturing(name: string, objectPath: string): LlvmOrcCapture {
     llvmOrcCaptured.truncate(0)
+    llvmOrcSkipAddress = this.runtimeAddress
     llvmOrcCapturing = true
     val found = this.lookup(name)
     llvmOrcCapturing = false
+    llvmOrcSkipAddress = 0
     var captured = false
     if (found.status == 0 && llvmOrcCaptured.size == 1) {
         val staged = Path("$objectPath.tmp.${linuxProcessId()}")

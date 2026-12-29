@@ -309,9 +309,23 @@ fun bootstrapOrcEmit(sourcePath: string): int {
     status
 }
 
+private noescape extern:"c" fun LLVMCreateMemoryBufferWithMemoryRange(
+    address: int, length: int, name: cstring, terminate: i32
+): i64*
+
 private noescape extern:"c" fun LLVMCreateMemoryBufferWithMemoryRangeCopy(
     data: cstring, length: int, name: cstring
 ): i64*
+
+// The profiled Linux static entry installs immutable nativeStaticBytes before main.
+// Dynamic and cross builds leave the address zero and always use the ordinary path.
+trusted fun bootstrapEmbeddedRuntime(address: int, size: int, hostHash: string, objectHash: string): void {
+    bootstrapEmbeddedAddress = address
+    bootstrapEmbeddedSize = size
+    bootstrapSplitHostDigest = hostHash
+    bootstrapSplitObjectDigest = objectHash
+    return
+}
 
 // `ablac run` (the default, and --jit): compiles the program in process, runs
 // the IR pipeline `passes` on it (the --o1 one unless --fast), and calls it
@@ -323,17 +337,45 @@ trusted fun bootstrapRunInProcess(
     passes: string = "",
     live: bool = false,
     watch: bool = false,
-    repl: bool = false
+    repl: bool = false,
+    allowSplit: bool = true
 ): int {
     val commandScratch = prepareScratch("", detach = true) ?? return 153
     defer { commandScratch.finish() }
     // A live run (`--live`, live.ab) is another object (its calls go through the table), and a reload
     // needs the compiler's record of the program as built: a cached one keeps it beside the object.
     val fast = passes == bootstrapLlvmPassesFast()
-    val profile = if (fast) "globaldce,$passes\ncodegen:optnone" else passes
+    val requested = allowSplit && fast && bootstrapEmbeddedAddress != 0
+    var runtime = if (requested && live && !watch && !repl && !bootstrapLlvmValgrind)
+        bootstrapTrustedToolchainPath("orc-runtime-v1") else ""
+    var runtimeSource = ""
+    if (runtime != "") {
+        runtimeSource = Path(runtime).child("host.ab").readText()
+        if (!bootstrapRuntimeMatches(runtimeSource)) {
+            runtime = ""
+            runtimeSource = ""
+        }
+    }
+    if (requested && (live || repl || watch) && bootstrapLiveTracing()) {
+        if (runtime == "") linuxPrintStandardError("live: unsplit fallback (unsupported mode or runtime identity mismatch)\n")
+        else linuxPrintStandardError("live: verified split runtime\n")
+    }
+    val profile = if (runtime != "") "fast-split-3\n$bootstrapSplitHostDigest\n$bootstrapSplitObjectDigest"
+        else if (fast) "globaldce,$passes\ncodegen:optnone" else passes
     val key = jitRunKey(sourcePath, if (repl) "$profile\nrepl" else if (live) "$profile\nlive" else profile)
     val session = llvmOrcCreateSession()
     var status = session.status
+    if (runtime != "") {
+        // One run per process. Native storage outlives every session tracker and is outside both GC heaps.
+        session.runtimeAddress = bootstrapEmbeddedAddress
+        val buffer = LLVMCreateMemoryBufferWithMemoryRange(session.runtimeAddress, bootstrapEmbeddedSize, "runtime.o", 0)
+        if (pointerIsNull(buffer) || session.addObjectBuffer(buffer).status != 0) {
+            session.close()
+            if (bootstrapLiveTracing()) linuxPrintStandardError("live: unsplit fallback (runtime registration failed)\n")
+            return bootstrapRunInProcess(sourcePath, arguments, passes, live, watch, repl, false)
+        }
+        bootstrapLiveRuntime = runtime
+    }
     var generation = bootstrapFailedOrcGeneration(128)
     var entry = 0
     val cached = if (status == 0) jitRunCachedObject(key) else null
@@ -360,7 +402,7 @@ trusted fun bootstrapRunInProcess(
         if (buildNotice != "") linuxPrintStandardError("$buildNotice\n")
         val enclosingLive = bootstrapLlvmLiveRun
         bootstrapLlvmLiveRun = live
-        val prepared = bootstrapPrepareRun(sourcePath, true)
+        val prepared = bootstrapPrepareRun(sourcePath, true, runtimeSource)
         bootstrapLlvmLiveRun = enclosingLive
         if (watch) bootstrapLiveWatchPaths = bootstrapLiveOwnPaths(prepared.sourcePaths)
         if (live && linuxEnvironment("ABLA_LIVE_TRACE").found) {
