@@ -132,8 +132,8 @@ grep -q 'identifier:base' "$base.definitions.err"
     { echo 'repl (multiline): an entry over several lines was not read as one' >&2; cat "$base.multiline.out" "$base.multiline.err" >&2; exit 1; }
 diagnostics_err=$(< "$base.diagnostics.err")
 # The place comes right after the sentence, and the code after the help.
-[[ $diagnostics_err == *$'.\n  --> entry:2:12\nhelp: no value called `missing` '*$'\ndetail: identifier:missing\n'* &&
-    $diagnostics_err == *$'.\n  --> entry:1:5\nhelp: no value called `nope` '*$'\ndetail: identifier:nope\n'* &&
+[[ $diagnostics_err == *$'error[E_SEMANTIC]: No value called `missing` is visible here.\n  --> entry:2:12\nhelp: Check its spelling or declare it before use.\ndetail: identifier:missing\n'* &&
+    $diagnostics_err == *$'error[E_SEMANTIC]: No value called `nope` is visible here.\n  --> entry:1:5\nhelp: Check its spelling or declare it before use.\ndetail: identifier:nope\n'* &&
     $(grep -c '^  --> entry:1:5$' <<< "$diagnostics_err") -ge 2 ]] &&
     ! grep -qE 'abla-repl-source|^source\[|LLVM compilation failed|@[0-9]+$' <<< "$diagnostics_err" ||
     { echo 'repl (diagnostics): a diagnostic did not name its place in the entry, or showed the session source file' >&2; cat "$base.diagnostics.out" "$base.diagnostics.err" >&2; exit 1; }
