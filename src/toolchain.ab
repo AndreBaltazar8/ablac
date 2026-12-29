@@ -5521,21 +5521,10 @@ private fun bootstrapFastRuntimePrepare(
     artifact
 }
 
-// An entry is immutable after publication. Record the producer's observations
-// so a cache hit can validate both files without reading or hashing them.
-// Change time and inode also catch a write with its mtime restored or a rename.
-private fun bootstrapFastRuntimeFileStamp(path: Path): string {
-    val info = path.info()
-    if (!info.isFile() || info.size <= 0) return ""
-    "${info.size}:${info.inode}:${info.revision}:${info.changed}"
-}
-
-private fun bootstrapFastRuntimeRecord(path: Path, key: string): string {
-    val objectStamp = bootstrapFastRuntimeFileStamp(path.child("runtime.o"))
-    val sourceStamp = bootstrapFastRuntimeFileStamp(path.child("host.ab"))
-    if (objectStamp == "" || sourceStamp == "") return ""
-    "abla-fast-runtime-entry-2\n$key\n$objectStamp\n$sourceStamp\n"
-}
+// The shared lease pins this entry until the program and sidecar are
+// linked. Stamps alone cannot detect damaged blocks after a power loss.
+private fun bootstrapFastRuntimeRecord(path: Path, key: string): string =
+    bootstrapCacheManifest(path, "abla-fast-runtime-entry-3\n$key", ["runtime.o", "host.ab"])
 
 private fun bootstrapFastRuntimeCacheRead(path: Path, key: string, descriptor: int): BootstrapFastRuntimeArtifact {
     val expected = path.child("record").readText()
@@ -5581,7 +5570,7 @@ private fun bootstrapFastRuntimeImportShipped(directory: Path, destination: Path
     if (scratch.createDirectories() && scratch.child("runtime.o").writeText(object) &&
         scratch.child("host.ab").writeText(source)) {
         val record = bootstrapFastRuntimeRecord(scratch, key)
-        if (record != "" && scratch.child("record").writeText(record)) {
+        if (record != "" && scratch.child("record").writeTextAtomic(record)) {
             destination.removeTree()
             published = scratch.moveTo(destination)
         }
@@ -5686,7 +5675,7 @@ private fun bootstrapFastRuntimePublish(
     bootstrapLlvmFastRuntimeSharedGlobals = []
     if (product == "" && scratch.child("host.ab").writeText(programSource)) {
         val record = bootstrapFastRuntimeRecord(scratch, key)
-        if (record != "" && scratch.child("record").writeText(record)) {
+        if (record != "" && scratch.child("record").writeTextAtomic(record)) {
             destination.removeTree()
             scratch.moveTo(destination)
         }
@@ -7582,15 +7571,14 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 else bootstrapToolIdentity("ld.lld")
             bootstrapToolObjectCachePath("$cacheStem.runtime-sidecar", linker)
         } else ""
-        if (cachedSidecar == "" || !Path(cachedSidecar).info().isFile() ||
-            bootstrapPublishCacheFile(cachedSidecar, combinedObjectPath) != 0) {
+        if (cachedSidecar == "" || !bootstrapCacheRead(cachedSidecar, combinedObjectPath)) {
             val merge = linuxCommand("ld.lld")
             merge.argument("--threads=1").argument("-r").argument("-o").argument(combinedObjectPath)
             merge.argument("--whole-archive").argument(objectPath).argument("--no-whole-archive")
             merge.argument(bootstrapToolPath(fastRuntime.objectPath))
             status = bootstrapRunLinker(merge)
             if (status == 0 && cachedSidecar != "") {
-                bootstrapPublishCacheFile(combinedObjectPath, cachedSidecar)
+                bootstrapCachePublish(cachedSidecar, combinedObjectPath)
             }
         }
     }
