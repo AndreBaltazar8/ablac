@@ -450,7 +450,8 @@ class BootstrapOverloadSpellings(
     val names: BootstrapStringSet,
     val calls: array<int>,
     val members: array<int>,
-    val operators: array<int>
+    val operators: array<int>,
+    val collectNames: bool
 )
 
 /** Adds every name `expression` mentions to `names` (literals aside) and
@@ -483,8 +484,8 @@ fun bootstrapOverloadScan(
         }
     }
     if (kind == "region") matches = matches | 8
-    if (kind != "string" && kind != "integer" && kind != "float" && kind != "float32" && kind != "trusted" &&
-        expression.text != "") {
+    if (spellings.collectNames && kind != "string" && kind != "integer" && kind != "float" &&
+        kind != "float32" && kind != "trusted" && expression.text != "") {
         bootstrapOverloadAddNames(expression.text, names)
     }
     for (child in expression.children) matches = matches | bootstrapOverloadScan(child, spellings,
@@ -641,7 +642,11 @@ fun bootstrapOverloadProbedBodies(
         }
         candidate = candidate + 1
     }
-    val table = BootstrapOverloadSpellings(spelled, calls, members, operatorMatches)
+    // Only matches with bit 2 can depend on the name graph. Once all
+    // candidates have been seen, an empty seed set rules those out. Still
+    // scan bodies and defaults for direct matches and regions.
+    val track = owned.keys.size > 0
+    val table = BootstrapOverloadSpellings(spelled, calls, members, operatorMatches, track)
 
     // Every function body: what it names (with its signature) and may resolve;
     // and every declaration that may type a value of an owned type: its name
@@ -660,10 +665,10 @@ fun bootstrapOverloadProbedBodies(
         val kind = declaration.kind
         if (kind == "fun" || kind == "compile.fun" || kind == "extern") {
             var receiver = bootstrapStringSet()
-            bootstrapOverloadAddNames(declaration.extensionOwner, receiver)
+            if (track) bootstrapOverloadAddNames(declaration.extensionOwner, receiver)
             var member = false
             for (name in receiver.keys) if (owned.contains(name)) member = true
-            if (!member) {
+            if (track && !member) {
                 var typing = bootstrapStringSet()
                 bootstrapOverloadAddTypingNames(declaration, typing)
                 if (declaration.resultType == "inferred" && kind != "extern") {
@@ -674,7 +679,7 @@ fun bootstrapOverloadProbedBodies(
             }
             if (kind != "extern") {
                 var names = bootstrapStringSet()
-                bootstrapOverloadAddSignatureNames(declaration, names)
+                if (track) bootstrapOverloadAddSignatureNames(declaration, names)
                 var matches = bootstrapOverloadScan(declaration.expression, table, names)
                 for (value in declaration.parameterDefaults) matches = matches |
                     bootstrapOverloadScan(value, table, names)
@@ -684,29 +689,31 @@ fun bootstrapOverloadProbedBodies(
             }
         } else if (kind == "val" || kind == "var" || kind == "compile.val" || kind ==
             "compile.var") {
-            var names = bootstrapStringSet()
-            bootstrapOverloadAddNames(declaration.resultType, names)
-            if (declaration.resultType == "inferred") {
-                if ((bootstrapOverloadScan(declaration.expression, table,
-                    names) & 8) != 0) regions = true
+            if (track) {
+                var names = bootstrapStringSet()
+                bootstrapOverloadAddNames(declaration.resultType, names)
+                if (declaration.resultType == "inferred") {
+                    if ((bootstrapOverloadScan(declaration.expression, table,
+                        names) & 8) != 0) regions = true
+                } else if (bootstrapOverloadHoldsRegion(declaration.expression)) regions = true
+                entryNames.append(declaration.name)
+                entryReads.append(names)
             } else if (bootstrapOverloadHoldsRegion(declaration.expression)) regions = true
-            entryNames.append(declaration.name)
-            entryReads.append(names)
-        } else if (kind == "type") {
+        } else if (track && kind == "type") {
             var names = bootstrapStringSet()
             bootstrapOverloadAddSignatureNames(declaration, names)
             entryNames.append(declaration.name)
             entryReads.append(names)
         } else if (kind == "class" || kind == "interface") {
             var ownerNames = bootstrapStringSet()
-            bootstrapOverloadAddNames(declaration.name, ownerNames)
+            if (track) bootstrapOverloadAddNames(declaration.name, ownerNames)
             var member = false
             for (name in ownerNames.keys) if (owned.contains(name)) member = true
             for (value in declaration
                 .parameterDefaults) if (bootstrapOverloadHoldsRegion(value)) regions = true
             var construction = bootstrapStringSet()
             var parameter = 0
-            while (parameter < declaration.parameterTypes.size) {
+            while (track && parameter < declaration.parameterTypes.size) {
                 val type = declaration.parameterTypes[parameter]
                 if (bootstrapOverloadIsFunctionType(type)) bootstrapOverloadAddNames(type,
                     construction)
@@ -718,10 +725,12 @@ fun bootstrapOverloadProbedBodies(
                 }
                 parameter = parameter + 1
             }
-            entryNames.append(declaration.name)
-            entryReads.append(construction)
+            if (track) {
+                entryNames.append(declaration.name)
+                entryReads.append(construction)
+            }
             for (method in declaration.methods) {
-                if (!member) {
+                if (track && !member) {
                     var typing = bootstrapStringSet()
                     bootstrapOverloadAddTypingNames(method, typing)
                     if (method.resultType == "inferred") bootstrapOverloadScan(method.expression,
@@ -731,8 +740,10 @@ fun bootstrapOverloadProbedBodies(
                 }
                 if (method.expression.kind != "missing") {
                     var names = bootstrapStringSet()
-                    bootstrapOverloadAddSignatureNames(method, names)
-                    bootstrapOverloadAddNames(declaration.name, names)
+                    if (track) {
+                        bootstrapOverloadAddSignatureNames(method, names)
+                        bootstrapOverloadAddNames(declaration.name, names)
+                    }
                     var matches = bootstrapOverloadScan(method.expression, table, names)
                     for (value in method.parameterDefaults) matches = matches |
                         bootstrapOverloadScan(value, table, names)

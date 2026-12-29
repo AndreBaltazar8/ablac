@@ -22,6 +22,23 @@ for program in overload-probe-filter overloads compound-assignment; do
     test "$status" -eq 42
 done
 
+# The only operator with a declared receiver comes after the free overloads.
+# Its caller sees the receiver type through a factory and an inferred result.
+cat > "$output_root/late.ab" <<'EOF_LATE'
+fun pick(n: int): int = n
+fun pick(s: string): int = s.size
+class Amount(val value: int)
+fun make(): Amount = Amount(40)
+fun inferred() = make()
+fun total(): int = inferred() + 2
+fun main: int = pick(total())
+operator fun Amount.plus(n: int): int = this.value + n
+EOF_LATE
+"$compiler" build "$output_root/late.ab" -o "$output_root/late" --no-cache
+status=0
+"$output_root/late" || status=$?
+test "$status" -eq 42
+
 # A region outside the probe is still checked by the final pass. Also put
 # the overloaded call inside the region to exercise the other selection.
 for value in 'pick(40)' '40'; do
