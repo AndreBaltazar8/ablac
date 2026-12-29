@@ -81,7 +81,50 @@ fun scenario(headMs: int, requestMs: int, responseMs: int, duration: int): Outco
     Outcome(closedHead, closedBody, answered, server.activeConnections() <= expectedOpen)
 }
 
+// Both responses are too large for the send buffer. Drain the first,
+// then take just one byte per pass. The second gets its own deadline.
+private fun pipelined(): bool {
+    val router = httpRouter()
+    router.get("/big", big)
+    val limit = 2500
+    val options = HttpEventServerOptions(2, 65536, 1048576, 2097152, 1000, 0, 256, 1000, 0, 0, limit)
+    val server = httpEventServer(router, ipv4Loopback(0), options)
+    smallSendBuffer(server.listener.descriptor)
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    val request = "GET /big HTTP/1.1\r\nHost: local\r\n\r\n"
+    client.write(request + request)
+    client.setNonblocking()
+    for (i in 0 until 10) server.step(0)
+    if (server.activeConnections() != 1 || server.requestCounts[0] != 1 || server.inputs[0].size == 0) return false
+    val first = server.deadlines.outputStarted[0]
+    if (first == 0) return false
+    val sent = server.outputOffsets[0]
+    var progress = false
+    while (linuxMonotonicMilliseconds() - first < limit && server.requestCounts[0] == 1) {
+        client.readResult(65536)
+        server.step(5)
+        if (server.activeConnections() != 1) return false
+        if (server.requestCounts[0] == 1) {
+            if (server.outputOffsets[0] > sent) progress = true
+            if (server.deadlines.outputStarted[0] != first) return false
+        }
+    }
+    val second = server.deadlines.outputStarted[0]
+    if (!progress || server.requestCounts[0] != 2 || second <= first || second != server.passMilliseconds) return false
+    while (server.activeConnections() > 0 && linuxMonotonicMilliseconds() - second < limit + 1000) {
+        client.readResult(1)
+        server.step(25)
+        if (server.activeConnections() > 0 && server.deadlines.outputStarted[0] != second) return false
+    }
+    client.close()
+    server.activeConnections() == 0 && server.passMilliseconds - second >= limit
+}
+
 fun main: int {
+    if (!pipelined()) {
+        println("FAIL queued responses must have separate clocks, independent of write progress")
+        return 1
+    }
     val timed = scenario(600, 1500, 800, 4000)
     if (timed.head < 400 || timed.head > 2500) {
         println("FAIL a head sent a byte at a time was closed at ${timed.head} ms (deadline 600)")
