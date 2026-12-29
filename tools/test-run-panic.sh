@@ -280,6 +280,13 @@ fun main: int {
 }
 AB
 located string-index 3:5
+cat >string-slice.ab <<'AB'
+fun main: int {
+    val word = "hello"
+    word.slice(3, 8).size
+}
+AB
+located string-slice 3:5
 cat >thread.ab <<'AB'
 fun pick(i: int): int {
     val a = [1, 2]
@@ -340,4 +347,19 @@ for old in false true; do
     check "$compiler" run --live live.ab -- live.ab
     printf 'panic: index 1 out of bounds for array of size 1\nat live.ab:%s:5\n' "$line" >expected
     cmp expected err
+    sed "s/OLD/$old/g; s/panic(\"live\")/\"abc\".slice(1,7).size/" live.in >live.ab
+    check "$compiler" run --live live.ab -- live.ab
+    printf 'panic: slice 1..7 out of bounds for string of size 3\nat live.ab:%s:5\n' "$line" >expected
+    cmp expected err
 done
+
+# A failure in a library helper has no known application site.
+mkdir -p stdlib
+sed 's/fun main/fun invalidSlice/' string-slice.ab >stdlib/inner.ab
+printf 'import "stdlib/inner.ab"\nfun main: int = invalidSlice()\n' >outer.ab
+check "$compiler" run outer.ab
+if grep -q '^at ' err; then exit 1; fi
+"$compiler" build outer.ab -o outer
+check ./outer
+grep -Fxq 'panic: slice 3..8 out of bounds for string of size 5' err
+[[ $(wc -l <err) == 1 ]]

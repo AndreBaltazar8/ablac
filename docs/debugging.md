@@ -56,8 +56,8 @@ part of the build cache's identity, so switching it never reuses the other
 kind of object.
 
 An in-process `ablac run` or `ablac run --fast` has no stack. For a direct
-`panic` call, an out-of-bounds array or string index, or integer division
-or remainder by zero in your code, look for
+`panic` call, an out-of-bounds array or string index, an invalid string slice,
+or integer division or remainder by zero in your code, look for
 a line such as `at app.ab:12:5` below the message. During live reload, a
 function already running keeps its original locations. New calls use the
 edited file's lines. If a thread selects the old function just before reload

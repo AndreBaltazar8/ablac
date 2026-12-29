@@ -70,8 +70,8 @@ expect_panic string-array "index 5 out of bounds for array of size 2" 15:42
 expect_panic string-array-write "index -1 out of bounds for array of size 2" 16:40
 expect_panic bool-array "index 5 out of bounds for array of size 1" 17:43
 expect_panic string-index "index 6 out of bounds for string of size 5" 18:45
-expect_panic slice "slice 3..10 out of bounds for string of size 5"
-expect_panic slice-reversed "slice 4..2 out of bounds for string of size 5"
+expect_panic slice "slice 3..10 out of bounds for string of size 5" 19:35
+expect_panic slice-reversed "slice 4..2 out of bounds for string of size 5" 20:44
 expect_panic truncate "truncate to a negative size (-1)"
 expect_panic filled "filledArray with a negative size (-4)"
 [[ $("$out/bounds") == ok ]] || fail "bounds without a panic"
