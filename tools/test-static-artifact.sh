@@ -14,12 +14,14 @@ set -euo pipefail
 export LC_ALL=C
 fixpoint=1
 compiler_profile=0
+runtime_producer=
 empty_path=0
 args=()
 for argument in "$@"; do
     case $argument in
         --no-fixpoint) fixpoint=0 ;;
         --compiler-profile) compiler_profile=1 ;;
+        --runtime-producer=*) runtime_producer=${argument#*=} ;;
         --empty-path) empty_path=1 ;;
         *) args+=("$argument") ;;
     esac
@@ -133,6 +135,12 @@ fi
 if ((fixpoint)); then
     [[ -n ${ABLA_STATIC_LLVM_LIB:-} && -f ${ABLA_STATIC_LLVM_LIB}/libLLVMSupport.a ]] ||
         fail 'the fixpoint needs ABLA_STATIC_LLVM_LIB (eval "$(tools/static-llvm-env.sh)"), or pass --no-fixpoint'
+    if ((compiler_profile)) && [[ -n $runtime_producer ]]; then
+        tools/compiler-profile/runtime.sh "$runtime_producer" build/orc-profile
+    fi
+    if ((compiler_profile)); then
+        tools/test-live-runtime.sh "$artifact" build/orc-profile/host.ab
+    fi
     rebuild() {
         if ((compiler_profile)); then
             tools/compiler-profile/build.sh "$1" "$2"

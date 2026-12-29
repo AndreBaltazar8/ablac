@@ -376,6 +376,7 @@ test-serial: ablac
 	tools/test-ct-jit-recursive-globals.sh $(COMPILER)
 	tools/test-jit-object-cache.sh $(COMPILER)
 	tools/test-live-jit.sh $(COMPILER)
+	tools/test-live-runtime.sh $(COMPILER)
 	tools/test-live-watch.sh $(COMPILER)
 	tools/test-test-watch.sh $(COMPILER)
 	tools/test-fs-watch.sh $(COMPILER)

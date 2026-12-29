@@ -90,6 +90,7 @@ done
 tag=${positional[0]}
 run_id=${positional[1]}
 stage2=${positional[2]}
+runtime_verified=0
 [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "release-check: tag must look like v0.2.51, got $tag" >&2; exit 2; }
 version=${tag#v}
 [[ -f $stage2 ]] || { echo "release-check: no local stage 2 at $stage2" >&2; exit 2; }
@@ -344,6 +345,7 @@ dynamic=$linux
 if [[ ! -f $dynamic ]]; then
     report FAIL stage2 "no $(basename "$dynamic") in $out"
 elif cmp -s "$dynamic" "$stage2"; then
+    runtime_verified=1
     report PASS stage2 "$(basename "$dynamic") cmp equal to $stage2 ($(sha256 "$stage2" | cut -c1-12))"
 else
     report FAIL stage2 "$(basename "$dynamic") differs from $stage2 ($(sha256 "$dynamic" | cut -c1-12) against $(sha256 "$stage2" | cut -c1-12))"
@@ -411,7 +413,11 @@ for static_arch in x86_64 aarch64; do
             # Always use the same pinned compiler package as the release build,
             # even if the caller has generic LLVM archives in its environment.
             static_check=(tools/with-compiler-llvm.sh tools/test-static-artifact.sh)
-            static_args+=(--compiler-profile)
+            if ((!runtime_verified)); then
+                report FAIL "$static_label" "cannot regenerate the ORC payload without a verified dynamic stage 2"
+                continue
+            fi
+            static_args+=(--compiler-profile "--runtime-producer=$(realpath "$stage2")")
         elif [[ $static_arch == aarch64 || -z ${ABLA_STATIC_LLVM_LIB:-} ]]; then
             static_args+=(--no-fixpoint)
             fixpoint_note=' (no fixpoint)'

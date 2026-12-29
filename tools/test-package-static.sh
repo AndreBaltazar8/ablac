@@ -21,7 +21,7 @@ args=("$compiler" "$root" "$out/package.tar.gz")
 report=$(tools/package-linux-static-toolchain.sh "${args[@]}" 2> "$out/package.log") || { tail -5 "$out/package.log" >&2; fail "the package did not build"; }
 tar -C "$out/unpacked" -xzf "$out/package.tar.gz"
 pkg=$out/unpacked/${ABLA_PACKAGE_NAME:-abla-toolchain-static-x86_64-linux}
-for part in bin/ablac libexec/ablac.bin libexec/abla-install-xtensa-native share/abla/stdlib share/abla/stdlib-discovery-v1 share/abla/release-collector-v1/record share/abla/fast-runtime-v1 share/abla/runtime lib/clang/23/lib/linux/libclang_rt.builtins-x86_64.a share/licenses/abla.txt; do
+for part in bin/ablac libexec/ablac.bin libexec/abla-install-xtensa-native share/abla/stdlib share/abla/stdlib-discovery-v1 share/abla/release-collector-v1/record share/abla/fast-runtime-v1 share/abla/orc-runtime-v1/host.ab share/abla/runtime lib/clang/23/lib/linux/libclang_rt.builtins-x86_64.a share/licenses/abla.txt; do
     [[ -e $pkg/$part ]] || fail "the package lacks $part"
 done
 # no shared library, no libLLVM, no tool of an LLVM install

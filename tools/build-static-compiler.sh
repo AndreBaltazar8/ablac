@@ -46,6 +46,6 @@ if [[ -n ${ABLA_STATIC_LLD_LIB:-} ]]; then
     ${ABLA_STATIC_CXX:-c++} ${ABLA_STATIC_CXXFLAGS:-} -std=c++17 -O2 -fno-exceptions -fno-rtti -c "$root/runtime/abla_lld_shim.cpp" -I"$ABLA_STATIC_LLD_INCLUDE" -I"$ABLA_STATIC_LLVM_INCLUDE" -o "$shim_object"
     export ABLA_STATIC_LLD_OBJECT=$shim_object ABLA_STATIC_LLD_LIB
 fi
-"$compiler" build src/orc_main_static.ab -o "$output" --no-cache "${target_arguments[@]}"
+"$compiler" build "${3:-src/orc_main_static.ab}" -o "$output" --no-cache "${target_arguments[@]}"
 [[ -x $output ]] || { echo "static compiler: no $output" >&2; exit 1; }
 echo "built $output: $(file -b "$output" | cut -c1-100)"

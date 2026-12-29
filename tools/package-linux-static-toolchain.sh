@@ -134,6 +134,9 @@ for debug in --debug --no-debug; do
 done
 shipped_runtimes=("$bundle"/share/abla/fast-runtime-v1/*/record)
 [[ ${#shipped_runtimes[@]} == 2 && -s ${shipped_runtimes[0]} && -s ${shipped_runtimes[1]} ]]
+# The runtime template is identical in both debug modes. Share its bytes in the archive.
+mkdir "$bundle/share/abla/orc-runtime-v1"
+ln "${shipped_runtimes[0]%/record}/host.ab" "$bundle/share/abla/orc-runtime-v1/host.ab"
 
 tar -C "$working" -czf "$output" "$name"
 (

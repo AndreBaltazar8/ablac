@@ -1,0 +1,68 @@
+// Hold an old closure and a resource across each edit while STM is active.
+import "abla/sys/linux"
+import "abla/io"
+import "abla/live"
+import "abla/text"
+import "abla/memory"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/process"
+
+var released: int by TVar(0)
+var ticks: int by TVar(0)
+var dropped: int by TVar(0)
+
+resource class Token(val id: int) {
+    fun drop(): void {
+        atomic { dropped += 1 }
+        return
+    }
+}
+
+fun discardIt(own once: FnOnce() -> int): int = 0
+fun current(): int = 0 // edit-here
+fun adder(base: int): () -> int = { base + current() }
+
+fun worker(): int {
+    val old = adder(17)
+    val token = Token(41)
+    val held: FnOnce() -> int = move { -> token.id }
+    while (atomic { released } == 0) {
+        atomic { ticks += 1 }
+        linuxSleep(1)
+    }
+    val observed = old()
+    discardIt(move(held))
+    observed
+}
+
+fun main: int {
+    val path = linuxArgument(linuxArgumentCount() - 1)
+    val active = thread { worker() }
+    while (atomic { ticks } == 0) linuxSleep(1)
+    memorySetStressStride(17)
+    memorySetStress(true)
+    var i = 0
+    var ok = true
+    while (i < 50 && ok) {
+        val next = i + 1
+        val before = atomic { ticks }
+        val text = Path(path).readText().replace("= $i // edit-" + "here", "= $next // edit-" + "here")
+        val begin = linuxMonotonicNanoseconds()
+        val written = Path(path).writeText(text)
+        val change = liveReload()
+        val observed = current()
+        val elapsed = linuxMonotonicNanoseconds() - begin
+        memoryCollect()
+        val after = atomic { ticks }
+        ok = written && change.applied() && observed == next && after > before
+        println("lap $next $elapsed $observed $before $after ${linuxProcessId()}")
+        if (!ok) println("failed ${change.message}")
+        i = next
+    }
+    atomic { released = 1 }
+    val result = await active
+    memorySetStress(false)
+    val drops = atomic { dropped }
+    println("worker $result drops $drops")
+    if (ok && result == 67 && drops == 1) 0 else 1
+}
