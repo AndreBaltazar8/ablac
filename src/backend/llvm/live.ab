@@ -678,11 +678,13 @@ fun bootstrapLlvmLiveIsDefined(name: string): bool = bootstrapLlvmLiveDefined.ge
 // Cuts a reload's module down: everything the JITDylib already defines becomes a declaration of it
 // (as codegen_units.ab's unit strip does for other units), a body whose code did not change goes, the
 // `llvm.*` arrays and module assembly go, and what is left must be code: a variable the program does
-// not have yet is refused (its initializer never ran: E_LIVE_GLOBAL).
+// not have yet is refused (its initializer never ran: E_LIVE_GLOBAL). A reload is loaded wherever there is room, which
+// can be more than 2 GB from the program: what it declares is reached at any distance (`far`, codegen_units.ab).
 trusted fun bootstrapLlvmLiveCut(module: i64*): void {
     val changed: Map<string, int> = Map()
     for (body in bootstrapLlvmLiveChangedBodies) changed.set(body, 1)
     val arrays: array<int> = []
+    val farGlobals: array<int> = []
     var global = LLVMGetFirstGlobal(module)
     while (!pointerIsNull(global)) {
         val name = bootstrapLlvmDebugValueName(global)
@@ -690,6 +692,7 @@ trusted fun bootstrapLlvmLiveCut(module: i64*): void {
             arrays.append(nativePointerAddress(global))
         } else if (LLVMIsDeclaration(global) == 0) {
             if (bootstrapLlvmLiveIsDefined(name)) {
+                if (LLVMIsThreadLocal(global) == i32(0)) farGlobals.append(nativePointerAddress(global))
                 LLVMSetInitializer(global, nativeNullPointer())
                 LLVMSetLinkage(global, i32(0))
                 LLVMGlobalClearMetadata(global)
@@ -710,6 +713,7 @@ trusted fun bootstrapLlvmLiveCut(module: i64*): void {
         global = LLVMGetNextGlobal(global)
     }
     for (array in arrays) LLVMDeleteGlobal(nativePointerFromAddress(array))
+    for (other in farGlobals) bootstrapCodegenDeclareFarGlobal(module, nativePointerFromAddress(other))
     LLVMSetModuleInlineAsm2(module, "", 0)
     val declared: array<int> = []
     val dropped: array<int> = []
@@ -724,11 +728,11 @@ trusted fun bootstrapLlvmLiveCut(module: i64*): void {
         }
         function = LLVMGetNextFunction(function)
     }
-    for (other in declared) bootstrapCodegenDeclareFunction(module, nativePointerFromAddress(other))
+    for (other in declared) bootstrapCodegenDeclareFunction(module, nativePointerFromAddress(other), true)
     for (body in dropped) {
         val value = nativePointerFromAddress(body)
         if (pointerIsNull(LLVMGetFirstUse(value))) LLVMDeleteFunction(value)
-        else bootstrapCodegenDeclareFunction(module, value)
+        else bootstrapCodegenDeclareFunction(module, value, true)
     }
     var stub = nativeNullPointer()
     var alias = LLVMGetFirstGlobalAlias(module)
@@ -740,7 +744,6 @@ trusted fun bootstrapLlvmLiveCut(module: i64*): void {
             val declaration = if (LLVMGetTypeKind(type) == i32(9))
                 LLVMAddFunction(module, name, type)
                 else LLVMAddGlobal(module, type, name)
-            LLVMSetVisibility(declaration, LLVMGetVisibility(alias))
             LLVMReplaceAllUsesWith(alias, declaration)
             if (pointerIsNull(stub)) stub = bootstrapCodegenAliasStub(module)
             LLVMAliasSetAliasee(alias, stub)
