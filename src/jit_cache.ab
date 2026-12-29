@@ -31,7 +31,8 @@ import "sema.ab"
 // v7 records are published only after checking the module defines main.
 // Bind that check to the captured object as well as the program inputs.
 // v8 stores the diagnostic text before the compile inputs, so cache hits replay warnings.
-val JIT_RUN_RECORD_HEADER = "abla-run-object-v8"
+// v9 embeds source locations for run panics.
+val JIT_RUN_RECORD_HEADER = "abla-run-object-v9"
 
 var jitCompilerIdentity: string = ""
 
@@ -73,7 +74,7 @@ fun jitRunKey(sourcePath: string, passes: string): JitRunKey {
     val valid = compilerIdentity != "" && !(disabled.found && disabled.value == "0") && !bootstrapStrictImportsWarn && !bootstrapStdlibInternals
     // The import mode: a program that builds flat may not build strict, so a strict run never takes a flat one's object.
     val identity =
-        "$compilerIdentity\nstdlib:${bootstrapStandardLibraryRoot()}\npasses:$passes\nentry:$sourcePath\ncompile-eval:${bootstrapCtCacheIdentity()}\nimports:${if (bootstrapStrictImportsEagerAmbiguity) "strict-eager" else if (bootstrapStrictImportsRequested) "strict" else "flat"}"
+        "$JIT_RUN_RECORD_HEADER\n$compilerIdentity\nstdlib:${bootstrapStandardLibraryRoot()}\npasses:$passes\nentry:$sourcePath\ncompile-eval:${bootstrapCtCacheIdentity()}\nimports:${if (bootstrapStrictImportsEagerAmbiguity) "strict-eager" else if (bootstrapStrictImportsRequested) "strict" else "flat"}"
     JitRunKey(valid, "${bootstrapCacheDirectory()}/run-${ctContentHash(identity)}", sourcePath)
 }
 
@@ -102,10 +103,10 @@ fun jitRecordFileLines(path: string): string {
     "${jitFileLine(path)}$status\n"
 }
 
-class JitRunObject(val path: string, val bytes: string, val warnings: string)
+class JitRunObject(val path: string, val bytes: string, val warnings: string, val live: string)
 
 // Keep the checked bytes so the runner need not reopen the file.
-fun jitRunCachedObject(key: JitRunKey): JitRunObject? {
+fun jitRunCachedObject(key: JitRunKey, live: bool): JitRunObject? {
     var object: JitRunObject? = null
     if (key.valid) {
         val record = Path("${key.stem}.record").readText()
@@ -151,8 +152,12 @@ fun jitRunCachedObject(key: JitRunKey): JitRunObject? {
         }
         if (lines.ok && candidate != "" && Path(candidate).info().isFile()) {
             val read = Path(candidate).readTextResult()
-            if (read.succeeded && read.text.size > 0 && mainObject == ctContentKey(read.text)) {
-                object = JitRunObject(candidate, read.text, warnings)
+            // A live object's table offsets and its companion record
+            // must agree. Keep exactly the bytes checked here.
+            val metadata = if (live) Path("$candidate.live").readText() else ""
+            if (read.succeeded && read.text.size > 0 && (!live || metadata != "") &&
+                mainObject == jitRunObjectIdentity(read.text, metadata)) {
+                object = JitRunObject(candidate, read.text, warnings, metadata)
             }
         }
     }
@@ -207,21 +212,25 @@ class JitRecordReader(val text: string, var at: int, var ok: bool) {
 fun jitRunPlanLine(key: JitRunKey, paths: array<string>): string =
     "plan:${ctContentHash(bootstrapPackagePlanIdentity(key.entry, paths))}"
 
+fun jitRunObjectIdentity(bytes: string, metadata: string): string =
+    if (metadata == "") ctContentKey(bytes) else "${ctContentKey(bytes)}:${ctContentKey(metadata)}"
+
 // The record of a run of `key`'s entry whose module graph read `paths` and whose compile-time code
-// read `inputPaths`/`inputContents`, for its object `objectPath`.
+// read `inputPaths` and `inputContents`, for its object `objectPath`.
 fun jitRunRecord(
     key: JitRunKey,
     objectPath: string,
     paths: array<string>,
     inputPaths: array<string>,
     inputContents: array<string>,
-    warnings: string
+    warnings: string,
+    metadata: string
 ): string {
     val captured = Path(objectPath).readTextResult()
     if (!captured.succeeded || captured.text.size == 0) return ""
     var files = ""
     for (path in paths) files = "$files${jitRecordFileLines(path)}"
-    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${ctContentKey(captured.text)}\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${warnings.size}\n$warnings${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
+    "$JIT_RUN_RECORD_HEADER\n$objectPath\n${jitRunObjectIdentity(captured.text, metadata)}\n${jitRunPlanLine(key, paths)}\n${paths.size}\n$files${warnings.size}\n$warnings${bootstrapSerializeCompileInputs(inputPaths, inputContents)}"
 }
 
 // The object path a new record will name: the key's stem and the record's own

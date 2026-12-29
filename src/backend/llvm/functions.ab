@@ -2380,6 +2380,98 @@ fun bootstrapLlvmScalarOperand(
     result
 }
 
+// The live table points at the first function. Before it are pairs of
+// (bytes, size) for failure sites. A function captures the same immutable
+// generation on entry and reads its pair only if the operation fails.
+// Indices are append-only, including across removed functions. A failed
+// compilation or initializer never commits the pending numbering.
+// A thread can select an old target before publication but enter it after.
+// It then captures the new table and can report a neighbouring site if
+// the edit reordered sites within that function.
+var bootstrapLiveSiteSlots: Map<string, int> = Map()
+var bootstrapLiveSitePending: Map<string, int> = Map()
+var bootstrapLiveSiteText: array<string> = []
+var bootstrapLiveSiteTable: i64* = nativeNullPointer()
+var bootstrapLiveSiteSymbol = ""
+var bootstrapLiveSiteKeys: array<int> = []
+var bootstrapLiveSiteOwners: array<int> = []
+var bootstrapLiveSiteOwner = 0
+var bootstrapLiveSiteStart = 0
+var bootstrapLiveSiteCount = 0
+var bootstrapLiveSiteNew = 0
+
+fun bootstrapLlvmBeginSites(): void {
+    bootstrapLiveSiteCount = 0
+    bootstrapLiveSiteNew = 0
+    bootstrapLiveSiteOwners = []
+    bootstrapLiveSiteKeys = []
+    if (bootstrapLlvmLiveGeneration == 0) bootstrapLiveSiteSlots = Map()
+    bootstrapLiveSitePending = Map()
+    bootstrapLiveSiteText = []
+    for (key in bootstrapLiveSiteSlots.keys()) {
+        bootstrapLiveSitePending.set(key, bootstrapLiveSiteSlots.get(key) ?? 0)
+        bootstrapLiveSiteText.append("")
+    }
+}
+
+// One slot at most per instruction. Reserve before the checkpoint. Inside
+// it record only integer positions, and only for sites actually emitted.
+fun bootstrapLlvmBeginFunctionSites(owner: int, symbol: string): void {
+    bootstrapLiveSiteTable = nativeNullPointer()
+    bootstrapLiveSiteSymbol = symbol
+    bootstrapLiveSiteOwner = owner
+    bootstrapLiveSiteStart = bootstrapLiveSiteCount
+}
+
+private fun bootstrapLlvmRunKey(ordinal: int, key: int): string =
+    "$bootstrapLiveSiteSymbol.$ordinal.${key < 0}"
+
+fun bootstrapLlvmFinishSites(debug: BootstrapLlvmDebug, identities: BootstrapLlvmFunctionIdentities): void {
+    var start = 0
+    for (i in 0 until bootstrapLiveSiteCount) {
+        val key = bootstrapLiveSiteKeys[i]
+        val owner = bootstrapLiveSiteOwners[i]
+        if (i == 0 || owner != bootstrapLiveSiteOwners[i - 1]) start = i
+        bootstrapLiveSiteSymbol = identities.symbols[owner]
+        val name = bootstrapLlvmRunKey(i - start, key)
+        val index = bootstrapLiveSitePending.get(name) ?? bootstrapLiveSiteText.size
+        if (index == bootstrapLiveSiteText.size) {
+            bootstrapLiveSitePending.set(name, index)
+            bootstrapLiveSiteText.append("")
+        }
+        val site = bootstrapLlvmPanicSite(debug, if (key < 0) -key - 1 else key)
+        bootstrapLiveSiteText[index] = if (key < 0) "panic: division by zero$site\n" else site
+    }
+}
+
+private fun bootstrapLlvmRunText(backend: BootstrapLlvmBackend, text: string, key: int): array<i64*> {
+    if (!bootstrapLlvmLiveRun) return [bootstrapLlvmConstStringPointer(backend, text, "abla.panic.site"),
+        LLVMConstInt(backend.i64Type, text.size, 0)]
+    val known = bootstrapLiveSitePending.get(bootstrapLlvmRunKey(bootstrapLiveSiteCount - bootstrapLiveSiteStart, key))
+    val index = known ?? (bootstrapLiveSitePending.size + bootstrapLiveSiteNew)
+    if (known == null) bootstrapLiveSiteNew += 1
+    bootstrapLiveSiteKeys[bootstrapLiveSiteCount] = key
+    bootstrapLiveSiteOwners[bootstrapLiveSiteCount] = bootstrapLiveSiteOwner
+    bootstrapLiveSiteCount += 1
+    if (pointerIsNull(bootstrapLiveSiteTable)) {
+        var table = LLVMGetNamedGlobal(backend.module, "abla_live_table")
+        if (pointerIsNull(table)) table = LLVMAddGlobal(backend.module, backend.pointerType, "abla_live_table")
+        val block = LLVMGetInsertBlock(backend.builder)
+        val entry = LLVMGetEntryBasicBlock(LLVMGetBasicBlockParent(block))
+        val first = LLVMGetFirstInstruction(entry)
+        if (!pointerIsNull(first)) LLVMPositionBuilderBefore(backend.builder, first)
+        bootstrapLiveSiteTable = LLVMBuildLoad2(backend.builder, backend.pointerType, table, "site.table")
+        LLVMSetAlignment(bootstrapLiveSiteTable, i32(8))
+        LLVMSetOrdering(bootstrapLiveSiteTable, i32(4))
+        LLVMPositionBuilderAtEnd(backend.builder, block)
+    }
+    val type = LLVMArrayType2(backend.pointerType, 1)
+    val data = bootstrapLlvmArrayElement(backend, type, bootstrapLiveSiteTable, -2 * index - 2, "")
+    val size = bootstrapLlvmArrayElement(backend, type, bootstrapLiveSiteTable, -2 * index - 1, "")
+    [LLVMBuildLoad2(backend.builder, backend.pointerType, data, "site.data"),
+     LLVMBuildLoad2(backend.builder, backend.i64Type, size, "site.size")]
+}
+
 // Integer `/` and `%`. A zero divisor panics ("division by zero"): one
 // compare and a branch to a cold block, which LLVM drops for a constant
 // divisor. The one overflowing signed quotient, MIN / -1, wraps to MIN (its
@@ -2393,7 +2485,7 @@ fun bootstrapLlvmEmitIntegerDivision(
     opcode: string,
     left: i64*,
     right: i64*,
-    site: string
+    site: string, position: int
 ): i64* {
     val type = backend.type(scalar)
     val zero = LLVMBuildICmp(
@@ -2409,7 +2501,18 @@ fun bootstrapLlvmEmitIntegerDivision(
     LLVMBuildCondBr(backend.builder, zero, failed, divide)
     LLVMPositionBuilderAtEnd(backend.builder, failed)
     val message = "division by zero" + site
-    bootstrapLlvmCallNamed(
+    if (site != "" && bootstrapLlvmRunPanicHint != "") {
+        // A live initializer gets first refusal. Only an uncaught panic
+        // writes the line and exits, without the unlocated rebuild hint.
+        if (bootstrapLlvmLiveRun) bootstrapLlvmCallNamed(
+            backend, "abla_runtime_panic_contain",
+            [bootstrapLlvmGlobalStringPointer(backend, "division by zero", "division"), LLVMConstInt(backend.i64Type, 16, 0)], "", false, [false, false])
+        val line = bootstrapLlvmRunText(backend, "panic: $message\n", -position - 1)
+        bootstrapLlvmRuntimeWrite(backend, 2, line[0], line[1])
+        val status = LLVMConstInt(backend.i64Type, 101, 0)
+        if (backend.macOS) bootstrapLlvmDarwinSyscallBy(backend, 1, [status])
+        else bootstrapLlvmLinuxX64Syscall(backend, 231, [status])
+    } else bootstrapLlvmCallNamed(
         backend, "abla_platform_panic",
         [bootstrapLlvmGlobalStringPointer(
             backend, message, "abla.division.error"
@@ -2784,7 +2887,7 @@ fun bootstrapLlvmEmitScalarOperation(
                     instruction.opcode == "%") {
                     native = bootstrapLlvmEmitIntegerDivision(
                         backend, llvmFunction, scalar, instruction.opcode,
-                        left, right, bootstrapLlvmPanicSite(debug, instruction.position)
+                        left, right, bootstrapLlvmPanicSite(debug, instruction.position), instruction.position
                     )
                 }
             }
@@ -9812,7 +9915,7 @@ fun bootstrapLlvmEmitFunction(
         if (reachable && (opcodeHead == 117 && opcode == "unreachable")) {
             matched = true
             // The text is the panic's message (a non-exhaustive `when` has none).
-            val site = bootstrapLlvmPanicSite(debug, instruction.position)
+            val site = if (bootstrapLlvmRunPanicHint == "") bootstrapLlvmPanicSite(debug, instruction.position) else ""
             val text = (if (instruction.text == "") "non-exhaustive when" else instruction.text) + site
             val shared = instruction.text == "" && site == ""
             var message = LLVMGetNamedGlobal(backend.module, "abla.when.nonexhaustive")
@@ -9926,9 +10029,11 @@ fun bootstrapLlvmEmitFunction(
                         bootstrapIrSourceFiles[declaration].endsWith("abla/process/exit/entry.ab")) {
                         // Only the never-returning edge builds the extra line.
                         val suffix = LLVMBuildAlloca(backend.builder, backend.valueType, "panic.site")
+                        val location = if (bootstrapLlvmRunPanicHint != "") bootstrapLlvmRunText(backend, site, instruction.position)
+                            else [bootstrapLlvmConstStringPointer(backend, site, "abla.panic.site"),
+                                  LLVMConstInt(backend.i64Type, site.size, 0)]
                         bootstrapLlvmCallNamed(backend, "abla_string_static",
-                            [suffix, bootstrapLlvmConstStringPointer(backend, site, "abla.panic.site"),
-                             LLVMConstInt(backend.i64Type, site.size, 0)], "", true, [false, false, false])
+                            [suffix, location[0], location[1]], "", true, [false, false, false])
                         val line = program.functions[writer]
                         val words = bootstrapLlvmDirectParameterWords(line, line.parameters.size - 1)
                         if (words > 0) bootstrapLlvmAppendBoxedWords(backend, arguments, suffix, words)

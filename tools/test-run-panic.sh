@@ -58,7 +58,8 @@ if command -v llvm-symbolizer >/dev/null || [[ $(uname) == Darwin ]]; then
 fi
 check "$compiler" run explicit.ab
 [[ $(head -1 err) == 'panic: expected' ]]
-advice explicit.ab
+printf 'panic: expected\nat explicit.ab:2:12\n' >expected
+cmp expected err
 check "$compiler" run ordinary.ab
 [[ ! -s err ]]
 check "$compiler" run --built explicit.ab
@@ -155,3 +156,99 @@ grep -Fx '  Repeat your program arguments after build/panic-debug in the second 
 if grep -F 'private value' err; then exit 1; fi
 check "$compiler" run --fast 'bad index.ab'
 advice "'bad index.ab'"
+# The same site on a cold run and on an object hit. Compare with the
+# executable, and with its first application frame in a debug build.
+located() {
+    local file=$1 point=$2 flag
+    "$compiler" build "$file.ab" -o located
+    check ./located
+    cp err expected
+    grep -Fx "at $file.ab:$point" expected
+    check "$compiler" run "$file.ab"
+    cmp expected err
+    for flag in --fast --fast --no-live; do
+        check "$compiler" run "$flag" "$file.ab"
+        cmp expected err
+    done
+    if command -v llvm-symbolizer >/dev/null || [[ $(uname) == Darwin ]]; then
+        "$compiler" build "$file.ab" --fast -g -o traced
+        check ./traced
+        "$compiler" symbolize traced err > frames
+        if [[ $(uname) == Darwin ]]; then point=${point%:*}; fi
+        grep -F 'First application frame:' frames | grep -F "$file.ab:$point"
+    fi
+}
+cat >panic.ab <<'AB'
+import "abla/process/exit"
+
+fun main: int {
+    panic("bad order 17")
+}
+AB
+cat >unsigned.ab <<'AB'
+fun part(n: int): int {
+    int(u8(250) / u8(n))
+}
+
+fun main: int {
+    part(0)
+}
+AB
+cat >remainder.ab <<'AB'
+fun bucket(n: int, size: int): int {
+    n % size
+}
+
+fun main: int {
+    bucket(17, 0)
+}
+AB
+cat >thread-panic.ab <<'AB'
+import "abla/process/exit"
+
+fun main: int {
+    val worker = thread {
+        panic("worker crashed")
+        0
+    }
+    await worker
+}
+AB
+located panic 4:5
+located unsigned 2:9
+located remainder 2:5
+located thread-panic 5:9
+located divide 2:17
+
+# Only a leading newline changes, including a change in the width of
+# the line number. An active frame keeps its old location.
+cat >live.in <<'AB'
+import "abla/live"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/process"
+import "abla/process/exit"
+
+
+fun fail(old: bool): int {
+    if (old) change()
+    panic("live")
+}
+fun change() {
+    val path = Path(linuxArgument(linuxArgumentCount() - 1))
+    val source = path.readText()
+    if (!path.writeText("\n" + source)) exit(8)
+    if (!liveReload().applied()) exit(9)
+}
+fun main: int {
+    if (!OLD) change()
+    fail(OLD)
+}
+AB
+for old in false true; do
+    sed "s/OLD/$old/g" live.in >live.ab
+    check "$compiler" run --live live.ab -- live.ab
+    line=10
+    if [[ $old == true ]]; then line=9; fi
+    printf 'panic: live\nat live.ab:%s:5\n' "$line" >expected
+    cmp expected err
+done

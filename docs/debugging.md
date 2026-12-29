@@ -55,9 +55,15 @@ default), with debug information for `--fast` or when `ABLA_DEBUG` asks;
 part of the build cache's identity, so switching it never reuses the other
 kind of object.
 
-An in-process `ablac run --fast app.ab` has no stack. A panic prints
-commands for finding the line. Pass the same program arguments to the
-development executable and symbolize its panic before rebuilding.
+An in-process `ablac run` or `ablac run --fast` has no stack. For a direct
+`panic` call or integer division or remainder by zero in your code, look for
+a line such as `at app.ab:12:5` below the message. During live reload, a
+function already running keeps its original locations. New calls use the
+edited file's lines. If a thread selects the old function just before reload
+but enters it just afterwards, it reads the new locations. Reordering sites
+in that edit can then put the report on a neighbouring line. When the location is unknown, the panic can print
+commands for finding it. Pass the same program arguments to the development
+executable and symbolize its panic before rebuilding.
 
 ```sh
 ablac build app.ab --fast -o app

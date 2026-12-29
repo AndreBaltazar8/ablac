@@ -356,7 +356,8 @@ trusted fun bootstrapLlvmLiveIndirect(
     if (count == 0 && generation == 0) return
     LLVMSetCurrentDebugLocation2(backend.builder, nativeNullPointer())
     val tableType = LLVMArrayType2(backend.pointerType, if (size > 0) size else 1)
-    val table = LLVMAddGlobal(backend.module, backend.pointerType, "abla_live_table")
+    var table = LLVMGetNamedGlobal(backend.module, "abla_live_table")
+    if (pointerIsNull(table)) table = LLVMAddGlobal(backend.module, backend.pointerType, "abla_live_table")
     LLVMSetAlignment(table, i32(8))
     val bodies: array<i64*> = []
     var entry = 0
@@ -400,15 +401,27 @@ trusted fun bootstrapLlvmLiveIndirect(
         entry = entry + 1
     }
     // The first generation's entries; a reload's array is the compiler's (bootstrapLiveReload).
-    val entries = LLVMAddGlobal(backend.module, tableType, "abla_live_entries")
+    val prefix = if (generation == 0) bootstrapLiveSiteText.size * 2 else 0
+    val storage = if (prefix == 0) tableType else LLVMArrayType2(backend.pointerType, prefix + count)
+    val entries = LLVMAddGlobal(backend.module, storage, "abla_live_entries")
     if (generation == 0) {
-        val elements = bootstrapLlvmPointerArguments(backend, bodies)
-        LLVMSetInitializer(entries, LLVMConstArray2(backend.pointerType, elements, count))
+        bootstrapLiveSiteSlots = bootstrapLiveSitePending
+        val initial: array<i64*> = []
+        var i = bootstrapLiveSiteText.size
+        while (i > 0) {
+            i -= 1
+            val text = bootstrapLiveSiteText[i]
+            initial.append(bootstrapLlvmGlobalStringPointer(backend, text, "run.site"))
+            initial.append(LLVMConstIntToPtr(LLVMConstInt(backend.i64Type, text.size, 0), backend.pointerType))
+        }
+        for (body in bodies) initial.append(body)
+        val elements = bootstrapLlvmPointerArguments(backend, initial)
+        LLVMSetInitializer(entries, LLVMConstArray2(backend.pointerType, elements, initial.size))
         bootstrapLlvmDropPointerArguments(backend, elements)
     } else {
         LLVMSetInitializer(entries, LLVMConstNull(tableType))
     }
-    LLVMSetInitializer(table, entries)
+    LLVMSetInitializer(table, if (prefix == 0) entries else bootstrapLlvmArrayElement(backend, storage, entries, prefix, ""))
     // The program reaches the compiler's reload through `abla_live_host` (ablaLiveHost()).
     val host = LLVMGetNamedGlobal(backend.module, "abla_live_host")
     if (!pointerIsNull(host)) {
@@ -805,7 +818,7 @@ fun bootstrapLlvmLiveApplied(): void {
 // live run that starts from the object cache can still reload: one line per table entry, named function,
 // definition and class, and the table's size.
 fun bootstrapLlvmLiveRecordText(): string {
-    var text = "abla-live 4\nsize\t$bootstrapLlvmLiveTableSize\n"
+    var text = "abla-live 5\nsize\t$bootstrapLlvmLiveTableSize\n"
     var slot = 0
     while (slot < bootstrapLlvmLiveHashes.size) {
         text = text +
@@ -825,15 +838,17 @@ fun bootstrapLlvmLiveRecordText(): string {
     for (symbol in bootstrapLlvmLiveRuntimeIds.keys()) {
         text = text + "rid\t$symbol\t${bootstrapLlvmLiveRuntimeIds.get(symbol) ?? -1}\n"
     }
+    for (key in bootstrapLiveSiteSlots.keys()) text += "site\t$key\t${bootstrapLiveSiteSlots.get(key) ?? -1}\n"
     text + bootstrapLlvmLiveLambdaRecordText()
 }
 
 // Restores the record from its text; false (and nothing restored) when it is not one.
 fun bootstrapLlvmLiveRecordLoad(text: string): bool {
     val lines = text.split("\n")
-    if (lines.size == 0 || lines[0] != "abla-live 4") return false
+    if (lines.size == 0 || lines[0] != "abla-live 5") return false
     bootstrapLlvmLiveReset()
     bootstrapLlvmLiveLambdaReset()
+    bootstrapLiveSiteSlots = Map()
     var size = -1
     for (line in lines) {
         val fields = line.split("\t")
@@ -842,6 +857,10 @@ fun bootstrapLlvmLiveRecordLoad(text: string): bool {
             bootstrapLlvmLiveHashes.append(fields[2].parseInt() ?? 0)
             bootstrapLlvmLiveSources.append(fields[3].parseInt() ?? 0)
             bootstrapLlvmLiveNames.append(fields[4])
+        } else if (fields.size == 3 && fields[0] == "site") {
+            val slot = fields[2].parseInt() ?? -1
+            if (slot < 0 || bootstrapLiveSiteSlots.has(fields[1])) return false
+            bootstrapLiveSiteSlots.set(fields[1], slot)
         } else if (fields.size == 3 && fields[0] == "index") {
             bootstrapLlvmLiveIndices.set(fields[1], fields[2].parseInt() ?? -1)
         } else if (fields.size == 3 && fields[0] == "label") {
@@ -860,6 +879,12 @@ fun bootstrapLlvmLiveRecordLoad(text: string): bool {
     if (size < 0 || bootstrapLlvmLiveHashes.size == 0) {
         bootstrapLlvmLiveReset()
         return false
+    }
+    val slots: Map<int, bool> = Map()
+    for (key in bootstrapLiveSiteSlots.keys()) {
+        val slot = bootstrapLiveSiteSlots.get(key) ?? -1
+        if (slot >= bootstrapLiveSiteSlots.size || slots.has(slot)) return false
+        slots.set(slot, true)
     }
     bootstrapLlvmLiveTableSize = size
     bootstrapLlvmLiveCount = bootstrapLlvmLiveHashes.size
