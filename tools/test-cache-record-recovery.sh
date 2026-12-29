@@ -94,3 +94,25 @@ for kind in native native-jit; do
     check_cache_member "${units[0]}" "${units[1]}" recover_units
 done
 echo 'cache recovery: native and compile-time JIT units repaired'
+
+# A whole valid lookup for another environment must miss too. Force the
+# host lookup even in a toolchain with bundled builtins.
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+    unset ABLA_COMPILER_RT_BUILTINS ABLA_STDLIB
+    export ABLA_SYSROOT=$work/sysroot ABLA_CACHE_DIR=$work/link-cache
+    mkdir "$ABLA_SYSROOT" "$work/first-bin" "$work/second-bin"
+    cp -R stdlib runtime "$ABLA_SYSROOT/"
+    for index in first second; do
+        ln -s "$(command -v clang)" "$work/$index-bin/clang"
+        PATH="$work/$index-bin:$PATH" compile "$index-link"
+    done
+    lookups=("$ABLA_CACHE_DIR"/link/runtime-library-*)
+    [[ ${#lookups[@]} == 2 ]] || fail 'missing runtime library records'
+    recover_lookup() {
+        PATH="$work/first-bin:$PATH" compile first-repaired &&
+            PATH="$work/second-bin:$PATH" compile second-repaired &&
+            cmp "$work/first-link" "$work/first-repaired" && cmp "$work/second-link" "$work/second-repaired"
+    }
+    check_cache_member "${lookups[0]}" "${lookups[1]}" recover_lookup
+    echo 'cache recovery: compiler runtime lookup repaired'
+fi
