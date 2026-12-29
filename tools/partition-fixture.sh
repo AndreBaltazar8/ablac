@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Shared by the two text partition tests. After the edit main returns 42.
 partitioned_source() {
     # Give the partitioner more than 64 boxed wrappers (32 per bucket).
