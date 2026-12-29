@@ -973,3 +973,54 @@ fun main {
     val box = Box(1)
     println("\${box[2]}")
 }`)
+
+// These three methods check keys in the same way as get and set.
+for (const method of ['has', 'remove', 'take']) {
+  check('map.' + method + '.key',
+    'fun main { val m = Map<string, int>(); m.' + method + '(7) }',
+    [method, 'string', 'int'])
+}
+check('map.member', 'fun main { val m = Map(); m.bad() }', ['bad'])
+check('map.key-type', 'fun main { val m = Map(); m.set(missing, 1) }', ['string', 'int'])
+check('index.assign-index', 'fun main { val x = 1; x[false] = 2 }', ['index', 'int'])
+check('index.assign-value', 'fun main { missing[0] = 4 }', ['array'])
+
+// An unresolved subject cannot establish missing cases. Still check the
+// arms and other switches, including a known subject after an earlier error.
+for (const subject of ['missing', 'n', 'true']) {
+  const cwd = resolve('build/record-sentences/when-subject')
+  mkdirSync(cwd, {recursive:true})
+  const declaration = subject === 'missing' ? '' : 'val n = missing; '
+  writeFileSync(cwd + '/main.ab', 'fun main { ' + declaration +
+    'val x = when (' + subject + ') { true -> broken } }\n')
+  for (const legacy of [false, true]) {
+    const args = legacy ? ['--diagnostic-format=legacy'] : []
+    const r = spawnSync(compiler, [...args, '--emit-llvm', 'main.ab'], {cwd, encoding:'utf8'})
+    assert.equal(r.status, 1, r.stderr)
+    assert.match(r.stderr, /identifier:missing@/)
+    assert.match(r.stderr, /identifier:broken@/)
+    assert.equal(r.stderr.includes('when.non-exhaustive:'), legacy || subject === 'true', r.stderr)
+    if (!legacy && subject === 'true') assert.match(r.stderr, /missing .false./)
+  }
+}
+
+// A build has a parser diagnostic here. The editor leaves the extension
+// unexpanded and must explain the registration in semantic analysis.
+{
+  const root = resolve('tests/cases/modules')
+  const requests = [
+    ['initialize', {workspaceRoots:[root], clientName:'sentences', clientVersion:'1', analysisMode:'graph-v1'}],
+    ['analyze', {roots:[root + '/subparser-registration-duplicate.ab']}],
+    ['shutdown', {}]
+  ]
+  const input = requests.map(([method, params], i) =>
+    JSON.stringify({schema:1, id:i+1, method, params})).join('\n') + '\n'
+  const r = spawnSync(compiler, ['analyze', '--stdio'], {input, encoding:'utf8', maxBuffer:64*1024*1024})
+  assert.equal(r.status, 0, r.stderr)
+  const docs = JSON.parse(r.stdout.split('\n')[1]).result.documents
+  const diagnostic = docs.flatMap(d => d.diagnostics ?? []).find(d => d.display?.detail === 'subparser.registration')
+  assert.match(diagnostic?.display.sentence ?? '', /subparser registration/)
+  assert.match(diagnostic.display.help.join(' '), /compile fun/)
+}
+check('for.source', 'fun main { for (n in [missing]) {} }', ['items'])
+check('return.outside-function', 'val x = if (true) { return 1; 0 } else 2\nfun main {}', ['function'])

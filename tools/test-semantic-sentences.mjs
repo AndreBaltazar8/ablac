@@ -62,7 +62,12 @@ assert.deepEqual(inventory(probe.replace('this.fail', 'if (other) this.headline(
 
 const sites = readdirSync('src', {recursive: true}).filter(name => name.endsWith('.ab')).flatMap(name =>
     inventory(readFileSync('src/' + name, 'utf8')).map(row => name + ' ' + row)).sort();
-function rows(text) { return text.split('\n').filter(Boolean); }
+function rows(text, explain = false) {
+    return text.split(/\n/).filter(Boolean).map(line => {
+        if (explain) assert.match(line, / # (already covered|parser-only|unreachable): .+$/, line);
+        return line.split(" # ")[0];
+    });
+}
 function subset(left, right, reason) {
     const available = new Map();
     for (const row of right) available.set(row, (available.get(row) ?? 0) + 1);
@@ -74,7 +79,7 @@ function subset(left, right, reason) {
         }
     }
 }
-const exceptions = rows(readFileSync(list, 'utf8'));
+const exceptions = rows(readFileSync(list, 'utf8'), true);
 subset(sites, exceptions, 'Explain this failure with a headline before fail');
 subset(exceptions, sites, 'Remove stale entry from ' + list);
 function git(...args) { return execFileSync('git', args, {encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']}).trim(); }

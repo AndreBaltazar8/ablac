@@ -19850,9 +19850,10 @@ class BootstrapAnalyzer(
                     if (key != "string" && key != "i64") this.failMapKey(expression.children[0], key)
                 }
                 if (!bootstrapTypesCompatible(key, keyType)) {
-                    if ((method == "get" || method == "set") && !bootstrapDiagnosticTypeUnavailable(key) &&
-                        !bootstrapDiagnosticTypeUnavailable(keyType))
-                        this.headline("This map has `${bootstrapShownCodeType(key)}` keys, but `$method` received ${bootstrapTypedValue(keyType)}.")
+                    val message = if (bootstrapDiagnosticTypeUnavailable(key) || bootstrapDiagnosticTypeUnavailable(keyType))
+                        "The key passed to `$method` must match the map's key type."
+                        else "This map has `${bootstrapShownCodeType(key)}` keys, but `$method` received ${bootstrapTypedValue(keyType)}."
+                    this.headline(message)
                     this.fail("map.$method.key:$key:$keyType")
                 }
             }
@@ -21770,8 +21771,12 @@ class BootstrapAnalyzer(
                 val call = if (action.kind == "compile") action.children[0] else action
                 if (call.children.size > 0 && call.children[0].kind == "string")
                     this.refusedSubparsers.append(call.children[0].text)
-                if (bootstrapOpaqueSubparsers || parsed.extensionErrors == 0)
+                if (bootstrapOpaqueSubparsers || parsed.extensionErrors == 0) {
+                    if (bootstrapCollectSentences || this.display != null)
+                        bootstrapPendingTypedHelp = "Use a unique, nonempty string literal for the name and pass the name of a `compile fun` as the handler."
+                    this.headline("This subparser registration is invalid or repeats a registered name.")
                     this.failAtOffset("subparser.registration", call.begin)
+                }
                 refusal = refusal + 1
             }
             if (!this.rejectGrantOperator(top)) this.infer(top)
@@ -27516,6 +27521,9 @@ fun bootstrapInferReturn(
         "return"
     )
     if (analyzer.currentResultType == "") {
+        if (bootstrapCollectSentences || analyzer.display != null)
+            bootstrapPendingTypedHelp = "To give a block a value, put the value last and omit `return`."
+        analyzer.headline("There is no enclosing function to return from.")
         analyzer.fail("return.outside-function")
     }
     if (analyzer.currentResultType != "" &&
@@ -28787,6 +28795,11 @@ fun bootstrapInferWhen(
     // What the `when` is expected to be, each arm's value is (generics' inference).
     val expected = bootstrapGenericExpectedOf(analyzer, expression)
     val subject = analyzer.infer(expression.children[0])
+    // A prior error can leave even a resolved local without a type. We
+    // cannot tell which cases are missing until its type is known. Keep
+    // the historical diagnostic and error count in the legacy stream.
+    val failedSubject = subject == "unknown" && analyzer.errors > 0 &&
+        (bootstrapCollectSentences || analyzer.display != null)
     if (bootstrapIsMachineValueType(bootstrapBorrowElementType(subject))) {
         analyzer
             .fail("secret.when:a `when` branches on its subject, which can't be a vector, secret or uint256")
@@ -28915,7 +28928,7 @@ fun bootstrapInferWhen(
         enumCovered = missingVariants.size == 0 &&
             (!bootstrapIsNullableType(bootstrapBorrowElementType(subject)) || hasNull)
     }
-    if (!hasElse && !armRefused && !(subject == "bool" && hasTrue && hasFalse) && !sealedCovered && !enumCovered) {
+    if (!failedSubject && !hasElse && !armRefused && !(subject == "bool" && hasTrue && hasFalse) && !sealedCovered && !enumCovered) {
         val missingClasses = bootstrapWhenSealedMissing(analyzer.declarations, analyzer.declarationNames,
             subjectElement, isTargets)
         if (!bootstrapDiagnosticTypeUnavailable(subject)) {
