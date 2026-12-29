@@ -734,6 +734,21 @@ fun bootstrapLlvmConstStringPointer(
     bootstrapLlvmGlobalStringPointer(backend, text, name)
 } else LLVMBuildGlobalStringPtr(backend.builder, text, name)
 
+// The pointer to `address`. A constant offset stays one on the pointer: LLVM tells two offsets from one base apart, and reads the
+// bytes of a constant, only through a pointer's offset, never through integer arithmetic. (Not inbounds: nothing is claimed.)
+fun bootstrapLlvmAddressPointer(backend: BootstrapLlvmBackend, address: i64*, name: string): i64* {
+    // 8 is LLVMAdd; a value that is no instruction has opcode 0.
+    if (int(LLVMGetInstructionOpcode(address)) == 8 && !pointerIsNull(LLVMIsAConstantInt(LLVMGetOperand(address, 1)))) {
+        val base = LLVMBuildIntToPtr(backend.builder, LLVMGetOperand(address, 0), backend.pointerType, name)
+        val offset = llvmPointerVector(1)
+        offset.set(0, LLVMGetOperand(address, 1))
+        val place = LLVMBuildGEP2(backend.builder, backend.i8Type, base, offset.pointer(), 1, name)
+        offset.drop()
+        return place
+    }
+    LLVMBuildIntToPtr(backend.builder, address, backend.pointerType, name)
+}
+
 // The image of the object of constants that is value `result`, as abla_object_create and abla_field_initialize would leave it
 // (bootstrapIrFieldPlace). For 64-bit targets, all little-endian.
 private fun bootstrapLlvmConstantObjectImage(
@@ -5082,10 +5097,7 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
             val address = bootstrapLlvmCoreIntrinsicInteger(
                 backend, storage, instruction.operands[0]
             )
-            val pointer = LLVMBuildIntToPtr(
-                backend.builder, address, backend.pointerType,
-                "runtime.load.pointer"
-            )
+            val pointer = bootstrapLlvmAddressPointer(backend, address, "runtime.load.pointer")
             var type = backend.i64Type
             if (name == "ablaRuntimeLoadI32") type = backend.i32Type
             if (name == "ablaRuntimeLoadU8") type = backend.i8Type
@@ -5120,10 +5132,7 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
             var value = bootstrapLlvmCoreIntrinsicInteger(
                 backend, storage, instruction.operands[1]
             )
-            val pointer = LLVMBuildIntToPtr(
-                backend.builder, address, backend.pointerType,
-                "runtime.store.pointer"
-            )
+            val pointer = bootstrapLlvmAddressPointer(backend, address, "runtime.store.pointer")
             if (name == "ablaRuntimeStoreI32") value = LLVMBuildTrunc(
                 backend.builder, value, backend.i32Type,
                 "runtime.store.i32"
@@ -5867,13 +5876,9 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
         name == "ablaUnsafeLoadU32") {
         if (instruction.operands.size != 1) supported = false
         if (instruction.operands.size == 1) {
-            val pointer = LLVMBuildIntToPtr(
-                backend.builder,
-                bootstrapLlvmCoreIntrinsicInteger(
-                    backend, storage, instruction.operands[0]
-                ),
-                backend.pointerType, "unsafe.load.pointer"
-            )
+            val pointer = bootstrapLlvmAddressPointer(backend, bootstrapLlvmCoreIntrinsicInteger(
+                backend, storage, instruction.operands[0]
+            ), "unsafe.load.pointer")
             val type = if (name == "ablaUnsafeLoadU8") {
                 backend.i8Type
             } else if (name == "ablaUnsafeLoadU16") {
@@ -5909,13 +5914,9 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
         name == "ablaUnsafeStoreU32") {
         if (instruction.operands.size != 2) supported = false
         if (instruction.operands.size == 2) {
-            val pointer = LLVMBuildIntToPtr(
-                backend.builder,
-                bootstrapLlvmCoreIntrinsicInteger(
-                    backend, storage, instruction.operands[0]
-                ),
-                backend.pointerType, "unsafe.store.pointer"
-            )
+            val pointer = bootstrapLlvmAddressPointer(backend, bootstrapLlvmCoreIntrinsicInteger(
+                backend, storage, instruction.operands[0]
+            ), "unsafe.store.pointer")
             var stored = bootstrapLlvmCoreIntrinsicInteger(
                 backend, storage, instruction.operands[1]
             )
@@ -8411,12 +8412,23 @@ fun bootstrapLlvmIsArrayValueSlot(backend: BootstrapLlvmBackend, instruction: i6
     int(LLVMGetTypeKind(allocated)) == 11 && LLVMGetElementType(allocated) == backend.valueType
 }
 
+// Whether `access` is a load or store of a whole integer through `pointer`, `offset` bytes into a 24-byte value slot and inside it.
+private fun bootstrapLlvmValueSlotAccessFits(access: i64*, pointer: i64*, offset: int): bool {
+    val opcode = int(LLVMGetInstructionOpcode(access))
+    var bytes = 0
+    if (opcode == 27) {
+        bytes = bootstrapLlvmIntegerAccessBytes(LLVMTypeOf(access))
+    } else if (opcode == 28 && LLVMGetOperand(access, 1) == pointer && LLVMGetOperand(access, 0) != pointer) {
+        bytes = bootstrapLlvmIntegerAccessBytes(LLVMTypeOf(LLVMGetOperand(access, 0)))
+    }
+    bytes != 0 && offset >= 0 && offset + bytes <= 24
+}
+
 fun bootstrapLlvmFoldValueSlotAddress(
     backend: BootstrapLlvmBackend,
     slot: i64*,
     address: i64*
 ): void {
-    val valueBytes = 24
     var values: array<i64*> = [address]
     var offsets: array<int> = [0]
     var accesses: array<i64*> = []
@@ -8439,24 +8451,26 @@ fun bootstrapLlvmFoldValueSlotAddress(
                     offsets.append(offset + LLVMConstIntGetSExtValue(other))
                 } else folds = false
             } else if (opcode == 40) {
+                // The offsets on the pointer (bootstrapLlvmAddressPointer), before the pointer: it goes last.
                 var accessUse = LLVMGetFirstUse(user)
                 if (pointerIsNull(accessUse)) folds = false
                 while (folds && !pointerIsNull(accessUse)) {
                     val access = LLVMGetUser(accessUse)
-                    val accessOpcode = int(LLVMGetInstructionOpcode(access))
-                    var bytes = 0
-                    if (accessOpcode == 27) {
-                        bytes = bootstrapLlvmIntegerAccessBytes(LLVMTypeOf(access))
-                    } else if (accessOpcode == 28 &&
-                               LLVMGetOperand(access, 1) == user &&
-                               LLVMGetOperand(access, 0) != user) {
-                        bytes = bootstrapLlvmIntegerAccessBytes(
-                            LLVMTypeOf(LLVMGetOperand(access, 0))
-                        )
-                    }
-                    if (bytes == 0 || offset < 0 || offset + bytes > valueBytes) {
-                        folds = false
-                    }
+                    if (int(LLVMGetInstructionOpcode(access)) == 29) {
+                        val moved = LLVMGetOperand(access, 1)
+                        if (LLVMGetGEPSourceElementType(access) != backend.i8Type || pointerIsNull(LLVMIsAConstantInt(moved)) ||
+                            pointerIsNull(LLVMGetFirstUse(access))) folds = false
+                        else {
+                            val place = offset + LLVMConstIntGetSExtValue(moved)
+                            var placeUse = LLVMGetFirstUse(access)
+                            while (folds && !pointerIsNull(placeUse)) {
+                                folds = bootstrapLlvmValueSlotAccessFits(LLVMGetUser(placeUse), access, place)
+                                placeUse = LLVMGetNextUse(placeUse)
+                            }
+                            accesses.append(access)
+                            accessOffsets.append(place)
+                        }
+                    } else folds = bootstrapLlvmValueSlotAccessFits(access, user, offset)
                     accessUse = LLVMGetNextUse(accessUse)
                 }
                 accesses.append(user)
@@ -8497,9 +8511,14 @@ fun bootstrapLlvmFoldValueSlotAddress(
     index = 0
     while (index < accesses.size) {
         val access = accesses[index]
+        index = index + 1
+        if (pointerIsNull(LLVMGetFirstUse(access))) {
+            LLVMInstructionEraseFromParent(access)
+            continue
+        }
         LLVMPositionBuilderBefore(backend.builder, access)
         val indices = llvmPointerVector(1)
-        indices.set(0, LLVMConstInt(backend.i64Type, accessOffsets[index], 1))
+        indices.set(0, LLVMConstInt(backend.i64Type, accessOffsets[index - 1], 1))
         val field = LLVMBuildGEP2(
             backend.builder, backend.i8Type, slot, indices.pointer(), 1,
             "runtime.value.field"
@@ -8508,7 +8527,6 @@ fun bootstrapLlvmFoldValueSlotAddress(
         LLVMInstructionSetDebugLoc(field, LLVMInstructionGetDebugLoc(access))
         LLVMReplaceAllUsesWith(access, field)
         LLVMInstructionEraseFromParent(access)
-        index = index + 1
     }
     // Newest first: a scalar local's loads go before its store, and the
     // store before the integer it stored.
