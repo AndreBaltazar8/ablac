@@ -540,6 +540,7 @@ test-serial: ablac
 	tools/test-running-image-identity.sh $(COMPILER)
 	tools/test-llvm-child-environment.sh $(COMPILER)
 	tools/test-discovery-cache.sh $(COMPILER)
+	tools/test-cache-record-recovery.sh $(COMPILER)
 	tools/test-event-shutdown.sh $(COMPILER)
 	tools/test-cache-dir.sh $(COMPILER)
 	tools/test-ablac-test-bundle.sh $(COMPILER)

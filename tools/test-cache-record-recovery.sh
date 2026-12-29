@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Damaged discovery summaries and native metadata are silent cache misses.
+set -euo pipefail
+export LC_ALL=C
+compiler=${1:-build/ablac.bin}
+[[ $compiler == /* ]] || compiler="$PWD/$compiler"
+cd "$(dirname "$0")/.."
+work=$PWD/build/cache-record-recovery
+rm -rf "$work"
+mkdir -p "$work"
+unset ABLA_COMPILER_MEMORY_TRACE ABLA_KEEP_LLVM_TEXT
+export ABLA_CACHE_DIR=$work/cache
+fail() { echo "cache recovery: $*" >&2; exit 1; }
+compile() {
+    "$compiler" build "$work/main.ab" --fast --no-debug -o "$work/$1" >"$work/$1.log" 2>&1 ||
+        { cat "$work/$1.log" >&2; fail "build $1 failed"; }
+    [[ ! -s $work/$1.log ]] || { cat "$work/$1.log" >&2; fail "unexpected diagnostics from $1"; }
+}
+# Save two valid entries for different sources at the same path.
+for version in 41 42; do
+    printf 'fun main: int = %s\n' "$version" > "$work/main.ab"
+    compile "program-$version"
+    status=0
+    "$work/program-$version" || status=$?
+    [[ $status == "$version" ]] || fail "wrong reference $version"
+    records=("$ABLA_CACHE_DIR"/native-*.source)
+    [[ ${#records[@]} == 1 && -s ${records[0]} ]] || fail 'missing native metadata'
+    find "$ABLA_CACHE_DIR" -name '*.discovery' -exec grep -aFl "$work/main.ab" {} + > "$work/matches"
+    [[ $(wc -l < "$work/matches") == 1 ]] || fail 'ambiguous discovery record'
+    discovery=$(cat "$work/matches")
+    native=${records[0]}
+    cp "$discovery" "$work/discovery.$version"
+    cp "$native" "$work/native.$version"
+    if [[ $version == 41 ]]; then mv "$ABLA_CACHE_DIR" "$work/old"; fi
+done
+for kind in discovery native; do
+    record=${!kind}
+    good=$work/$kind.42
+    old=$work/$kind.41
+    size=$(wc -c < "$good")
+    for mode in empty truncated zeros stale other concurrent; do
+        case $mode in
+            empty|concurrent) : >"$record" ;;
+            truncated) head -c "$((size - 1))" "$good" >"$record" ;;
+            zeros) head -c "$size" /dev/zero >"$record" ;;
+            stale)
+                # Overlay an interior block of old data without altering the file length.
+                dd if="$old" of="$record" bs=1 count=64 seek="$((size / 2 - 32))" conv=notrunc 2>/dev/null ;;
+            other) cp "$old" "$record" ;;
+        esac
+        ! cmp -s "$record" "$good" || fail "$kind $mode did not change the record"
+        if [[ $mode == concurrent ]]; then
+            compile first & one=$!
+            compile second & two=$!
+            wait "$one"
+            wait "$two"
+            cmp "$work/program-42" "$work/first"
+            cmp "$work/program-42" "$work/second"
+        else
+            compile recovered
+            cmp "$work/program-42" "$work/recovered"
+        fi
+        cmp "$good" "$record" || fail "$kind $mode was not rebuilt"
+    done
+done
+echo 'cache recovery: both readers rejected five kinds of damage and concurrent builds agreed'
