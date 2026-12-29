@@ -145,3 +145,4 @@ node "$project_root/tests/analysis-graph/cascades.mjs" "$compiler" "$output_dire
 echo "diagnostic hints: method.unknown (+ import), ?. and ?:, defer ending in an assignment, trailing lambda after a member call, a dropped { ... } statement"
 node "$project_root/tests/analysis-graph/failed-operands.mjs" "$compiler" "$output_directory"
 node "$project_root/tests/analysis-graph/newcomer.mjs" "$compiler" "$output_directory"
+node "$project_root/tests/analysis-graph/invalid-utf8.mjs" "$compiler" "$output_directory"

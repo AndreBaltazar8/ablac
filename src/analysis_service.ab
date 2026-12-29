@@ -457,7 +457,11 @@ fun bootstrapAnalysisDocumentationText(source: string, start: int, end: int, lim
         while (last > begin && (text[last - 1] == 10 || text[last - 1] == 32)) last = last - 1
         text = text.slice(begin, last)
     }
-    if (limit > 0 && text.size > limit) text.slice(0, limit) else text
+    if (limit <= 0 || text.size <= limit) return text
+    // Cut before a character, not inside one: half a character is not UTF-8, and JSON has no text for it.
+    var cut = limit
+    while (cut > 0 && (text[cut] & 192) == 128) cut = cut - 1
+    text.slice(0, cut)
 }
 
 fun bootstrapAnalysisDocumentation(source: string, offset: int, limit: int = 4096): string {
@@ -465,7 +469,8 @@ fun bootstrapAnalysisDocumentation(source: string, offset: int, limit: int = 409
     if (span.size == 0) "" else bootstrapAnalysisDocumentationText(source, span[0], span[1], limit)
 }
 
-// The symbol and its parameters share their document's immutable source.
+// The symbol and its parameters share their document's immutable source. A file that is not UTF-8 has no text in an
+// answer (`source` is empty), so its spans have nothing to read: the symbol goes without documentation.
 fun bootstrapAnalysisSymbolWithDocumentation(symbol: Json, source: string): Json {
     val hasSpan = symbol.has("documentationSpan")
     val parameters = symbol.get("parameters").values
@@ -480,8 +485,9 @@ fun bootstrapAnalysisSymbolWithDocumentation(symbol: Json, source: string): Json
         val key = symbol.keys[position]
         val value = symbol.values[position]
         if (key == "documentationSpan") {
-            val text = bootstrapAnalysisDocumentationText(source,
-                value.at(0).asInt(), value.at(1).asInt(), 4096)
+            val end = value.at(1).asInt()
+            val text = if (end > source.size) "" else bootstrapAnalysisDocumentationText(source,
+                value.at(0).asInt(), end, 4096)
             if (text != "") {
                 keys.append("documentation")
                 values.append(jsonString(text))
@@ -524,7 +530,7 @@ fun bootstrapAnalysisSignature(source: string, tokens: array<BootstrapToken>,
         if (token.kind() != BOOTSTRAP_TOKEN_NEWLINE) end = token.end()
         index = index + 1
     }
-    source.slice(begin, end)
+    bootstrapAnalysisPlainText(source.slice(begin, end))
 }
 
 /** Parameter labels and comments for the source reference, completion and signature help. */
@@ -560,7 +566,7 @@ fun bootstrapAnalysisParameters(source: string, tokens: array<BootstrapToken>,
         val documentation = bootstrapAnalysisDocumentationSpan(source, selection[0])
         val entry = $json {
             "name": declaration.parameters[parameter],
-            "label": source.slice(begin, end),
+            "label": bootstrapAnalysisPlainText(source.slice(begin, end)),
             if (documentation.size > 0) "documentationSpan": [documentation[0], documentation[1]]
         }
         parameters.append(entry)
