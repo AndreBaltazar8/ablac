@@ -1930,6 +1930,48 @@ private @inline fun httpCaptureEnd(text: string, start: int): int {
     if (end < 0) text.size else end
 }
 
+// Compare through the next slash, without retaining either address
+// across a capture append. The segment may be empty on either side.
+private trusted fun httpLiteralLengthNative(pattern: string, start: int, path: string, offset: int): int {
+    val left = pattern.size - start
+    val right = path.size - offset
+    val count = if (left < right) left else right
+    val a = ablaUnsafeStringAddress(pattern) + start
+    val b = ablaUnsafeStringAddress(path) + offset
+    var i = 0
+    if (httpWordReads()) {
+        while (i <= count - 8) {
+            val word = ablaUnsafeLoadI64(nativePointerFromAddress(a + i))
+            val slash = word ^ 0x2f2f2f2f2f2f2f2f
+            if (((slash - 0x0101010101010101) & ~slash & -9187201950435737472) != 0) break
+            if (word != ablaUnsafeLoadI64(nativePointerFromAddress(b + i))) return -1
+            i += 8
+        }
+    }
+    while (i < count) {
+        val ch = ablaUnsafeLoadU8(nativePointerFromAddress(a + i))
+        if (ch == 47) break
+        if (ch != ablaUnsafeLoadU8(nativePointerFromAddress(b + i))) return -1
+        i += 1
+    }
+    if (i < left && ablaUnsafeLoadU8(nativePointerFromAddress(a + i)) != 47) return -1
+    if (i < right && ablaUnsafeLoadU8(nativePointerFromAddress(b + i)) != 47) return -1
+    i
+}
+
+private fun httpLiteralLength(pattern: string, start: int, path: string, offset: int): int {
+    if (ablaAtCompileTime()) {
+        var i = 0
+        while (start + i < pattern.size && pattern[start + i] != 47) {
+            if (offset + i == path.size || pattern[start + i] != path[offset + i]) return -1
+            i += 1
+        }
+        if (offset + i < path.size && path[offset + i] != 47) return -1
+        return i
+    }
+    httpLiteralLengthNative(pattern, start, path, offset)
+}
+
 // Matches literal and colon-prefixed path segments and returns any captured parameters with the match result.
 fun httpMatchPath(pattern: string, path: string): HttpPathMatch {
     if (pattern == path) HttpPathMatch(true, [], [])
@@ -1951,16 +1993,10 @@ fun httpMatchPath(pattern: string, path: string): HttpPathMatch {
                 names.append(pattern.slice(patternBegin + 1, patternEnd))
                 values.append(path.slice(pathBegin, pathEnd))
             } else {
-                // A literal must agree through the next slash or end on
-                // both sides. A mismatch keeps all earlier captures.
-                while (patternEnd < pattern.size && pattern[patternEnd] != 47) {
-                    if (pathEnd == path.size || pattern[patternEnd] != path[pathEnd]) {
-                        return HttpPathMatch(false, names, values)
-                    }
-                    patternEnd += 1
-                    pathEnd += 1
-                }
-                if (pathEnd < path.size && path[pathEnd] != 47) matched = false
+                val length = httpLiteralLength(pattern, patternBegin, path, pathBegin)
+                if (length < 0) return HttpPathMatch(false, names, values)
+                patternEnd += length
+                pathEnd += length
             }
             val patternDone = patternEnd == pattern.size
             val pathDone = pathEnd == path.size
