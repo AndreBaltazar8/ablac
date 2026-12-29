@@ -23,10 +23,10 @@ fun main {
 Save it as `hello.ab` and run it:
 
 ```sh
-ablac check hello.ab               # build to catch link errors
 ablac run hello.ab                 # compile and run in one step
 ablac build hello.ab -o hello      # or build an executable
 ./hello
+ablac check hello.ab               # only look for errors, without building
 ```
 
 `import "abla/io"` brings in `println`. `fun main` is the entry point. If

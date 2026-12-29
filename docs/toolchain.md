@@ -132,7 +132,9 @@ Run `ablac check app.ab` for one entry point or `ablac check --project dir`
 for a project. With no arguments, it checks the current project. It checks
 dependencies and function bodies, including unused functions, and reports
 errors and warnings through lowering. Success is silent unless there are
-warnings. Use `ablac build` to catch code generation and link errors.
+warnings. Only `ablac build` finds link errors, such as a missing C library, and
+the few errors code generation reports: in GPU kernels, for APIs that iOS lacks
+and for instructions the target chip does not have.
 
 The same target, import, warning, offline, cache and compile-time limits
 apply as for a build. Compile-time code runs with the same permissions.
