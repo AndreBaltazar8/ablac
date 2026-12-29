@@ -101,9 +101,9 @@ function build(index) {
       default: send(method, field(() => ({}))); break;
     }
     if (rand() < 0.02) { // wrong schema or id kinds
-      const last = lines[lines.length - 1]; if (last.exact) { last.text = last.text.replace("\"schema\":1", one(["\"schema\":2", "\"schema\":\"1\"", "\"schema\":null", "\"schema\":-1"])); last.exact = false; exact = false; }
+      const last = lines[lines.length - 1]; if (last && last.exact) { last.text = last.text.replace("\"schema\":1", one(["\"schema\":2", "\"schema\":\"1\"", "\"schema\":null", "\"schema\":-1"])); last.exact = false; exact = false; }
     }
-    if (rand() < 0.02) { const last = lines[lines.length - 1]; if (last.exact) { last.text = last.text.replace(/"id":\d+/, one(["\"id\":-5", "\"id\":9007199254740993", "\"id\":\"x\"", "\"id\":null", "\"id\":1.5", "\"id\":[]"])); last.exact = false; exact = false; } }
+    if (rand() < 0.02) { const last = lines[lines.length - 1]; if (last && last.exact) { last.text = last.text.replace(/"id":\d+/, one(["\"id\":-5", "\"id\":9007199254740993", "\"id\":\"x\"", "\"id\":null", "\"id\":1.5", "\"id\":[]"])); last.exact = false; exact = false; } }
   }
   if (rand() < 0.7) lines.push({ text: JSON.stringify({ schema: 1, id: id++, method: "shutdown", params: {} }), method: "shutdown", exact: true });
   return { lines, exact, ws };
