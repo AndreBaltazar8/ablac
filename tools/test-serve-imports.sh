@@ -18,6 +18,8 @@ cleanup() {
 trap cleanup EXIT
 export ABLA_SYSROOT=$root
 export ABLA_WARN_UNUSED_IMPORTS=1
+# serve leaves out debug information, so the reference builds must too.
+export ABLA_DEBUG=0
 cd "$work"
 mkdir build
 echo 'fun value(): int = 42' > dep.ab
