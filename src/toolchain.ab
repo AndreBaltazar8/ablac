@@ -2366,7 +2366,7 @@ trusted fun bootstrapEmitCodegenUnit(
     ) != 0) status = 168
     // Cache publication is optional; a complete private part is sufficient.
     if (status == 0 && entry != "" && !reused) {
-        bootstrapCodegenPublish(entry, objectPath)
+        bootstrapCachePublish(entry, objectPath, true)
     }
     if (status == 0 && entry != "" &&
         !Path("$objectPath.path").writeText("$entry\n${if (reused) "1" else "0"}")) status = 145
@@ -5030,6 +5030,49 @@ private fun bootstrapNativeObjectKey(path: string): string {
     val bytes = linuxReadFile(path, info.size)
     if (bytes.size == info.size) ctContentKey(bytes) else ""
 }
+
+// Bind the bytes to the entry name too. A concurrent producer may replace
+// either file, so only check bytes held by this build. Pin only immutable
+// parts. User-visible output must have its own inode.
+private fun bootstrapCacheRecord(entry: string, local: string): string {
+    val key = bootstrapNativeObjectKey(local)
+    if (key == "") "" else "abla-cache-member-1\n${Path(entry).name()}\n$key\n"
+}
+
+private fun bootstrapCacheTransfer(source: string, destination: string, pin: bool): bool {
+    Path(destination).remove()
+    if (pin && bootstrapCodegenLink(source, destination)) return true
+    if (bootstrapCopyFileInProcess(source, destination)) return true
+    Path(destination).remove()
+    bootstrapCodegenCopy(source, destination, true) == 0
+}
+
+private fun bootstrapCachePublish(entry: string, local: string, pin: bool = false): bool {
+    val record = bootstrapCacheRecord(entry, local)
+    if (record == "") return false
+    val temporary = "$entry.tmp.${linuxProcessId()}"
+    val published = bootstrapCacheTransfer(local, temporary, pin) &&
+        Path(temporary).moveTo(Path(entry)) && Path("$entry.check").writeTextAtomic(record)
+    Path(temporary).remove()
+    published
+}
+
+private fun bootstrapCacheRead(entry: string, local: string, pin: bool = false): bool {
+    val expected = Path("$entry.check").readText()
+    if (expected == "" || !Path(entry).info().isFile()) return false
+    if (bootstrapCacheTransfer(entry, local, pin) && bootstrapCacheRecord(entry, local) == expected) return true
+    Path(local).remove()
+    false
+}
+
+private fun bootstrapCodegenMaterializeHit(entry: string, part: string): bool {
+    if (linuxEnvironment("ABLA_CODEGEN_TEST_EVICT_BEFORE_PIN").value == "1") Path(entry).remove()
+    val pin = linuxEnvironment("ABLA_CODEGEN_TEST_COPY_HITS").value != "1"
+    if (!bootstrapCacheRead(entry, part, pin)) return false
+    bootstrapCodegenTouch(entry)
+    true
+}
+
 
 // One synced commit marker for all eight fields. Lengths count bytes: paths,
 // ABI text and warnings can contain newlines. Use the runtime cache's checksum

@@ -70,3 +70,27 @@ for kind in discovery native object; do
     done
 done
 echo 'cache recovery: discovery, metadata and object rejected six kinds of damage and concurrent builds agreed'
+
+source tools/cache-member-recovery.sh
+for kind in native native-jit; do
+    export ABLA_CACHE_DIR=$work/$kind-units
+    fixture=tests/cases/modules/collections.ab
+    args=(--fast)
+    if [[ $kind == native-jit ]]; then
+        fixture=tests/cases/compile-eval-jit/scalars.ab
+        args=()
+    fi
+    compile_units() {
+        ABLA_COMPILE_EVAL=jit ABLA_CODEGEN_UNITS=4 ABLA_CODEGEN_UNITS_MINIMUM=1 \
+            "$compiler" build "$fixture" --no-cache --no-debug "${args[@]}" -o "$work/unit-program"
+    }
+    recover_units() {
+        compile_units && cmp "$work/unit-program" "$work/unit-reference"
+    }
+    compile_units
+    cp "$work/unit-program" "$work/unit-reference"
+    units=("$ABLA_CACHE_DIR"/codegen/*.o)
+    [[ ${#units[@]} -gt 1 ]] || fail "no $kind units"
+    check_cache_member "${units[0]}" "${units[1]}" recover_units
+done
+echo 'cache recovery: native and compile-time JIT units repaired'
