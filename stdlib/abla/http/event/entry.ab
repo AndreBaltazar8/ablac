@@ -710,12 +710,12 @@ private fun httpEventRead(descriptor: int, maximum: int): string =
 // The written count and the errno a send stopped at, packed in one int (httpEventSendWritten, httpEventSendError).
 private val HTTP_EVENT_SEND_ERROR_SHIFT = 1099511627776
 
-/** Sends `contents` to `descriptor` as TcpConnection.writeResult does (MSG_NOSIGNAL, until all of it is written, an error
- *  stops it or the kernel would block: EAGAIN 11), and returns the bytes written plus the errno that stopped it (0: none;
+/** Sends from `offset` in `contents` to `descriptor` as TcpConnection.writeResult does (MSG_NOSIGNAL, until all of it is written, an error
+ *  stops it or the kernel would block: EAGAIN 11), and returns the total including `offset` plus the errno that stopped it (0: none;
  *  9 for a closed descriptor, 5 for a zero-byte send) times HTTP_EVENT_SEND_ERROR_SHIFT. */
-private trusted fun httpEventSend(descriptor: int, contents: string): int {
+private trusted fun httpEventSend(descriptor: int, contents: string, offset: int = 0): int {
     val address = nativeStringDataAddress(contents)
-    var written = 0
+    var written = offset
     var errorCode = if (descriptor >= 0) 0 else 9
     while (errorCode == 0 && written < contents.size) {
         val amount = linuxSyscall6(44, descriptor, address + written, contents.size - written, 16384, 0, 0)
@@ -726,9 +726,9 @@ private trusted fun httpEventSend(descriptor: int, contents: string): int {
     written + errorCode * HTTP_EVENT_SEND_ERROR_SHIFT
 }
 
-// The large contiguous reply needs no vector workspace. As for sendmsg
+// A contiguous reply needs no vector workspace. As for sendmsg
 // in writeCompact, use MSG_NOSIGNAL and retry only interrupted calls.
-private trusted fun httpEventSendFlat(descriptor: int, contents: string): int {
+private @inline trusted fun httpEventSendFlat(descriptor: int, contents: string): int {
     val address = nativeStringDataAddress(contents)
     var amount = linuxSyscall6(44, descriptor, address, contents.size, 16384, 0, 0)
     while (amount == -4) amount = linuxSyscall6(44, descriptor, address, contents.size, 16384, 0, 0)
@@ -969,22 +969,37 @@ fun HttpEventServer.dispatchNoEscape(slot: int, request: HttpRequest, http10: bo
     this.closing[slot] = !keepAlive
     if (framedResponse.size > this.options.maximumPendingBytes) {
         this.closeSlot(slot)
-    } else if (this.descriptors[slot] >= 0) {
+    } else {
+        val descriptor = this.descriptors[slot]
+        if (descriptor < 0) return
         var sent = 0
         var sendError = 0
-        if (flat.size >= 4096) {
-            // One successful send per step, as with writeCompact. A short
-            // write queues the remainder below, even if the socket is still ready.
-            val amount = httpEventSendFlat(this.descriptors[slot], flat)
-            if (amount < 0) sendError = -amount else sent = amount
+        if (flat.size > 0) {
+            // No callback between the descriptor check and this send. For
+            // large replies one successful send is a step. For small ones
+            // keep writing from the first unsent byte until blocked.
+            val amount = httpEventSendFlat(descriptor, flat)
+            if (amount == flat.size) {
+                this.outputOffsets[slot] = 0
+                if (!keepAlive) this.closeSlot(slot)
+                return
+            }
+            if (amount < 0) sendError = -amount
+            else if (flat.size >= 4096) sent = amount
+            else if (amount == 0) sendError = 5
+            else {
+                val packed = httpEventSend(descriptor, flat, amount)
+                sent = httpEventSendWritten(packed)
+                sendError = httpEventSendError(packed)
+            }
         } else if (framedResponse.size >= 4096) {
-            val connection = httpEventTcpConnectionView(this.descriptors[slot])
+            val connection = httpEventTcpConnectionView(descriptor)
             val written = connection.writeCompact(framedResponse)
             connection.release()
             sent = written.written
             if (written.failed()) sendError = written.errorCode
         } else {
-            val packed = httpEventSend(this.descriptors[slot], framedResponse)
+            val packed = httpEventSend(descriptor, framedResponse)
             sent = httpEventSendWritten(packed)
             sendError = httpEventSendError(packed)
         }

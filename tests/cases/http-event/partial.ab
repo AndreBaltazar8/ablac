@@ -63,7 +63,54 @@ trusted fun exercise(disconnect: bool, local: bool): int {
     0
 }
 
+noescape fun shortReply(request: HttpRequest): HttpResponse =
+    httpText("0123456789".repeat(395))
+
+// Keep the whole wire reply below 4096. A nonblocking socket pair avoids
+// TCP window growth while the peer is stalled. Try a broken peer as well.
+trusted fun shortWrite(disconnect: bool): int {
+    val server = httpEventServerNoEscapeHandler(shortReply, ipv4Loopback(0))
+    val pair = nativeByteBuffer(8)
+    if (linuxSyscall4(53, 1, 2049, 0, nativePointerAddress(pair.address)) != 0) return 1
+    val fd = pair.loadI32(0)
+    val peer = TcpConnection(pair.loadI32(4))
+    pair.storeU32(0, 512)
+    if (linuxSyscall5(54, fd, 1, 7, nativePointerAddress(pair.address), 4) != 0) return 2
+    // Put a short prefix in the queue so that even a sub-4K response
+    // runs out of space on Linux. Discard just that prefix at the peer.
+    if (!disconnect && linuxSyscall3(1, fd, nativePointerAddress(pair.address), 4) != 4) return 7
+    pair.close()
+    val slot = server.allocateSlot(fd)
+    server.poller.watchDescriptor(fd)
+    val request = httpParseRequest("GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+    val expected = httpEventResponsePortable(request, shortReply(request), false)
+    if (expected.size >= 4096) return 3
+    if (disconnect) peer.close()
+    server.dispatchNoEscape(slot, request, false)
+    if (!disconnect) {
+        if (peer.readCompact(4).size != 4) return 8
+        var received = 0
+        for (i in 0 until 100) {
+            val part = peer.readCompact(256)
+            val end = received + part.size
+            if (end > expected.size || part != expected.slice(received, end)) return 4
+            received = end
+            if (received == expected.size) break
+            server.step(1)
+        }
+        peer.close()
+        if (received != expected.size) return 5
+    }
+    if (server.activeConnections() != 0) return 6
+    server.stop()
+    0
+}
+
 fun main: int {
+    for (disconnect in [false, true]) {
+        val result = shortWrite(disconnect)
+        if (result != 0) return 20 + result
+    }
     for (local in [true, false]) {
         val drained = exercise(false, local)
         if (drained != 0) return drained
