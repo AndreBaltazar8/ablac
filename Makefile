@@ -489,6 +489,7 @@ test-serial: ablac
 	tools/test-author-diagnostics.sh $(COMPILER)
 	tools/test-cli-diagnostics.sh $(COMPILER)
 	tools/test-port-diagnostics.sh $(COMPILER)
+	node tools/test-newcomer-syntax.mjs $(COMPILER)
 	tools/test-service-diagnostics.sh $(COMPILER)
 	tools/test-tool-diagnostics.sh $(COMPILER)
 	node tools/test-diagnostic-format.mjs $(COMPILER)
