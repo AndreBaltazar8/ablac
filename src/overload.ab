@@ -1,3 +1,5 @@
+import "simd_types.ab"
+import "subparser_apply.ab"
 import "module_paths.ab"
 import "diagnostic_positions.ab"
 // Overloading by parameter types, and operator functions.
@@ -427,6 +429,9 @@ fun bootstrapOverloadNameByte(byte: int): bool =
 /** Adds each name in `text` (a run of letters, digits and `_`) to `names`; a
  *  module-prefixed one (`__abla_module_<hex>__Name`) also as `Name`. */
 fun bootstrapOverloadAddNames(text: string, var names: BootstrapStringSet): void {
+    // Generic argument names inside an instance name are escaped, so it
+    // is not safe to treat the instance as an ordinary identifier.
+    if (text.size >= BOOTSTRAP_GENERIC_MARK.size && bootstrapIsGenericInstanceName(text)) names.add("unknown")
     var index = 0
     while (index < text.size) {
         while (index < text.size && !bootstrapOverloadNameByte(text[index])) index = index + 1
@@ -452,7 +457,8 @@ class BootstrapOverloadSpellings(
     val calls: array<int>,
     val members: array<int>,
     val operators: array<int>,
-    val collectNames: bool
+    val collectNames: bool,
+    val machine: bool
 )
 
 /** Adds every name `expression` mentions to `names` (literals aside) and
@@ -484,6 +490,8 @@ fun bootstrapOverloadScan(
             matches = if (kind == "call") spellings.calls[spelling] else spellings.members[spelling]
         }
     }
+    if (spellings.machine && (kind.startsWith("lambda") || kind.startsWith("delegate") ||
+        kind.startsWith("compile") || kind.startsWith("subparser"))) names.add("unknown")
     if (kind == "region") matches = matches | 8
     if (spellings.collectNames && kind != "string" && kind != "integer" && kind != "float" &&
         kind != "float32" && kind != "trusted" && expression.text != "") {
@@ -559,12 +567,24 @@ fun bootstrapOverloadAddSignatureNames(declaration: BootstrapDeclaration,
     return
 }
 
+// Generated and restored subparser bodies and contextual callbacks can
+// depend on typing information outside their written signature.
+fun bootstrapOverloadUncertain(d: BootstrapDeclaration): bool {
+    if (d.generatedNamespace != "" || d.typeParameters.size > 0 ||
+        bootstrapIsGenericInstanceName(d.name) || bootstrapOverloadIsFunctionType(d.resultType) ||
+        bootstrapSubparserAppliedWithin(d.sourceIdentity, d.begin, d.end)) return true
+    for (p in d.parameterTypes) {
+        if (bootstrapOverloadIsFunctionType(p)) return true
+    }
+    false
+}
+
 /** Which function bodies the probe types (each `bootstrapOverloadBodyKey`).
  *
  *  A node may resolve to a candidate only as spelled like it. A free
  *  function's candidates answer to their spelling alone, so a body with a
  *  call so spelled is typed. A method or operator candidate whose receiver is
- *  a declared type (a class, interface or type of the program) applies only
+ *  a declared type or a tracked machine type applies only
  *  to a receiver of exactly that type, and an operator on a built-in type
  *  whose one parameter is a declared type (`f64.times(node: N)`) only to an
  *  operand of exactly that type, or one typed `never`. Such a body must come
@@ -587,6 +607,7 @@ fun bootstrapOverloadProbedBodies(
     spellings: array<string>,
     candidates: array<BootstrapDeclaration>
 ): BootstrapOverloadProbedBodies {
+    var machine = false
     var declaredTypes = bootstrapStringSet()
     for (declaration in declarations) {
         if (declaration.kind == "class" || declaration.kind == "interface" || declaration.kind ==
@@ -608,7 +629,9 @@ fun bootstrapOverloadProbedBodies(
             var ownerNames = bootstrapStringSet()
             bootstrapOverloadAddNames(owners[candidate], ownerNames)
             for (name in ownerNames.keys) {
-                if (declaredTypes.contains(name)) {
+                val known = bootstrapOverloadMachineOwner(name)
+                if (declaredTypes.contains(name) || known) {
+                    if (known) machine = true
                     owned.add(name)
                     match = 2
                 }
@@ -646,8 +669,17 @@ fun bootstrapOverloadProbedBodies(
     // Only matches with bit 2 can depend on the name graph. Once all
     // candidates have been seen, an empty seed set rules those out. Still
     // scan bodies and defaults for direct matches and regions.
+    // Machine values have no scalar literal syntax. They enter a body
+    // through names just as a declared receiver does. Follow inferred
+    // results through their defining expressions, including inferred locals.
+    // Keep opaque values and callbacks in the probe even without such a name.
+    if (machine) {
+        owned.add("any")
+        owned.add("unknown")
+        owned.add("function")
+    }
     val track = owned.keys.size > 0
-    val table = BootstrapOverloadSpellings(spelled, calls, members, operatorMatches, track)
+    val table = BootstrapOverloadSpellings(spelled, calls, members, operatorMatches, track, machine)
 
     // Every function body: what it names (with its signature) and may resolve;
     // and every declaration that may type a value of an owned type: its name
@@ -684,6 +716,7 @@ fun bootstrapOverloadProbedBodies(
                 var matches = bootstrapOverloadScan(declaration.expression, table, names)
                 for (value in declaration.parameterDefaults) matches = matches |
                     bootstrapOverloadScan(value, table, names)
+                if (machine && bootstrapOverloadUncertain(declaration)) names.add("unknown")
                 bodyKeys.append(bootstrapOverloadBodyKey(declaration))
                 bodyNames.append(names)
                 bodyMatches.append(matches)
@@ -748,6 +781,7 @@ fun bootstrapOverloadProbedBodies(
                     var matches = bootstrapOverloadScan(method.expression, table, names)
                     for (value in method.parameterDefaults) matches = matches |
                         bootstrapOverloadScan(value, table, names)
+                    if (machine && bootstrapOverloadUncertain(method)) names.add("unknown")
                     bodyKeys.append(bootstrapOverloadBodyKey(method))
                     bodyNames.append(names)
                     bodyMatches.append(matches)
