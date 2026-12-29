@@ -326,7 +326,7 @@ expect 'compares object identity'
 expect '1 total error'
 one 'val x = when (3) { in 1..5 -> 1 else -> 0 }' 'if (x >= 1 && x <= 5)'
 one 'val x: int? = null; val n = x!!' 'supply a default with `??`'
-one 'val x = [1]; val ok = x === x' 'use `==` to compare object identity'
+one 'val x = [1]; val ok = x === x' 'Abla has no `===`. Use `==`.'
 one 'try { val n = 1 } catch (e: Exception) { if (true) { val m = 2 } }' 'recoverable errors'
 one 'val ys = [1,2].mapped { it + 1 }' 'Name the lambda parameter'
 one 'val name: string? = null; name?.let { 1 }' 'if (name != null)'
@@ -349,7 +349,7 @@ echo 'fun main { val a = [1]; val b = a === a
     val later =
 }' >main.ab
 reject --emit-llvm main.ab
-expect 'identity'
+expect 'Abla has no `===`. Use `==`.'
 expect '2 total error'
 cat >main.ab <<'AB'
 import "abla/text"

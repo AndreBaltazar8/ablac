@@ -44,3 +44,7 @@ fun main {
     val r = fail()
     when (r) { is Ok<int> -> println("ok"); is Err<int> -> println(r.error.message) }
 }`)
+
+check(main('val ok = 1 === 1'), 'Abla has no `===`. Use `==`.', 1)
+check(main('val ok = 1 !== 2'), 'Abla has no `!==`. Use `!=`.', 1)
+check(main('val same = 1 == 1; val different = 1 != 2'))
