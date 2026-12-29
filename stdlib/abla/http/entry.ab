@@ -1388,18 +1388,30 @@ private trusted fun httpParseRequestNative(input: string, peer: SocketPeerAddres
                 probe = probe + 1
             }
             end = if (lineEnd >= 0) lineEnd else httpLineEnd(input, probe)
-            // Past the window the bytes up to the line end are searched once, only by a long value: a bare LF or CR, or
-            // any other control byte but a tab (or DEL), is not a field value byte (RFC 9110 5.5).
-            if (lineEnd < 0 && end > probe) {
-                if (textFindByte(input, 10, probe, end) >= 0) malformed = true
-                else if (textFindByte(input, 13, probe, end) >= 0) malformed = true
-                else {
-                    var at = probe
-                    while (!malformed && at < end) {
-                        val byte = ablaUnsafeLoadU8(nativePointerFromAddress(data + at))
-                        if ((byte < 32 && byte != 9) || byte == 127) malformed = true
-                        at = at + 1
+            // The control check includes bare CR and LF. The CR of a real
+            // line end is excluded by end, even on an incomplete request.
+            if (lineEnd < 0 && end > probe && !malformed) {
+                var at = probe
+                // Skip only whole words with no byte below space or equal
+                // to DEL. A borrow can flag an extra lane. Recheck from
+                // the start of the word for TAB and any such false hit.
+                if (httpWordReads()) {
+                    while (at <= end - 8) {
+                        val word = ablaUnsafeLoadI64(nativePointerFromAddress(data + at))
+                        val del = word ^ 0x7f7f7f7f7f7f7f7f
+                        val suspect = ((word - 0x2020202020202020) & ~word) |
+                            ((del - 0x0101010101010101) & ~del)
+                        if ((suspect & -9187201950435737472) != 0) break
+                        at += 8
                     }
+                }
+                while (at < end) {
+                    val byte = ablaUnsafeLoadU8(nativePointerFromAddress(data + at))
+                    if ((byte < 32 && byte != 9) || byte == 127) {
+                        malformed = true
+                        break
+                    }
+                    at += 1
                 }
             }
         }
