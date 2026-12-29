@@ -4392,6 +4392,21 @@ private fun jsonAppendString(var output: ByteBuffer, value: string): bool {
     return jsonAppendStringNative(output, value)
 }
 
+// A slice or the current output cursor can be unaligned. Make the
+// byte order explicit and let the target combine adjacent accesses.
+private @inline trusted fun jsonReadFour(at: int): int =
+    ablaUnsafeLoadU8(nativePointerFromAddress(at)) |
+    (ablaUnsafeLoadU8(nativePointerFromAddress(at + 1)) << 8) |
+    (ablaUnsafeLoadU8(nativePointerFromAddress(at + 2)) << 16) |
+    (ablaUnsafeLoadU8(nativePointerFromAddress(at + 3)) << 24)
+
+private @inline trusted fun jsonWriteFour(at: int, word: int): void {
+    ablaUnsafeStoreU8(nativePointerFromAddress(at), word)
+    ablaUnsafeStoreU8(nativePointerFromAddress(at + 1), word >> 8)
+    ablaUnsafeStoreU8(nativePointerFromAddress(at + 2), word >> 16)
+    ablaUnsafeStoreU8(nativePointerFromAddress(at + 3), word >> 24)
+}
+
 // Keep up to eight plain bytes in a local word. No stage byte or
 // count changes until both the complete quoted range and text pass.
 private trusted fun jsonTryShortPlain(var output: ByteBuffer, value: string): bool {
@@ -4400,6 +4415,28 @@ private trusted fun jsonTryShortPlain(var output: ByteBuffer, value: string): bo
     val stage = output.stage
     if (offset < 0 || offset > stage.size - (size + 2)) return false
     val source = ablaUnsafeStringAddress(value)
+    // The caller limits size to eight. First and last four cover the
+    // value, and overlapping stores repeat the same bytes. Reject any
+    // high bit, byte below space, quote or backslash before writing.
+    if (size >= 4) {
+        val first = jsonReadFour(source)
+        val last = jsonReadFour(source + size - 4)
+        val word = first | (last << 32)
+        val quotes = word ^ 0x2222222222222222
+        val slashes = word ^ 0x5c5c5c5c5c5c5c5c
+        val suspect = word | (word - 0x2020202020202020) |
+            ((quotes - 0x0101010101010101) & ~quotes) |
+            ((slashes - 0x0101010101010101) & ~slashes)
+        if ((suspect & -9187201950435737472) != 0) return false
+        val dest = ablaUnsafeStringAddress(stage) + offset
+        ablaUnsafeStoreU8(nativePointerFromAddress(dest), 34)
+        jsonWriteFour(dest + 1, first)
+        jsonWriteFour(dest + size - 3, last)
+        ablaUnsafeStoreU8(nativePointerFromAddress(dest + size + 1), 34)
+        output.staged = offset + size + 2
+        output.byteCount = output.byteCount + size + 2
+        return true
+    }
     var packed = 0
     var i = 0
     while (i < size) {
@@ -4522,7 +4559,7 @@ fun JsonEncoder.beginObject(): void {
     this.prepareValue()
     if (this.depth >= 63) this.valid = false
     if (this.valid) {
-        this.output.appendText("{")
+        this.output.appendByteValue(123) // {
         val mask = 1 << this.depth
         this.objectBits = this.objectBits | mask
         this.nonEmptyBits = this.nonEmptyBits & ~mask
