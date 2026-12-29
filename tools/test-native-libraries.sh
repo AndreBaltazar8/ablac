@@ -138,3 +138,38 @@ AB
     fi
     grep -F 'abla_missing_probe' err | grep -Fq "$PWD" || { cat err >&2; exit 1; }
 )
+
+# The Windows cross-link has no user import libraries. The same manifest
+# must work when the Windows entry never calls the declared library.
+if [[ $host == Linux ]]; then
+    (
+        export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
+        mkdir -p "$output_directory/windows"
+        cd "$output_directory/windows"
+        cp "$fixture/abla.toml" .
+        mkdir -p src
+        build_windows() {
+            "$compiler" build --project . --fast --target x86_64-windows --no-cache -o demo.exe >out 2>err
+        }
+        echo 'fun main: int = 0' >src/main.ab
+        build_windows && [[ -s demo.exe && ! -s err ]] || { cat err >&2; exit 1; }
+        cp "$fixture/src/main.ab" src/main.ab
+        if build_windows; then echo 'linked an unresolved symbol' >&2; exit 1; fi
+        awk '
+            /undefined symbol: abla_native_probe/ { unresolved = NR }
+            /error\[E_BUILD_TARGET_CAPABILITY\]: Abla does not link nativeLibraries \(abla_native_probe\) for Windows yet\. Build for Linux or macOS\./ { advice = NR }
+            /^  --> .*abla\.toml:4:1$/ { place = NR }
+            END { exit !(unresolved && advice > unresolved && place == advice + 1) }
+        ' err || { cat err >&2; exit 1; }
+        # A linker error unrelated to missing symbols must stand alone.
+        mkdir -p bin
+        printf '#!/bin/sh\necho "lld-link: error: cannot open demo.exe" >&2\nexit 1\n' >bin/lld-link
+        chmod +x bin/lld-link
+        if PATH="$PWD/bin:$PATH" ABLA_LINK_INPROCESS=0 build_windows; then exit 1; fi
+        grep -q 'cannot open demo.exe' err && ! grep -q E_BUILD_TARGET_CAPABILITY err || { cat err >&2; exit 1; }
+        sed -i '/^nativeLibraries/d' abla.toml
+        if build_windows; then exit 1; fi
+        grep -q 'undefined symbol: abla_native_probe' err && ! grep -q E_BUILD_TARGET_CAPABILITY err || { cat err >&2; exit 1; }
+        echo 'Windows native libraries: only a missing symbol with declared libraries explains the manifest'
+    )
+fi

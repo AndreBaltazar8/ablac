@@ -413,7 +413,7 @@ fun bootstrapRunLinker(command: LinuxCommand): int {
  *  the PE entry point the target names, against an import library for each DLL listed in runtime/windows/imports (written
  *  here, beside the output, from the names in the list: src/coff_import.ab), /brepro so that the same inputs give the same bytes. */
 fun bootstrapLinkWindowsExecutable(target: BootstrapTargetDescriptor, objectPath: string, publishPath: string, compiler: bool = false,
-    outputPath: string = ""): int {
+    outputPath: string = "", linkErrors: string = ""): int {
     val architecture = bootstrapTripleArchitecture(target.llvmTriple)
     val lists: array<string> = []
     for (entry in Path(bootstrapRuntimeRoot()).child("windows").child("imports").entries()) {
@@ -484,6 +484,7 @@ fun bootstrapLinkWindowsExecutable(target: BootstrapTargetDescriptor, objectPath
         }
         link.argument("/def:$definition")
     }
+    if (linkErrors != "") link.errors(linkErrors)
     val status = bootstrapRunLinker(link)
     // ABLA_WINDOWS_LINK_KEEP=1 keeps the import libraries and the export list as <output>.imports, whether the link succeeded
     // or not (debugging; the Windows compiler test links its stub ablac.exe with them). The work directory itself is beside the
@@ -7238,7 +7239,21 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         }
     }
     if (status == 0 && windowsTarget && artifact == "executable") {
-        status = bootstrapLinkWindowsExecutable(target, objectPath, publishPath, linkLlvm, outputPath)
+        // A shared manifest may name a library only used on another target.
+        // Explain this boundary only when the COFF link actually lacks a symbol.
+        val errors = if (nativeLibraries.size > 0) "$publishPath.coff-errors" else ""
+        status = bootstrapLinkWindowsExecutable(target, objectPath, publishPath, linkLlvm, outputPath, errors)
+        if (errors != "") {
+            val report = Path(errors).readText()
+            Path(errors).remove()
+            if (report != "") linuxPrintStandardError(report)
+            if (status != 0 && report.contains(": error: undefined symbol: ")) {
+                linuxPrintStandardError(
+                    "error[E_BUILD_TARGET_CAPABILITY]: Abla does not link nativeLibraries (${nativeLibraries.join(", ")}) for Windows yet. Build for Linux or macOS.\n" +
+                    "  --> ${rootManifestPath.text}:${nativeLibraryManifest.line}:1\n"
+                )
+            }
+        }
         if (status != 0) failureKind = "reported"
         if (status == 0 && bootstrapLlvmBacktraceSplit) {
             status = bootstrapSplitBacktraceDebug(publishPath, publishPath, true)
