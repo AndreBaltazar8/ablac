@@ -31,6 +31,25 @@ status=0
 [[ $status == 2 && $(head -1 misplaced.err) == "help: put \`--\` before program arguments, for example \`ablac run $source -- sales.csv\`" &&
    $(sed -n '2p' misplaced.err) == usage:* ]] || { cat misplaced.err >&2; exit 1; }
 
+# A mistaken program switch is diagnosed without printing its value,
+# following arguments or the full compiler usage.
+cp "$source" main.ab
+for entry in main.ab '--project .'; do
+    for option in -n --help --key=private; do
+        status=0
+        # shellcheck disable=SC2086
+        "$compiler" run $entry --fast "$option" 2 private >out 2>err || status=$?
+        printf 'unknown `ablac run` option `%s`.\nhelp: put `--` before program arguments, for example `ablac run main.ab -- -n 2 Ana`\n' "${option%%=*}" >expected
+        [[ $status == 2 && ! -s out ]] && cmp expected err || { cat err >&2; exit 1; }
+    done
+done
+status=0
+"$compiler" run main.ab -- -n 2 Ana </dev/null >out 2>err || status=$?
+[[ $status == 42 && ! -s err ]] || { cat err >&2; exit 1; }
+printf 'argument -n\nargument 2\nargument Ana\n' >expected
+head -3 out | cmp expected -
+rm main.ab
+
 # A lone option can be a file name. Only suggest the missing directory
 # when that exact spelling fails source lookup.
 (
