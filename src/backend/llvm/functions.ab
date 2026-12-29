@@ -2439,8 +2439,12 @@ fun bootstrapLlvmFinishSites(debug: BootstrapLlvmDebug, identities: BootstrapLlv
             bootstrapLiveSitePending.set(name, index)
             bootstrapLiveSiteText.append("")
         }
-        val site = bootstrapLlvmPanicSite(debug, if (key < 0) -key - 1 else key)
-        bootstrapLiveSiteText[index] = if (key < 0) "panic: division by zero$site\n" else site
+        // A nonnegative key needs just the suffix. Negative keys carry
+        // the complete panic line, with the low bit selecting / or %.
+        val site = bootstrapLlvmPanicSite(debug, if (key < 0) (-key - 1) / 2 else key)
+        bootstrapLiveSiteText[index] = if (key >= 0) site
+            else if ((key & 1) == 0) "panic: remainder by zero$site\n"
+            else "panic: division by zero$site\n"
     }
 }
 
@@ -2485,7 +2489,7 @@ private fun bootstrapLlvmRunExit(backend: BootstrapLlvmBackend) {
     else bootstrapLlvmLinuxX64Syscall(backend, 231, [status])
 }
 
-// Integer `/` and `%`. A zero divisor panics ("division by zero"): one
+// Integer `/` and `%`. A zero divisor panics with the operation's name. One
 // compare and a branch to a cold block, which LLVM drops for a constant
 // divisor. The one overflowing signed quotient, MIN / -1, wraps to MIN (its
 // remainder is 0) like the other fixed-width operators; the hardware
@@ -2513,14 +2517,17 @@ fun bootstrapLlvmEmitIntegerDivision(
     )
     LLVMBuildCondBr(backend.builder, zero, failed, divide)
     LLVMPositionBuilderAtEnd(backend.builder, failed)
-    val message = "division by zero" + site
+    val reason = if (opcode == "%") "remainder by zero" else "division by zero"
+    val message = reason + site
     if (site != "" && bootstrapLlvmRunPanicHint != "") {
         // A live initializer gets first refusal. Only an uncaught panic
         // writes the line and exits, without the unlocated rebuild hint.
         if (bootstrapLlvmLiveRun) bootstrapLlvmCallNamed(
             backend, "abla_runtime_panic_contain",
-            [bootstrapLlvmGlobalStringPointer(backend, "division by zero", "division"), LLVMConstInt(backend.i64Type, 16, 0)], "", false, [false, false])
-        val line = bootstrapLlvmRunText(backend, "panic: $message\n", -position - 1)
+            [bootstrapLlvmGlobalStringPointer(backend, reason, "division"), LLVMConstInt(backend.i64Type, reason.size, 0)],
+            "", false, [false, false])
+        val key = -2 * position - (if (opcode == "%") 2 else 1)
+        val line = bootstrapLlvmRunText(backend, "panic: $message\n", key)
         bootstrapLlvmRuntimeWrite(backend, 2, line[0], line[1])
         bootstrapLlvmRunExit(backend)
     } else bootstrapLlvmCallNamed(

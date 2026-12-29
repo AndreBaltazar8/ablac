@@ -159,7 +159,9 @@ EOF
     "$out/zero" > "$out/zero.out" 2>&1
     status=$?
     set -e
-    [[ $status -eq 101 ]] && grep -q 'division by zero' "$out/zero.out" || { echo "$operator by zero: status $status" >&2; cat "$out/zero.out" >&2; exit 1; }
+    reason=division
+    if [[ $operator == % ]]; then reason=remainder; fi
+    [[ $status -eq 101 ]] && grep -qx "panic: $reason by zero" "$out/zero.out" || { echo "$operator by zero: status $status" >&2; cat "$out/zero.out" >&2; exit 1; }
 done
 echo "ok   by zero: panic, status 101"
 fi

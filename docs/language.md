@@ -431,7 +431,8 @@ fun main {
 // 16 -4 15 1 7 6 -1
 ```
 
-- Division or remainder by zero panics with `division by zero` (exit status
+- Division by zero panics with `division by zero`, and `%` with a zero divisor
+  panics with `remainder by zero` (exit status
   101, like [`panic`](#programs)); under `#` it is the compile-time error
   `E_EVAL_DIVISION_BY_ZERO`. A divisor that is always zero (a `0` literal, or
   a constant expression or top-level `val` that comes to 0) is the error

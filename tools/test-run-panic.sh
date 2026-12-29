@@ -217,6 +217,7 @@ AB
 located panic 4:5
 located unsigned 2:9
 located remainder 2:5
+grep -Fxq 'panic: remainder by zero' expected
 located thread-panic 5:9
 located divide 2:17
 cat >index.ab <<'AB'

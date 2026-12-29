@@ -41,9 +41,11 @@ for which in int rem u8 i32 u64; do
     "$out/widths" "$which" > /dev/null 2> "$out/widths-$which.err"
     status=$?
     set -e
-    [[ $status -eq 101 ]] || fail "$which / 0 exited $status"
-    grep -qx 'panic: division by zero' "$out/widths-$which.err" ||
-        fail "$which / 0: $(cat "$out/widths-$which.err")"
+    [[ $status -eq 101 ]] || fail "$which zero divisor exited $status"
+    reason=division
+    if [[ $which == rem || $which == i32 ]]; then reason=remainder; fi
+    grep -qx "panic: $reason by zero" "$out/widths-$which.err" ||
+        fail "$which zero divisor: $(cat "$out/widths-$which.err")"
 done
 
 ABLA_TEST_FAST_BUILDS=0 "$compiler" build "$cases/bounds.ab" -o "$out/bounds"
@@ -329,6 +331,7 @@ set -e
 [[ $status -ne 0 ]] || fail "compile-time panics compiled"
 for message in \
     'error[E_EVAL_DIVISION_BY_ZERO]: division by zero' \
+    'error[E_EVAL_DIVISION_BY_ZERO]: remainder by zero' \
     'error[E_EVAL_OUT_OF_BOUNDS]: index 5 out of bounds for array of size 3' \
     'error[E_EVAL_OUT_OF_BOUNDS]: index -1 out of bounds for string of size 3' \
     'error[E_EVAL_OUT_OF_BOUNDS]: slice 3..10 out of bounds for string of size 5' \

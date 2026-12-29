@@ -43,7 +43,7 @@ for byte. Its name is `uint256` because that's what's asked of it and what Solid
 | | |
 |---|---|
 | `+ - * & \| ^ ~ -x` | wrap at 256 bits, as every fixed width's do and as the EVM's do; both sides must be `uint256` |
-| `/ %` | unsigned; by zero is the language's panic, `division by zero`, exit 101 |
+| `/ %` | unsigned; a zero divisor panics with `division by zero` or `remainder by zero` respectively, exit 101 |
 | `<< >>` | a count of any integer type; negative or at least 256 gives zero. `>>` is logical. `a.shl(b)` and `a.shr(b)` take a `uint256` count, as the EVM's SHL and SHR |
 | `== != < <= > >=` | both sides `uint256` |
 | `"$x"` | decimal, as any integer |

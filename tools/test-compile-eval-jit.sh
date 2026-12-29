@@ -146,7 +146,7 @@ stop_case() { # name mode [VAR=value...]
 
 # A runtime panic is the interpreter's error, same code and text, at the site; the
 # sites after it are interpreted.
-for name in stop stop-divide stop-panic stop-exit; do
+for name in stop stop-divide stop-remainder stop-panic stop-exit; do
     stop_case "$name" jit
     stop_case "$name" interp
     jit_error=$(grep -m1 '^error\[' "$output_directory/$name-jit.trace")
@@ -162,6 +162,7 @@ grep -q 'interpreted at .*: an earlier compile-time evaluation of this pass stop
     "$output_directory/stop-jit.trace"
 grep -q '^error\[E_EVAL_DIVISION_BY_ZERO\]: division by zero$' \
     "$output_directory/stop-divide-jit.trace"
+grep -Fqx 'error[E_EVAL_DIVISION_BY_ZERO]: remainder by zero' "$output_directory/stop-remainder-jit.trace"
 # `panic` and `exit` stop the evaluation, with no capability granted.
 grep -q '^error\[E_CT_PANIC\]: the table is empty$' "$output_directory/stop-panic-jit.trace"
 grep -q 'native at .*stop-panic.ab' "$output_directory/stop-panic-jit.trace"

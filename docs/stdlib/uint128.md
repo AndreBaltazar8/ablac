@@ -27,7 +27,7 @@ fun main {
 | | |
 |---|---|
 | `+ - * & \| ^ ~ -x` | wrap at 128 bits, as every fixed width's do; both sides must be `uint128` |
-| `/ %` | unsigned; by zero is the language's panic, `division by zero`, exit 101 |
+| `/ %` | unsigned; a zero divisor panics with `division by zero` or `remainder by zero` respectively, exit 101 |
 | `<< >>` | a count of any integer type; negative or at least 128 gives zero. `>>` is logical. `a.shl(b)` and `a.shr(b)` take a `uint128` count |
 | `== != < <= > >=` | both sides `uint128` |
 | `"$x"` | decimal, as any integer |
