@@ -233,7 +233,7 @@ fun main: int = io.println("local")
         }
     };
     await located("parse error", 'import "abla/io"\n\nfun main {\n    println("a"\n}\n', [], "main.ab", 5, 1);
-    await located("semantic error", 'import "abla/io"\n\nfun main {\n    println(5)\n}\n', [], "main.ab", 4, 13);
+    await located("semantic error", 'import "abla/io"\n\nfun main {\n    println([5])\n}\n', [], "main.ab", 4, 13);
     await located("run-time error",
         'import "abla/io"\n\nfun pick(values: array<int>, at: int): int = values[at]\n\nfun main {\n    println("${pick([1, 2, 3], 5)}")\n}\n',
         [], "main.ab", 3, 46, [["pick", 3], ["main", 5]]);

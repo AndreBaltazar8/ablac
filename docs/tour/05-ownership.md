@@ -64,7 +64,7 @@ fun firstByte(): int = trusted("the static literal contains at least one byte") 
 }
 
 fun main {
-    println("${firstByte()}")
+    println(firstByte())
 }
 // output:
 // 65

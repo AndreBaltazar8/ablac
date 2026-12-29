@@ -242,6 +242,10 @@ for (const [root, cwd] of [["/work", "/work"], ["/", "/"], ["/work", "/"]]) {
 const fib = 'import "abla/io"\n\nfun fib(n: int): int = if (n < 2) n else fib(n - 1) + fib(n - 2)\n\nfun main: int {\n    println("fib = ${fib(20)}")\n    3\n}\n';
 const ran = await run(module, base, new Map([["main.ab", fib]]));
 check("run: output and exit status", ran.ok && ran.stdout === "fib = 6765\n" && ran.status === 3, JSON.stringify({ status: ran.status, stdout: ran.stdout }));
+const scalar = await run(module, base, new Map([["main.ab",
+    'import "abla/io"\nfun main { print(7); println(true) }\n',
+]]));
+check("run: print scalar values", scalar.ok && scalar.stdout === "7true\n", JSON.stringify(scalar.diagnostics));
 const characters = await run(module, base, new Map([["main.ab",
     'import "abla/io"\n\nfun main: int {\n    val text = "a=\'\\"\'"\n    println("${text[0] == \'a\'} ${text[2] == \'\\\'\'} ${\'"\'} ${\'}\'}")\n    \'\\n\'\n}\n',
 ]]));

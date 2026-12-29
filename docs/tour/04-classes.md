@@ -86,7 +86,7 @@ class Job(val priority: int, val name: string) : Comparable<Job> {
 fun <T: Ordered> higher(a: T, b: T): T = if (a > b) a else b
 
 fun main {
-    println("${higher(2, 5)}")
+    println(higher(2, 5))
     println(higher(Job(2, "read"), Job(5, "write")).name)
 }
 // output:

@@ -31,4 +31,8 @@ fun main {
 // Hello, Abla!
 ```
 
+Try replacing `println("Hello, Abla!")` with `println(3)` or `println(true)`.
+`print` writes the same text without the newline. For floats such as
+`println(0.5)`, add `import "abla/float/text"` above `fun main`.
+
 [Previous](00-install.md) · [Tour](README.md) · [Next](02-values.md)

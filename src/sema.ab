@@ -16181,14 +16181,14 @@ class BootstrapAnalyzer(
     ): string {
         val importChoice = if (owner == "") bootstrapImportedOverloadOf(key) else null
         var best = ""
-        var bestExact = -1
+        var bestExact = -2
         var ambiguous = false
         val candidates = if (importChoice == null) null else BootstrapImportCandidateNotes()
         val visibleCandidates = if (importChoice == null) null else BootstrapImportCandidateNotes()
         // Under strict imports a module chooses among the overloads it sees: the best of those (`visibleBest`), and
         // whether any it doesn't see was a candidate.
         var visibleBest = ""
-        var visibleExact = -1
+        var visibleExact = -2
         var visibleAmbiguous = false
         var anyHidden = false
         // A name that carries its module's prefix was resolved by the module that wrote it: a call through an import
@@ -16246,6 +16246,14 @@ class BootstrapAnalyzer(
                     else if ((operatorOnly && (actual == "unknown" || actual == "any")) ||
                              !this.typesOrUpcast(expected, actual)) fits = false
                     argument = argument + 1
+                }
+                // Rank below even an inexact match. The resolved call will
+                // record the template only during ordinary argument checking.
+                if (!fits && owner == "" && !operatorOnly && argumentTypes.size == 1 &&
+                    declaration.parameterTypes.size == 1 && declaration.parameterTypes[0] == "string" &&
+                    bootstrapScalarOutput(declaration, bootstrapBorrowElementType(argumentTypes[0]))) {
+                    fits = true
+                    exact = -1
                 }
                 if (fits && exact > bestExact) {
                     best = name
@@ -21863,6 +21871,51 @@ fun bootstrapWideLibraryPrefix(typeName: string): string {
     ""
 }
 
+private fun bootstrapTemplateWriter(var analyzer: BootstrapAnalyzer, partType: string, wide: bool, float: bool): void {
+    if (wide) {
+        val writer = "${bootstrapWideLibraryPrefix(partType)}${partType}Text"
+        if (analyzer.findKind(writer) != "fun") {
+            analyzer.fail("wideint.import:import \"abla/$partType\" to interpolate a $partType")
+        }
+        bootstrapInitRecordImplicitCall(analyzer, writer)
+        bootstrapImportUseOfImplicitCall(analyzer, writer)
+    }
+    // A float is written by abla/float/text's f64Text, the
+    // shortest text that reads back as it (as JavaScript does).
+    if (float && analyzer.findKind("f64Text") != "fun") {
+        analyzer.headline("To include this float in a template, import \"abla/float/text\".")
+        analyzer.fail(
+            "string.interpolation:$partType: import \"abla/float/text\" to interpolate a float"
+        )
+    }
+    // The text is written by calls lowering inserts (bootstrapLowerStringTemplate):
+    // the body calls them as if it named them.
+    if (float) bootstrapInitRecordImplicitCall(analyzer, "f64Text")
+    if (float) bootstrapImportUseOfImplicitCall(analyzer, "f64Text")
+    if (partType == "f32") bootstrapInitRecordImplicitCall(analyzer, "f32ToF64")
+    if (partType == "u64") bootstrapInitRecordImplicitCall(analyzer, "__ablaRuntimeU64Text")
+    if (partType == "char") bootstrapInitRecordImplicitCall(analyzer, "__ablaRuntimeCharText")
+    return
+}
+
+// Only the standard output functions get this last resort. Ordinary overloads,
+// including a conversion to an interface, have already had first choice.
+private fun bootstrapScalarOutput(declaration: BootstrapDeclaration, type: string): bool {
+    val name = bootstrapCanonicalDeclarationSourceName(declaration.name)
+    if (name != "print" && name != "println" && name != "print__string" && name != "println__string") return false
+    declaration.extensionOwner == "" && bootstrapCompileProviderModule(declaration) == "io" &&
+        (type == "bool" || (type != "char" && bootstrapIsNumericScalarType(type)) || bootstrapIsWideIntType(type))
+}
+
+private fun bootstrapPrintArgument(var analyzer: BootstrapAnalyzer, call: BootstrapExpression, actual: string): bool {
+    val index = analyzer.functionIndexOf(call.text)
+    val type = bootstrapBorrowElementType(actual)
+    if (index < 0 || !bootstrapScalarOutput(analyzer.declarations[index], type)) return false
+    bootstrapTemplateWriter(analyzer, type, bootstrapIsWideIntType(type), type == "f32" || type == "f64")
+    analyzer.contextualLiterals.printArgument(analyzer.currentSourceIdentity, call)
+    true
+}
+
 @noinline
 fun bootstrapInferStringTemplate(
     var analyzer: BootstrapAnalyzer,
@@ -21909,30 +21962,8 @@ fun bootstrapInferStringTemplate(
             analyzer.fail("secret.template:a secret has no text: declassify it first")
         }
         val wide = bootstrapIsWideIntType(partType)
-        if (wide) {
-            val writer = "${bootstrapWideLibraryPrefix(partType)}${partType}Text"
-            if (analyzer.findKind(writer) != "fun") {
-                analyzer.fail("wideint.import:import \"abla/$partType\" to interpolate a $partType")
-            }
-            bootstrapInitRecordImplicitCall(analyzer, writer)
-            bootstrapImportUseOfImplicitCall(analyzer, writer)
-        }
-        // A float is written by abla/float/text's f64Text, the
-        // shortest text that reads back as it (as JavaScript does).
         val float = partType == "f64" || partType == "f32"
-        if (float && analyzer.findKind("f64Text") != "fun") {
-            analyzer.headline("To include this float in a template, import \"abla/float/text\".")
-            analyzer.fail(
-                "string.interpolation:$partType: import \"abla/float/text\" to interpolate a float"
-            )
-        }
-        // The text is written by calls lowering inserts (bootstrapLowerStringTemplate):
-        // the body calls them as if it named them.
-        if (float) bootstrapInitRecordImplicitCall(analyzer, "f64Text")
-        if (float) bootstrapImportUseOfImplicitCall(analyzer, "f64Text")
-        if (partType == "f32") bootstrapInitRecordImplicitCall(analyzer, "f32ToF64")
-        if (partType == "u64") bootstrapInitRecordImplicitCall(analyzer, "__ablaRuntimeU64Text")
-        if (partType == "char") bootstrapInitRecordImplicitCall(analyzer, "__ablaRuntimeCharText")
+        bootstrapTemplateWriter(analyzer, partType, wide, float)
         // A fixed-width integer is written as its decimal value, a char as
         // its character.
         val integer = bootstrapIsIntegerScalarType(partType)
@@ -23326,7 +23357,9 @@ fun bootstrapInferCall(
                 actual,
                 expression.children[argument]
             ) &&
-                !analyzer.upcastsToInterface(expected, actual)) {
+                !analyzer.upcastsToInterface(expected, actual) &&
+                !(!localCallable && expected == "string" && expression.children.size == 1 &&
+                    bootstrapPrintArgument(analyzer, expression, actual))) {
                 val shown = if (expression.text.startsWith("__abla_named_selected_"))
                     bootstrapSelectedSpelling(analyzer.currentBody, expression) ?? expression.text else expression.text
                 bootstrapPendingTypedHelp = bootstrapCallLambdaHelp(analyzer.currentBody, expression, argument, expected) ??
@@ -26357,10 +26390,8 @@ private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: Bo
             val source = bootstrapRepairSource(analyzer, call.children[0])
             val literal = bootstrapByteLiteralHelp(call.children[0], source)
             if (literal != "") return "Import `abla/io`. $literal"
-            val text = bootstrapAsTemplate(call.children[0], source)
-            val use = if (text == "") "put the value in a string template" else "use `$name($text)`"
             val extra = if (type == "f64") " For a float, also import `abla/float/text`." else ""
-            return "Import `abla/io` and $use.$extra"
+            return "Import `abla/io`.$extra"
         }
         if ((name == "readFile" || name == "File") && type == "string") {
             val path = bootstrapRepairSource(analyzer, call.children[0])

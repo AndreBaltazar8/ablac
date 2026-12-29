@@ -19,7 +19,7 @@ See [types](../language.md#types) and the [text API](../stdlib/text.md).
 A numeric type name is a function: `f64(n)` and `f32(n)` make a float from an integer, `int(x)`, `u8(x)` and `i32(x)`
 make an integer from a float. A float becomes an integer by dropping its fraction, and a float outside the range stops at
 the type's end (`u8(300.0)` is 255); an integer converted to a narrower integer keeps its low bits (`u8(300)` is 44). No
-import is needed for the conversion itself (printing the float in a template needs `abla/float/text`). See [numbers and conversions](../language.md#types).
+import is needed for the conversion itself (printing the float directly or in a template needs `abla/float/text`). See [numbers and conversions](../language.md#types).
 
 [Runnable source](../../tests/cases/tour/02-conversions.ab):
 

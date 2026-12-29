@@ -51,7 +51,7 @@ import "abla/io"
 import "pricing.ab" as pricing
 
 fun main {
-    println("${pricing.withTax(200, 20)}")
+    println(pricing.withTax(200, 20))
 }
 // output:
 // 240

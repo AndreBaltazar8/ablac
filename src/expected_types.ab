@@ -639,8 +639,19 @@ class BootstrapContextualLiterals(
     // The types by place ("source:begin:end"), for the many integer operands a rewrite reads.
     val byPlace: Map<string, string> = Map(),
     // How many entries are an integer type or "widen": the rewrite of integer operands reads them only when there are some.
-    val integerRewrites: array<int> = []
+    val integerRewrites: array<int> = [],
+    val outputCalls: Map<int, array<BootstrapExpression>> = Map()
 ) {
+    // Match the resolved node itself. Generic instances and expanded code
+    // can share offsets while calling different functions.
+    fun printArgument(source: string, call: BootstrapExpression): void {
+        val calls = this.outputCalls.get(call.begin)
+        if (calls == null) this.outputCalls.set(call.begin, [call])
+        else calls.append(call)
+        this.sources.append(source)
+        return
+    }
+
     /** The type recorded for the literal at `source`:`begin`..`end`, or "". */
     fun find(source: string, begin: int, end: int): string {
         if (this.begins.size == 0) return ""
@@ -695,12 +706,22 @@ fun bootstrapContextualLiteralsIn(
         text = literals.find(source, expression.begin, expression.end)
         if (text != "") changed = true
     }
-    // `var m = Map()` typed by its first `set` (analysis, typeUntypedMap): `Map<K, V>()`.
-    if (expression.kind == "call" && text == "Map" && expression.children.size == 0) {
-        val type = literals.find(source, expression.begin, expression.end)
-        if (type.startsWith("Map<")) {
-            return BootstrapExpression("call", text, expression.begin, expression.end,
-                [BootstrapExpression("type", type, expression.begin, expression.end, [])])
+    if (expression.kind == "call") {
+        // `var m = Map()` typed by its first `set` (analysis, typeUntypedMap): `Map<K, V>()`.
+        if (text == "Map" && expression.children.size == 0) {
+            val type = literals.find(source, expression.begin, expression.end)
+            if (type.startsWith("Map<")) {
+                return BootstrapExpression("call", text, expression.begin, expression.end,
+                    [BootstrapExpression("type", type, expression.begin, expression.end, [])])
+            }
+        }
+        if (expression.children.size == 1 && literals.outputCalls.size > 0) {
+            val calls = literals.outputCalls.get(expression.begin)
+            if (calls != null) for (call in calls) if (call == expression) {
+                val value = (children ?? expression.children)[0]
+                val template = BootstrapExpression("string.template", "", value.begin, value.end, [value])
+                return BootstrapExpression(expression.kind, expression.text, expression.begin, expression.end, [template])
+            }
         }
     }
     if (expression.kind == "float" &&
@@ -743,7 +764,7 @@ fun bootstrapApplyContextualLiterals(
     parsed: BootstrapParseResult,
     literals: BootstrapContextualLiterals
 ): BootstrapParseResult {
-    if (literals.begins.size == 0) return parsed
+    if (literals.sources.size == 0) return parsed
     // Each walk uses a single source identity. A source with no entries
     // cannot match a location, even when its methods come from other files.
     val sources = bootstrapStringSetOf(literals.sources)

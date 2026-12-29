@@ -43,7 +43,7 @@ import "abla/io"
 fun twice(n: int): int = n * 2
 
 fun main {
-    println("${twice(21)}")
+    println(twice(21))
 }
 // output:
 // 42

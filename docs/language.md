@@ -193,6 +193,12 @@ lines")
 A `$` that isn't followed by a letter, `_` or `{` is ordinary text (`"$5"`,
 `"cost: $"`), and `\$` always is.
 
+With `import "abla/io"`, `println(n)` writes exactly what `println("$n")` writes
+for an integer or a `bool`. The same applies to `print`, which omits the newline.
+For `f32` and `f64`, also import `"abla/float/text"`. The argument runs once.
+This shorthand applies only to direct calls when no ordinary call matches.
+Passing `println` as a function value still gives a function taking a string.
+
 A template may insert strings, integers of any width (in decimal, a `u64`
 unsigned), a `char` (as its character), a nominal scalar (as the value it
 wraps), `bool`, and `f64`/`f32` (with `import "abla/float/text"`; without it

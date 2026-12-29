@@ -109,6 +109,7 @@ import "abla/io"
 import "abla/csv"
 import "abla/integer"
 fun number(): int = 2
+fun show(text: string) { println(text) }
 fun main {
     val value = 999
     val x = 33
@@ -120,8 +121,8 @@ fun main {
     val xs = [1]
     println(csvRecord(["units", count]))
     println("units " + count)
-    println((count+1)*2)
-    println(count + number())
+    show((count+1)*2)
+    show(count + number())
     println(2 + " guests")
     val price: int = raw
     val units: int = 1.5
@@ -145,8 +146,8 @@ has '`"${count + number()}"`'
 sed -i '
     s/"units", count/"units", "$count"/
     s/"units " + count/"units " + "$count"/
-    s/println((count+1)\*2)/println("${(count+1)*2}")/
-    s/println(count + number())/println("${count + number()}")/
+    s/show((count+1)\*2)/show("${(count+1)*2}")/
+    s/show(count + number())/show("${count + number()}")/
     s/println(2 +/println("${2}" +/
     s/= raw$/= raw.parseInt() ?? 0/
     s/= 1.5$/= int(1.5)/
@@ -342,14 +343,14 @@ AB
 reject 1 <<'AB'
 fun main { val total = 3; println(total) }
 AB
-has 'Import `abla/io` and use `println("$total")`'
+has 'Import `abla/io`.'
 reject 1 <<'AB'
 fun main { println(',') }
 AB
 has 'For text, use `","`.'
 accept <<'AB'
 import "abla/io"
-fun main { val total = 3; println("$total") }
+fun main { val total = 3; println(total) }
 AB
 
 reject 2 <<'AB'

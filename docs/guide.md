@@ -29,7 +29,10 @@ ablac build hello.ab -o hello      # or build an executable
 ablac check hello.ab               # only look for errors, without building
 ```
 
-`import "abla/io"` brings in `println`. `fun main` is the entry point. If
+`import "abla/io"` brings in `print` and `println`. Try `println(42)` or `print(true)`.
+For `println(3.5)`, also add `import "abla/float/text"`.
+
+`fun main` is the entry point. If
 `main` returns an `int`, that becomes the exit status. See
 [programs](language.md#programs) and [toolchain.md](toolchain.md).
 
@@ -187,7 +190,7 @@ import "abla/io"
 import "pricing.ab" as pricing
 
 fun main {
-    println("${pricing.withTax(200, 20)}")
+    println(pricing.withTax(200, 20))
 }
 // output:
 // 240
