@@ -160,3 +160,155 @@ fun main { val x = Shared(B()).get(1) }`)
 
 check('weak.upgrade.arity', `resource class B
 fun main { val x = Shared(B()).downgrade().upgrade(1) }`)
+
+// Generic and constant arguments
+check('const.argument', `fun f(const n:int):int = n
+fun g(k:int):int = f(k)
+fun main {}`, ['f'])
+
+check('const.argument', `fun scale(x:int, const amount:int):int=x*amount
+fun use(n:int):int=scale(2,n)
+fun main {}`, ['scale'])
+
+check('const.argument-type', `fun f(const n:int):int = n
+fun main { f(true) }`, ['f'])
+
+check('const.argument-type', `fun choose(x:int,const flag:bool):int=if(flag) x else 1
+fun main:int=choose(1,2)`, ['choose'])
+
+check('const.copies', `fun l11(
+const a1: int, const a2: int, const a3: int, const a4: int, const a5: int, const a6: int,
+const a7: int, const a8: int, const a9: int, const a10: int, const a11: int
+): int = a1 + a11
+fun l10(const a1: int, const a2: int, const a3: int, const a4: int, const a5: int, const a6: int,
+const a7: int, const a8: int, const a9: int, const a10: int): int =
+l11(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, 0) + l11(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, 1)
+fun l9(const a1: int, const a2: int, const a3: int, const a4: int, const a5: int, const a6: int,
+const a7: int, const a8: int, const a9: int): int =
+l10(a1, a2, a3, a4, a5, a6, a7, a8, a9, 0) + l10(a1, a2, a3, a4, a5, a6, a7, a8, a9, 1)
+fun l8(const a1: int, const a2: int, const a3: int, const a4: int, const a5: int, const a6: int,
+const a7: int, const a8: int): int =
+l9(a1, a2, a3, a4, a5, a6, a7, a8, 0) + l9(a1, a2, a3, a4, a5, a6, a7, a8, 1)
+fun l7(const a1: int, const a2: int, const a3: int, const a4: int, const a5: int, const a6: int,
+const a7: int): int =
+l8(a1, a2, a3, a4, a5, a6, a7, 0) + l8(a1, a2, a3, a4, a5, a6, a7, 1)
+fun l6(const a1: int, const a2: int, const a3: int, const a4: int, const a5: int, const a6: int): int =
+l7(a1, a2, a3, a4, a5, a6, 0) + l7(a1, a2, a3, a4, a5, a6, 1)
+fun l5(const a1: int, const a2: int, const a3: int, const a4: int, const a5: int): int =
+l6(a1, a2, a3, a4, a5, 0) + l6(a1, a2, a3, a4, a5, 1)
+fun l4(const a1: int, const a2: int, const a3: int, const a4: int): int =
+l5(a1, a2, a3, a4, 0) + l5(a1, a2, a3, a4, 1)
+fun l3(const a1: int, const a2: int, const a3: int): int =
+l4(a1, a2, a3, 0) + l4(a1, a2, a3, 1)
+fun l2(const a1: int, const a2: int): int =
+l3(a1, a2, 0) + l3(a1, a2, 1)
+fun l1(const a1: int): int =
+l2(a1, 0) + l2(a1, 1)
+fun main: int = l1(0) + l1(1)`)
+
+check('const.default', `fun f(const n:int=1) {}
+fun main {}`, ['f', 'n'])
+
+check('const.default', `fun test(const ok:bool=true):bool=ok
+fun main {}`, ['test', 'ok'])
+
+check('const.function-value', `fun f(const n:int):int = n
+fun g = f
+fun main {}`, ['f'])
+
+check('const.function-value', `fun check(const yes:bool):bool=yes
+fun main { val pred=check }`, ['check'])
+
+check('const.overloaded', `fun f(const n:int) {}
+fun f(n:bool) {}
+fun main {}`, ['f'])
+
+check('const.overloaded', `fun select(const yes:bool):bool = yes
+fun select(x:string):string=x
+fun main {}`, ['select'])
+
+check('const.reserved', `fun twice(const n:int):int = n
+fun twice__abla_const_2():int = 2
+fun main {}`)
+
+check('const.shadowed', `fun f(const n:int):int { val n = 1; n }
+fun main {}`, ['f', 'n'])
+
+check('const.shadowed', `fun check(const ready:bool) { val ready=false }
+fun main {}`, ['check', 'ready'])
+
+check('const.site', `class A { fun f(const x:int) {} }
+fun main {}`, ['f'])
+
+check('const.site', `class Device(val size:int) { fun isReady(const flag:bool):bool = flag }
+fun main {}`, ['isReady'])
+
+check('const.type', `fun f(const n:string) {}
+fun main {}`, ['f', 'n'])
+
+check('const.type', `fun show(const price:float):float=price
+fun main {}`, ['show', 'price'])
+
+check('generic.bound-not-interface', `class Square
+fun <T: Square> side(item:T):int = 0
+fun main {}`, ['side', 'T'])
+
+check('generic.bound-not-interface', `class Entry(val key:string)
+fun <U: Entry> value(x:U):U=x
+fun main {}`, ['value', 'U'])
+
+check('generic.cast-arguments', `class Box<T>(val value: T)
+fun bad(n: int): int = if (n is Box) n.value else 0
+fun main: int = bad(1)`, ['Box'])
+
+check('generic.cast-arguments', `class Item<T>(val data:T)
+fun test(s:string):bool=s is Item
+fun main {}`, ['Item'])
+
+check('generic.instantiation-depth', `class Box<T>(val value: T)
+fun <T> deep(value: T, n: int): int = if (n == 0) 0 else deep(Box(value), n - 1)
+fun main() {
+}`)
+
+check('generic.interface-method', `interface Mapper {
+    fun <R> mapped(f:(int) -> R):R
+}
+fun main {}`, ['Mapper.mapped'])
+
+check('generic.interface-method', `interface Printer { fun <U> print(item:U):void }
+fun main {}`, ['Printer.print'])
+
+check('generic.method-shadows', `class Holder<T>(val value: T) {
+    fun <T> again(other:T):T = other
+}
+fun main {}`, ['Holder.again', 'T'])
+
+check('generic.method-shadows', `class Pair<V>(val a:V) { fun <V> next(b:V):V=b }
+fun main {}`, ['Pair.next', 'V'])
+
+check('generic.overload', `fun <T> show(value: T): T = value
+fun show(value: string): string = value
+fun main() {}`, ['show'])
+
+check('generic.overload', `fun read(id:int):int=id
+fun <U> read(x:U,y:U):U=x
+fun main {}`, ['read'])
+
+check('generic.reference', `fun <T> first(items: array<T>): T = items[0]
+fun main() {
+val f = first
+}`, ['first'])
+
+check('generic.reference', `fun <U> id(value:U):U=value
+fun main { val fn=id }`, ['id'])
+
+check('function.arity', `fun twice(const n: int, x: int): int = x * n
+fun main: int = twice(2)`)
+
+check('symbol.duplicate', `fun twice(const n: int, x: int): int = x * n
+fun twice__abla_const_2(x: int): int = x
+fun main: int = twice(2, 1)`)
+
+check('symbol.lowered', `fun int.twice():int = this*2
+fun extension_int_twice(x:int):int = x
+fun main:int = 5.twice()`)
