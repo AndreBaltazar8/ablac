@@ -1,0 +1,34 @@
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "ct_tier.ab"
+
+// ctContentKey for an immutable file of known size. Keep both hash states
+// across word-aligned blocks, so a warm self-build faults in only one
+// buffer instead of allocating the whole compiler object.
+trusted fun bootstrapCacheContentKey(path: string, size: int): string {
+    if (size <= 0) return ""
+    val capacity = 65536
+    if (size <= capacity) {
+        val bytes = linuxReadFile(path, size)
+        return if (bytes.size == size) ctContentKey(bytes) else ""
+    }
+    val file = linuxOpen(path, 524288)
+    val fd = file.descriptor
+    if (fd < 0) return ""
+    defer { val _closed = file.close() }
+    val buffer = nativeByteBuffer(capacity)
+    val base = buffer.address
+    defer { val _released = buffer.close() }
+    var first = -3750763034362895579 ^ size
+    var second = 1469598103934665603 ^ 6148914691236517205 ^ size
+    var left = size
+    while (left > 0) {
+        val count = if (left < capacity) left else capacity
+        if (linuxSyscall3(0, fd, nativePointerAddress(base), count) != count) return ""
+        first = ctHashBlock(base, count, first)
+        second = ctHashBlock(base, count, second)
+        left = left - count
+    }
+    "$size-${ctHex64(ctHashFinish(first))}-${ctHex64(ctHashFinish(second))}"
+}

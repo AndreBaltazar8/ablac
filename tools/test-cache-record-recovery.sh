@@ -116,3 +116,28 @@ if [[ $(uname -sm) == 'Linux x86_64' ]]; then
     check_cache_member "${lookups[0]}" "${lookups[1]}" recover_lookup
     echo 'cache recovery: compiler runtime lookup repaired'
 fi
+
+# Compare streamed and in-memory keys for binary data on both sides of
+# a block boundary and all final partial words. A short read must miss.
+cat >"$work/chunks.ab" <<'AB'
+import "../../src/cache_content.ab"
+import "../../src/ct_tier.ab"
+import "abla/sys/linux/fs"
+
+trusted fun main: int {
+    val path = "build/cache-record-recovery/data"
+    val bytes = Path("build/cache-record-recovery/input").readText()
+    if (bytes.size < 131080) return 1
+    for (n in [1, 65535, 65536, 65537, 131072, 131073, 131074, 131075, 131076, 131077, 131078, 131079]) {
+        val content = bytes.slice(0, n)
+        if (!Path(path).writeText(content)) return 2
+        if (bootstrapCacheContentKey(path, n) != ctContentKey(content)) return 3
+        if (bootstrapCacheContentKey(path, n + 1) != "") return 4
+    }
+    0
+}
+AB
+node -e 'process.stdout.write(Buffer.from(Array.from({ length: 131080 }, (_, i) => (i * 37 + (i >> 10)) & 255)))' >"$work/input"
+"$compiler" build "$work/chunks.ab" --fast --no-cache -o "$work/chunks"
+"$work/chunks"
+echo 'cache recovery: streamed keys match ctContentKey'
