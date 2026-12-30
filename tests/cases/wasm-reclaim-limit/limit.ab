@@ -37,6 +37,17 @@ fun phase(size: int, bytes: int): int {
     total
 }
 
+// A frame of its own: its root slots, which name the last strings, are gone when the caller collects.
+@noinline
+trusted fun adoptAll(addresses: array<int>): int {
+    var total = 0
+    for (address in addresses) {
+        val garbage = adoptNativeString(address, 16000)
+        total = total + garbage.size
+    }
+    total
+}
+
 // Keep a large set of physically allocated blocks live until all of their
 // addresses are available. Then remove the pins and collect to completion.
 @export("seed_reclaim")
@@ -49,17 +60,16 @@ trusted fun seedReclaim(lazy: bool): int {
         addresses[index] = ablaUnsafePointerAddress(block)
         separators[index] = ablaUnsafePointerAddress(ablaUnsafeAllocate(16))
     }
-    var total = 0
-    for (address in addresses) {
-        val garbage = adoptNativeString(address, 16000)
-        total = total + garbage.size
-    }
+    // All of the garbage is for the collection below: an adoption is a safe point, where pressure would collect some of it early.
+    memorySetManualCollection()
+    val total = adoptAll(addresses)
     if (lazy) {
         val live = memoryHeapStat(141)
         val kept = memoryCollectLazily()
         if (live - kept < total || memorySweepStep(0) < addresses.size) return -1
         while (memorySweepStep(128) != 0) {}
     } else memoryCollect()
+    memorySetCollectionGrowth(67108864) // The default: collects under pressure again.
     for (separator in separators) ablaUnsafeFree(nativePointerFromAddress(separator))
     total
 }

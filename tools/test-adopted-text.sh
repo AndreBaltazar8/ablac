@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# A raw block that becomes a string (adoptNativeString) is garbage a collection must get to (tests/cases/adopted-text). A loop that makes nothing
+# else had no safe point and kept every string: each library call that returns one runs in such a loop here, in 100 MB of address space, where the
+# strings are 290 MB and more. Then the safe point itself, at the adoption's entry: with a collection at every one, four threads' blocks and
+# strings promoted out of regions (also on Wasm) keep their bytes, and do not once the pin, or the rule that no collection runs in a region, is
+# taken out of a copy of the library.
+# Usage: tools/test-adopted-text.sh [compiler]
+set -euo pipefail
+compiler=${1:-build/ablac}
+[[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+[[ $(uname -s) == Linux ]] || { echo 'adopted text: Linux only'; exit 0; }
+out="$root/build/adopted-text"
+rm -rf "$out"
+mkdir -p "$out"
+fail() { echo "adopted text: $1" >&2; exit 1; }
+build() { # name output [flags...]
+    local name=$1 output=$2
+    shift 2
+    "$compiler" build "tests/cases/adopted-text/$name.ab" -o "$output" --no-cache "$@" > "$output.log" 2>&1 || { cat "$output.log" >&2; fail "$name did not build"; }
+}
+# name:rounds:the bytes in all
+for case in descriptor:100000:409600000 websocket:100000:409600000 compact:100000:409600000 compact-copied:100000:409600000 \
+    cstring:100000:409600000 poll:4000000:48000000; do
+    IFS=: read -r name rounds total <<< "$case"
+    for mode in --fast ""; do
+        build "$name" "$out/$name" ${mode:+"$mode"}
+        status=0
+        result=$( (ulimit -v 100000; exec timeout 60 "$out/$name" "$rounds") 2>&1) || status=$?
+        [[ $status -eq 0 && $result == "$total" ]] || fail "$name (${mode:-release}): status $status after $rounds rounds in 100 MB: $(head -c 200 <<< "$result")"
+    done
+done
+# The same at compile time, in the compiler's own process (compiled evaluation: the interpreter does not cross the bridge).
+(ulimit -v 3000000; ABLA_COMPILE_EVAL=jit build bridge "$out/bridge") || fail 'compile-time strings do not stay in 3 GB'
+[[ $("$out/bridge") == 4096000000 ]] || fail 'the compile-time loop has the wrong total'
+held() { # expected-line program: runs it with a collection at every safe point
+    local status=0 result
+    result=$(ABLA_GC_STRESS=1 ABLA_GC_POISON=1 timeout 120 "$2" 2>&1) || status=$?
+    [[ $status -eq 0 && $result == "$1" ]]
+}
+build stress "$out/stress"
+held 'adopted text: every byte held' "$out/stress" || fail 'a block lost its bytes at the safe point before it became a string'
+build region "$out/region"
+held 'promoted text: every byte held' "$out/region" || fail 'a promoted string lost its bytes'
+build region "$out/region.wasm" --target wasm32-wasi
+[[ $(timeout 120 wasmtime "$out/region.wasm" 2>&1) == 'promoted text: every byte held' ]] || fail 'a promoted string lost its bytes on Wasm'
+# The controls: the same programs over a library without the protection must fail.
+changed() { # name file lines sed-expression
+    mkdir "$out/$1"
+    cp -R stdlib "$out/$1/"
+    sed "$4" "stdlib/abla/$2" > "$out/$1/stdlib/abla/$2"
+    [[ $(diff "stdlib/abla/$2" "$out/$1/stdlib/abla/$2" | grep -c '^<') -eq $3 ]] || fail "$1: $2 no longer has the $3 lines that protect it"
+}
+changed unpinned unsafe/memory/entry.ab 1 's/__ablaRuntimeAllocateLayout(size, 10)/__ablaRuntimeAllocateLayout(size, 1)/'
+ABLA_STDLIB="$out/unpinned/stdlib" build stress "$out/stress-unpinned"
+! held 'adopted text: every byte held' "$out/stress-unpinned" || fail 'the stress program does not notice blocks that are not pinned'
+# The runtime asks at the safe point and again in the collection (the host has two collectors).
+changed region-host runtime/platform/host.ab 3 's/__ablaRuntimeHostRegionLoad() != 0 || __ablaRuntimeHostForkNoCollect/__ablaRuntimeHostForkNoCollect/
+/^    if (__ablaRuntimeHostRegionLoad() != 0) return 0$/d'
+ABLA_STDLIB="$out/region-host/stdlib" build region "$out/region-collecting"
+! held 'promoted text: every byte held' "$out/region-collecting" || fail 'the region program does not notice a collection in a region'
+changed region-wasm runtime/platform/wasm.ab 2 's/__ablaRuntimeWasmRegion != 0 ||/false ||/
+/^    if (__ablaRuntimeWasmRegion != 0) return 0$/d'
+ABLA_STDLIB="$out/region-wasm/stdlib" build region "$out/region-collecting.wasm" --target wasm32-wasi
+[[ $(timeout 120 wasmtime "$out/region-collecting.wasm" 2>&1) != 'promoted text: every byte held' ]] || fail 'the region program does not notice a collection in a region on Wasm'
+echo 'adopted text: loops of adopted strings stay in 100 MB, and blocks and promoted strings keep their bytes at every safe point'

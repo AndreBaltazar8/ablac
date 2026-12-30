@@ -23,21 +23,15 @@ for stack in main 64; do
     else timeout 40 env -i "$BASH" -c 'ulimit -S -s "$1"; exec "$0" thread' "$out/sizes" "$stack" > "$out/sizes-$stack.log" 2>&1 || status=$?; fi
     { [[ $status -eq 0 ]] && grep -q 'receive-sizes: ok' "$out/sizes-$stack.log"; } || { cat "$out/sizes-$stack.log" >&2; echo "receive descriptor: sizes ($stack) status $status (124: a read waited)" >&2; exit 1; }
 done
-# Dropped texts are collected: 20000 reads are 320 MB and more, and the program's peak (VmHWM, read while it runs) stays under 100 MB.
-# (Not for linuxTcpReceiveDescriptor's reads below 17408 bytes: a loop of those alone reaches no collection.)
-# Linux only: the peak comes from /proc.
-for reads in 'async 16384' 'async 20000' 'descriptor 20000'; do
-    [[ -r /proc/self/status ]] || break
+# Dropped texts are collected: 20000 reads are 320 MB and more, in 100 MB of address space (Linux: macOS does not enforce the limit).
+for reads in 'async 16384' 'async 20000' 'descriptor 16384' 'descriptor 20000'; do
+    [[ $(uname -s) == Linux ]] || break
     kind=${reads% *} size=${reads#* }
-    [[ -x "$out/growth-$kind" && "$out/growth-$kind" -nt "$out/build.log" ]] ||
-        "$compiler" build "tests/cases/receive-descriptor/growth-$kind.ab" -o "$out/growth-$kind" --fast --no-cache > "$out/build-growth.log" 2>&1 ||
+    "$compiler" build "tests/cases/receive-descriptor/growth-$kind.ab" -o "$out/growth-$kind" --fast --no-cache > "$out/build-growth.log" 2>&1 ||
         { cat "$out/build-growth.log" >&2; exit 1; }
-    timeout 40 "$out/growth-$kind" "$size" 20000 > "$out/growth.log" 2>&1 &
-    pid=$! peak=0
-    while line=$(grep VmHWM "/proc/$(pgrep -P $pid || echo $pid)/status" 2> /dev/null); do peak=$(awk '{print $2}' <<< "$line"); done
     status=0
-    wait $pid || status=$?
-    [[ $status -eq 0 && $(cat "$out/growth.log") == "read $((size * 20000))" && $peak -gt 0 && $peak -lt 102400 ]] ||
-        { cat "$out/growth.log" >&2; echo "receive descriptor: growth ($reads) status $status, peak $peak KB" >&2; exit 1; }
+    (ulimit -v 100000; exec timeout 40 "$out/growth-$kind" "$size" 20000) > "$out/growth.log" 2>&1 || status=$?
+    [[ $status -eq 0 && $(< "$out/growth.log") == "read $((size * 20000))" ]] ||
+        { cat "$out/growth.log" >&2; echo "receive descriptor: growth ($reads) status $status in 100 MB" >&2; exit 1; }
 done
 echo 'receive descriptor: a descriptor read reports bytes, EOF or errno, refuses capacities outside 1..1048576 and keeps the descriptor open'

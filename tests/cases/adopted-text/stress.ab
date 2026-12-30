@@ -1,0 +1,45 @@
+// Under ABLA_GC_STRESS=1 every safe point collects, the one at adoptNativeString's entry too: the block it is about to make a string is
+// raw then, named only by an int, and lives because raw blocks are pinned. Four threads adopt blocks of their own and check every byte, at once
+// and after others were made (ABLA_GC_POISON=1 overwrites what a collection frees).
+import "abla/io"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+trusted fun made(size: int, byte: int): string {
+    val block = ablaUnsafeAllocate(size + 1)
+    ablaUnsafeSetMemory(block, byte, size)
+    ablaUnsafeStoreU8(nativePointerFromAddress(nativePointerAddress(block) + size), 0)
+    adoptNativeString(nativePointerAddress(block), size)
+}
+
+fun holds(text: string, size: int, byte: int): bool {
+    if (text.size != size) return false
+    for (i in 0 until size) if (int(text[i]) != byte) return false
+    true
+}
+
+fun work(seed: int): int {
+    var bad = 0
+    var before = made(1, seed)
+    var beforeSize = 1
+    for (round in 0 until 300) {
+        val size = 1 + (round * 37 + seed) % 700
+        val text = made(size, seed)
+        if (!holds(text, size, seed)) bad = bad + 1
+        if (!holds(before, beforeSize, seed)) bad = bad + 1
+        before = text
+        beforeSize = size
+    }
+    bad
+}
+
+fun main: int {
+    val first = thread { work(65) }
+    val second = thread { work(66) }
+    val third = thread { work(67) }
+    val own = work(68)
+    val bad = own + await first + await second + await third
+    println(if (bad ==
+        0) "adopted text: every byte held" else "adopted text: $bad strings lost their bytes")
+    if (bad == 0) 0 else 1
+}
