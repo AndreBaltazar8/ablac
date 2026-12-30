@@ -14,7 +14,7 @@ symbol and has no native compile-time tier:
   refuse what needs them, and every compile-time `#` site is interpreted whatever `ABLA_COMPILE_EVAL` says (the default tier is `auto` only
   with the native tier).
 - A program needs libLLVM when it calls LLVM's C API, not when its module graph declares a binding (`bootstrapLlvmNeedsLlvm`).
-- Every raw Linux system call goes to one host import, `abla_host.syscall(number, a0..a5: i64) -> i64`: `src/browser_host.ab` defines
+- Every raw Linux system call goes to one host import, `abla_host.syscall(number, a0..a5: i64) -> i64`: `stdlib/abla/runtime/browser/entry.ab` defines
   `__ablaRuntimeBrowserSyscall`, which a bare wasm32 program that defines it uses in place of the runtime's four-call fallback. No other program
   has that function, so ordinary Wasm modules are unchanged. The module also imports `env.fork` (the page answers -1) and `env.strlen`.
 - The standard library is read at `/stdlib` and the program at `/work` (the working directory and the program's project), from an in-memory file

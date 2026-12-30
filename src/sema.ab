@@ -12046,6 +12046,29 @@ fun bootstrapNamedBorrowOriginal(
         children)
 }
 
+// These are whole-program names chosen by the compiler, even in a
+// program that does not happen to need the corresponding helper yet.
+private fun bootstrapReservedProgramName(name: string): bool {
+    if (name.size < 2 || name[0] != 95 || name[1] != 95) return false
+    name == "__bootstrap_globals" || name.startsWith("__bootstrap_globals_") ||
+        name.startsWith("__ablaRuntime") || name == "__ablaPanicContain" ||
+        name == "__ablaDebugPrintStack" || name.startsWith("__abla_drop_") ||
+        name.startsWith("__abla_closure_drop_") || name.startsWith("__abla_lazy_cache_") ||
+        name.startsWith("__abla_inline_block_") || name.startsWith("__abla_inline_callback_") ||
+        name.startsWith("__abla_ct_") || name.startsWith("__abla_lift_") ||
+        name.startsWith("__abla_enum_name_") || name.startsWith("__abla_enum_from_")
+}
+
+private fun bootstrapCheckReservedName(var analyzer: BootstrapAnalyzer, name: string, source: string, begin: int) {
+    if (!bootstrapReservedProgramName(name) || bootstrapStdlibInternals ||
+        bootstrapCtAnalyzingSlice || bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(source))) return
+    val saved = analyzer.currentSourceIdentity
+    analyzer.currentSourceIdentity = source
+    analyzer.headline("This name is reserved for the compiler. Choose another name.")
+    analyzer.failAtOffset("symbol.reserved", begin)
+    analyzer.currentSourceIdentity = saved
+}
+
 class BootstrapStorageDefinition(val source: string, val begin: int, val end: int)
 
 class BootstrapAnalyzer(
@@ -12869,6 +12892,14 @@ class BootstrapAnalyzer(
     fun checkLoweredNames(parsed: BootstrapParseResult): void {
         val seen: Map<string, string> = Map()
         for (declaration in parsed.declarations) {
+            if (!declaration.isPrivate && declaration.extensionOwner == "" &&
+                declaration.name.startsWith("__")) {
+                // bootstrapEnumHelper makes both helpers at the enum's span.
+                val helper = declaration.name.startsWith("__abla_enum_") &&
+                    declaration.expression.kind == "when" && declaration.expression.begin == declaration.begin
+                if (!helper) bootstrapCheckReservedName(this, declaration.name,
+                    declaration.sourceIdentity, declaration.begin)
+            }
             if (declaration.kind == "fun" && declaration.extensionOwner != "") {
                 this.checkLoweredName(seen, "extension_${declaration.extensionOwner}_${declaration.name}",
                     "${declaration.extensionOwner}.${declaration.name}", declaration.sourceIdentity, declaration.begin)
@@ -12885,6 +12916,9 @@ class BootstrapAnalyzer(
                 }
             }
             for (method in declaration.methods) {
+                if (!declaration.isPrivate && !method.isPrivate && declaration.name.startsWith("__"))
+                    bootstrapCheckReservedName(this, "${declaration.name}_${method.name}",
+                        if (method.sourceIdentity != "") method.sourceIdentity else declaration.sourceIdentity, method.begin)
                 this.checkLoweredName(seen, "${declaration.name}_${method.name}", "${declaration.name}.${method.name}",
                     if (method.sourceIdentity != "") method.sourceIdentity else declaration.sourceIdentity, method.begin)
             }
@@ -13059,7 +13093,7 @@ class BootstrapAnalyzer(
                 var annotation = 0
                 while (annotation < declaration.annotations.size && annotation < declaration.annotationArguments.size) {
                     val kind = declaration.annotations[annotation]
-                    if (kind == "export" || kind == "exportLocal") {
+                    if (kind == "export" || kind == "exportLocal" || kind == "exportChecked") {
                         val argument = declaration.annotationArguments[annotation]
                         val names: array<string> = []
                         if (argument.kind == "string") names.append(argument.text)
@@ -13067,6 +13101,8 @@ class BootstrapAnalyzer(
                             for (child in argument.children) if (child.kind == "string") names.append(child.text)
                         }
                         for (name in names) {
+                            bootstrapCheckReservedName(this, name, declaration.sourceIdentity, argument.begin)
+                            if (kind == "exportChecked") continue
                             if (exported.get(name) == null) exported.set(name, index)
                             if (kind == "exportLocal") {
                                 localNames.append(name)
@@ -23214,6 +23250,7 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
     if (linkName == "") return
     val arg = args[1]
     val source = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
+    bootstrapCheckReservedName(analyzer, linkName, source, arg.begin)
     val prior = analyzer.storageDefinitions.get(linkName)
     if (prior == null) {
         analyzer.storageDefinitions.set(linkName, BootstrapStorageDefinition(source, arg.begin, arg.end))

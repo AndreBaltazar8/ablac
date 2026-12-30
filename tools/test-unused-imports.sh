@@ -260,7 +260,12 @@ grep -qxF 'warning[W_UNUSED_IMPORT]: main.ab: nothing `import "./library.ab"` de
 ! grep -qxF 'import "./library.ab"' "$work/selflookup/main.ab" || fail "the prune kept the self-reflecting library" "$work/selflookup-prune.log"
 
 # A module with a runtime hook (`fun __abla...`) matters by being loaded.
-(cd "$work/hook" && "$compiler" build main.ab -o program --fast --warn-unused-imports) > "$work/hook.log" 2>&1 ||
+cp -R "$project_root/stdlib" "$work/hook/stdlib"
+hooks="$work/hook/stdlib/abla/runtime/probe"
+mkdir -p "$hooks"
+mv "$work/hook/hooks.ab" "$hooks/entry.ab"
+sed 's|"./hooks.ab"|"abla/runtime/probe"|' "$project_root/tests/cases/unused-imports/hook/main.ab" > "$work/hook/main.ab"
+(cd "$work/hook" && ABLA_STDLIB="$work/hook/stdlib" "$compiler" build main.ab -o program --fast --warn-unused-imports) > "$work/hook.log" 2>&1 ||
     fail "hook/main.ab didn't build" "$work/hook.log"
 ! grep -q W_UNUSED_IMPORT "$work/hook.log" || fail "a warning for an import of a runtime hook's module" "$work/hook.log"
 # Imports the program needs without naming anything of them, each pruned and then built (exit 42): witness/ (conform.ab's
