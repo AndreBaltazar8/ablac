@@ -67,14 +67,20 @@ fun bootstrapLlvmSimdTargetFeatures(triple: string, features: string): string {
 fun bootstrapLlvmVectorType(backend: BootstrapLlvmBackend, type: string): i64* =
     LLVMVectorType(backend.type(bootstrapVectorLaneType(type)), i32(bootstrapVectorLaneCount(type)))
 
-// What a vector is across a direct call: an integer of its width. A vector
-// parameter's registers depend on the features of the function it is compiled in, so
-// `@target("avx2")` code and its plain callers would disagree about a u32x8; an
-// integer's don't, on any target. LLVM drops the casts when it inlines.
-fun bootstrapLlvmDirectType(backend: BootstrapLlvmBackend, scalar: string): i64* =
-    if (bootstrapIsVectorType(scalar)) {
-    LLVMIntTypeInContext(backend.context, i32(bootstrapVectorBits(scalar)))
-} else backend.type(scalar)
+// What a vector is across a direct call. A 16-byte one is itself on x86-64 and AArch64: every function there has its
+// registers, whatever its features. Any other is an integer of its width: a vector parameter's registers depend on the
+// features of the function it is compiled in, so `@target("avx2")` code and its plain callers would disagree about a
+// u32x8; an integer's don't, on any target. (Not for the 16-byte ones: LLVM folds the casts that inlining leaves into
+// integer arithmetic, and a loop's vectors then pass through pairs of general registers.)
+fun bootstrapLlvmDirectType(backend: BootstrapLlvmBackend, scalar: string): i64* {
+    if (!bootstrapIsVectorType(scalar)) return backend.type(scalar)
+    val bits = bootstrapVectorBits(scalar)
+    if (bits == 128) {
+        val arch = bootstrapLlvmSimdArch(backend.targetTriple)
+        if (arch == BOOTSTRAP_SIMD_ARCH_X86_64 || arch == BOOTSTRAP_SIMD_ARCH_AARCH64) return backend.type(scalar)
+    }
+    LLVMIntTypeInContext(backend.context, i32(bits))
+}
 
 fun bootstrapLlvmToDirect(backend: BootstrapLlvmBackend, value: i64*, scalar: string): i64* =
     if (bootstrapIsVectorType(scalar)) {

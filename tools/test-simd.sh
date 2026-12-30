@@ -128,6 +128,16 @@ for mode in "" --fast; do
     "$compiler" build "$cases/if-join.ab" -o "$out/if-join" --no-cache $mode
     "$out/if-join" || { echo "simd if join ${mode:-release}: check $? failed" >&2; exit 1; }
 done
+# A 16-byte vector crosses a call as itself where every function has its registers: as an integer, a loop's vectors
+# went through pairs of general registers.
+case $(uname -m) in
+    x86_64 | aarch64 | arm64)
+        "$compiler" --emit-llvm "$cases/if-join.ab" > "$out/if-join.ll"
+        grep -qE '^define .*<(16 x i8|4 x i32|2 x i64|4 x float|8 x i16|2 x double)> .*_direct\(|_direct\(.*<[0-9]+ x ' "$out/if-join.ll" ||
+            { echo "no function of if-join.ab takes or returns a vector" >&2; exit 1; }
+        ! grep -q 'i128' "$out/if-join.ll" || { echo "a 16-byte vector crosses a call as an integer" >&2; exit 1; }
+        ;;
+esac
 # Only the boxed entry of a function, for a call through a value, boxes its result.
 if "$compiler" --emit-llvm "$cases/if-join.ab" |
     awk '/^define/ { direct = /_direct\(/ } direct && /call.*@abla_vector_box/ { found = 1 } END { exit !found }'; then
