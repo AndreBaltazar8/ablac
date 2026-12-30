@@ -7,6 +7,10 @@ project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output_directory="$project_root/build/arrays-dense"
 mkdir -p "$output_directory"
 
+# A float array read must reach the join as a double on both storage paths.
+"$compiler" --emit-llvm "$project_root/tests/cases/modules/scalar-array-setters.ab" > "$output_directory/words.ll"
+grep -Fq "call double @abla_array_get_f64(" "$output_directory/words.ll" || { echo "missing f64 array read" >&2; exit 1; }
+
 # Exercise the release bridge even when the suite defaults to fast builds.
 (
     unset ABLA_TEST_FAST_BUILDS
@@ -177,7 +181,7 @@ for profile in release fast o1; do
     done
     "$compiler" build "$project_root/tests/cases/modules/scalar-array-set-trap.ab" \
         --no-cache -o "$output_directory/trap-$profile" "${flags[@]}"
-    for kind in i64 bool f64 f32; do
+    for kind in i64 bool f64 f32 read-f64; do
         for bound in upper negative; do
             arguments=("$kind")
             index=2
