@@ -3464,6 +3464,17 @@ fun bootstrapIrNamePrefix(name: string, prefix: string): bool {
     true
 }
 
+private class BootstrapDeadJoin(var reads: int = 0, val writes: array<int> = [])
+
+private fun bootstrapIrDropUse(value: int, var uses: array<int>, definitions: array<int>,
+    var pending: array<int>): void {
+    if (value >= 0) {
+        uses[value] = uses[value] - 1
+        if (uses[value] == 0 && definitions[value] >= 0) pending.append(definitions[value])
+    }
+    return
+}
+
 // `instructions` without the constants and local loads whose values nothing uses, and
 // without the join temporaries nothing then reads: an `if` without `else` as a statement
 // kept its value, a local set on both paths and read after into a value nothing read.
@@ -3487,63 +3498,51 @@ fun bootstrapIrWithoutDeadValues(
     val uses = filledArray(maximumValue + 1, 0)
     for (instruction in instructions) bootstrapIrCountUses(uses, instruction, 1)
     if (result >= 0) uses[result] = uses[result] + 1
-    val removed = filledArray(instructions.size, false)
-    // What each instruction is, asked once (the rounds below repeated these string tests until nothing changed):
-    // a value nothing may read (a constant or a local load), and a join temporary's read or its zero or set.
-    val valueOnly = filledArray(instructions.size, false)
-    val joinRead = filledArray(instructions.size, false)
-    val joinWrite = filledArray(instructions.size, false)
-    var joins = false
-    var index = 0
-    while (index < instructions.size) {
+    // Verification has established one definition per value. Only pure loads
+    // and constants can disappear when their last use goes. A join's writes
+    // can disappear together when its last reader goes.
+    val definitions = filledArray(maximumValue + 1, -1)
+    val joins: Map<string, BootstrapDeadJoin> = Map()
+    val pending: array<int> = []
+    for (index in 0 until instructions.size) {
         val instruction = instructions[index]
-        valueOnly[index] = instruction.result >= 0 &&
-            (instruction.opcode == "local.load" || instruction.opcode == "parameter.load" ||
-             bootstrapIrNamePrefix(instruction.opcode, "const."))
+        if (instruction.result >= 0 && (instruction.opcode == "local.load" ||
+            instruction.opcode == "parameter.load" || bootstrapIrNamePrefix(instruction.opcode, "const."))) {
+            definitions[instruction.result] = index
+            if (uses[instruction.result] == 0) pending.append(index)
+        }
         if (bootstrapIrJoinTemporary(instruction.text)) {
-            val write = instruction.opcode == "local.set" || bootstrapIrNamePrefix(instruction.opcode, "local.zero")
-            joinRead[index] = !write
-            joinWrite[index] = write
-            joins = true
+            val known = joins.get(instruction.text)
+            var join = known ?? BootstrapDeadJoin()
+            if (known == null) joins.set(instruction.text, join)
+            if (instruction.opcode == "local.set" || bootstrapIrNamePrefix(instruction.opcode, "local.zero"))
+                join.writes.append(index)
+            else join.reads = join.reads + 1
         }
-        index = index + 1
     }
-    var count = 0
-    var changed = true
-    while (changed) {
-        changed = false
-        index = instructions.size - 1
-        while (index >= 0) {
-            if (!removed[index] && valueOnly[index] && uses[instructions[index].result] == 0) {
-                removed[index] = true
-                count = count + 1
-                bootstrapIrCountUses(uses, instructions[index], -1)
-                changed = true
-            }
-            index = index - 1
-        }
-        // A join temporary nothing reads any more: its zero and its sets go.
-        if (joins) {
-            val read: Map<string, bool> = Map()
-            index = 0
-            while (index < instructions.size) {
-                if (!removed[index] && joinRead[index]) read.set(instructions[index].text, true)
-                index = index + 1
-            }
-            index = 0
-            while (index < instructions.size) {
-                if (!removed[index] && joinWrite[index] && read.get(instructions[index].text) == null) {
-                    removed[index] = true
-                    count = count + 1
-                    bootstrapIrCountUses(uses, instructions[index], -1)
-                    changed = true
-                }
-                index = index + 1
-            }
+    for (join in joins.values()) {
+        if (join.reads == 0) for (write in join.writes) pending.append(write)
+    }
+    if (pending.size == 0) return []
+    val removed = filledArray(instructions.size, false)
+    var index = 0
+    while (index < pending.size) {
+        val at = pending[index]
+        index = index + 1
+        removed[at] = true
+        val instruction = instructions[at]
+        bootstrapIrDropUse(instruction.left, uses, definitions, pending)
+        if (instruction.opcode != "parameter.default")
+            bootstrapIrDropUse(instruction.right, uses, definitions, pending)
+        for (operand in instruction.operands) bootstrapIrDropUse(operand, uses, definitions, pending)
+        if (bootstrapIrJoinTemporary(instruction.text) && instruction.opcode != "local.set" &&
+            !bootstrapIrNamePrefix(instruction.opcode, "local.zero")) {
+            var join = joins.get(instruction.text) ?? continue
+            join.reads = join.reads - 1
+            if (join.reads == 0) for (write in join.writes) pending.append(write)
         }
     }
     val kept: array<BootstrapInstruction> = []
-    if (count == 0) return kept
     index = 0
     while (index < instructions.size) {
         if (!removed[index]) kept.append(instructions[index])
