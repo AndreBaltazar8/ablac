@@ -118,7 +118,21 @@ fun show(n: int) {
 fun main { show(17) }
 AB
 printf 'x\00017\n17\000y\n' >zero.want
-for name in direct alias other mixed zero; do
+# Force interpolation into a string, bypassing the direct integer writer.
+cat >pairs.ab <<'AB'
+import "abla/io"
+fun show(n: int) {
+    val text = "$n"
+    println(text)
+}
+fun main {
+    for (n in [-9223372036854775808, -10001, -100, -99, -10, -1, 0, 99, 100, 10001, 9223372036854775807]) show(n)
+    for (i in 0 until 100) show(100 + i)
+}
+AB
+printf '%s\n' -9223372036854775808 -10001 -100 -99 -10 -1 0 99 100 10001 9223372036854775807 >pairs.want
+for ((i = 100; i < 200; i++)); do echo "$i"; done >>pairs.want
+for name in direct alias other mixed zero pairs; do
     "$compiler" --emit-llvm "$name.ab" >"$name.ll"
     # Resolve the source label to the actual emitted symbol, including
     # specialized calling conventions. Count calls, not just definitions.
