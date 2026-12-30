@@ -469,8 +469,8 @@ fun bootstrapLlvmValueCount(function: BootstrapIrFunction): int {
 // The function a call through `value` can only reach, by name: a function value made
 // without captures (`closure.create`), as made or through a local that nothing but its
 // declaration sets. "" otherwise.
-fun bootstrapLlvmKnownFunctionValue(function: BootstrapIrFunction, value: int): string {
-    var made = bootstrapLlvmProducerOf(function, value)
+fun bootstrapLlvmKnownFunctionValue(function: BootstrapIrFunction, source: int): string {
+    var made = source
     if (made >= 0 && function.instructions[made].opcode == "local.load") {
         val local = function.instructions[made].text
         var declared = -1
@@ -491,6 +491,116 @@ fun bootstrapLlvmKnownFunctionValue(function: BootstrapIrFunction, value: int): 
     else ""
 }
 
+// -1 has no input yet. -2 means that a call through the parameter must
+// dispatch. Each node enters the work list at most twice.
+private fun bootstrapLlvmMergeCallback(
+    var plan: BootstrapLlvmCallbacks, var queue: array<int>, node: int, target: int
+): void {
+    val old = plan.nodes[node].target
+    if (old == -2 || old == target) return
+    plan.nodes[node].target = if (old == -1) target else -2
+    queue.append(node)
+}
+
+private fun bootstrapLlvmCallbackLoad(
+    plan: BootstrapLlvmCallbacks, id: int, f: BootstrapIrFunction, source: BootstrapInstruction
+): int {
+    if (source.opcode != "parameter.load") return -1
+    for (i in plan.starts[id] until plan.starts[id + 1]) {
+        if (f.parameters[plan.nodes[i].parameter] == source.text) return i
+    }
+    -1
+}
+
+fun bootstrapLlvmSolveCallbacks(
+    program: BootstrapIrProgram, index: BootstrapLlvmNameIndex,
+    var plan: BootstrapLlvmCallbacks, taken: array<bool>, native: array<bool>, interrupts: array<bool>,
+    exports: array<BootstrapExportRequest>, assembly: array<bool>
+): void {
+    if (plan.nodes.size == 0) return
+    var queue: array<int> = []
+    for (request in exports) {
+        val root = index.find(request.source)
+        if (root < 0) continue
+        for (i in plan.starts[root] until plan.starts[root + 1]) {
+            bootstrapLlvmMergeCallback(plan, queue, i, -2)
+        }
+    }
+    for (id, f in program.functions) {
+        if (plan.starts[id] == plan.starts[id + 1]) continue
+        val open = taken[id] || native[id] || interrupts[id] || f.name == "main" ||
+            (id < assembly.size && assembly[id]) ||
+            f.naked || bootstrapLlvmRuntimeFunction(f) || f.name.startsWith(bootstrapClosureDropFunctionName(""))
+        for (i in plan.starts[id] until plan.starts[id + 1]) {
+            val name = f.parameters[plan.nodes[i].parameter]
+            if (open) {
+                bootstrapLlvmMergeCallback(plan, queue, i, -2)
+                continue
+            }
+            // parameter.load copies the callable into a value slot. The
+            // borrow.mutate marker for passing that copy to FnMut cannot
+            // rebind the parameter. Stores, moves and defaulting invalidate it.
+            for (step in f.instructions) {
+                if (step.text == name && step.opcode != "parameter.load" &&
+                    step.opcode != "borrow.mutate") {
+                    bootstrapLlvmMergeCallback(plan, queue, i, -2)
+                    break
+                }
+            }
+        }
+    }
+    // Sites are in owner order. Index definitions just once for each
+    // function that supplies a callback. An unrecognised argument poisons
+    // this parameter even if all other arguments agree.
+    var previous = -1
+    var producer: array<int> = []
+    for (edge, owner in plan.owners) {
+        val caller = program.functions[owner]
+        if (owner != previous) {
+            previous = owner
+            producer = bootstrapLlvmEscapeProducers(caller)
+        }
+        val call = caller.instructions[plan.sites[edge]]
+        val callee = plan.callees[edge]
+        for (i in plan.starts[callee] until plan.starts[callee + 1]) {
+            val p = plan.nodes[i].parameter
+            if (plan.nodes[i].target == -2) continue
+            val v = if (call.opcode == "call" && p < call.operands.size) call.operands[p] else -1
+            if (v >= 0 && v < producer.size && producer[v] >= 0) {
+                val made = caller.instructions[producer[v]]
+                if (made.opcode == "closure.create" && made.operands.size == 0) {
+                    val target = index.find(made.text)
+                    if (target >= 0) {
+                        bootstrapLlvmMergeCallback(plan, queue, i, target)
+                        continue
+                    }
+                }
+                val from = bootstrapLlvmCallbackLoad(plan, owner, caller, made)
+                if (from >= 0) {
+                    plan.nodes[from].uses.append(i)
+                    continue
+                }
+            }
+            bootstrapLlvmMergeCallback(plan, queue, i, -2)
+        }
+    }
+    var cursor = 0
+    for (pass in 0 until 2) {
+        // An unresolved cycle has no known source. It must not be ignored
+        // when it also forwards to a node with a known input.
+        if (pass == 1) for (i, origin in plan.nodes) {
+            if (origin.target == -1) bootstrapLlvmMergeCallback(plan, queue, i, -2)
+        }
+        while (cursor < queue.size) {
+            val source = queue[cursor]
+            cursor += 1
+            val target = plan.nodes[source].target
+            for (to in plan.nodes[source].uses) bootstrapLlvmMergeCallback(plan, queue, to, target)
+        }
+    }
+    return
+}
+
 // The instruction that makes `value`, or -1.
 fun bootstrapLlvmProducerOf(function: BootstrapIrFunction, value: int): int {
     if (value < 0) return -1
@@ -508,7 +618,7 @@ class BootstrapLlvmConstantTables(
     val producer: array<int>,
     val strings: array<i64*>,
     val checkStores: array<int>,
-    val snapshots: array<bool>
+    val snapshots: array<bool>, val definitions: array<int>
 )
 
 fun bootstrapLlvmIsTableConstant(opcode: string): bool =
@@ -732,7 +842,7 @@ fun bootstrapLlvmConstantTables(
     val snapshots: array<bool> = if (forwardReads)
         bootstrapLlvmWordSnapshots(function, functions, functionIndex, definitions, uses, roots, scalars)
         else []
-    BootstrapLlvmConstantTables(table, elided, producer, strings, checkStores, snapshots)
+    BootstrapLlvmConstantTables(table, elided, producer, strings, checkStores, snapshots, definitions)
 }
 
 // Some instructions produce an unused void box, and a string passed in
@@ -8895,6 +9005,7 @@ fun bootstrapLlvmEmitFunction(
     mayCollect: array<bool>,
     nativeFunctionRoots: array<bool>,
     addressTaken: array<bool>,
+    callbacks: BootstrapLlvmCallbacks,
     loopGlobalsClosed: bool,
     wasmEntryPoll: bool,
     assemblyRegionBegin: int,
@@ -10253,8 +10364,17 @@ fun bootstrapLlvmEmitFunction(
                 // A value that can only be one function without captures calls that
                 // function's wrapper, as the dispatcher's case would, and LLVM inlines it:
                 // the dispatcher copies, switches and boxes for a lambda kept in a `val`.
-                val known = bootstrapLlvmKnownFunctionValue(function, instruction.operands[0])
-                val knownIndex = if (known != "") functionIndex.find(known) else -1
+                val producer = bootstrapLlvmProducerOf(function, instruction.operands[0])
+                val known = bootstrapLlvmKnownFunctionValue(function, producer)
+                var knownIndex = if (known != "") functionIndex.find(known) else -1
+                // Only a closed program (requireMain, no live reload) has a solved callback plan.
+                if (knownIndex < 0 && opcode == "call.indirect" && callbacks.nodes.size > 0 &&
+                    tables.definitions[instruction.operands[0]] == 1) {
+                    if (producer >= 0) {
+                        val slot = bootstrapLlvmCallbackLoad(callbacks, functionId, function, function.instructions[producer])
+                        if (slot >= 0) knownIndex = callbacks.nodes[slot].target
+                    }
+                }
                 val knownWrapper = if (knownIndex >= 0) LLVMGetNamedFunction(
                     backend.module, identities.symbols[knownIndex]
                 ) else nativeNullPointer()

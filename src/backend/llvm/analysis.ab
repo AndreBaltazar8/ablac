@@ -742,6 +742,32 @@ fun bootstrapLlvmWasmEntryPolls(program: BootstrapIrProgram,
     entries
 }
 
+// One lattice element per function-typed parameter. The direct call edges
+// come from the same walk as the collection graph, but they never change
+// that graph or its root decisions.
+class BootstrapLlvmCallback(val parameter: int, var target: int, val uses: array<int>)
+class BootstrapLlvmCallbacks(
+    val starts: array<int>, val nodes: array<BootstrapLlvmCallback>,
+    val owners: array<int>, val sites: array<int>, val callees: array<int>
+)
+
+fun bootstrapLlvmCallbacks(program: BootstrapIrProgram, closed: bool): BootstrapLlvmCallbacks {
+    val starts: array<int> = []
+    val nodes: array<BootstrapLlvmCallback> = []
+    if (closed) {
+        for (f in program.functions) {
+            starts.append(nodes.size)
+            for (p, type in f.parameterTypes) {
+                if (type.size >= 9 && bootstrapIsFunctionType(bootstrapBorrowElementType(type))) {
+                    nodes.append(BootstrapLlvmCallback(p, -1, []))
+                }
+            }
+        }
+        starts.append(nodes.size)
+    }
+    BootstrapLlvmCallbacks(starts, nodes, [], [], [])
+}
+
 // `rawAllocation`: a call of the runtime's allocator counts too, wherever it is (a runtime implementation's, or
 // ablaUnsafeAllocate's): the export thunks' question is not whether a function may collect but whether it uses the heap
 // at all, which the first entry of a shared library makes shared (the lock live) before any other thread gets in. An
@@ -755,7 +781,8 @@ fun bootstrapLlvmCollectingFunctions(
     rawAllocation: bool,
     wasmEntryPolls: array<bool>,
     threadedWasi: bool,
-    nativeIndex: BootstrapLlvmNameIndex
+    nativeIndex: BootstrapLlvmNameIndex,
+    var callbacks: BootstrapLlvmCallbacks
 ): array<bool> {
     val result: array<bool> = []
     var function = 0
@@ -839,6 +866,12 @@ fun bootstrapLlvmCollectingFunctions(
             if (called >= 0) {
                 edgeCallees.append(called)
                 edgeCallers.append(function)
+                if (callbacks.nodes.size > 0 && !rawAllocation &&
+                    callbacks.starts[called] != callbacks.starts[called + 1]) {
+                    callbacks.owners.append(function)
+                    callbacks.sites.append(instruction)
+                    callbacks.callees.append(called)
+                }
             }
             if (candidate.opcode == "call.indirect" ||
                 candidate.opcode == "call.indirect.once") indirect = true
