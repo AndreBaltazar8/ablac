@@ -4562,6 +4562,11 @@ class BootstrapSymbol(
     val identity: string
 )
 
+// Only for the stable program prefix of generic discovery. Each analyzer
+// publishes into fresh slots. Replacing a type in that array cannot change
+// the immutable, pre-inference symbol kept here.
+class BootstrapProbeSymbols(val entries: array<BootstrapSymbol?>, val check: bool)
+
 // Compact, pointer-free semantic record retained only for expressions named by
 // deferred compiler-extension requests. Declaration handles use the public
 // deterministic handle numbering; argument metadata is in source order.
@@ -12050,6 +12055,7 @@ class BootstrapAnalyzer(
     // Most bodies have no affine assignment. Defer the whole-body walk until
     // the first one. currentBody may temporarily point at a nested expression.
     var pendingAssignments: BootstrapDeclaration? = null,
+    var probeSymbols: BootstrapProbeSymbols? = null,
     // Array literals typed from a store's inferred receiver (expected_types.ab).
     val contextualLiterals: BootstrapContextualLiterals = bootstrapNoContextualLiterals(),
     // A lambda's nullable result context, keyed by its source span.
@@ -21365,6 +21371,7 @@ class BootstrapAnalyzer(
     }
 
     fun analyze(parsed: BootstrapParseResult): BootstrapSemanticResult {
+        val prefix = this.probeSymbols
         this.stackDepthStoppedSources = parsed.stackDepthStoppedSources
         this.errors = this.errors + parsed.errors
         if (parsed.errors > 0 && parsed.diagnostics.contains("error[E_NAMED_ARGUMENT_TARGET]"))
@@ -21382,6 +21389,12 @@ class BootstrapAnalyzer(
             val declaration = parsed.declarations[index]
             this.currentSourceIdentity = declaration.sourceIdentity
             bootstrapFloatDemandSource = this.currentSourceIdentity
+            val saved = if (prefix != null && index < prefix.entries.size) prefix.entries[index] else null
+            if (saved != null && prefix != null && !prefix.check && !this.hasSymbol(saved.name)) {
+                this.appendSymbol(saved)
+                index = index + 1
+                continue
+            }
             var symbolName = declaration.name
             if (declaration.extensionOwner != "") {
                 symbolName = "${declaration.extensionOwner}.${declaration.name}"
@@ -21485,14 +21498,23 @@ class BootstrapAnalyzer(
                 }
             }
             if (publish && !overload) {
-                this.appendSymbol(BootstrapSymbol(
+                val symbol = BootstrapSymbol(
                     symbolName,
                     declaration.kind,
                     type,
                     -1,
                     "",
                     "abla:${bootstrapSourceKey(declaration.sourceIdentity)}:${declaration.begin}:${declaration.name}"
-                ))
+                )
+                if (prefix != null && index < prefix.entries.size &&
+                    (declaration.kind == "fun" || declaration.kind == "compile.fun" || declaration.kind == "extern")) {
+                    if (saved != null && prefix.check &&
+                        (saved.name != symbol.name || saved.kind != symbol.kind || saved.type != symbol.type ||
+                         saved.identity != symbol.identity || saved.scope != symbol.scope ||
+                         saved.borrowSource != symbol.borrowSource)) panic("generic probe symbol mismatch at $index")
+                    prefix.entries[index] = symbol
+                }
+                this.appendSymbol(symbol)
             }
             index = index + 1
         }

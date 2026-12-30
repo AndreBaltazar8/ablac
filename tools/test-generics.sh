@@ -63,6 +63,9 @@ output=$(run "$output_directory/strict")
 [[ $output == $'<3> <s> 2\nstatus 42' ]] ||
     { echo "generics, strict imports: $output" >&2; exit 1; }
 
+# Rebuild the stable prefix on every discovery round and compare all symbol fields.
+ABLA_GENERIC_SYMBOL_CHECK=1 "$compiler" --emit-llvm --offline "$cases/main.ab" >/dev/null
+
 # A copied generic call's mark (byte 0x1e on the call's text) is dropped from
 # calls alone: a string literal holding that byte keeps it and what follows,
 # in a program with a copied call and in one without.
