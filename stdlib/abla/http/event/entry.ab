@@ -1273,6 +1273,16 @@ trusted fun HttpEventServer.acceptReady(): void {
     return
 }
 
+// Once a read can complete the request, copy the first read, held pieces and
+// final read straight into one string. Include any pipelined suffix. The
+// caller resets the tail only after the join, outside the region if needed.
+private @noinline fun httpEventJoinReads(first: string, held: ByteBuffer, last: string): string {
+    val pieces = [first]
+    for (i in 0 until held.pieceCount()) pieces.append(held.piece(i))
+    pieces.append(last)
+    ablaByteChunksJoin(pieces, first.size + held.size() + last.size)
+}
+
 // Reads and processes ready bytes for a valid open slot that has no pending output.
 fun HttpEventServer.readReady(slot: int): void {
     var reading = slot >= 0 && this.descriptors[slot] >= 0 &&
@@ -1329,11 +1339,15 @@ fun HttpEventServer.readReady(slot: int): void {
                             pending.size + held + incoming.size < this.needs[slot]) {
                             heldPiece = memoryPromoteString(incoming)
                         } else {
-                        if (held > 0) {
-                            pending = "$pending${this.tails[slot].toText()}"
+                        val input = if (held > 0) {
                             tailsTaken = true
-                        }
-                        val input = if (pending.size == 0) incoming else "$pending$incoming"
+                            // Keep the temporary array local to this region: it borrows both reads.
+                            val pieces = [pending]
+                            val tail = this.tails[slot]
+                            for (i in 0 until tail.pieceCount()) pieces.append(tail.piece(i))
+                            pieces.append(incoming)
+                            ablaByteChunksJoin(pieces, pending.size + held + incoming.size)
+                        } else if (pending.size == 0) incoming else "$pending$incoming"
                         if (this.chunkStates[slot].head == null && input.size >
                             this.options.maximumHeaderBytes +
                             this.options.maximumBodyBytes &&
@@ -1407,14 +1421,11 @@ fun HttpEventServer.readReady(slot: int): void {
                     reading = incoming.size == plainRead &&
                         this.descriptors[slot] >= 0 && this.outputs[slot].size == 0
                 } else {
-                var joined = this.inputs[slot]
+                val first = this.inputs[slot]
                 if (held > 0) {
-                    joined = "$joined${this.tails[slot].toText()}"
+                    this.inputs[slot] = memoryPromoteString(httpEventJoinReads(first, this.tails[slot], incoming))
                     this.tails[slot] = byteBuffer()
-                }
-                this.inputs[slot] = memoryPromoteString(
-                    "$joined$incoming"
-                )
+                } else this.inputs[slot] = memoryPromoteString("$first$incoming")
                 if (this.chunkStates[slot].head == null && this.inputs[slot].size >
                     this.options.maximumHeaderBytes +
                     this.options.maximumBodyBytes &&

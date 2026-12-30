@@ -1,0 +1,75 @@
+// Feed a known-length body in separate events. The last read also supplies
+// a second request. Check the bytes, including NULs, on both handler paths.
+import "abla/bytes"
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/tls"
+import "abla/io"
+import "abla/net"
+import "abla/process/arguments"
+import "abla/text"
+
+noescape fun echo(request: HttpRequest): HttpResponse = httpText("[${request.body}]")
+fun ordinary(request: HttpRequest): HttpResponse = echo(request)
+
+fun head(n: int): string = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: $n\r\n\r\n"
+
+fun exercise(local: bool, body: string, first: int, step: int, end: int): bool {
+    val server = if (local) httpEventServerNoEscapeHandler(echo, ipv4Loopback(0))
+        else httpEventServerHandler(ordinary, ipv4Loopback(0))
+    val client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    server.step(1000)
+    if (!client.setNoDelay()) return false
+    val start = head(body.size) + body.slice(0, first)
+    if (client.write(start) != start.size) return false
+    server.step(1000)
+    var at = first
+    while (at < end) {
+        val next = if (at + step > end) end else at + step
+        if (client.write(body.slice(at, next)) != next - at) return false
+        server.step(1000)
+        if (next < body.size && server.tails[0].size() != next - first) return false
+        at = next
+    }
+    val last = body.slice(at, body.size) + head(3) + "end"
+    if (client.write(last) != last.size) return false
+    client.setNonblocking()
+    var reply = ""
+    for (i in 0 until 100) {
+        server.step(5)
+        val data = client.readResult(131072)
+        if (data.hasData()) reply += data.bytes
+        if (reply.endsWith("[end]")) {
+            return reply.contains("\r\n\r\n[$body]HTTP/1.1 200") && server.tails[0].size() == 0
+        }
+    }
+    false
+}
+
+fun main: int {
+    if (processArgumentCount() == 2) {
+        val tls = httpsEventServerTls(processArgument(0), processArgument(1), false) ?? return 1
+        val router = httpRouter()
+        router.post("/", ordinary)
+        val server = httpsEventServer(router, ipv4Loopback(0), tls)
+        println("listening ${server.listener.localPort()}")
+        while (true) server.step(1000)
+    }
+    for (local in [false, true]) {
+        val small = "a\x00bcd"
+        // All pairs of cut points, including a complete first read and no middle.
+        for (first in 0 until small.size + 1) {
+            for (end in first until small.size + 1) {
+                if (!exercise(local, small, first, 10, end)) return 2
+            }
+        }
+        val body = "a\x00b0123456789".repeat(90)
+        if (!exercise(local, body, 0, 1, body.size - 1)) return 4
+        // Both sides of the buffer's switch from staging to sealed chunks.
+        for (n in [255, 256, 257]) {
+            if (!exercise(local, body, 3, n, 3 + n * 3 + 5)) return 5
+        }
+    }
+    println("http-event pieces ok")
+    0
+}
