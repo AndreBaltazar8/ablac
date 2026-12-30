@@ -2190,6 +2190,13 @@ private fun BootstrapAnalysisService.graphReplayVersion(previous: BootstrapAnaly
     result
 }
 
+private fun bootstrapAnalysisRelatesTo(document: Json, uri: string): bool {
+    for (diagnostic in document.get("diagnostics").values) {
+        for (place in diagnostic.get("related").values) if (place.getString("uri") == uri) return true
+    }
+    false
+}
+
 // Reuse the previous checked graph for one proved splice or checked body.
 fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQueryIndex,
     documents: array<BootstrapAnalysisGraphDocument>, entry: string, project: BootstrapFrontendHostProject,
@@ -2247,7 +2254,15 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     val editSpan = bootstrapAnalysisGraphEditSpan(oldText, doc.document.text)
     if (bootstrapAnalysisGraphHasInferredResult(doc.symbols, editSpan[0], editSpan[1])) return bootstrapAnalysisRejectReplay("inferred result")
     val plain = bootstrapAnalysisBodyChange(oldText, doc.document.text)
-    val plainInert = plain != null && bootstrapAnalysisPlainBodyChange(doc.parsed, plain, oldText, doc.document.text)
+    val bodyInert = plain != null && bootstrapAnalysisPlainBodyChange(doc.parsed, plain, oldText, doc.document.text)
+    val quiet = if (bodyInert) null else bootstrapAnalysisQuietChange(oldText, doc.document.text, changedPath)
+    // Another document's warning with a place in this one: the old answer has it where it was.
+    if (quiet != null) for (index in 0 until documents.size) {
+        if (index != changed && bootstrapAnalysisRelatesTo(previous.snapshot.get("documents").values[index], doc.document.uri)) {
+            return bootstrapAnalysisRejectReplay("a diagnostic elsewhere points into the edited document")
+        }
+    }
+    val plainInert = bodyInert || quiet != null
     val initializer = if (!plainInert && checkScalar)
         bootstrapAnalysisMutableIntegerEdit(oldText, doc.document.text, doc.parsed, project.written) else null
     val inert = plainInert || initializer != null
@@ -2256,7 +2271,7 @@ fun BootstrapAnalysisService.graphReplayBody(previous: BootstrapAnalysisGraphQue
     val interfaceEdit = if (!inert && scalar == null && checkScalar)
         bootstrapAnalysisScalarResultChange(oldText, doc.document.text, doc.parsed) else null
     val splice = if (scalar != null) scalar.splice else if (interfaceEdit != null) interfaceEdit
-        else if (initializer != null) initializer else plain
+        else if (initializer != null) initializer else if (quiet != null) quiet else plain
     if (splice == null || (!inert && scalar == null && interfaceEdit == null) ||
         !bootstrapAnalysisReplayInputsAgree(before, after, changedPath, splice, scalar != null || interfaceEdit != null || initializer != null)) {
         return bootstrapAnalysisRejectReplay("body edit or parser inputs")

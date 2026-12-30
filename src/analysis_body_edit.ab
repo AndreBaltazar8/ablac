@@ -20,8 +20,129 @@ class BootstrapAnalysisBodyInsert(
     val line: string,
     val removed: int = 0,
     val previousLine: string = "",
-    val comment: bool = false
+    val comment: bool = false,
+    // No token changed (bootstrapAnalysisQuietChange).
+    val quiet: bool = false
 )
+
+/** Where the token or tree bound `old` of the text before `change` is after it: `now`, or not. */
+private fun bootstrapAnalysisQuietPlace(old: int, now: int, change: BootstrapAnalysisBodyInsert): bool =
+    (old <= change.at && now == old) || (old >= change.at + change.removed && now == old + change.size - change.removed)
+
+// A name the parser makes of an offset (`__abla_null_default_120`) moves with it.
+private fun bootstrapAnalysisQuietName(old: string, now: string, change: BootstrapAnalysisBodyInsert): bool {
+    if (old == now) return true
+    if (!old.startsWith("__abla_") || !now.startsWith("__abla_")) return false
+    var oldEnd = old.size
+    while (oldEnd > 0 && old[oldEnd - 1] >= 48 && old[oldEnd - 1] <= 57) oldEnd -= 1
+    var nowEnd = now.size
+    while (nowEnd > 0 && now[nowEnd - 1] >= 48 && now[nowEnd - 1] <= 57) nowEnd -= 1
+    val from = bootstrapAnalysisQuietNumber(old.slice(oldEnd, old.size))
+    val to = bootstrapAnalysisQuietNumber(now.slice(nowEnd, now.size))
+    from >= 0 && to >= 0 && old.slice(0, oldEnd) == now.slice(0, nowEnd) && bootstrapAnalysisQuietPlace(from, to, change)
+}
+
+private fun bootstrapAnalysisQuietTree(old: BootstrapExpression, now: BootstrapExpression, change: BootstrapAnalysisBodyInsert): bool {
+    if (old.kind != now.kind || old.children.size != now.children.size || !bootstrapAnalysisQuietName(old.text, now.text, change) ||
+        !bootstrapAnalysisQuietPlace(old.begin, now.begin, change) || !bootstrapAnalysisQuietPlace(old.end, now.end, change)) return false
+    for (index in 0 until old.children.size) {
+        if (!bootstrapAnalysisQuietTree(old.children[index], now.children[index], change)) return false
+    }
+    true
+}
+
+private fun bootstrapAnalysisQuietTrees(old: array<BootstrapExpression>, now: array<BootstrapExpression>,
+    change: BootstrapAnalysisBodyInsert): bool {
+    if (old.size != now.size) return false
+    for (index in 0 until old.size) if (!bootstrapAnalysisQuietTree(old[index], now[index], change)) return false
+    true
+}
+
+private fun bootstrapAnalysisQuietPlaces(old: array<int>, now: array<int>, change: BootstrapAnalysisBodyInsert): bool {
+    if (old.size != now.size) return false
+    for (index in 0 until old.size) if (!bootstrapAnalysisQuietPlace(old[index], now[index], change)) return false
+    true
+}
+
+// Every field of a declaration: one added to it is added here.
+private fun bootstrapAnalysisQuietDeclarations(old: array<BootstrapDeclaration>, now: array<BootstrapDeclaration>,
+    change: BootstrapAnalysisBodyInsert): bool {
+    if (old.size != now.size) return false
+    for (index in 0 until old.size) {
+        val before = old[index]
+        val after = now[index]
+        if (before.kind != after.kind || !bootstrapAnalysisQuietName(before.name, after.name, change) ||
+            !bootstrapAnalysisQuietPlace(before.begin, after.begin, change) || !bootstrapAnalysisQuietPlace(before.end, after.end, change) ||
+            before.resultType != after.resultType || before.externalLibrary != after.externalLibrary ||
+            before.extensionOwner != after.extensionOwner || before.isTrusted != after.isTrusted ||
+            before.isResource != after.isResource || before.isNoEscape != after.isNoEscape || before.isSealed != after.isSealed ||
+            before.isPrivate != after.isPrivate || before.generatedNamespace != after.generatedNamespace ||
+            before.sourceIdentity != after.sourceIdentity ||
+            !bootstrapAnalysisQuietPlace(before.generatedOriginBegin, after.generatedOriginBegin, change) ||
+            !bootstrapAnalysisQuietPlace(before.generatedOriginEnd, after.generatedOriginEnd, change) ||
+            !bootstrapAnalysisReplayStrings(before.parameters, after.parameters) ||
+            !bootstrapAnalysisReplayStrings(before.parameterTypes, after.parameterTypes) ||
+            !bootstrapAnalysisReplayStrings(before.parameterKinds, after.parameterKinds) ||
+            !bootstrapAnalysisReplayStrings(before.annotations, after.annotations) ||
+            !bootstrapAnalysisReplayStrings(before.conformances, after.conformances) ||
+            !bootstrapAnalysisReplayStrings(before.typeParameters, after.typeParameters) ||
+            !bootstrapAnalysisQuietPlaces(before.annotationBegins, after.annotationBegins, change) ||
+            !bootstrapAnalysisQuietPlaces(before.annotationEnds, after.annotationEnds, change) ||
+            !bootstrapAnalysisQuietTree(before.expression, after.expression, change) ||
+            !bootstrapAnalysisQuietTrees(before.parameterDefaults, after.parameterDefaults, change) ||
+            !bootstrapAnalysisQuietTrees(before.annotationArguments, after.annotationArguments, change) ||
+            !bootstrapAnalysisQuietDeclarations(before.methods, after.methods, change)) return false
+    }
+    true
+}
+
+/** An edit between two tokens that changes none: a comment, a blank line, spacing. The tokens are the same but for how many line breaks
+ *  follow one another or stand at the start and end of the file, and both texts parse, without errors, to the same declarations with every place after the edit moved by it. Null
+ *  otherwise, and for a file with code or text another parser or a compile-time run reads (a `$name` literal, a `#` site, a `compile`
+ *  declaration), which can see a comment. */
+fun bootstrapAnalysisQuietChange(before: string, after: string, path: string): BootstrapAnalysisBodyInsert? {
+    val at = bootstrapAnalysisCommonPrefix(before, after)
+    var tail = 0
+    while (tail < before.size - at && tail < after.size - at && before[before.size - 1 - tail] == after[after.size - 1 - tail]) tail += 1
+    val removed = before.size - at - tail
+    val size = after.size - at - tail
+    val change = BootstrapAnalysisBodyInsert(at, size, at, "", 0, 0, after.slice(at, at + size), removed, before.slice(at, at + removed),
+        true, true)
+    val old = bootstrapLexShared(before)
+    val now = bootstrapLexShared(after)
+    var left = 0
+    var right = 0
+    while (left < old.size && right < now.size) {
+        val start = left == 0 && right == 0
+        val lines = old[left].kind() == BOOTSTRAP_TOKEN_NEWLINE
+        val linesNow = now[right].kind() == BOOTSTRAP_TOKEN_NEWLINE
+        if (lines || linesNow) {
+            while (left < old.size && old[left].kind() == BOOTSTRAP_TOKEN_NEWLINE) left += 1
+            while (right < now.size && now[right].kind() == BOOTSTRAP_TOKEN_NEWLINE) right += 1
+            // A break where there was none separates two tokens, except before the first and after the last.
+            if (lines != linesNow && !start && (left >= old.size || old[left].kind() != BOOTSTRAP_TOKEN_END)) return null
+            continue
+        }
+        val kind = old[left].kind()
+        if (kind != now[right].kind() || kind == BOOTSTRAP_TOKEN_INVALID || kind == BOOTSTRAP_TOKEN_NESTING || kind == BOOTSTRAP_TOKEN_DOLLAR ||
+            kind == BOOTSTRAP_TOKEN_HASH || kind == BOOTSTRAP_TOKEN_COMPILE) return null
+        // Whole on one side of the edit in both texts, so its text is the same.
+        val begin = old[left].begin()
+        val end = old[left].end()
+        val shift = if (end <= at && now[right].begin() == begin) 0 else size - removed
+        if ((shift != 0 || end > at) && begin < at + removed) return null
+        if (now[right].begin() != begin + shift || now[right].end() != end + shift) return null
+        left += 1
+        right += 1
+    }
+    if (left != old.size || right != now.size) return null
+    val was = bootstrapParseWithIdentity(before, path)
+    val parsed = bootstrapParseWithIdentity(after, path)
+    if (was.errors != 0 || was.extensionErrors != 0 || parsed.errors != 0 || parsed.extensionErrors != 0 ||
+        was.diagnostics != parsed.diagnostics || !bootstrapAnalysisQuietTrees(was.actions, parsed.actions, change) ||
+        !bootstrapAnalysisQuietDeclarations(was.declarations, parsed.declarations, change)) return null
+    change
+}
 
 fun bootstrapAnalysisBodyDecimal(text: string): bool {
     if (text.size == 0 || text.size >= 10) return false
@@ -945,6 +1066,39 @@ fun bootstrapAnalysisReplayPendingIn(sites: array<string>, path: string): bool {
     false
 }
 
+private fun bootstrapAnalysisQuietNumber(text: string): int {
+    if (text.size == 0 || text.size > 10) return -1
+    var value = 0
+    for (index in 0 until text.size) {
+        if (text[index] < 48 || text[index] > 57) return -1
+        value = value * 10 + text[index] - 48
+    }
+    value
+}
+
+// The aliases of BootstrapModuleSyntaxInputs: one text for each path, then five for each import (its module first, and last
+// `<contract only>:<exported>:<begin>:<end>`). The edited module's imports move with the edit; the rest is the same.
+private fun bootstrapAnalysisQuietAliases(left: BootstrapModuleSyntaxInputs, right: BootstrapModuleSyntaxInputs, path: string,
+    change: BootstrapAnalysisBodyInsert): bool {
+    val old = left.aliases
+    val now = right.aliases
+    if (old.size != now.size) return false
+    for (index in 0 until old.size) {
+        if (old[index] == now[index]) continue
+        val place = index - left.paths.size
+        if (place < 0 || place % 5 != 4 || old[index - 4] != path) return false
+        val was = old[index].split(":")
+        val here = now[index].split(":")
+        if (was.size != 4 || here.size != 4 || was[0] != here[0] || was[1] != here[1]) return false
+        for (part in 2 .. 3) {
+            val from = bootstrapAnalysisQuietNumber(was[part])
+            val to = bootstrapAnalysisQuietNumber(here[part])
+            if (from < 0 || to < 0 || !bootstrapAnalysisQuietPlace(from, to, change)) return false
+        }
+    }
+    true
+}
+
 fun bootstrapAnalysisReplayInputsAgree(before: BootstrapAnalysisReplayInputs,
     after: BootstrapAnalysisReplayInputs, path: string, change: BootstrapAnalysisBodyInsert, scalar: bool = false): bool {
     val left = before.syntax
@@ -956,13 +1110,14 @@ fun bootstrapAnalysisReplayInputsAgree(before: BootstrapAnalysisReplayInputs,
         bootstrapAnalysisReplayPendingIn(after.pendingSites, path) ||
         !bootstrapAnalysisReplayStrings(left.paths, right.paths) ||
         !bootstrapAnalysisReplayStrings(left.hosts, right.hosts) ||
-        !bootstrapAnalysisReplayStrings(left.aliases, right.aliases) ||
+        !(if (change.quiet) bootstrapAnalysisQuietAliases(left, right, path, change)
+            else bootstrapAnalysisReplayStrings(left.aliases, right.aliases)) ||
         !bootstrapAnalysisReplayStrings(left.expansions, right.expansions)) return false
     var changed = false
     for (index in 0 until left.paths.size) {
         if (left.sources[index] == right.sources[index]) continue
         if (changed || left.paths[index] != path || left.hosts[index] != "") return false
-        if (scalar) {
+        if (scalar || change.quiet) {
             if (!bootstrapAnalysisPreparedScalarChange(left.sources[index], right.sources[index], change)) return false
         } else {
             val prepared = bootstrapAnalysisBodyChange(left.sources[index], right.sources[index])
@@ -971,7 +1126,8 @@ fun bootstrapAnalysisReplayInputsAgree(before: BootstrapAnalysisReplayInputs,
         }
         changed = true
     }
-    changed
+    // (The text up to the last import is not in a prepared source: an edit there that changes no token leaves it as it was.)
+    changed || change.quiet
 }
 
 fun bootstrapAnalysisReplayOccurrence(set: BootstrapAnalysisOccurrenceSet,

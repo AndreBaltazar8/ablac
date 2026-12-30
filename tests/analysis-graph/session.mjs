@@ -3100,6 +3100,8 @@ async function incrementalBodyReplay() {
                 sameReply(actual, expected, method + line);
             }
             await edit(block);
+            // (Taking a comment out changes no token; taking a binding out does.)
+            if (hit && line.trim().startsWith('//')) count++;
             assert.equal(await check('reset ' + line), count);
         };
         for (const before of ['    total = total + 1', '    if (total', '    total\n']) {
@@ -3112,7 +3114,7 @@ async function incrementalBodyReplay() {
         await insert('    total = total + 1', '    val first = 7', false); // already present in the text
         await insert('    total = total + 1', '    val calculated = total + 7', false);
         await insert('        total = total + 3', '        val nested = 1', false);
-        await insert('        total = total + 3', '        // nested', false);
+        await insert('        total = total + 3', '        // nested', true);
         const log = fs.readFileSync(replay.log, 'utf8');
         assert.ok(!/abla-analysis-check.*(?:DIFFERENT|FAILED)/.test(log), log);
     } finally {
@@ -3299,9 +3301,9 @@ async function incrementalUnusedImportReplay() {
         }
         const outside = beforeComment.replace('fun answer: int', '// Document the public answer.\nfun answer: int');
         await edit(outside);
-        await check(outside, hits, 1);
+        await check(outside, ++hits, 1);
         await edit(beforeComment);
-        await check(beforeComment, hits, 1);
+        await check(beforeComment, ++hits, 1);
         const text = original.replace('makeProbe().valueNow()', '0');
         await edit(text);
         await check(text, hits, 3);

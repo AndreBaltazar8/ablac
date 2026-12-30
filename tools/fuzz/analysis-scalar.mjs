@@ -128,7 +128,10 @@ const mainText = 'import "./dep.ab"\nimport "./reader.ab"\n' +
 // Another module's functions (a cross-module call is in the replay's slice) and two plain classes, one a field of the other.
 const libText = 'fun twice(n: int): int = n * 2\nfun less(n: int): int = n - 1\n';
 const depHead = 'import "./lib.ab"\nclass Inner(val k: int, val tag: string)\nclass Pair(val a: int, val b: int, val inner: Inner)\nclass Cell(val a: int, val b: int, val name: string)\n';
-const depText = (functions) => depHead + functions.map((f) => `fun ${f.name}(${f.params}): ${f.result} ${f.body}\n`).join('');
+// One function's documentation, which a quiet edit moves or changes.
+const DOC = '/** Adds both. */';
+const depText = (functions) => depHead + functions.map((f) =>
+    `${f.name === 'answer' ? DOC + '\n' : ''}fun ${f.name}(${f.params}): ${f.result} ${f.body}\n`).join('');
 
 // ---- expressions over a function's parameters
 const paramNames = (f) => f.params.split(', ').map((p) => p.split(': '));
@@ -409,6 +412,25 @@ function writeProject(directory, functions) {
     fs.writeFileSync(path.join(directory, 'dep.ab'), depText(functions));
 }
 
+/** `text` with a comment, blank line or spacing put in or changed at a random place that needs none: no token changes. */
+function quietEdit(text) {
+    const breaks = [...text.matchAll(/\n/g)].map((m) => m.index);
+    const at = pick(breaks);
+    const words = pick(['note', 'x = 1', '"quoted"', 'caf\u00e9', 'fun gone(): int', '/* open']);
+    return pick([
+        () => `// ${words}\n${text}`,
+        () => `\n${text}`,
+        () => text.replace(DOC, `/** ${words.replace('/*', '')} */`),
+        () => text.replace(DOC, DOC + '\n'),
+        () => `${text}// ${words}`,
+        () => `${text.slice(0, at)} // ${words}${text.slice(at)}`,
+        () => `${text.slice(0, at)}\n    // ${words}${text.slice(at)}`,
+        () => `${text.slice(0, at)}\n${text.slice(at)}`,
+        () => `${text.slice(0, at)}  \t\r${text.slice(at)}`,
+        () => { const s = pick([...text.matchAll(/ \* | \+ |, /g)].map((m) => m.index)); return `${text.slice(0, s)} /* ${words.replace('/*', '')} */${text.slice(s)}`; },
+    ])();
+}
+
 /** The seed's edit sequence: each step the whole text of dep.ab or provider.ab. */
 function makeSteps(project, count) {
     const original = initialFunctions();
@@ -416,6 +438,13 @@ function makeSteps(project, count) {
     let provider = providerInitial;
     const steps = [];
     for (let i = 0; i < count; i++) {
+        // now and then a quiet edit of the text as it stands, and its undoing
+        if (steps.length > 0 && chance(0.15)) {
+            const held = depText(functions);
+            for (const [text, label] of [[held, 'as it was'], [quietEdit(held), 'quiet'], [held, 'quiet undone']]) {
+                if (steps[steps.length - 1].text !== text) steps.push({ file: path.join(project, 'dep.ab'), text, label, family: 'quiet' });
+            }
+        }
         const kind = random();
         if (kind < 0.12) {
             provider = pick(['fun later(): int = 7\n', 'fun later(): int = 8\n', 'fun later(): int = 2+2\n', 'fun later(): i32 = i32(7)\n',

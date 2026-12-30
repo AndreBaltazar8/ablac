@@ -11,3 +11,9 @@ if [[ -n ${2:-} ]]; then export ANALYSIS_TEST_SHARD=$2; fi
 [[ $compiler == /* ]] || compiler="$PWD/$compiler"
 cd "$root"
 ABLA_SYSROOT="$root" ABLA_COMPILE_EVAL=jit node tests/analysis-graph/session.mjs "$compiler"
+# Edits that change no token, with the first half.
+if [[ ${ANALYSIS_TEST_SHARD:-1/1} == 1/* && -z ${ANALYSIS_TEST_FILTER:-} ]]; then
+    quiet=$(mktemp -d /tmp/analysis-quiet.XXXXXX)
+    trap 'rm -rf "$quiet"' EXIT
+    ABLA_SYSROOT="$root" ABLA_COMPILE_EVAL=jit node tests/analysis-graph/quiet.mjs "$compiler" "$quiet/work"
+fi
