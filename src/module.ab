@@ -1821,16 +1821,38 @@ fun bootstrapLiteralImportCurrent(rootManifest: string, dependency: BootstrapPac
 // program contains, so when it pins this very dependency and the module's copy
 // is the same revision and digest, or missing, the project's copy is the one to
 // load: installed and hash checked for this build, and covered by its grants. A
-// copy at another revision is left for the lock diagnostic.
-private fun bootstrapProjectPackageImport(rootManifest: string, entry: string, dependency: BootstrapPackageDependency,
-    imported: string): string {
+// copy at another revision is left for the lock diagnostic, and a missing one
+// whose own lock names another revision stays missing.
+private fun bootstrapProjectPackageImport(rootManifest: string, entry: string, identity: string,
+    dependency: BootstrapPackageDependency, imported: string): string {
     if (rootManifest == "" || rootManifest == "-") return imported
     if (imported != "" && !bootstrapLiteralImportCurrent(rootManifest, dependency, imported)) return imported
     // Found from the entry, so it is spelled as in the project's own imports of it: one module, not two.
     val own = bootstrapPackageImportHook(entry, "package/${dependency.name}")
     if (own == "" || bootstrapUnusedImportAbsolute(own) == bootstrapUnusedImportAbsolute(imported) ||
         !bootstrapLiteralImportCurrent(rootManifest, dependency, own)) return imported
+    if (imported == "" && !bootstrapImporterLockAgrees(rootManifest, identity, dependency.name)) return imported
     own
+}
+
+// Whether the nearest abla.lock at or above the module `identity` pins package `name` as the project's does, or not at all.
+private fun bootstrapImporterLockAgrees(rootManifest: string, identity: string, name: string): bool {
+    val project = Path(bootstrapUnusedImportAbsolute(rootManifest)).parent()
+    var directory = Path(bootstrapUnusedImportAbsolute(identity)).parent()
+    while (!directory.child("abla.lock").info().isFile()) {
+        val above = directory.parent()
+        if (above.text == directory.text) return true
+        directory = above
+    }
+    if (directory.text == project.text) return true
+    val theirs = bootstrapPackageReadLock(directory.child("abla.lock").text)
+    if (!theirs.valid) return false
+    val index = bootstrapPackageLockIndex(theirs.packages, name)
+    if (index < 0) return true
+    val ours = bootstrapPackageReadLock(project.child("abla.lock").text)
+    val row = bootstrapPackageLockIndex(ours.packages, name)
+    row >= 0 && ours.packages[row].revision == theirs.packages[index].revision &&
+        ours.packages[row].digest == theirs.packages[index].digest && ours.packages[row].source == theirs.packages[index].source
 }
 
 // A test can import a package outside the graph that package update visits.
@@ -7941,8 +7963,8 @@ class BootstrapModuleGraph(
                                 snapshot.discovery, false, 0, identity, edge.begin, edge.end
                             )
                     if (provider.errors == 0) {
-                        var imported = bootstrapProjectPackageImport(this.index.remapRoot, this.index.entryPath, provider.dependency,
-                            bootstrapPackageImportHook(identity, "package/${provider.dependency.name}"))
+                        var imported = bootstrapProjectPackageImport(this.index.remapRoot, this.index.entryPath, identity,
+                            provider.dependency, bootstrapPackageImportHook(identity, "package/${provider.dependency.name}"))
                         var subpathDiagnostic = ""
                         // On every route, not only the editor's: the import names the package its lock row describes
                         // (all six fields) and the copy's markers are that row's (PROVIDER-LOCK).

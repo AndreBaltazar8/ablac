@@ -333,8 +333,9 @@ async function nestedPackageLocks() {
         }
         update(app);
         await check(null);
+        // Both locks name one revision and digest: the root project's own checked copy serves the nested one too.
         fs.unlinkSync(path.join(copy, 'digest'));
-        await check('missing');
+        await check(null);
         install(app);
         await check(null);
         const second = fs.readFileSync(lock, 'utf8');
