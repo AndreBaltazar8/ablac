@@ -23,12 +23,14 @@ out=build/libc-functions
 rm -rf "$out"
 mkdir -p "$out"
 # string.ab, and what imports it (format.ab, stdio.ab, fortify.ab), cannot be in an ordinary program: their exported C symbols clash with the
-# runtime's. The qsort, fortify, format-aarch64, wctype, pthread-keys, atexit and affinity programs are built against copies of the library without the @export lines.
+# runtime's. The qsort, fortify, format-aarch64, wctype, pthread-keys, atexit, affinity and stack-chk-fail programs are built against copies of the library without the @export lines.
+# stackprot.ab imports process.ab. Exporting its syscall wrapper also retains
+# the static compiler's RV64-only syscall in an unoptimized host program.
 mkdir -p "$out/libc"
 for file in src/static_libc/*.ab; do sed '/^@export/d' "$file" > "$out/libc/${file##*/}"; done
 source_of() {
     case $1 in
-        qsort|fortify|format-aarch64|wctype|pthread-keys|atexit|affinity) sed 's|"\.\./\.\./\.\./src/static_libc/|"./libc/|' "tests/cases/libc-$1/main.ab" > "$out/$1-main.ab"; echo "$out/$1-main.ab" ;;
+        qsort|fortify|format-aarch64|wctype|pthread-keys|atexit|affinity|stack-chk-fail) sed 's|"\.\./\.\./\.\./src/static_libc/|"./libc/|' "tests/cases/libc-$1/main.ab" > "$out/$1-main.ab"; echo "$out/$1-main.ab" ;;
         *) echo "tests/cases/libc-$1/main.ab" ;;
     esac
 }
