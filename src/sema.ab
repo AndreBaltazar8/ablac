@@ -12046,6 +12046,8 @@ fun bootstrapNamedBorrowOriginal(
         children)
 }
 
+class BootstrapStorageDefinition(val source: string, val begin: int, val end: int)
+
 class BootstrapAnalyzer(
     val symbols: array<BootstrapSymbol>,
     var symbolSlots: array<int>,
@@ -12278,6 +12280,7 @@ class BootstrapAnalyzer(
     // this analyzer has explained.
     val moduleImports: BootstrapModuleImports = bootstrapModuleImportsNow(),
     val clashesExplained: Map<string, int> = Map(),
+    val storageDefinitions: Map<string, BootstrapStorageDefinition> = Map(),
     // Whether the last `if` inferred ends its then (else) branch in a call
     // of type `never` (bootstrapBranchEndsInCall): code after it narrows as
     // after a `return` there.
@@ -23188,6 +23191,7 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
             return
         }
     }
+    var linkName = ""
     val start = if (symbol || sectionBytes) 0 else 1
     val end = if (aligned) 3 else args.size
     for (i in start until end) {
@@ -23196,6 +23200,7 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
             analyzer.failAtOffset(if (table) "storage.section" else "storage.text", args[i].begin)
             return
         }
+        if (i == 1) linkName = text.text
     }
     if (aligned) {
         val n = bootstrapStaticInteger(analyzer, args[3], 0)
@@ -23203,6 +23208,19 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
             else bootstrapStorageRuntimeOperand(analyzer, args[3])) {
             analyzer.failAtOffset("storage.alignment", args[3].begin)
         }
+    }
+    // A reference to a linker symbol does not define storage. Inference
+    // can revisit a definition, so compare source sites, not visits.
+    if (linkName == "") return
+    val arg = args[1]
+    val source = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
+    val prior = analyzer.storageDefinitions.get(linkName)
+    if (prior == null) {
+        analyzer.storageDefinitions.set(linkName, BootstrapStorageDefinition(source, arg.begin, arg.end))
+    } else if (prior.source != source || prior.begin != arg.begin) {
+        analyzer.headline("This link name already defines storage. Choose a different name for the second definition.")
+        analyzer.failAtOffset("symbol.storage-duplicate", arg.begin)
+        analyzer.noteRelated("The first definition is here.", prior.source, prior.begin, prior.end)
     }
 }
 

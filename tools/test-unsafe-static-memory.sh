@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS
 
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 compiler=${1:-$project_root/build/ablac}
@@ -144,3 +145,69 @@ for mode in optimized fast; do
 done
 
 echo 'unsafe static memory BSS lowering passed'
+
+# A definition is identified by its source site, not by how often it is
+# reached. Different sites cannot specify the same object name, even
+# across sections or across kinds of static storage.
+storage="$output_directory/storage"
+mkdir -p "$storage"
+cat > "$storage/first.ab" <<'ABLA'
+import "abla/unsafe/memory/raw"
+val first = nativeInternalSectionBytes("A", "sharedCell", ".a", 1)
+ABLA
+for second in 'nativeInternalSectionBytes("B", "sharedCell", ".b", 1)' \
+    'nativeInternalSectionU32s([5], "shared" + "Cell", ".b")' \
+    'nativeInternalLinkedStaticAllocate(8, "sharedCell")' \
+    'nativeLinkedStaticAllocate(8, "sharedCell")' \
+    'nativeLinkedThreadLocalAllocate(8, "sharedCell")' \
+    'nativeSectionLinkedThreadLocalAllocate(8, "sharedCell", ".tdata", 8)' \
+    'nativeInternalSectionThreadLocalAllocate(8, "sharedCell", ".tbss", 8)'; do
+    cat > "$storage/second.ab" <<ABLA
+import "./first.ab"
+import "abla/unsafe/memory/raw"
+val other = $second
+fun main: int = if (first == other) 1 else 0
+ABLA
+    for mode in check 'build --fast' build; do
+        if "$compiler" $mode "$storage/second.ab" >"$storage/log" 2>&1; then
+            echo "duplicate storage accepted: $mode $second" >&2
+            exit 1
+        fi
+        grep -Fq 'This link name already defines storage' "$storage/log" &&
+            grep -Eq '^  --> .*second.ab:3:' "$storage/log" &&
+            grep -Fq 'note: The first definition is here.' "$storage/log" &&
+            grep -Eq '^  --> .*first.ab:2:' "$storage/log" || { cat "$storage/log" >&2; exit 1; }
+    done
+done
+cat > "$storage/repeat.ab" <<'ABLA'
+import "abla/unsafe/memory/raw"
+trusted fun cell(): int = nativeInternalSectionBytes("A", "sharedCell", ".a", 1)
+fun main: int = if (cell() == cell()) 0 else 1
+ABLA
+"$compiler" check "$storage/repeat.ab"
+for mode in fast release; do
+    flags=()
+    if [[ $mode == fast ]]; then flags=(--fast); fi
+    "$compiler" build ${flags[@]+"${flags[@]}"} "$storage/repeat.ab" -o "$storage/repeat"
+    "$storage/repeat"
+done
+
+# Each instance has its own analysis identity, but the definition is at
+# one site in the generic's file, including when imported by another file.
+cat > "$storage/table.ab" <<'ABLA'
+import "abla/unsafe/memory/raw"
+trusted fun <T> table(value: T): int = nativeInternalSectionU32s([5], "tableWords", ".words")
+ABLA
+for scope in local imported; do
+    if [[ $scope == local ]]; then
+        cp "$storage/table.ab" "$storage/instances.ab"
+    else
+        echo 'import "./table.ab"' > "$storage/instances.ab"
+    fi
+    echo 'fun main: int = if (table(1) == table("text")) 0 else 1' >> "$storage/instances.ab"
+    "$compiler" check "$storage/instances.ab"
+    for mode in 'build --fast' build; do
+        "$compiler" $mode "$storage/instances.ab" -o "$storage/instances"
+        "$storage/instances"
+    done
+done
