@@ -14,14 +14,15 @@ mkdir -p "$out"
 "$compiler" build "$cases/valid.ab" --fast -o "$out/valid"
 "$out/valid"
 
-for case in local preview-local transitive/main tag-next-line cycle/main; do
+for case in local preview-local transitive/main tag-next-line cycle/main \
+    names/long-first names/short-first names/local names/helper names/sql; do
     output="$out/${case//\//-}"
     "$compiler" build "$cases/$case.ab" --fast -o "$output"
     "$output"
 done
 
 # A boundary's lookups go through an index of the declarations: it must have the ones of files collected after the provider registered.
-for case in valid local preview-local transitive/main cycle/main; do
+for case in valid local preview-local transitive/main cycle/main names/long-first names/short-first names/local names/helper names/sql; do
     log="$out/index-${case//\//-}.log"
     ABLA_EVAL_INDEX_CHECK=1 "$compiler" build "$cases/$case.ab" --fast --no-cache -o "$out/indexed" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
     if grep -F 'eval.index-check' "$log" >&2; then

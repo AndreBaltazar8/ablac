@@ -24,6 +24,7 @@ import "parser.ab"
 import "discovery_cache.ab"
 import "lexer.ab"
 import "ct_native.ab"
+import "ct_portable_extern.ab"
 import "sema.ab"
 import "prelude.ab"
 import "simd_types.ab"
@@ -6852,12 +6853,96 @@ class BootstrapRawImportFrame(
     val source: string,
     var nextRegistration: int,
     val pending: array<string> = [],
-    val local: Map<string, BootstrapRawBoundaryBinding> = Map(),
-    var declarations: array<BootstrapDeclaration> = [],
+    val local: Map<string, BootstrapRawRegistration> = Map(),
+    // The file itself up to its last registration (one entry), and the names of its own providers' boundaries (one entry).
+    val own: array<BootstrapModuleSnapshot> = [],
+    val names: array<BootstrapRawNames> = [],
     var resolved: int = 0
 )
 
-class BootstrapRawPreviewSource(val path: string, val source: string, val host: string)
+class BootstrapRawPreviewSource(val path: string, val source: string, val host: string, val chunks: array<BootstrapRawChunk>)
+
+class BootstrapRawRegistration(val path: string, val registration: BootstrapSubparserRegistration)
+
+/** What boundaries look names up in: the declarations of `files` files, and by file and provider the boundary's name when it is not the one
+ *  its source has. */
+class BootstrapRawNames(
+    val files: int,
+    val declarations: array<BootstrapDeclaration>,
+    val context: BootstrapEvalContext,
+    val boundaries: Map<string, string>
+)
+
+/** Whether two of `files` declare one name, other than one foreign function (abla/text and abla/json each have the same private extern). */
+fun bootstrapRawNamesClash(files: array<BootstrapModuleSnapshot>): bool {
+    val owners: Map<string, int> = Map()
+    val ownerFiles: array<int> = []
+    val ownerPlaces: array<int> = []
+    for (index in 0 until files.size) {
+        val declarations = files[index].discovery.declarations
+        for (place in 0 until declarations.size) {
+            val declaration = declarations[place]
+            if (bootstrapModuleShadowable(declaration)) {
+                val owner = owners.get(declaration.name)
+                if (owner == null) {
+                    owners.set(declaration.name, ownerFiles.size)
+                    ownerFiles.append(index)
+                    ownerPlaces.append(place)
+                } else if (ownerFiles[owner] != index && !bootstrapCtSameExtern(
+                    files[ownerFiles[owner]].discovery.declarations[ownerPlaces[owner]], declaration
+                )) return true
+            }
+        }
+    }
+    false
+}
+
+/** The declarations of `files` as one list. Where two files declare one name, each is first prepared as the graph prepares its modules, so a
+ *  private name is its file's alone and a public one is the declaration that file would mean. `edges` are their imports. */
+fun bootstrapRawNamesOf(files: array<BootstrapModuleSnapshot>, edges: array<BootstrapModuleAlias>, var state: BootstrapModuleState): BootstrapRawNames {
+    val declarations: array<BootstrapDeclaration> = []
+    val boundaries: Map<string, string> = Map()
+    if (!bootstrapRawNamesClash(files)) {
+        for (file in files) for (declaration in file.discovery.declarations) declarations.append(declaration)
+        return BootstrapRawNames(files.size, declarations, bootstrapEvalContext(declarations), boundaries)
+    }
+    val aliases: array<BootstrapModuleAlias> = []
+    for (edge in edges) {
+        aliases.append(BootstrapModuleAlias(
+            edge.importer, state.exposedTarget(edge.target), edge.alias, false, edge.begin, edge.end, edge.exported, edge.written
+        ))
+    }
+    // The graph records its own rewrites of these files later: the ones made here go again.
+    val rewrites = bootstrapSourceRewrites
+    val scratch: array<BootstrapSourceRewrite> = []
+    for (rewrite in rewrites) scratch.append(rewrite)
+    bootstrapSourceRewrites = scratch
+    var summary = bootstrapAliasSummary(aliases, files, Map())
+    val shadows = bootstrapModuleShadows(aliases, files, summary, files.size)
+    val prepared: array<BootstrapParseResult> = []
+    var parses: Map<string, BootstrapModuleHeldParse>? = null
+    for (file in files) {
+        prepared.append(bootstrapPrepareModuleSnapshot(file, aliases, files, shadows, summary, false, parses).discovery)
+    }
+    bootstrapSourceRewrites = rewrites
+    for (discovery in prepared) for (declaration in discovery.declarations) declarations.append(declaration)
+    for (index in 0 until files.size) {
+        if (bootstrapActionsRegisterSubparser(prepared[index].actions, true)) {
+            val registry = bootstrapBuildSubparserRegistry(BootstrapParseResult(
+                declarations, prepared[index].actions, 0, 0, [], [], ""
+            ))
+            for (registration in registry.registrations) {
+                boundaries.set("${files[index].path}\n${registration.name}", registration.rawBoundary)
+            }
+        }
+    }
+    BootstrapRawNames(files.size, declarations, bootstrapEvalContext(declarations), boundaries)
+}
+
+fun bootstrapRawFile(
+    path: string, source: string, host: string, chunks: array<BootstrapRawChunk>, discovery: BootstrapParseResult
+): BootstrapModuleSnapshot =
+    BootstrapModuleSnapshot(path, source, [], 0, true, source.size, 0, 0, 0, discovery, chunks, host)
 
 class BootstrapRawImportScope(
     val syntaxOnly: bool,
@@ -6865,9 +6950,12 @@ class BootstrapRawImportScope(
     val overlaySources: array<string>,
     // The graph's own state: an imported file is read through it, once a build, as the graph reads it (IMPORT-PASS-CHANGE).
     val state: BootstrapModuleState,
-    val bindings: Map<string, BootstrapRawBoundaryBinding> = Map(),
+    val bindings: Map<string, BootstrapRawRegistration> = Map(),
     val seen: Map<string, bool> = Map(),
-    val declarations: array<BootstrapDeclaration> = [],
+    // The collected files, their imports, and the names of their providers' boundaries (one entry).
+    val files: array<BootstrapModuleSnapshot> = [],
+    val edges: array<BootstrapModuleAlias> = [],
+    val names: array<BootstrapRawNames> = [],
     val frames: array<BootstrapRawImportFrame> = [],
     val pendingDeclarations: array<BootstrapRawPreviewSource> = [],
     var collectingDeclarations: bool = false
@@ -6878,18 +6966,26 @@ class BootstrapRawImportScope(
         if (this.collectingDeclarations) return
         this.collectingDeclarations = true
         for (pending in this.pendingDeclarations) {
-            val discovery = bootstrapModuleDiscovery(pending.source, pending.path, pending.host)
-            for (declaration in discovery.declarations) {
-                this.declarations.append(declaration)
-            }
+            this.files.append(bootstrapRawFile(
+                pending.path, pending.source, pending.host, pending.chunks,
+                bootstrapModuleDiscovery(pending.source, pending.path, pending.host)
+            ))
         }
         this.pendingDeclarations.truncate(0)
+    }
+
+    fun addImport(path: string, edge: BootstrapImportEdge): string {
+        val target = bootstrapResolveImport(path, edge.source)
+        this.edges.append(BootstrapModuleAlias(path, target, edge.alias, false, edge.begin, edge.end, edge.exported, edge.source))
+        target
     }
 
     fun addRegistrations(path: string, discovery: BootstrapParseResult, frame: int): void {
         if (this.syntaxOnly && !bootstrapEditorExpandsSubparsersOf(path)) return
         if (!bootstrapActionsRegisterSubparser(discovery.actions, true)) return
-        val declarations = if (frame >= 0) this.frames[frame].declarations else this.declarations
+        val declarations: array<BootstrapDeclaration> = []
+        for (file in this.files) for (declaration in file.discovery.declarations) declarations.append(declaration)
+        if (frame >= 0) for (declaration in discovery.declarations) declarations.append(declaration)
         val registry = bootstrapBuildSubparserRegistry(BootstrapParseResult(
             declarations, discovery.actions, discovery.errors, discovery.extensionErrors,
             [], [], discovery.diagnostics
@@ -6901,9 +6997,7 @@ class BootstrapRawImportScope(
                     registration.name, registration.handler,
                     if (frame >= 0) registration.availableFrom else -1, registration.rawBoundary
                 )
-                val binding = BootstrapRawBoundaryBinding(
-                    visible, declarations, []
-                )
+                val binding = BootstrapRawRegistration(path, visible)
                 if (frame >= 0) this.frames[frame].local.set(registration.name, binding)
                 else this.bindings.set(registration.name, binding)
             }
@@ -6931,8 +7025,10 @@ class BootstrapRawImportScope(
             }
         }
         if (source == "") return
+        var chunks: array<BootstrapRawChunk> = []
         val host = if (bootstrapMayUseRawProvider(source)) {
             val plan = bootstrapRawScanImportFrame(scope, path, source)
+            chunks = plan.chunks
             if (plan.sites.size > 0) bootstrapRawHostSource(
                 source, plan.chunks, BootstrapSourceRewrite("", [], [], [], [])
             ) else ""
@@ -6940,23 +7036,39 @@ class BootstrapRawImportScope(
         val edges = if (reuse && host == "") scanned else bootstrapScanImports(if (host == "") source else host).edges
         for (edge in edges) {
             if (!edge.provider && !edge.contractOnly) {
-                this.collect(scope, bootstrapResolveImport(path, edge.source))
+                this.collect(scope, this.addImport(path, edge))
             }
         }
         if (!this.collectingDeclarations && source.indexOf("compilerRegisterSubparser") < 0) {
-            this.pendingDeclarations.append(BootstrapRawPreviewSource(path, source, host))
+            this.pendingDeclarations.append(BootstrapRawPreviewSource(path, source, host, chunks))
             return
         }
         val discovery = bootstrapModuleDiscovery(source, path, host)
         if (!this.collectingDeclarations && !bootstrapActionsRegisterSubparser(discovery.actions, true)) {
-            this.pendingDeclarations.append(BootstrapRawPreviewSource(path, source, host))
+            this.pendingDeclarations.append(BootstrapRawPreviewSource(path, source, host, chunks))
             return
         }
         this.materializeDeclarations()
-        for (declaration in discovery.declarations) {
-            this.declarations.append(declaration)
-        }
+        this.files.append(bootstrapRawFile(path, source, host, chunks, discovery))
         this.addRegistrations(path, discovery, -1)
+    }
+
+    // The binding of a site: the files imported after the provider registered are known by then.
+    fun bind(registered: BootstrapRawRegistration, frame: int): BootstrapRawBoundaryBinding {
+        val files: array<BootstrapModuleSnapshot> = []
+        for (file in this.files) files.append(file)
+        if (frame >= 0) for (file in this.frames[frame].own) files.append(file)
+        val known = if (frame >= 0) this.frames[frame].names else this.names
+        if (known.size == 0 || known[0].files != files.size || known[0].context.graph != bootstrapEvalGraphSerial) {
+            known.truncate(0)
+            known.append(bootstrapRawNamesOf(files, this.edges, this.state))
+        }
+        val registration = registered.registration
+        val boundary = known[0].boundaries.get("${registered.path}\n${registration.name}") ?? registration.rawBoundary
+        BootstrapRawBoundaryBinding(
+            BootstrapSubparserRegistration(registration.name, registration.handler, registration.availableFrom, boundary),
+            known[0].declarations, known[0].context
+        )
     }
 
     fun lookup(scope: int, frame: int, name: string, begin: int): BootstrapRawBoundaryBinding? {
@@ -6973,21 +7085,20 @@ class BootstrapRawImportScope(
                 next = source.indexOf("compilerRegisterSubparser", next + 1)
             }
             this.frames[frame].nextRegistration = next
-            val discovery = bootstrapModuleDiscovery(bootstrapRawPlanPrefix(begin), path)
+            val prefix = bootstrapRawPlanPrefix(begin)
+            val discovery = bootstrapModuleDiscovery(prefix, path)
             if (bootstrapActionsRegisterSubparser(discovery.actions, true)) {
                 this.materializeDeclarations()
-                // (A new array: a boundary being evaluated has the one before.)
-                val declarations: array<BootstrapDeclaration> = []
-                for (declaration in this.declarations) declarations.append(declaration)
-                for (declaration in discovery.declarations) declarations.append(declaration)
-                this.frames[frame].declarations = declarations
+                this.frames[frame].own.truncate(0)
+                this.frames[frame].own.append(bootstrapRawFile(path, prefix, "", [], discovery))
+                this.frames[frame].names.truncate(0)
                 this.addRegistrations(path, discovery, frame)
             }
         }
         val imported = this.bindings.get(name)
-        if (imported != null) return imported
+        if (imported != null) return this.bind(imported, -1)
         val local = this.frames[frame].local.get(name)
-        if (local != null && local.registration.availableFrom <= begin) return local
+        if (local != null && local.registration.availableFrom <= begin) return this.bind(local, frame)
         return null
     }
 
@@ -6996,7 +7107,7 @@ class BootstrapRawImportScope(
         val scan = bootstrapScanImportsWithIdentity(this.frames[frame].source, path, begin)
         for (edge in scan.edges) {
             if (!edge.provider && !edge.contractOnly) {
-                this.frames[frame].pending.append(bootstrapResolveImport(path, edge.source))
+                this.frames[frame].pending.append(this.addImport(path, edge))
             }
         }
     }
