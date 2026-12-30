@@ -57,6 +57,7 @@ import "release_runtime.ab"
 import "wasm_panic.ab"
 import "wasm_heap.ab"
 import "abla/process/exit"
+import "abla/process/time"
 import "sema.ab"
 import "abla/sys/linux"
 import "ir.ab"
@@ -6959,7 +6960,14 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         } else {
             failureKind = "compiler"
             val diagnostics = bootstrapEntryDiagnostics(compilation.diagnostics, sourcePath)
-            if (bootstrapBuildDiagnosticsKept) {
+            if (moduleState.watchPrepares) {
+                // A second write may supersede this generation before the
+                // build finishes. Serve checks its inputs before reporting.
+                moduleState.serveDiagnostics = diagnostics + bootstrapCompilationFailedLine(
+                    compilation.parserErrors, compilation.extensionErrors,
+                    compilation.semanticErrors, compilation.irErrors, compilation.errors
+                )
+            } else if (bootstrapBuildDiagnosticsKept) {
                 bootstrapBuildDiagnostics = "$bootstrapBuildDiagnostics$diagnostics"
             } else {
                 linuxPrintStandardError(diagnostics)
@@ -8438,11 +8446,19 @@ fun bootstrapServe(sourcePath: string): int {
 // the build then counts as a change.
 fun bootstrapServeWatch(modules: array<Path>, state: BootstrapModuleState): FileWatch {
     val revisions: array<int> = []
+    val paths: array<Path> = []
     for (module in modules) {
+        paths.append(module)
         val known = state.snapshotIndex.get(module.text)
         revisions.append(if (known == null) module.revision() else state.snapshots[known].revision)
     }
-    FileWatch(modules, revisions)
+    // Missing imports have no graph node. Keep the failed lookup (revision
+    // zero), even if the file appeared while we were building.
+    for (missing in state.missingServeImports) {
+        paths.append(Path(missing))
+        revisions.append(0)
+    }
+    FileWatch(paths, revisions)
 }
 
 // A generation's executable and the files its build left beside it.
@@ -8475,6 +8491,54 @@ trusted fun bootstrapServeRemoveAbandoned(): void {
     return
 }
 
+// A serve generation owns this queue only while waiting, after starting its
+// child and before building the next generation. Close-on-exec as well.
+// Watch close-write on the inputs themselves: a directory-wide write watch
+// would wake the compiler on every append to a neighbouring log. Directory
+// watches catch rename saves, deletions and creation of a missing input.
+private trusted fun bootstrapServeQueue(watcher: FileWatch): int {
+    if (ablaHostIsMacOS() || linuxHostIsWindows()) return -1
+    val queue = linuxSyscall1(294, 2048 | 524288) // inotify_init1(NONBLOCK | CLOEXEC)
+    if (queue < 0) return -1
+    val directories = bootstrapStringSet()
+    for (file in watcher.paths) {
+        val parent = file.parent().text
+        if (!directories.contains(parent)) {
+            directories.add(parent)
+            // MOVED_FROM, MOVED_TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF
+            if (linuxSyscall3(254, queue, nativeCStringAddress(parent),
+                64 | 128 | 256 | 512 | 1024 | 2048) < 0) {
+                linuxSyscall1(3, queue)
+                return -1
+            }
+        }
+        if (file.exists() && linuxSyscall3(254, queue, nativeCStringAddress(file.text), 8) < 0) {
+            linuxSyscall1(3, queue)
+            return -1
+        }
+    }
+    queue
+}
+
+private trusted fun bootstrapServeClose(queue: int): void {
+    if (queue >= 0) linuxSyscall1(3, queue)
+    return
+}
+
+// A wakeup is only a hint. Even overflow and lost watches take the revision
+// check below. Read one batch at a time so an unending burst cannot starve it.
+private trusted fun bootstrapServeWake(queue: int, milliseconds: int): bool {
+    val poll = nativeByteBuffer(8)
+    poll.storeI64(0, queue + 4294967296) // pollfd, POLLIN
+    val ready = linuxSyscall3(7, nativePointerAddress(poll.pointerAt(0)), 1, milliseconds)
+    poll.close()
+    if (ready <= 0) return false
+    val batch = nativeByteBuffer(16384)
+    linuxSyscall3(0, queue, nativePointerAddress(batch.pointerAt(0)), batch.capacity)
+    batch.close()
+    true
+}
+
 fun bootstrapServeWithEmitter(
     sourcePath: string,
     emitObject: (string, string) -> int,
@@ -8486,12 +8550,17 @@ fun bootstrapServeWithEmitter(
     var started = 0
     bootstrapServeRemoveAbandoned()
     var watcher = watchFile(Path(sourcePath))
+    var queue = -1
+    var scanAt = 0
     val moduleState = bootstrapModuleState()
     moduleState.watchPrepares = true
     val irCache = bootstrapIrCacheState()
     var rebuild = true
     while (true) {
         if (rebuild) {
+            bootstrapServeClose(queue)
+            moduleState.missingServeImports.clear()
+            moduleState.serveDiagnostics = ""
             // The import scan and sema repopulate these even for held parses.
             // A use in an earlier generation must not hide a new unused import.
             bootstrapImportUses = Map()
@@ -8532,20 +8601,48 @@ fun bootstrapServeWithEmitter(
                 child = linuxCommand(outputPath).start()
                 running = true
                 started = generation - 1
+                queue = bootstrapServeQueue(watcher)
                 linuxPrintStandardError(
                     "reloaded generation $generation; modules: ${build.refreshedModules} refreshed, ${build.reusedModules} reused; parsed: ${build.refreshedParsedModules} refreshed, ${build.reusedParsedModules} reused; lowered: ${build.refreshedLoweredFunctions} refreshed, ${build.reusedLoweredFunctions} reused; objects: ${build.refreshedNativePartitions} refreshed, ${build.reusedNativePartitions} reused\n"
                 )
             } else {
+                queue = bootstrapServeQueue(watcher)
+                if (moduleState.serveDiagnostics != "") {
+                    // Editors may close a truncated file and reopen it to
+                    // append. Give errors alone a short grace period.
+                    if (!watcher.changed() && queue >= 0) bootstrapServeWake(queue, 60)
+                    if (watcher.changed()) continue
+                    linuxPrintStandardError(moduleState.serveDiagnostics)
+                }
                 linuxPrintStandardError(
                     "reload rejected; previous generation remains active\n"
                 )
             }
-            rebuild = false
+            // Catch edits between reading a module and arming the new watch.
+            scanAt = monotonicMilliseconds() + 1000
+            rebuild = watcher.changed()
+            if (rebuild) continue
         }
-        linuxSleep(200)
+        var scan = queue < 0
+        if (queue < 0) linuxSleep(200)
+        else {
+            // Keep reaping exited children. On silent mounts, check all
+            // revisions at least once a second even under unrelated events.
+            val remaining = scanAt - monotonicMilliseconds()
+            val wait = if (remaining <= 0) 0 else if (remaining < 200) remaining else 200
+            if (bootstrapServeWake(queue, wait)) {
+                var rounds = 0
+                while (rounds < 10 && bootstrapServeWake(queue, 10)) rounds += 1
+                scan = true
+            }
+            if (monotonicMilliseconds() >= scanAt) {
+                scan = true
+                scanAt = monotonicMilliseconds() + 1000
+            }
+        }
         // A program that ended is waited for now, not when the next generation replaces it.
         if (running && linuxWaitProcess(child.process, true).output != "pending") running = false
-        if (watcher.changed()) rebuild = true
+        if (scan && watcher.changed()) rebuild = true
     }
     0
 }

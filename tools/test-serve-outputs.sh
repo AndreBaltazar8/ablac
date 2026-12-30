@@ -114,3 +114,10 @@ fi
 printf 'import "abla/io"\nfun main { println("slow-b") }\n' > "$test_directory/slow/app.ab"
 wait_for "$test_directory/slow/stdout.txt" 'slow-b'
 echo 'serve outputs: each serve runs its own build'
+
+if [[ $(uname -s) == Linux ]]; then
+    mkdir "$test_directory/events"
+    (cd "$test_directory/events"
+     ABLA_SYSROOT="$project_root" ABLA_CACHE_DIR="$project_root/build/.abla-cache" \
+        node "$project_root/tools/test-serve-events.mjs" "$compiler")
+fi
