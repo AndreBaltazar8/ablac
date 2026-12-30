@@ -103,9 +103,7 @@ fun BufferedTextWriter.isHealthy(): bool = !this.failed
 // Same intrinsic as abla/bytes, without pulling its API into console programs.
 private noescape extern:"intrinsic" fun ablaByteChunksJoin(chunks: array<string>, byteCount: int): string
 
-private fun writerOutput(chunks: array<string>): string {
-    if (chunks.size == 1) return chunks[0]
-    if (chunks.size == 2) return chunks[0] + chunks[1]
+private fun writerCopyLength(chunks: array<string>): int {
     // Flatten batches of small writes, including a final line crossing
     // the default file writer's 64 KiB threshold. Keep large ropes lazy.
     // Count from the chunks since callers can set bufferedBytes directly.
@@ -115,8 +113,14 @@ private fun writerOutput(chunks: array<string>): string {
             length += chunk.size
             if (length > 131072) break
         }
-        if (length <= 131072) return ablaByteChunksJoin(chunks, length)
+        if (length <= 131072) return length
     }
+    -1
+}
+
+private fun writerOutput(chunks: array<string>): string {
+    if (chunks.size == 1) return chunks[0]
+    if (chunks.size == 2) return chunks[0] + chunks[1]
     var output = ""
     for (chunk in chunks) output = "$output$chunk"
     output
@@ -126,11 +130,13 @@ private fun writerOutput(chunks: array<string>): string {
 fun BufferedTextWriter.flush(): bool {
     var success = !this.failed
     if (success && this.bufferedBytes > 0) {
-        val output = writerOutput(this.chunks)
+        val length = writerCopyLength(this.chunks)
+        val output = if (length >= 0) ablaByteChunksJoin(this.chunks, length) else writerOutput(this.chunks)
         val outputSink = this.sink
         success = outputSink(output)
         if (success) {
-            this.chunks = []
+            // Only the flat join copies all bytes before calling the sink.
+            if (length >= 0) this.chunks.truncate(0) else this.chunks = []
             this.bufferedBytes = 0
         } else {
             this.failed = true
@@ -150,8 +156,14 @@ fun BufferedTextWriter.write(text: string): bool {
 }
 
 // Buffers `text` followed by a newline, flushing at capacity. Returns false on an existing or newly reported sink failure.
-fun BufferedTextWriter.writeLine(text: string = ""): bool =
-    this.write("$text\n")
+fun BufferedTextWriter.writeLine(text: string = ""): bool {
+    if (this.failed) return false
+    if (text.size > 0) this.chunks.append(text)
+    this.chunks.append("\n")
+    this.bufferedBytes += text.size + 1
+    if (this.bufferedBytes >= this.capacity) this.flush()
+    !this.failed
+}
 
 // Zero until failure, then a positive system error number for a standard
 // stream or -1 if the reason is unknown. Test != 0 for any failure.
