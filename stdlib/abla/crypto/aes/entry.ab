@@ -546,23 +546,14 @@ private @noinline trusted fun aesGcmDecryptWork(key: string, nonce: string, ciph
     val state = aesGcmStart(expanded, nonce, associatedData, hardware)
     val size = ciphertext.size - 16
     ghashUpdate(state.y(), state.h(), ablaUnsafeStringAddress(ciphertext), size, hardware)
-    // The tag is checked before any plaintext exists, and in constant time.
-    val tag = nativeByteBuffer(17)
-    val tagAddress = ablaUnsafePointerAddress(tag.pointerAt(0))
-    val counter = ablaUnsafePointerAddress(ablaUnsafeAllocate(32))
-    ablaUnsafeCopyMemory(counter, state.counter(), 16)
-    aesGcmTag(state, associatedData.size, size, hardware, tagAddress)
+    // The tag is checked before any plaintext exists, and in constant time. It replaces the length block, which it is
+    // made from, so the state's wipe covers it as well.
+    aesGcmTag(state, associatedData.size, size, hardware, state.lengths())
     val input = ablaUnsafeStringAddress(ciphertext)
-    val different = ctDifferenceAddress(tagAddress, input + size, 16).declassify()
-    tag.close()
-    if (different != u8(0)) {
-        ablaUnsafeFree(aesPointer(counter))
-        return cryptoFailed(failure)
-    }
+    if (ctDifferenceAddress(state.lengths(), input + size, 16).declassify() != u8(0)) return cryptoFailed(failure)
     val buffer = nativeByteBuffer(size + 1)
     val address = ablaUnsafePointerAddress(buffer.pointerAt(0))
-    aesGcmCrypt(expanded, counter, input, address, size)
-    ablaUnsafeFree(aesPointer(counter))
+    aesGcmCrypt(expanded, state.counter(), input, address, size)
     CryptoResult(buffer.adoptString(size), true, "")
 }
 
@@ -648,22 +639,13 @@ private @noinline trusted fun aesGcmOpenHw(schedule: int, rounds: int, kept: int
     val state = aesGcmStartHw(schedule, rounds, kept, nonce, associatedData, hardware)
     val size = ciphertext.size - 16
     ghashUpdate(state.y(), state.h(), ablaUnsafeStringAddress(ciphertext), size, hardware, kept + 16)
-    val tag = nativeByteBuffer(17)
-    val tagAddress = ablaUnsafePointerAddress(tag.pointerAt(0))
-    val counter = ablaUnsafePointerAddress(ablaUnsafeAllocate(32))
-    ablaUnsafeCopyMemory(counter, state.counter(), 16)
-    aesGcmTag(state, associatedData.size, size, hardware, tagAddress)
+    // As in aesGcmDecryptWork: the tag replaces the length block.
+    aesGcmTag(state, associatedData.size, size, hardware, state.lengths())
     val input = ablaUnsafeStringAddress(ciphertext)
-    val different = ctDifferenceAddress(tagAddress, input + size, 16).declassify()
-    tag.close()
-    if (different != u8(0)) {
-        ablaUnsafeFree(aesPointer(counter))
-        return cryptoFailed(failure)
-    }
+    if (ctDifferenceAddress(state.lengths(), input + size, 16).declassify() != u8(0)) return cryptoFailed(failure)
     val buffer = nativeByteBuffer(size + 1)
     val address = ablaUnsafePointerAddress(buffer.pointerAt(0))
-    aesGcmCryptHw(schedule, rounds, counter, input, address, size)
-    ablaUnsafeFree(aesPointer(counter))
+    aesGcmCryptHw(schedule, rounds, state.counter(), input, address, size)
     CryptoResult(buffer.adoptString(size), true, "")
 }
 
