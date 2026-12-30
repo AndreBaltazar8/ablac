@@ -1,5 +1,4 @@
 import "abla/compiler"
-import "abla/array"
 import "../../text/order.ab" as textOrder
 
 /** Stable shallow copy ordered by key. Calls key once per element in input
@@ -11,14 +10,68 @@ fun <T, K: Ordered> array<T>.sortedByKey(var key: FnMut(T) -> K, descending: boo
     if (#compiler.typeConformsTo(K, "string")) {
         for (i in textOrder.indices(keys, descending)) result.append(this[i])
     } else {
-        val indices: array<int> = []
-        for (i in 0 until keys.size) indices.append(i)
-        val order = indices.sortedBy { a, b ->
-            val x = keys[a]
-            val y = keys[b]
-            if (x != x) false else if (y != y) true else if (descending) y < x else x < y
-        }
-        for (i in order) result.append(this[i])
+        for (i in keyOrder(keys, descending)) result.append(this[i])
     }
     result
+}
+
+private @inline fun <K: Ordered> keyBefore(x: K, y: K, descending: bool): bool =
+    if (x != x) false else if (y != y) true else if (descending) y < x else x < y
+
+// Keep the next keys next to one another as runs grow. Only the final
+// gather needs to follow the positions back into the input.
+private fun <K: Ordered> keyOrder(var keys: array<K>, descending: bool): array<int> {
+    val size = keys.size
+    val first = filledArray(size, 0)
+    var start = 0
+    while (start < size) {
+        val end = if (start + 8 < size) start + 8 else size
+        for (i in start until end) {
+            val item = keys[i]
+            var hole = i
+            while (hole > start && keyBefore(item, keys[hole - 1], descending)) {
+                keys[hole] = keys[hole - 1]
+                first[hole] = first[hole - 1]
+                hole -= 1
+            }
+            keys[hole] = item
+            first[hole] = i
+        }
+        start = end
+    }
+    if (size <= 8) return first
+    val second = filledArray(size, 0)
+    val scratch: array<K> = []
+    for (item in keys) scratch.append(item)
+    var width = 8
+    var odd = false
+    while (width < size) {
+        val from = if (odd) scratch else keys
+        val to = if (odd) keys else scratch
+        val src = if (odd) second else first
+        val dst = if (odd) first else second
+        start = 0
+        while (start < size) {
+            val mid = if (start + width < size) start + width else size
+            val end = if (mid + width < size) mid + width else size
+            var left = start
+            var right = mid
+            for (i in start until end) {
+                // Take the left on ties, including two NaNs.
+                if (right < end && (left == mid || keyBefore(from[right], from[left], descending))) {
+                    to[i] = from[right]
+                    dst[i] = src[right]
+                    right += 1
+                } else {
+                    to[i] = from[left]
+                    dst[i] = src[left]
+                    left += 1
+                }
+            }
+            start = end
+        }
+        odd = !odd
+        width *= 2
+    }
+    if (odd) second else first
 }

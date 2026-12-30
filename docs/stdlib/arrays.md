@@ -333,7 +333,8 @@ the same string order.
 
 ### Sort by a key
 
-Import `abla/array/sort` for `sortedByKey`. It calls the block once per
+When comparing two elements costs more than reading their keys, use
+`sortedByKey` from `abla/array/sort`. It calls the block once per
 element in input order and returns a new array. The key must satisfy
 `Ordered`. Ties keep their input order, even with `descending = true`.
 NaNs come last in both directions. A panic in the block stops the sort.
