@@ -12,6 +12,29 @@ fail() { echo "channel: $*" >&2; exit 1; }
 "$root/tools/run-limited.sh" "$work/behaviour" >"$work/out" || fail "behaviour exited with $?"
 cmp "$root/tests/cases/channel/behaviour.expected" "$work/out" || fail 'behaviour printed something else'
 
+# Use at most two of the CPUs the runner was given, even for disjoint masks.
+"$compiler" build "$root/tests/cases/channel/backoff.ab" -o "$work/backoff"
+affinity=()
+if [[ $(uname -s) == Linux ]] && command -v taskset >/dev/null; then
+    cpus=$(awk '/^Cpus_allowed_list:/ {
+        split($2, groups, ",")
+        split(groups[1], first, "-")
+        printf "%d", first[1]
+        if (first[2] > first[1]) printf ",%d", first[1] + 1
+        else if (groups[2]) printf ",%d", groups[2]
+    }' /proc/self/status)
+    affinity=(taskset -c "$cpus")
+fi
+for run in 1 2 3; do
+    ABLA_MAX_SECONDS=10 "$root/tools/run-limited.sh" "${affinity[@]}" "$work/backoff"
+done
+ABLA_GC_STRESS=1 ABLA_MAX_SECONDS=20 "$root/tools/run-limited.sh" "${affinity[@]}" "$work/backoff"
+if [[ $(uname -m) == x86_64 ]]; then
+    "$compiler" --emit-llvm "$root/tests/cases/channel/backoff.ab" >"$work/backoff.ll"
+    grep -Fq 'call void @llvm.x86.sse2.pause()' "$work/backoff.ll" || fail 'missing spin hint'
+fi
+
+
 # A channel must preserve order and wake all participants even when collection
 # interrupts a handoff. Compile once per example, then vary the runtime only.
 for case_name in pool pipeline inbox last waits; do

@@ -9027,6 +9027,28 @@ fun bootstrapLlvmEmitFunction(
     )
     LLVMPositionBuilderAtEnd(backend.builder, entry)
     bootstrapLlvmDebugLocate(debug, backend, functionId, -1, -1)
+    // Only the private channel lock helper gets a spin hint. Its empty body
+    // also works in the pinned seed, interpreter and on other targets.
+    if (function.name.endsWith("__ablaRuntimeChannelPause") &&
+        bootstrapLlvmDeclaredName(function.name) == "__ablaRuntimeChannelPause") {
+        val file = bootstrapIrSourcePositionFile(function.position)
+        if (file >= 0 && file < bootstrapIrSourceFiles.size &&
+            bootstrapNormalizeModulePath(bootstrapIrSourceFiles[file]) ==
+                bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot() +
+                    "/abla/runtime/platform/host.ab")) {
+            if (backend.targetTriple.startsWith("x86_64")) {
+                val pause = bootstrapLlvmDeclare(backend, "llvm.x86.sse2.pause", backend.voidType, [], false, [])
+                bootstrapLlvmCall(backend, pause, [], "", false, [])
+            } else if (backend.targetTriple.startsWith("aarch64") || backend.targetTriple.startsWith("arm64")) {
+                val hint = bootstrapLlvmDeclare(backend, "llvm.aarch64.hint", backend.voidType,
+                    [backend.i32Type], false, [false])
+                // YIELD
+                bootstrapLlvmCall(backend, hint, [LLVMConstInt(backend.i32Type, 1, 0)], "", false, [false])
+            }
+            LLVMBuildRetVoid(backend.builder)
+            return 0
+        }
+    }
     // The x86 scanner only passes nonzero 16-lane masks. Keep the Abla
     // body for the interpreter and older bootstrap compilers. A private
     // function of the same name in another module is ordinary user code.

@@ -1,0 +1,55 @@
+import "abla/channel"
+import "abla/process/exit"
+import "abla/process/time"
+
+// A private helper in a different module must keep its own body.
+private fun __ablaRuntimeChannelPause(): int = 42
+
+fun main {
+    if (__ablaRuntimeChannelPause() != 42) panic("unrelated helper")
+
+    // Make the receiver sleep before the reply. A missed signal must not
+    // be rescued by a later send or by closing the reply channel.
+    val requests = Channel<int>(1)
+    val replies = Channel<int>(1)
+    val echo = thread {
+        while (true) {
+            val value = requests.receive() ?? break
+            sleep(2)
+            replies.send(value)
+        }
+    }
+    for (i in 0 until 20) {
+        requests.send(i)
+        if (replies.receive() != i) panic("wrong reply")
+    }
+    requests.close()
+    await echo
+
+    // Four consumers and four producers. The last producer is main.
+    val jobs = Channel<int>(256)
+    val readers: array<Thread<int>> = []
+    val writers: array<Thread<void>> = []
+    for (i in 0 until 4) {
+        readers.append(thread {
+            var total = 0
+            while (true) {
+                val value = jobs.receive() ?? break
+                total += value
+            }
+            total
+        })
+    }
+    for (i in 1..3) {
+        val offset = i * 2500
+        writers.append(thread {
+            for (j in 1..2500) jobs.send(offset + j)
+        })
+    }
+    for (j in 1..2500) jobs.send(j)
+    for (writer in move(writers)) { await writer }
+    jobs.close()
+    var total = 0
+    for (reader in move(readers)) { total += await reader }
+    if (total != 50005000) panic("wrong sum")
+}
