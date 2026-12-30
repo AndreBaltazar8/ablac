@@ -3,6 +3,7 @@
 # int and string keys against a reference of two plain arrays, in fast and release builds and under
 # ABLA_GC_STRESS=1 (tests/cases/map-growth).
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out="$project_root/build/map-growth"

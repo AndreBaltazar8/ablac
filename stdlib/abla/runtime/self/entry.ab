@@ -297,6 +297,12 @@ trusted fun __ablaRuntimeCellSet(cell: any, value: any): any {
 trusted fun __ablaRuntimeMapPart(map: any, part: int): any =
     __ablaRuntimeArrayGet(map, __ablaRuntimeI64(part))
 
+// MapEmpty makes four boxed cells. Clear and rehash replace cells in place.
+// Only constant indices into that header use this reader. The arrays inside it
+// can change storage kind and still use the ordinary array operations.
+private @inline trusted fun __ablaRuntimeMapCell(map: any, part: int): any =
+    __ablaRuntimeValueAt(ablaRuntimeLoadI64(__ablaRuntimeArrayAddress(map) + 16) + part * 24)
+
 // Returns a fresh empty map with initial storage sized from the requested capacity.
 trusted fun __ablaRuntimeMapEmpty(capacity: int): any {
     val map = __ablaRuntimeArrayFilled(__ablaRuntimeI64(4), __ablaRuntimeNull())
@@ -394,9 +400,9 @@ trusted fun __ablaRuntimeMapEntry(map: any, key: any): int =
 // `hash` is the key's __ablaRuntimeMapHash.
 @inline
 trusted fun __ablaRuntimeMapEntryHashed(map: any, key: any, hash: int): int {
-    val keysAddress = __ablaRuntimeArrayAddress(__ablaRuntimeMapPart(map, 0))
+    val keysAddress = __ablaRuntimeArrayAddress(__ablaRuntimeMapCell(map, 0))
     val tag = __ablaRuntimeTag(key)
-    val slots = __ablaRuntimeMapPart(map, 2)
+    val slots = __ablaRuntimeMapCell(map, 2)
     val base = __ablaRuntimeMapSlotBase(slots)
     val mask = __ablaRuntimeArrayLengthI64(slots) * 2 - 1
     val mark = (hash >>> 32) & ~mask & 4294967295
@@ -437,9 +443,9 @@ trusted fun __ablaRuntimeMapRehash(map: any, extra: int): int {
 
 /// Rebuilds the map's tables in the current allocation context (__ablaRuntimeMapRehash picks it).
 trusted fun __ablaRuntimeMapRehashHere(map: any, extra: int): int {
-    val keys = __ablaRuntimeMapPart(map, 0)
-    val values = __ablaRuntimeMapPart(map, 1)
-    val live = __ablaRuntimeAsI64(__ablaRuntimeMapPart(map, 3))
+    val keys = __ablaRuntimeMapCell(map, 0)
+    val values = __ablaRuntimeMapCell(map, 1)
+    val live = __ablaRuntimeAsI64(__ablaRuntimeMapCell(map, 3))
     var capacity = 8
     while (capacity < (live + extra) * 2 + 2) capacity = capacity * 2
     if (__ablaRuntimePlatformUnalignedWords() && live == __ablaRuntimeArrayLengthI64(keys)) {
@@ -464,9 +470,9 @@ trusted fun __ablaRuntimeMapRehashHere(map: any, extra: int): int {
         return __ablaRuntimeArraySet(map, __ablaRuntimeI64(2), rebuiltSlots)
     }
     val rebuilt = __ablaRuntimeMapEmpty(capacity)
-    val liveKeys = __ablaRuntimeMapPart(rebuilt, 0)
-    val liveValues = __ablaRuntimeMapPart(rebuilt, 1)
-    val slots = __ablaRuntimeMapPart(rebuilt, 2)
+    val liveKeys = __ablaRuntimeMapCell(rebuilt, 0)
+    val liveValues = __ablaRuntimeMapCell(rebuilt, 1)
+    val slots = __ablaRuntimeMapCell(rebuilt, 2)
     val count = __ablaRuntimeArrayLengthI64(keys)
     var index = 0
     var kept = 0
@@ -492,7 +498,7 @@ trusted fun __ablaRuntimeMapRehashHere(map: any, extra: int): int {
 trusted fun __ablaRuntimeMapGet(map: any, key: any): any {
     val entry = __ablaRuntimeMapEntry(map, key)
     if (entry < 0) __ablaRuntimeNull()
-    else __ablaRuntimeArrayGet(__ablaRuntimeMapPart(map, 1), __ablaRuntimeI64(entry))
+    else __ablaRuntimeArrayGet(__ablaRuntimeMapCell(map, 1), __ablaRuntimeI64(entry))
 }
 
 // Returns a boxed boolean indicating whether the map contains the key.
@@ -545,16 +551,16 @@ trusted fun __ablaRuntimeMapSet(map: any, key: any, value: any): any {
     val hash = __ablaRuntimeMapHash(key)
     val entry = __ablaRuntimeMapEntryHashed(map, key, hash)
     if (entry >= 0) {
-        __ablaRuntimeMapStore(__ablaRuntimeMapPart(map, 1), entry, value)
+        __ablaRuntimeMapStore(__ablaRuntimeMapCell(map, 1), entry, value)
     } else {
-        val used = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapPart(map, 0))
-        val capacity = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapPart(map, 2)) * 2
+        val used = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapCell(map, 0))
+        val capacity = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapCell(map, 2)) * 2
         if ((used + 1) * 2 > capacity) __ablaRuntimeMapRehash(map, 1)
-        val keys = __ablaRuntimeMapPart(map, 0)
+        val keys = __ablaRuntimeMapCell(map, 0)
         val added = __ablaRuntimeArrayLengthI64(keys)
         __ablaRuntimeMapAppend(keys, key)
-        __ablaRuntimeMapAppend(__ablaRuntimeMapPart(map, 1), value)
-        __ablaRuntimeMapPlace(__ablaRuntimeMapPart(map, 2), hash, added)
+        __ablaRuntimeMapAppend(__ablaRuntimeMapCell(map, 1), value)
+        __ablaRuntimeMapPlace(__ablaRuntimeMapCell(map, 2), hash, added)
         __ablaRuntimeMapBumpLive(map, 1)
     }
     __ablaRuntimeVoid()
@@ -565,10 +571,10 @@ trusted fun __ablaRuntimeMapRemove(map: any, key: any): any {
     val entry = __ablaRuntimeMapEntry(map, key)
     if (entry >= 0) {
         __ablaRuntimeArraySet(
-            __ablaRuntimeMapPart(map, 0), __ablaRuntimeI64(entry), __ablaRuntimeNull()
+            __ablaRuntimeMapCell(map, 0), __ablaRuntimeI64(entry), __ablaRuntimeNull()
         )
         __ablaRuntimeArraySet(
-            __ablaRuntimeMapPart(map, 1), __ablaRuntimeI64(entry), __ablaRuntimeNull()
+            __ablaRuntimeMapCell(map, 1), __ablaRuntimeI64(entry), __ablaRuntimeNull()
         )
         __ablaRuntimeMapBumpLive(map, -1)
     }
@@ -579,17 +585,17 @@ trusted fun __ablaRuntimeMapRemove(map: any, key: any): any {
 trusted fun __ablaRuntimeMapTake(map: any, key: any): any {
     val entry = __ablaRuntimeMapEntry(map, key)
     if (entry < 0) return __ablaRuntimeNull()
-    val value = __ablaRuntimeArrayGet(__ablaRuntimeMapPart(map, 1), __ablaRuntimeI64(entry))
+    val value = __ablaRuntimeArrayGet(__ablaRuntimeMapCell(map, 1), __ablaRuntimeI64(entry))
     __ablaRuntimeMapRemove(map, key)
     value
 }
 
 // Returns the map's live entry count as a boxed integer.
-trusted fun __ablaRuntimeMapSize(map: any): any = __ablaRuntimeMapPart(map, 3)
+trusted fun __ablaRuntimeMapSize(map: any): any = __ablaRuntimeMapCell(map, 3)
 
 // The live keys (part 0) or values (part 1), in insertion order.
 trusted fun __ablaRuntimeMapEntries(map: any, part: int): any {
-    val keys = __ablaRuntimeMapPart(map, 0)
+    val keys = __ablaRuntimeMapCell(map, 0)
     val source = __ablaRuntimeMapPart(map, part)
     val result = __ablaRuntimeArrayFilled(__ablaRuntimeI64(0), __ablaRuntimeNull())
     val count = __ablaRuntimeArrayLengthI64(keys)
