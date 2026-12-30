@@ -83,6 +83,36 @@ printf 'import "abla/io"\nfun main: int {\n    println("static hello")\n    0\n}
 [[ $("${program_runner[@]}" "$out/hello") == "static hello" ]] || fail "the smoke program printed the wrong text"
 echo "static artifact: smoke compile ran"
 
+# The bundled opt must plan after the last transformation. A dead definition
+# disappears, declarations don't get units, and ties go to the first minimum.
+if [[ $(uname -m) == x86_64 && $machine == *X86-64* ]]; then
+    cat > "$out/plan.ll" <<'IR'
+define internal void @dead() { ret void }
+define i32 @a() { ret i32 1 }
+declare i32 @external()
+define i32 @b() { ret i32 2 }
+define i32 @c() {
+  %n = call i32 @external()
+  %r = add i32 %n, 1
+  ret i32 %r
+}
+define i32 @d() { ret i32 4 }
+IR
+    "${runner[@]}" "$artifact" --llvm-tool opt -passes=globaldce "$out/plan.ll" -o "$out/eager.bc"
+    "${runner[@]}" "$artifact" --aot-plan "$out/eager.bc" 2 --sizes > "$out/eager.sizes"
+    "${runner[@]}" "$artifact" --llvm-tool opt-plan "$out/live.plan" 2 \
+        -passes=globaldce,abla-release-plan "$out/plan.ll" -o "$out/live.bc" > "$out/live.sizes"
+    cmp "$out/eager.bc" "$out/live.bc"
+    cmp "$out/eager.bc.plan" "$out/live.plan"
+    cmp "$out/eager.sizes" "$out/live.sizes"
+    # No success signal for a failed write, even if opening the file worked.
+    "${runner[@]}" "$artifact" --llvm-tool opt-plan /dev/full 2 \
+        -passes=globaldce,abla-release-plan "$out/plan.ll" -o "$out/retry.bc" > "$out/retry.sizes"
+    [[ ! -s "$out/retry.sizes" ]] || fail "published hints after a failed plan write"
+    cmp "$out/eager.bc" "$out/retry.bc"
+    echo "static artifact: release plan, launch hints and bitcode match"
+fi
+
 # 2b. compile-time code that builds LLVM IR (the compiler's own backend, as tests/cases/modules/lowered-ir-cache's `#` side does) runs
 # natively in the JIT tier: its slice calls LLVM's C API, which the static compiler answers from its own table
 # (src/static_llvm_symbols.ab). Without them ORC cannot resolve LLVMContextCreate and the slice is interpreted instead. An object

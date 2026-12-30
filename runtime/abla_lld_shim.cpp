@@ -264,7 +264,7 @@ extern "C" int abla_emit_object(const char *bitcode, const char *object, int ver
 // generation flags LLVM registers itself, --disable-verify, --discard-value-names, the input and -o): the same target machine, the same pipeline.
 //
 //   int abla_tool_main(const char *tool, const char *arguments)     tool "opt", "llc", "llvm-extract" or "llvm-ar"; the arguments one a line; the tool's exit code
-//   int abla_shim_version()                                        6 here; the stub the build without the shim has returns 0
+//   int abla_shim_version()                                        7 here; the stub the build without the shim has returns 0
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/ADT/SetVector.h"
@@ -278,7 +278,7 @@ extern "C" int abla_emit_object(const char *bitcode, const char *object, int ver
 #include "llvm/Transforms/IPO/StripSymbols.h"
 
 namespace llvm { class PassBuilder; }
-// The pinned optdriver.cpp's signature: the last argument is the pass-builder callbacks the driver takes (none here).
+// The pinned optdriver.cpp's signature, including the driver's pass-builder callbacks.
 extern "C" int optMain(int argc, char **argv, llvm::ArrayRef<std::function<void(llvm::PassBuilder &)>> PassBuilderCallbacks);
 #if defined(_WIN32)
 // The Windows SDK's libLLVMOptDriver also has optMainUtf8: optMain without the InitLLVM that replaces its argv with the process command line (GetCommandLineW), which
@@ -286,9 +286,27 @@ extern "C" int optMain(int argc, char **argv, llvm::ArrayRef<std::function<void(
 extern "C" int optMainUtf8(int argc, char **argv, llvm::ArrayRef<std::function<void(llvm::PassBuilder &)>> PassBuilderCallbacks);
 #endif
 
-extern "C" int abla_shim_version() { return 6; }
+extern "C" int abla_shim_version() { return 7; }
 
 #include "abla_print_functions.h"
+#if defined(__linux__) && defined(__x86_64__)
+#include "abla_release_plan.h"
+
+namespace {
+struct AblaPlanPass : llvm::PassInfoMixin<AblaPlanPass> {
+    std::string path;
+    unsigned parts;
+    AblaPlanPass(std::string path, unsigned parts) : path(std::move(path)), parts(parts) {}
+    llvm::PreservedAnalyses run(llvm::Module &module, llvm::ModuleAnalysisManager &) {
+        // Only a complete plan produces hints. Otherwise the parent plans
+        // from the finished bitcode, without having to optimize it again.
+        std::error_code error;
+        if (abla_write_release_plan(module, path, parts, &llvm::outs(), error)) llvm::outs().flush();
+        return llvm::PreservedAnalyses::all();
+    }
+};
+}
+#endif
 
 static std::vector<std::string> abla_lines(const char *text) {
     std::vector<std::string> lines;
@@ -577,6 +595,24 @@ extern "C" int abla_tool_main(const char *tool, const char *arguments) {
         const int status = abla_lld_main((std::string(tool) + "\n" + arguments).c_str(), nullptr);
         return status < 0 ? 1 : status;
     }
+    std::vector<std::function<void(llvm::PassBuilder &)>> callbacks;
+#if defined(__linux__) && defined(__x86_64__)
+    if (std::string(tool) == "opt-plan") {
+        unsigned parts = 0;
+        if (lines.size() < 3 || llvm::StringRef(lines[1]).getAsInteger(10, parts) ||
+            !parts || parts > 256) return 2;
+        callbacks.emplace_back([path = lines[0], parts](llvm::PassBuilder &builder) {
+            builder.registerPipelineParsingCallback(
+                [path, parts](llvm::StringRef name, llvm::ModulePassManager &passes,
+                              llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+                    if (name != "abla-release-plan") return false;
+                    passes.addPass(AblaPlanPass(path, parts));
+                    return true;
+                });
+        });
+        lines.erase(lines.begin(), lines.begin() + 2);
+    } else
+#endif
     if (std::string(tool) != "opt") return 127;
     lines.insert(lines.begin(), "opt");
     std::vector<char *> argv;
@@ -584,7 +620,7 @@ extern "C" int abla_tool_main(const char *tool, const char *arguments) {
 #if defined(_WIN32)
     return optMainUtf8(static_cast<int>(argv.size()), argv.data(), {});
 #else
-    return optMain(static_cast<int>(argv.size()), argv.data(), {});
+    return optMain(static_cast<int>(argv.size()), argv.data(), callbacks);
 #endif
 }
 

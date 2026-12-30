@@ -5,10 +5,8 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <algorithm>
+#include "abla_release_plan.h"
 #include <cstdlib>
-#include <cstdint>
-#include <vector>
 
 using namespace llvm;
 
@@ -24,22 +22,9 @@ struct ReleasePlanPass : PassInfoMixin<ReleasePlanPass> {
             return PreservedAnalyses::all();
         }
         std::error_code error;
-        raw_fd_ostream output(path, error, sys::fs::OF_None);
-        if (error) {
-            module.getContext().emitError(Twine("cannot open Abla release plan: ") + error.message());
-            return PreservedAnalyses::all();
-        }
-        std::vector<uint64_t> sizes(parts);
-        for (const Function &function : module) {
-            if (function.isDeclaration()) continue;
-            const auto part = std::min_element(sizes.begin(), sizes.end());
-            for (const BasicBlock &block : function) *part += block.size();
-            output << (part - sizes.begin() + 1) << '\n';
-        }
-        output.close();
-        if (output.has_error()) {
-            module.getContext().emitError("cannot write Abla release plan");
-            output.clear_error();
+        if (!abla_write_release_plan(module, path, parts, nullptr, error)) {
+            if (error) module.getContext().emitError(Twine("cannot open Abla release plan: ") + error.message());
+            else module.getContext().emitError("cannot write Abla release plan");
         }
         return PreservedAnalyses::all();
     }

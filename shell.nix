@@ -28,8 +28,11 @@ let
     nativeBuildInputs = [ pkgs.stdenv.cc pkgs.glibc.bin ];
   } ''
     mkdir -p "$out/lib"
+    # Nix copies each file to a separate store path. Keep the two planner
+    # inputs together without depending on unrelated runtime sources.
+    cp ${./runtime/abla_release_plan.h} abla_release_plan.h
     "$CXX" -std=c++17 -O2 -fno-exceptions -fno-rtti -fPIC -shared \
-      -I${if xtensa then toolchain.llvm.dev else llvm.libllvm.dev}/include ${./runtime/abla_release_plan.cpp} \
+      -I. -I${if xtensa then toolchain.llvm.dev else llvm.libllvm.dev}/include ${./runtime/abla_release_plan.cpp} \
       -o "$out/lib/abla-release-plan.so"
     cp ${./tools/abla-release-plan-driver} "$out/lib/abla-release-plan-driver"
     chmod +x "$out/lib/abla-release-plan-driver"

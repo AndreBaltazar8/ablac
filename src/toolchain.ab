@@ -2468,6 +2468,7 @@ trusted fun bootstrapEmitCodegenUnit(
 // companion brings tools of its own. ABLA_CODEGEN_INPROCESS=0 runs the external tools.
 var bootstrapInProcessTool: (string, string) -> int = bootstrapNoInProcessTool
 var bootstrapInProcessToolInstalled: bool = false
+var bootstrapInProcessPlanInstalled: bool = false
 fun bootstrapNoInProcessTool(tool: string, arguments: string): int = -1
 
 fun bootstrapOwnToolCommand(tool: string): LinuxCommand {
@@ -3508,14 +3509,31 @@ fun bootstrapSplitLlvmArguments(var prepare: LinuxCommand, llvmPath: string, pre
     prepare.argument(preparedPath)
 }
 
-fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): int {
+fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): LinuxProcessResult {
+    // The static opt can plan from its final module. Backtrace builds
+    // rewrite that module afterwards, so they still plan after the rewrite.
+    if (bootstrapInProcessPlanInstalled && bootstrapInProcessEmitterOn() &&
+        bootstrapHostTargetName() == "x86_64-linux" && llvmPath.endsWith(".bc") && !bootstrapLlvmBacktrace) {
+        val prepare = bootstrapOwnToolCommand("opt-plan")
+        prepare.argument("$preparedPath.plan").argument("$BOOTSTRAP_NATIVE_PARTS")
+        bootstrapSplitLlvmArguments(
+            prepare, llvmPath, preparedPath, "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
+        )
+        val result = prepare.capture()
+        if (result.status == 0) {
+            // The shim emits hints only after successfully closing the plan.
+            if (Path("$preparedPath.plan").info().isFile()) return result
+            return LinuxProcessResult(0, "")
+        }
+    }
     val status = bootstrapRunTool(bootstrapSplitLlvmCommand(
         llvmPath, preparedPath, BOOTSTRAP_COMPILER_RELEASE_PASSES
     ))
     // As with the custom O2 profile, an older LLVM may not recognize an option.
-    if (status == 0) 0 else bootstrapRunTool(bootstrapSplitLlvmCommand(
+    if (status == 0) return LinuxProcessResult(0, "")
+    LinuxProcessResult(bootstrapRunTool(bootstrapSplitLlvmCommand(
         llvmPath, preparedPath, "default<O1>,globaldce"
-    ))
+    )), "")
 }
 
 // The planner can read opt's live module through a plugin built for that opt.
@@ -4444,9 +4462,11 @@ fun bootstrapEmitParallelObject(
     var status = 0
     var hints = ""
     if (!bootstrapTryPreparedReleasePlan(llvmPath, preparedPath)) {
-        status = bootstrapPrepareSplitLlvm(llvmPath, preparedPath)
+        val optimized = bootstrapPrepareSplitLlvm(llvmPath, preparedPath)
+        status = optimized.status
+        hints = optimized.output
         if (status == 0) status = bootstrapDefineBacktraceTableInBitcode(preparedPath)
-        if (status == 0) {
+        if (status == 0 && hints == "") {
             val plan = linuxCommand("/proc/self/exe")
             plan.argument("--aot-plan")
             plan.argument(preparedPath)
