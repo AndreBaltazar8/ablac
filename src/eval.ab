@@ -1743,6 +1743,7 @@ fun bootstrapBeginCompileOutputs(): void {
     bootstrapCompileDeclarationEpoch = 0
     bootstrapClearCompileOutputs()
     bootstrapForgetCompileGlobals()
+    bootstrapEvalForgetMapIndex()
     ctNativeNetReset()
     bootstrapSemanticUnit()
 }
@@ -1925,6 +1926,7 @@ class BootstrapCompileGlobalReader(val text: string, var at: int, var ok: bool) 
 fun bootstrapDiscardCompileOutputs(): void {
     bootstrapClearCompileOutputs()
     bootstrapForgetCompileGlobals()
+    bootstrapEvalForgetMapIndex()
     ctNativeNetReset()
     bootstrapSemanticUnit()
 }
@@ -3120,6 +3122,59 @@ class BootstrapEvalContext(
     val graph: int = -1,
     val testCallSites: bool = false
 )
+
+/** How many times a compile-time Map has lost a key (remove, take, clear), in any evaluation. */
+var bootstrapEvalMapRemovals: int = 0
+
+// The string and integer keys of one long compile-time Map: the last one looked up several times in a row. A Map's key array is reached only by
+// evaluateMapCall, which appends a new key or removes one. So while no Map has lost a key, the ones indexed are where they were, and only those
+// after them are to be added. The key array is held (one entry), so no other can take its place in memory.
+val bootstrapEvalMapIndexKeys: array<BootstrapEvalValue> = []
+var bootstrapEvalMapIndexRemovals: int = 0
+var bootstrapEvalMapIndexLookups: int = 0
+var bootstrapEvalMapIndexed: int = 0
+var bootstrapEvalMapIndexStrings: Map<string, int> = Map()
+var bootstrapEvalMapIndexIntegers: Map<int, int> = Map()
+
+fun bootstrapEvalForgetMapIndex(): void {
+    bootstrapEvalMapIndexKeys.truncate(0)
+    bootstrapEvalMapIndexLookups = 0
+    bootstrapEvalMapIndexed = 0
+    // A `region` frees what it allocated, and a global must not point there: the next index made outside it replaces these.
+    if (!bootstrapCtRegionActive()) {
+        bootstrapEvalMapIndexStrings = Map()
+        bootstrapEvalMapIndexIntegers = Map()
+    }
+}
+
+/** Where `key` is in a Map's `keys`, -1 when it is not there, -2 when they are to be scanned: for a key of another kind, and for the first
+ *  lookups, as an index costs more to build than a few scans. */
+fun bootstrapEvalMapIndexEntry(keys: BootstrapEvalValue, key: BootstrapEvalValue): int {
+    if (key.kind != "string" && key.kind != "integer") return -2
+    if (bootstrapEvalMapIndexKeys.size == 0 || bootstrapEvalMapIndexKeys[0] != keys ||
+        bootstrapEvalMapIndexRemovals != bootstrapEvalMapRemovals) {
+        bootstrapEvalForgetMapIndex()
+        bootstrapEvalMapIndexKeys.append(keys)
+        bootstrapEvalMapIndexRemovals = bootstrapEvalMapRemovals
+    }
+    if (bootstrapEvalMapIndexLookups < 8) {
+        bootstrapEvalMapIndexLookups = bootstrapEvalMapIndexLookups + 1
+        return -2
+    }
+    // (The first of two equal keys is the one a scan finds. A key of another kind equals neither a string nor an integer.)
+    while (bootstrapEvalMapIndexed < keys.elements.size) {
+        val stored = keys.elements[bootstrapEvalMapIndexed]
+        if (stored.kind == "string") {
+            if (!bootstrapEvalMapIndexStrings.has(stored.text)) bootstrapEvalMapIndexStrings.set(stored.text, bootstrapEvalMapIndexed)
+        } else if (stored.kind == "integer" && !bootstrapEvalMapIndexIntegers.has(stored.integer)) {
+            bootstrapEvalMapIndexIntegers.set(stored.integer, bootstrapEvalMapIndexed)
+        }
+        bootstrapEvalMapIndexed = bootstrapEvalMapIndexed + 1
+    }
+    val found = if (key.kind == "string") bootstrapEvalMapIndexStrings.get(key.text) else bootstrapEvalMapIndexIntegers.get(key.integer)
+    if (found == null) return -1
+    if (bootstrapEvalEqual(keys.elements[found], key)) found else -2
+}
 
 // A context's name memos are written only for a real declaration list (not bootstrapEvalNoContext, which is
 // shared) and outside a `region`, which would free the entries the context keeps.
@@ -6514,12 +6569,23 @@ class BootstrapEvaluator(
         val key = if (expression.children.size > 1) {
             bootstrapEvalUnwrapBorrow(this.evaluate(expression.children[1]))
         } else bootstrapEvalNull()
-        var entry = -1
-        var index = 0
-        while (expression.children.size > 1 && entry < 0 &&
-            index < keys.elements.size) {
-            if (bootstrapEvalEqual(keys.elements[index], key)) entry = index
-            index = index + 1
+        var entry = -2
+        if (expression.children.size > 1 && keys.elements.size > 32 && bootstrapEvalMemoAllowed(this.context)) {
+            entry = bootstrapEvalMapIndexEntry(keys, key)
+        }
+        if (entry == -2 || this.context.check) {
+            var scanned = -1
+            var index = 0
+            while (expression.children.size > 1 && scanned < 0 &&
+                index < keys.elements.size) {
+                if (bootstrapEvalEqual(keys.elements[index], key)) scanned = index
+                index = index + 1
+            }
+            if (entry != -2 && entry != scanned) {
+                this.errors = this.errors + 1
+                bootstrapEvalIndexCheckFailed("a Map's key is entry $scanned of ${keys.elements.size}, its index says $entry")
+            }
+            entry = scanned
         }
         var result = bootstrapEvalVoid()
         // Affine values stay the map's: `get`/`values` lend them, `take` moves
@@ -6545,6 +6611,7 @@ class BootstrapEvaluator(
             result = if (method == "take") bootstrapEvalNull()
                 else bootstrapEvalBoolean(entry >= 0)
             if (entry >= 0) {
+                bootstrapEvalMapRemovals = bootstrapEvalMapRemovals + 1
                 val removed = values.elements[entry]
                 if (method == "take") result = removed
                 else if (this.valueIsAffine(removed)) this.dropValue(removed)
@@ -6570,6 +6637,7 @@ class BootstrapEvaluator(
                 result = bootstrapEvalBorrow(result)
             }
         } else if (method == "clear") {
+            bootstrapEvalMapRemovals = bootstrapEvalMapRemovals + 1
             if (this.valueIsAffine(values)) this.dropValue(values)
             keys.elements.truncate(0)
             values.elements.truncate(0)
