@@ -5,6 +5,7 @@
 # The Xtensa installer and a Windows executable also build with the packaged compiler on an empty PATH.
 # Usage: tools/test-package-static.sh <static compiler> [dynamic-package.tar.gz to compare sizes with]
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS
 export LC_ALL=C
 compiler=${1:?usage: tools/test-package-static.sh <static compiler> [dynamic package]}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
@@ -77,6 +78,39 @@ check_cache_member "${collector_members[0]}" "$pkg/share/abla/release-collector-
 hello hello-hit cache1
 cmp "$out/hello1" "$out/hello-hit"
 grep -Fq "release-collector.hit" "$out/hello-hit.log" || fail "cached hello did not use the packaged collector"
+# The collector is installed but declines this module. A single available
+# CPU keeps stripping in the parent. More jobs can strip in the children
+# without changing the LTO cache member or what the final link sees.
+{
+    grep '^import ' examples/event-http-server.ab
+    sed '/^fun main:/,$d' tests/benchmarks/json-megabyte.ab
+    echo 'fun trending(request: HttpRequest): HttpResponse = httpText("${benchStream(request.body)}")'
+    sed -n '/^fun main:/,$p' examples/event-http-server.ab
+} > "$out/server.ab"
+parts_source="$out/server.ab"
+mkdir -p "$out/cores"
+ln -s "$(command -v nproc)" "$out/cores/nproc"
+cpu=$(awk '/^Cpus_allowed_list:/ {split($2, first, /[-,]/); print first[1]}' /proc/self/status)
+parts_build() {
+    local name=$1
+    shift
+    "$@" "$PWD/$pkg/bin/ablac" build "$parts_source" --offline -o "$out/$name" \
+        > "$out/$name.log" 2>&1 || { tail -5 "$out/$name.log" >&2; fail "release parts build failed"; }
+}
+parts_env=(env -i PATH="$PWD/$out/cores" HOME="$PWD/$out" ABLA_COMPILER_MEMORY_TRACE=1)
+parts_build serial taskset -c "$cpu" "${parts_env[@]}" ABLA_CACHE_DIR="$PWD/$out/serial-cache"
+parts_build parallel "${parts_env[@]}" ABLA_CACHE_DIR="$PWD/$out/parallel-cache" ABLA_CODEGEN_JOBS=2
+grep -Fq 'release-parts.serial' "$out/serial.log" || fail 'one CPU did not strip in the parent'
+grep -Fq 'release-parts.parallel' "$out/parallel.log" || fail 'unused collector blocked parallel stripping'
+serial=("$out"/serial-cache/*.lto-v2-*.o)
+parallel=("$out"/parallel-cache/*.lto-v2-*.o)
+[[ ${#serial[@]} == 1 && ${#parallel[@]} == 1 && ${serial[0]##*/} == "${parallel[0]##*/}" ]] ||
+    fail 'release stripping changed the cache key'
+cmp "${serial[0]}" "${parallel[0]}" || fail 'release stripping changed the object'
+cmp "$out/serial" "$out/parallel" || fail 'release stripping changed the executable'
+parts_build reused "${parts_env[@]}" ABLA_CACHE_DIR="$PWD/$out/serial-cache" ABLA_CODEGEN_JOBS=2
+if grep -Fq 'release-parts.' "$out/reused.log"; then fail 'parallel build missed the serial cache member'; fi
+cmp "$out/serial" "$out/reused" || fail 'parallel cache hit changed the executable'
 # The object is tied to the stdlib contents, including edits that preserve file metadata.
 collector_source="$pkg/share/abla/stdlib/abla/runtime/platform/host.ab"
 cp -p "$collector_source" "$out/host.original.ab"
