@@ -994,10 +994,21 @@ private fun TlsServer.handleRecord(record: string, header: TlsRecordHeader): voi
 /** Feeds bytes received from the peer: every complete record in them is processed. */
 fun TlsServer.feed(data: string): void {
     if (this.state == TLS_SERVER_FAILED || this.state == TLS_SERVER_CLOSED) return
-    this.inbox = this.inbox + data
+    // An unfinished record is joined with the bytes it still needs, not with the whole read.
+    var rest = data
     while (this.state != TLS_SERVER_FAILED && this.state != TLS_SERVER_CLOSED) {
-        if (this.inbox.size < 5) return
-        val header = tlsParseRecordHeader(this.inbox, 0)
+        var record = this.inbox
+        if (record.size == 0) {
+            record = rest
+            rest = ""
+        } else if (record.size < 5) {
+            val take = if (rest.size < 5 - record.size) rest.size else 5 - record.size
+            record = record + rest.slice(0, take)
+            rest = rest.slice(take, rest.size)
+        }
+        this.inbox = record
+        if (record.size < 5) return
+        val header = tlsParseRecordHeader(record, 0)
         if (header.length > TLS_MAX_CIPHERTEXT) {
             this.fail(TLS_ALERT_RECORD_OVERFLOW, "tls: record overflow")
             return
@@ -1006,9 +1017,21 @@ fun TlsServer.feed(data: string): void {
             this.fail(TLS_ALERT_PROTOCOL_VERSION, "tls: a record with the version ${header.version}")
             return
         }
-        if (this.inbox.size < 5 + header.length) return
-        val record = this.inbox.slice(0, 5 + header.length)
-        this.inbox = this.inbox.slice(5 + header.length, this.inbox.size)
+        val size = 5 + header.length
+        if (record.size < size) {
+            val take = if (rest.size < size - record.size) rest.size else size - record.size
+            if (take > 0) record = record + rest.slice(0, take)
+            rest = rest.slice(take, rest.size)
+            if (record.size < size) {
+                this.inbox = record
+                return
+            }
+        } else if (record.size > size) {
+            // More than one record: only a new read has more, and then `rest` is empty.
+            rest = record.slice(size, record.size)
+            record = record.slice(0, size)
+        }
+        this.inbox = ""
         this.handleRecord(record, header)
     }
     return
