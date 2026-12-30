@@ -49,6 +49,7 @@ operand() {
     storage_refused "$output_directory/argument.ab" "$3" "3:$((33 + ${#prefix}))" "$4"
 }
 operand 'nativeStaticBytes(' 's)' E_IR_FUNCTION_VERIFICATION 'Pass a string literal'
+operand 'nativeThreadLocalBytes(' 's)' E_IR_FUNCTION_VERIFICATION 'Pass a string literal'
 operand 'nativeStaticMutableU32s(' '[])' E_IR_FUNCTION_VERIFICATION 'Pass a nonempty array literal'
 operand 'nativeStaticU32s([' 'readLine().size])' E_LLVM_STATIC_INITIALIZER 'A static word'
 operand 'nativeInternalSectionU32s([1], ' 's, ".data.test")' E_IR_FUNCTION_VERIFICATION 'Pass a nonempty string literal'
@@ -99,12 +100,18 @@ done
 cat >"$output_directory/constants.ab" <<'AB'
 import "abla/unsafe/memory/raw"
 val words = nativeStaticU32s([1, 2])
-fun main {
+trusted fun main: int {
+    val empty = nativePointerFromAddress(nativeThreadLocalBytes(""))
+    val image = nativePointerFromAddress(nativeThreadLocalBytes("a" + "b"))
+    if (ablaUnsafeLoadU8(empty) != 0 || ablaUnsafeLoadU8(image) != 97 ||
+        ablaUnsafeLoadU8(nativePointerFromAddress(nativePointerAddress(image) + 1)) != 98) return 1
     nativeStaticAllocate(4 * 8)
     nativeStaticBytes("a" + "b")
+    return 0
 }
 AB
 "$compiler" build "$output_directory/constants.ab" --offline -o "$output_directory/constants"
+"$output_directory/constants"
 
 # An intrinsic of another target is one ordinary error at its call.
 printf 'import "abla/unsafe/xtensa"\n\n@export("probe")\ntrusted fun probe: void {\n    nativeXtensaDelayCycles(8)\n}\n\nfun main: int = 0\n' \
