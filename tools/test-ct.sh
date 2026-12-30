@@ -177,7 +177,7 @@ clmul_read() { # object, architecture
         cat "$out/$arch-clmul.log" >&2; echo "ct: the CLMUL GHASH read followed no call" >&2; exit 1
     }
     # The four-block GHASH and the eight-block CTR keystream of the hardware path, also with their calls followed.
-    $check --follow-calls "$arch" "$object" ct_fix_ghash_four:@0,@1,@2,@3 ct_fix_ctr_hardware:@0,@1,@3 \
+    $check --follow-calls "$arch" "$object" ct_fix_ghash_four:@0,@1,@2,@3 ct_fix_ghash_eight:@0,@1,@2,@3 ct_fix_ctr_hardware:@0,@1,@3 \
         ct_fix_sha256_hardware:@0,@1 ct_fix_pbkdf2_hardware:@0 > "$out/$arch-aes-bulk.log" 2>&1 || {
         cat "$out/$arch-aes-bulk.log" >&2; echo "ct: a secret reached a branch or an address in the hardware GHASH-by-four, CTR or SHA-256" >&2; exit 1
     }

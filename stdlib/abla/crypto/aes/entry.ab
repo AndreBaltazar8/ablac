@@ -128,7 +128,8 @@ trusted fun aesSetHardware(enabled: bool): void {
 trusted fun aesHardwareEnabled(): bool = ablaUnsafeLoadU32(aesSoftwareOnlyCell()) == 0
 
 // Returns true when AES hardware acceleration is enabled and available on this CPU.
-fun aesHardwareAvailable(): bool = cpuHas("aes") && aesHardwareEnabled()
+// (The counters of aesCtrHardware are shuffled with SSSE3, which every x86 CPU with AES instructions has.)
+fun aesHardwareAvailable(): bool = cpuHas("aes") && (!targetHas("sse2") || cpuHas("ssse3")) && aesHardwareEnabled()
 
 // Returns empty text for a 16-, 24-, or 32-byte key, or a key-size error otherwise.
 fun aesKeySizeError(key: string): string =
@@ -326,30 +327,35 @@ private fun ghashHardwareAvailable(): bool = cpuHas("clmul") && (!targetHas("sse
 /** `y` = (y ^ first) * h^4 ^ second * h^3 ^ third * h^2 ^ fourth * h, the four blocks of 16 bytes at `input` taken at once: the carry-less products are added before the one
  *  reduction (`powers` holds h^2, h^3 and h^4, 48 bytes). The same result as four ghashHardwareMultiply calls. */
 
-// Writes h^2, h^3 and h^4 (48 bytes) at `powers`, by the carry-less multiply.
-private trusted fun ghashPowers(powers: int, h: int): void {
-    ablaUnsafeCopyMemory(powers, h, 16)
-    ghashHardwareMultiply(powers, h)
-    ablaUnsafeCopyMemory(powers + 16, powers, 16)
-    ghashHardwareMultiply(powers + 16, h)
-    ablaUnsafeCopyMemory(powers + 32, powers + 16, 16)
-    ghashHardwareMultiply(powers + 32, h)
+// Writes h^2, h^3 and so on, `count` of them (16 bytes each), at `powers`, by the carry-less multiply.
+private trusted fun ghashPowers(powers: int, h: int, count: int): void {
+    for (i in 0 until count) {
+        ablaUnsafeCopyMemory(powers + i * 16, if (i == 0) h else powers + (i - 1) * 16, 16)
+        ghashHardwareMultiply(powers + i * 16, h)
+    }
 }
 
-// Folds the input bytes into the GHASH accumulator, padding the final partial block with zeros. `kept` is a kept key's h^2, h^3 and
-// h^4 (aesGcmKeyNew), or 0 to compute them here.
+// Folds the input bytes into the GHASH accumulator, padding the final partial block with zeros. `kept` is a kept key's h^2 to
+// h^8 (aesGcmKeyNew), or 0 to compute them here.
 private trusted fun ghashUpdate(y: int, h: int, input: int, size: int, hardware: bool, kept: int = 0): void {
     var at = 0
     if (hardware && size >= 64) {
-        // Four blocks per reduction: h^2, h^3 and h^4 first (wiped after: they are the key's).
-        val powers = if (kept != 0) kept else ablaUnsafePointerAddress(ablaUnsafeAllocate(48))
-        if (kept == 0) ghashPowers(powers, h)
+        // Eight blocks per reduction, or four: the powers of h first (wiped after: they are the key's). Fewer than 256 bytes
+        // do not repay the eight's setup.
+        val eights = size >= 256
+        val powerBytes = if (eights) 112 else 48
+        val powers = if (kept != 0) kept else ablaUnsafePointerAddress(ablaUnsafeAllocate(powerBytes))
+        if (kept == 0) ghashPowers(powers, h, powerBytes / 16)
+        if (eights) {
+            ghashHardwareEight(y, h, powers, input, size / 128)
+            at = size / 128 * 128
+        }
         while (size - at >= 64) {
             ghashHardwareFour(y, h, powers, input + at)
             at = at + 64
         }
         if (kept == 0) {
-            aesWipe(powers, 48)
+            aesWipe(powers, powerBytes)
             ablaUnsafeFree(aesPointer(powers))
         }
     }
@@ -569,19 +575,19 @@ private @noinline trusted fun aesGcmDecryptWork(key: string, nonce: string, ciph
 /** The expanded key of `key` (16, 24 or 32 bytes) for hardware AES-GCM as memory the caller frees with aesGcmKeyFree, or 0 when the CPU has no AES instructions or the key's size is wrong. */
 private trusted fun aesGcmKeyNew(key: string): int {
     if (!aesHardwareAvailable() || aesKeySizeError(key) != "") return 0
-    // After the schedules, the hash subkey H and (with the carry-less multiply) h^2, h^3 and h^4: the same for every record under
+    // After the schedules, the hash subkey H and (with the carry-less multiply) h^2 to h^8: the same for every record under
     // the key, so they are not made again for each record.
     val memory = cryptoAllocate(aesKeyBytes(key.size) + aesGcmKeptBytes())
     aesExpandSchedule(memory, aesStringAddress(key), key.size, true)
     val kept = memory + aesKeyBytes(key.size)
     aesWipe(kept, aesGcmKeptBytes())
     aesHardwareEncryptAt(memory + AES_SCRATCH_BYTES, key.size / 4 + 6, kept, kept, 1)
-    if (ghashHardwareAvailable()) ghashPowers(kept + 16, kept)
+    if (ghashHardwareAvailable()) ghashPowers(kept + 16, kept, 7)
     memory
 }
 
-// The bytes after a kept key's schedules: H, then h^2, h^3 and h^4. A function, not a module val, so no initialization order can make it 0.
-private @inline fun aesGcmKeptBytes(): int = 64
+// The bytes after a kept key's schedules: H, then h^2 to h^8. A function, not a module val, so no initialization order can make it 0.
+private @inline fun aesGcmKeptBytes(): int = 128
 
 /** Wipes and frees what aesGcmKeyNew returned for a key of `keySize` bytes. */
 private trusted fun aesGcmKeyFree(memory: int, keySize: int): void {
@@ -589,7 +595,7 @@ private trusted fun aesGcmKeyFree(memory: int, keySize: int): void {
     ablaUnsafeFree(aesPointer(memory))
 }
 
-// `kept` is the key's H then h^2, h^3 and h^4 (aesGcmKeyNew).
+// `kept` is the key's H then h^2 to h^8 (aesGcmKeyNew).
 private trusted fun aesGcmStartHw(schedule: int, rounds: int, kept: int, nonce: string, associatedData: string, hardware: bool): AesGcmState {
     val memory = ablaUnsafePointerAddress(ablaUnsafeAllocate(96))
     aesWipe(memory, 96)

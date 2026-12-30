@@ -494,21 +494,38 @@ val AES_SCRATCH_BYTES = 64
 }
 
 // END AES KEY EXPANSION
-@target("aes") @noinline trusted fun aesCtrHardware(schedule: int, rounds: int, counter: int, scratch: int, input: int, output: int, size: int): void {
+/** A counter block from its first 12 bytes and its count as a number in lane 3. */
+private @inline fun aesCounterBlock(value: u32x4): u8x16 {
+    val bytes = value.asU8x16()
+    u8x16Shuffle(bytes, bytes, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 14, 13, 12)
+}
+
+@target("aes,ssse3") @noinline trusted fun aesCtrHardware(schedule: int, rounds: int, counter: int, scratch: int, input: int, output: int, size: int): void {
     val prefix = u32x4LoadAddress(counter)
     var count = int(aesLoadBig(counter + 12).declassify())
     val first = u8x16LoadAddress(schedule)
     val last = u8x16LoadAddress(schedule + rounds * 16)
     var at = 0
+    // The counter block with its count as a number, so that a block's is one addition and one byte shuffle.
+    var blocks = prefix.with(3, u32(count & 4294967295))
+    val none = u32x4Splat(u32(0))
+    val step1 = none.with(3, u32(1))
+    val step2 = none.with(3, u32(2))
+    val step3 = none.with(3, u32(3))
+    val step4 = none.with(3, u32(4))
+    val step5 = none.with(3, u32(5))
+    val step6 = none.with(3, u32(6))
+    val step7 = none.with(3, u32(7))
+    val step8 = none.with(3, u32(8))
     while (size - at >= 128) {
-        var s0 = prefix.with(3, aesSwapWord(count + 1)).asU8x16() ^ first
-        var s1 = prefix.with(3, aesSwapWord(count + 2)).asU8x16() ^ first
-        var s2 = prefix.with(3, aesSwapWord(count + 3)).asU8x16() ^ first
-        var s3 = prefix.with(3, aesSwapWord(count + 4)).asU8x16() ^ first
-        var s4 = prefix.with(3, aesSwapWord(count + 5)).asU8x16() ^ first
-        var s5 = prefix.with(3, aesSwapWord(count + 6)).asU8x16() ^ first
-        var s6 = prefix.with(3, aesSwapWord(count + 7)).asU8x16() ^ first
-        var s7 = prefix.with(3, aesSwapWord(count + 8)).asU8x16() ^ first
+        var s0 = aesCounterBlock(blocks + step1) ^ first
+        var s1 = aesCounterBlock(blocks + step2) ^ first
+        var s2 = aesCounterBlock(blocks + step3) ^ first
+        var s3 = aesCounterBlock(blocks + step4) ^ first
+        var s4 = aesCounterBlock(blocks + step5) ^ first
+        var s5 = aesCounterBlock(blocks + step6) ^ first
+        var s6 = aesCounterBlock(blocks + step7) ^ first
+        var s7 = aesCounterBlock(blocks + step8) ^ first
         for (round in 1 until rounds) {
             val key = u8x16LoadAddress(schedule + round * 16)
             s0 = aesEncRound(s0, key)
@@ -529,6 +546,7 @@ val AES_SCRATCH_BYTES = 64
         (aesEncLastRound(s6, last) ^ u8x16LoadAddress(input + at + 96)).storeAddress(output + at + 96)
         (aesEncLastRound(s7, last) ^ u8x16LoadAddress(input + at + 112)).storeAddress(output + at + 112)
         count = count + 8
+        blocks = blocks + step8
         at = at + 128
     }
     while (at < size) {
@@ -591,6 +609,81 @@ val AES_SCRATCH_BYTES = 64
     val second = (reduced >> 1) ^ (reduced >> 2) ^ (reduced >> 7) ^ ghashWordsRight1(first)
     val result = shifted6 ^ reduced ^ second
     ghashReverse(result.asU8x16()).storeAddress(y)
+}
+
+/** A power of `h` for ghashHardwareEight: times x modulo the polynomial, so that a product with it needs no shift by one bit. In constant time. */
+private @inline trusted fun ghashShiftedPower(address: int): u64x2 {
+    val value = ghashReverse(u8x16LoadAddress(address)).asU32x4()
+    val carry = value >> 31
+    // The bit shifted out folds back as x^128 = x^7 + x^2 + x + 1, in GCM's bit order: bits 127, 126, 121 and 0.
+    val top = u32x4Shuffle(carry, u32x4Splat(u32(0)), 4, 4, 4, 3)
+    ((value << 1) ^ ghashWordsLeft1(carry) ^ ghashWordsRight3(carry) ^ (top << 31) ^ (top << 30) ^ (top << 25)).asU64x2()
+}
+
+/** The two halves of `a` added, in the low half: Karatsuba's middle factor. */
+private @inline fun ghashFolded(a: u64x2): u64x2 = a ^ u64x2Shuffle(a, a, 1, 0)
+
+/** `count` groups of eight blocks at `input` folded into `y`, with one reduction for each group: `powers` holds h^2 to h^8 (112 bytes).
+ *  The products are Karatsuba's three for each block. The reduction is two carry-less multiplies by the polynomial's high half (Gueron). */
+@target("clmul,ssse3") @noinline trusted fun ghashHardwareEight(y: int, h: int, powers: int, input: int, count: int): void {
+    val h1 = ghashShiftedPower(h)
+    val h2 = ghashShiftedPower(powers)
+    val h3 = ghashShiftedPower(powers + 16)
+    val h4 = ghashShiftedPower(powers + 32)
+    val h5 = ghashShiftedPower(powers + 48)
+    val h6 = ghashShiftedPower(powers + 64)
+    val h7 = ghashShiftedPower(powers + 80)
+    val h8 = ghashShiftedPower(powers + 96)
+    val f1 = ghashFolded(h1)
+    val f2 = ghashFolded(h2)
+    val f3 = ghashFolded(h3)
+    val f4 = ghashFolded(h4)
+    val f5 = ghashFolded(h5)
+    val f6 = ghashFolded(h6)
+    val f7 = ghashFolded(h7)
+    val f8 = ghashFolded(h8)
+    val polynomial = u64x2Splat(u64(194) << 56)
+    var sum = ghashReverse(u8x16LoadAddress(y)).asU64x2()
+    var at = input
+    for (group in 0 until count) {
+        val a8 = ghashReverse(u8x16LoadAddress(at)).asU64x2() ^ sum
+        var low = clmul(a8, h8, 0)
+        var high = clmul(a8, h8, 17)
+        var middle = clmul(ghashFolded(a8), f8, 0)
+        val a7 = ghashReverse(u8x16LoadAddress(at + 16)).asU64x2()
+        low = low ^ clmul(a7, h7, 0)
+        high = high ^ clmul(a7, h7, 17)
+        middle = middle ^ clmul(ghashFolded(a7), f7, 0)
+        val a6 = ghashReverse(u8x16LoadAddress(at + 32)).asU64x2()
+        low = low ^ clmul(a6, h6, 0)
+        high = high ^ clmul(a6, h6, 17)
+        middle = middle ^ clmul(ghashFolded(a6), f6, 0)
+        val a5 = ghashReverse(u8x16LoadAddress(at + 48)).asU64x2()
+        low = low ^ clmul(a5, h5, 0)
+        high = high ^ clmul(a5, h5, 17)
+        middle = middle ^ clmul(ghashFolded(a5), f5, 0)
+        val a4 = ghashReverse(u8x16LoadAddress(at + 64)).asU64x2()
+        low = low ^ clmul(a4, h4, 0)
+        high = high ^ clmul(a4, h4, 17)
+        middle = middle ^ clmul(ghashFolded(a4), f4, 0)
+        val a3 = ghashReverse(u8x16LoadAddress(at + 80)).asU64x2()
+        low = low ^ clmul(a3, h3, 0)
+        high = high ^ clmul(a3, h3, 17)
+        middle = middle ^ clmul(ghashFolded(a3), f3, 0)
+        val a2 = ghashReverse(u8x16LoadAddress(at + 96)).asU64x2()
+        low = low ^ clmul(a2, h2, 0)
+        high = high ^ clmul(a2, h2, 17)
+        middle = middle ^ clmul(ghashFolded(a2), f2, 0)
+        val a1 = ghashReverse(u8x16LoadAddress(at + 112)).asU64x2()
+        low = low ^ clmul(a1, h1, 0)
+        high = high ^ clmul(a1, h1, 17)
+        middle = middle ^ clmul(ghashFolded(a1), f1, 0)
+        // The low half folds into the middle, then the middle's low half into the high one.
+        middle = middle ^ low ^ high ^ u64x2Shuffle(low, low, 1, 0) ^ clmul(low, polynomial, 0)
+        sum = high ^ u64x2Shuffle(middle, middle, 1, 0) ^ clmul(middle, polynomial, 0)
+        at = at + 128
+    }
+    ghashReverse(sum.asU8x16()).storeAddress(y)
 }
 
 /** As ghashSoftMultiply, with carry-less multiply (Gueron and Kounavis's reduction). */
