@@ -13,6 +13,8 @@ import "abla/crypto"
 import "abla/crypto/x509"
 import "abla/process/arguments"
 import "abla/sys/linux"
+import "abla/sys/linux/net"
+import "abla/tls/pure/connection"
 import "abla/tls/pure"
 import "abla/tls/pure/client"
 import "abla/tls/pure/handshake"
@@ -88,6 +90,71 @@ fun exchange(var client: TlsClient, var server: TlsServer, what: string): void {
     return
 }
 
+// End a server handshake after the server flight but before the client's Finished.
+trusted fun stoppedHandshake(config: TlsServerConfig, clientConfig: TlsClientConfig, how: string): void {
+    val client = tlsClientNew(clientConfig)
+    val server = tlsServerNew(config)
+    server.feed(client.takeOutput())
+    server.takeOutput()
+    val read = server.read.key
+    val write = server.write.key
+    val handshake = server.clientHandshakeSecret
+    val application = server.serverApplicationSecret
+    if (server.state != TLS_SERVER_WAIT_FINISHED) fail("$how: not waiting for Finished")
+    expectLive("$how: handshake before", handshake)
+    expectLive("$how: application before", application)
+    if (how == "abandon") {
+        server.close()
+    } else if (how == "transport") {
+        // A failed descriptor forces the session's terminal read error.
+        val session = TlsServerSession(move(server), -1, "", 0, "", "", false, false)
+        if (session.handshake() != -1 || session.detail() != "TLS read failed") fail("transport: wrong error")
+        session.close()
+        expectCleared("transport: read", read)
+        expectCleared("transport: write", write)
+        expectCleared("transport: handshake", handshake)
+        expectCleared("transport: application", application)
+        return
+    } else {
+        val peer = tlsRecordProtection(server.aead, server.read.key, server.read.iv)
+        val alert = if (how == "early close") cryptoByteString([1, TLS_ALERT_CLOSE_NOTIFY]) else cryptoByteString([2, 80])
+        server.feed(tlsProtectRecord(peer, TLS_ALERT, alert).bytes)
+        if (!server.failed() || server.closed() || server.error == "") fail("$how: not a failed handshake")
+    }
+    val reason = server.error
+    if (server.takeOutput() != "") fail("$how: unexpected response")
+    expectCleared("$how: read", read)
+    expectCleared("$how: write", write)
+    expectCleared("$how: handshake", handshake)
+    expectCleared("$how: application", application)
+    server.close()
+    if (server.error != reason || server.takeOutput() != "") fail("$how: repeated close")
+    return
+}
+
+// A blocking upgrade loses its socket after the ClientHello. It must clean
+// up before returning the failure, since drop sees an already closed socket.
+trusted fun interruptedUpgrade(config: TlsServerConfig, clientConfig: TlsClientConfig): void {
+    val listener = tcpListenAddress(ipv4Loopback(0))
+    val peer = tcpConnectIpv4("127.0.0.1", listener.localPort(), 2000)
+    if (peer.descriptor < 0) {
+        fail("upgrade: connect")
+        return
+    }
+    var accepted = listener.accept()
+    val client = tlsClientNew(clientConfig)
+    val hello = client.takeOutput()
+    if (peer.write(hello) != hello.size || linuxSyscall2(48, peer.descriptor, 1) != 0) {
+        fail("upgrade: send")
+        return
+    }
+    val connection = tlsPureServerUpgrade(accepted, config, 2000)
+    if (connection.ok() || connection.stage != 12) fail("upgrade: missing handshake failure")
+    expectCleared("upgrade: handshake", connection.server.clientHandshakeSecret)
+    expectCleared("upgrade: write", connection.server.write.key)
+    return
+}
+
 fun main: int {
     val directory = processArgument(0)
     val ed = tlsIdentityFromPem(read("$directory/ed25519.pem"), read("$directory/ed25519.key"))
@@ -99,6 +166,9 @@ fun main: int {
     val clientConfig = tlsClientConfig("localhost", tlsX509Verifier(store, now), random)
     val serverConfig = TlsServerConfig(ed, [TLS_SUITE_AES_128_GCM_SHA256], [TLS_GROUP_X25519], [], random, false, false,
         acceptAny)
+
+    interruptedUpgrade(serverConfig, clientConfig)
+    for (how in ["early close", "fatal", "abandon", "transport"]) stoppedHandshake(serverConfig, clientConfig, how)
 
     // ---- TLS 1.3, step by step ----
     var client = tlsClientNew(clientConfig)

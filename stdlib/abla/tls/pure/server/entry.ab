@@ -331,13 +331,21 @@ private fun TlsServer.queueAlert(description: int): void {
     return
 }
 
-private fun TlsServer.fail(description: int, message: string): void {
+// Only a locally detected protocol error needs an alert. Peer failures
+// and abandoned handshakes must release the same material without replying.
+private fun TlsServer.terminate(reason: string): void {
     if (this.state == TLS_SERVER_FAILED || this.state == TLS_SERVER_CLOSED) return
     this.inbox = ""
-    this.queueAlert(description)
-    this.state = TLS_SERVER_FAILED
-    this.error = message
+    this.state = if (reason == "") TLS_SERVER_CLOSED else TLS_SERVER_FAILED
+    this.error = reason
     this.wipeSecrets()
+    return
+}
+
+private fun TlsServer.fail(description: int, message: string): void {
+    if (this.state == TLS_SERVER_FAILED || this.state == TLS_SERVER_CLOSED) return
+    this.queueAlert(description)
+    this.terminate(message)
     return
 }
 
@@ -883,15 +891,13 @@ private fun TlsServer.handleAlert(content: string): void {
     if (content[1] == TLS_ALERT_CLOSE_NOTIFY) {
         if (this.state != TLS_SERVER_CONNECTED) {
             // A close_notify before the handshake is done ends it: there is no connection to close cleanly.
-            this.state = TLS_SERVER_FAILED
-            this.error = "tls: the peer closed the connection during the handshake"
+            this.terminate("tls: the peer closed the connection during the handshake")
             return
         }
         this.peerClosed = true
         if (!this.sentClose) this.queueAlert(TLS_ALERT_CLOSE_NOTIFY)
         this.sentClose = true
-        this.state = TLS_SERVER_CLOSED
-        this.wipeSecrets()
+        this.terminate("")
         return
     }
     if (level == 1) {
@@ -905,8 +911,7 @@ private fun TlsServer.handleAlert(content: string): void {
         if (this.warningRun > 4) this.fail(TLS_ALERT_UNEXPECTED_MESSAGE, "tls: too many warning alerts")
         return
     }
-    this.state = TLS_SERVER_FAILED
-    this.error = "tls: the client sent alert ${content[1]}"
+    this.terminate("tls: the client sent alert ${content[1]}")
     return
 }
 
@@ -1064,12 +1069,10 @@ fun TlsServer.send(data: string): bool {
 /** Queues close_notify; the connection takes no more application data. */
 fun TlsServer.close(): void {
     if (this.state == TLS_SERVER_CONNECTED && !this.sentClose) {
-        this.inbox = ""
         this.queueAlert(TLS_ALERT_CLOSE_NOTIFY)
         this.sentClose = true
-        this.state = TLS_SERVER_CLOSED
-        this.wipeSecrets()
     }
+    this.terminate("")
     return
 }
 
