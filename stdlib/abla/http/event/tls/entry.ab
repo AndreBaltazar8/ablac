@@ -23,7 +23,7 @@ import "abla/text"
 import "abla/tls/pure"
 import "abla/tls/pure/server"
 import "abla/unsafe/memory"
-import "../watch.ab" as watching
+import "abla/unsafe/memory/raw"
 
 // Calls on descriptors this module's values own: only trusted code passes a descriptor number to abla/sys (#1310).
 private trusted fun httpsEventCloseDescriptor(descriptor: int): bool = linuxTcpCloseDescriptor(descriptor)
@@ -1453,6 +1453,19 @@ private fun HttpsEventServer.handshake(slot: int): void {
     return
 }
 
+// Watches a descriptor for room to write (and, as always, errors and hangups), not for the end of the peer's input: that stays true once
+// the peer has ended its sending side, so a wait for the socket would return at once every time.
+private trusted fun httpEventWatchOutput(poller: int, descriptor: int): bool {
+    val event = nativeByteBuffer(12)
+    val address = nativePointerAddress(event.address)
+    ablaUnsafeStoreU32(nativePointerFromAddress(address), 4)
+    ablaUnsafeStoreU32(nativePointerFromAddress(address + 4), descriptor)
+    ablaUnsafeStoreU32(nativePointerFromAddress(address + 8), 0)
+    val changed = linuxSyscall4(233, poller, 3, descriptor, address) == 0
+    event.close()
+    changed
+}
+
 // Whether an HTTP/1 connection without TLS only has bytes of finished answers left to send: no handler is still working on it. (A TLS session ends
 // both ways at the peer's close_notify.)
 private fun HttpsEventServer.owesOutput(slot: int): bool {
@@ -1466,7 +1479,7 @@ private fun HttpsEventServer.owesOutput(slot: int): bool {
 // The peer has ended its sending side, and may still read. Finished answers are sent whole; the end of the input is seen again once they are out, and
 // closes the connection then. (A handler still working is told of the end at once instead: a peer that closed the whole connection looks the same.)
 private fun HttpsEventServer.finishOutput(slot: int): void {
-    this.writeWatching[slot] = watching.httpEventWatchOutput(this.poller.descriptor, this.descriptors[slot])
+    this.writeWatching[slot] = httpEventWatchOutput(this.poller.descriptor, this.descriptors[slot])
     this.readWatching[slot] = false
     if (!this.writeWatching[slot]) this.closeSlot(slot)
     return

@@ -14,7 +14,6 @@ import "abla/unsafe/memory"
 import "abla/bytes"
 import "abla/unsafe/memory/raw"
 import "./dispatch.ab"
-import "./watch.ab" as watching
 import "../../sys/linux/net/shutdown.ab" as signalState
 
 // Calls on descriptors this module's values own: only trusted code passes a descriptor number to abla/sys (#1310).
@@ -1525,6 +1524,19 @@ private trusted fun httpEventHasInput(descriptor: int): bool {
     received > 0
 }
 
+// Watches a descriptor for room to write (and, as always, errors and hangups), not for the end of the peer's input: that stays true once
+// the peer has ended its sending side, so a wait for the socket would return at once every time.
+private trusted fun httpEventWatchOutput(poller: int, descriptor: int): bool {
+    val event = nativeByteBuffer(12)
+    val address = nativePointerAddress(event.address)
+    ablaUnsafeStoreU32(nativePointerFromAddress(address), 4)
+    ablaUnsafeStoreU32(nativePointerFromAddress(address + 4), descriptor)
+    ablaUnsafeStoreU32(nativePointerFromAddress(address + 8), 0)
+    val changed = linuxSyscall4(233, poller, 3, descriptor, address) == 0
+    event.close()
+    changed
+}
+
 // The peer has ended its sending side. The requests it sent before are still answered, and the connection closes once
 // nothing is left to read or write. A peer that closed the whole connection looks the same until something is sent to it.
 private fun HttpEventServer.peerEnded(slot: int, writable: bool): void {
@@ -1537,7 +1549,7 @@ private fun HttpEventServer.peerEnded(slot: int, writable: bool): void {
     }
     if (this.descriptors[slot] < 0) return
     if (this.outputs[slot].size > 0) {
-        this.writeWatching[slot] = watching.httpEventWatchOutput(this.poller.descriptor, this.descriptors[slot])
+        this.writeWatching[slot] = httpEventWatchOutput(this.poller.descriptor, this.descriptors[slot])
         if (!this.writeWatching[slot]) this.closeSlot(slot)
         else this.notePendingDeadline(slot)
     } else if (this.budget.paused[slot] || !httpEventHasInput(this.descriptors[slot])) this.closeSlot(slot)
