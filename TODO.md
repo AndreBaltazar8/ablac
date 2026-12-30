@@ -18,6 +18,16 @@
 - Keep the measurements on performance items, and what was tried and dropped, so nobody
   repeats the work. Date them: they go stale.
 
+## Free heap memory in pieces too small to use after the helper's merge steps
+
+Since the collector's helper merges in steps (`__ablaRuntimeHostFreeWorkerShared`), the editor's analysis of `src/orc_main.ab` (the whole
+compiler) peaks 3.3% higher: 2,536 MB against 2,454 MB (medians of 3 runs, 2026-12-30). `src/core.ab` of abla-web is flat (+0.2%).
+The heap never takes a chunk while the helper runs; the growth is between runs. Before `__ablaRuntimeHostHeapMergeForRoom` it was 7.5%:
+the heap grew with 54 to 91 MB parked on average, and with it 9 to 28 MB. What is left: in one interval the heap took 60 more chunks (1 MiB
+each) with about 400 MB in the bins, so the free blocks were probably too small. Not proven: record the bins' largest block at each
+growth first. The old complete merge joined everything at once; the steps let the program split free blocks in between.
+To reproduce: 9 comment edits of orc_main.ab in `analyze --stdio`, a runtime with the counters at `__ablaRuntimeHostHeapRefill`.
+
 ## Suite runner bare-compiler fingerprint (cx6)
 
 `tools/run-tests.sh` assumes a custom compiler has a `.bin` companion when

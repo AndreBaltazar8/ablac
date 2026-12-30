@@ -362,7 +362,7 @@ trusted fun __ablaRuntimePlatformMutexDestroy(address: int): void {
 // its own (below), so the heap names no pthread function.
 // State, one static block: +0 the 120 list heads of the parked blocks, +960 the 121 free-block bins
 // (the last for blocks past 128 KiB), +1928 a bitmap of the bins with something in them (3 words),
-// +1952 the lock word (and 56 spare bytes).
+// +1952 the lock word, +1960 the threads waiting for it, +1968 whether the collector's helper is freeing (and 40 spare bytes).
 val __ablaRuntimeHostHeapClasses: int = 120
 /// Gives the number of segregated free lists in the native heap.
 val __ablaRuntimeHostHeapBins: int = 121
@@ -601,8 +601,37 @@ trusted fun __ablaRuntimeHostForkCheck(): void {
 // are, above), so that the heap needs no pthread function nor libc. The holder is never preempted for long, but
 // a collection's merge can take a while: a waiter sleeps.
 @inline
-trusted fun __ablaRuntimeHostHeapAcquire(): void =
-    __ablaRuntimeFutexLock(__ablaRuntimeHostHeapLockAddress())
+trusted fun __ablaRuntimeHostHeapAcquire(): void {
+    if (ablaRuntimeAtomicCompareExchangeI64(__ablaRuntimeHostHeapLockAddress(), 0, 1) != 0) __ablaRuntimeHostHeapAcquireWaiting()
+    return
+}
+
+// The lock when another thread holds it, counted among its waiters (+1960) for __ablaRuntimeHostHeapGiveWay. The fork check comes
+// first: its repair clears the count, which must not hold this thread yet.
+@noinline
+trusted fun __ablaRuntimeHostHeapAcquireWaiting(): void {
+    __ablaRuntimeHostForkCheck()
+    val lock = __ablaRuntimeHostHeapLockAddress()
+    ablaRuntimeAtomicFetchAddI64(lock + 8, 1)
+    __ablaRuntimeFutexLock(lock)
+    ablaRuntimeAtomicFetchAddI64(lock + 8, -1)
+    return
+}
+
+// For a thread that takes the lock over and over (the helper that frees a collection's blocks), after each release: a sleeping waiter needs
+// tens of microseconds to wake, and the next acquire would win every time. Sleeps until a waiter has the lock or has had it, for at most
+// 32 short sleeps; with no waiter it is one load. The lock word cannot say it: a thread that had to wait holds it as 2, waited for or
+// not, and only Linux tells how many a wake reached.
+trusted fun __ablaRuntimeHostHeapGiveWay(): void {
+    val lock = __ablaRuntimeHostHeapLockAddress()
+    val waiting = ablaRuntimeAtomicLoadI64(lock + 8)
+    var left = 32
+    while (left > 0 && waiting > 0 && ablaRuntimeAtomicLoadI64(lock + 8) >= waiting && ablaRuntimeAtomicLoadI64(lock) == 0) {
+        __ablaRuntimeHostStwSleep()
+        left = left - 1
+    }
+    return
+}
 
 /// Releases the allocator's internal futex lock.
 @inline
@@ -712,6 +741,9 @@ trusted fun __ablaRuntimeHostForkRepair(): void {
     }
     val state = __ablaRuntimeHostHeapState()
     val lock = state + 1952
+    // The threads that waited are gone, and so is the helper.
+    ablaRuntimeAtomicStoreI64(lock + 8, 0)
+    ablaRuntimeStoreI64(lock + 16, 0)
     val mutexWord = __ablaRuntimeHostHeapMutex
     var held = ablaRuntimeAtomicLoadI64(lock) != 0
     if (mutexWord != 0 && ablaRuntimeAtomicLoadI64(mutexWord) != 0) held = true
@@ -994,10 +1026,11 @@ trusted fun __ablaRuntimeHostHeapConsolidate(): void {
     return
 }
 
-/// Merges at most 2,048 parked blocks or 4 MiB (plus the final block) on an allocation miss.
+/// Merges at most 2,048 parked blocks or 4 MiB (plus the final block), on an allocation miss or as one step of the collector's helper: the
+/// blocks merged. Each leaves its list before it is merged and only a class number is kept for the next call, so the lock may be let go after any call.
 @noinline
-trusted fun __ablaRuntimeHostHeapConsolidateMiss(): void {
-    if (__ablaRuntimeHostHeapNoMerge) return
+trusted fun __ablaRuntimeHostHeapConsolidateMiss(): int {
+    if (__ablaRuntimeHostHeapNoMerge) return 0
     val state = __ablaRuntimeHostHeapState()
     var sizeClass = __ablaRuntimeHostHeapMergeClass
     var classes = 0
@@ -1019,7 +1052,7 @@ trusted fun __ablaRuntimeHostHeapConsolidateMiss(): void {
         }
     }
     __ablaRuntimeHostHeapMergeClass = sizeClass
-    return
+    blocks
 }
 
 /// Updates the native allocator's reclaim threshold from its current state.
@@ -1060,6 +1093,20 @@ trusted fun __ablaRuntimeHostHeapRefill(): bool {
     ablaRuntimeStoreI64(chunk + 8, 1)
     ablaRuntimeStoreI64(chunk + __ablaRuntimeHostHeapChunk - 8, 1)
     true
+}
+
+// Before the heap takes a new chunk while 4 MiB or more of freed blocks waits to be merged (the least a merge is worth, as in
+// __ablaRuntimeHostHeapMergeAt): a block of `t` bytes from at most four merge steps, or 0. The collector's helper stops merging, and an
+// allocation starts to, at a sixteenth of the heap: without this a large heap grew by up to that much with free memory at hand.
+@noinline
+trusted fun __ablaRuntimeHostHeapMergeForRoom(sizeClass: int, t: int): int {
+    var steps = 4
+    var block = 0
+    while (steps > 0 && block == 0 && __ablaRuntimeHostHeapParked >= 4194304) {
+        steps = if (__ablaRuntimeHostHeapConsolidateMiss() == 0) 0 else steps - 1
+        block = __ablaRuntimeHostHeapFromBins(sizeClass, t)
+    }
+    block
 }
 
 // A block of `t` bytes cut from the top; 0 when the system has no more memory. Its address is above
@@ -1117,6 +1164,7 @@ trusted fun __ablaRuntimeHostHeapAllocate(size: int, zero: bool): int {
             __ablaRuntimeHostHeapConsolidateMiss()
             block = __ablaRuntimeHostHeapFromBins(sizeClass, t)
         }
+        if (block == 0 && __ablaRuntimeHostHeapCursor + t > __ablaRuntimeHostHeapEnd) block = __ablaRuntimeHostHeapMergeForRoom(sizeClass, t)
         if (block == 0) {
             var bumped = __ablaRuntimeHostHeapBump(sizeClass, t)
             if (bumped == 0 && __ablaRuntimeHostHeapParked != 0 && !__ablaRuntimeHostHeapNoMerge) {
@@ -1152,17 +1200,9 @@ trusted fun __ablaRuntimeHostHeapFreeing(address: int): int {
     header
 }
 
-// Free with the heap's lock held by the caller (a batch of frees takes it once): the body of __ablaRuntimeHostHeapFree.
-trusted fun __ablaRuntimeHostHeapFreeLocked(address: int): void {
-    if (address == 0) return
-    if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeapChunk(address)
+// Parks one block that is no mapping of its own, with the heap's lock held by the caller. Merging is the caller's.
+trusted fun __ablaRuntimeHostHeapPark(address: int): void {
     val header = __ablaRuntimeHostHeapFreeing(address)
-    if ((header & 2) != 0) {
-        val length = header & __ablaRuntimeHostHeapMapMask
-        val kept = __ablaRuntimeHostHeapCachePut(address - 16, length)
-        if (!kept) __ablaRuntimeHostHeapUnmap(address - 16, length)
-        return
-    }
     val sizeClass = (header >> 40) & 255
     if (sizeClass >= __ablaRuntimeHostHeapClasses) ablaRuntimeTrap()
     ablaRuntimeStoreI64(address - 8, header | 4)
@@ -1172,10 +1212,6 @@ trusted fun __ablaRuntimeHostHeapFreeLocked(address: int): void {
     ablaRuntimeStoreI64(head, address)
     __ablaRuntimeHostHeapParked = __ablaRuntimeHostHeapParked + (header &
         __ablaRuntimeHostHeapSizeMask)
-    // A great deal parked (a collection's whole sweep, say): merged, so its memory is not held.
-    if (__ablaRuntimeHostHeapParked >= __ablaRuntimeHostHeapTrigger) {
-        __ablaRuntimeHostHeapConsolidate()
-    }
     return
 }
 
@@ -1196,7 +1232,12 @@ trusted fun __ablaRuntimeHostHeapFree(address: int): void {
         return
     }
     if (shared) __ablaRuntimeHostHeapAcquire()
-    __ablaRuntimeHostHeapFreeLocked(address)
+    __ablaRuntimeHostHeapPark(address)
+    // A great deal parked: merged, so its memory is not held. While the collector's helper frees, it does that: this thread takes one step only.
+    if (__ablaRuntimeHostHeapParked >= __ablaRuntimeHostHeapTrigger) {
+        if (ablaRuntimeLoadI64(__ablaRuntimeHostHeapLockAddress() + 16) == 0) __ablaRuntimeHostHeapConsolidate()
+        else __ablaRuntimeHostHeapConsolidateMiss()
+    }
     if (shared) __ablaRuntimeHostHeapLetGo()
     return
 }
@@ -5478,34 +5519,87 @@ trusted fun __ablaRuntimeHostGcWorkersDefault(): void {
 // Frees every block of a batch, then its chunks: the helper's entry (C ABI, through
 // nativeFunctionAddress), or the collection itself when no helper could start.
 trusted fun __ablaRuntimeHostFreeWorker(batch: int): int {
-    // The native heap's lock is taken once per run of frees, not once per block: a helper that took it for each of a
-    // collection's millions of blocks fought the program's own allocation for it,
-    // about 10% more CPU time and wall time in the compile-time interpreter. The helper unlocks every 256 frees or sooner but can reacquire before a waiter runs.
-    val locked = __ablaRuntimeHostHeapNative() && __ablaRuntimeHostHeapShared
+    if (__ablaRuntimeHostHeapNative() && __ablaRuntimeHostHeapShared) {
+        __ablaRuntimeHostFreeWorkerShared(batch)
+        return 0
+    }
     var chunk = batch
     while (chunk != 0) {
         val count = ablaRuntimeLoadI64(chunk + 8)
         var index = 0
         while (index < count) {
-            if (locked) {
-                val run = if (count - index > 256) index + 256 else count
-                __ablaRuntimeHostHeapAcquire()
-                while (index < run) {
-                    __ablaRuntimeHostHeapFreeLocked(ablaRuntimeLoadI64(chunk + 16 + index * 8))
-                    index = index + 1
-                }
-                __ablaRuntimeHostHeapLetGo()
-            } else {
-                __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(ablaRuntimeLoadI64(chunk + 16 +
-                    index * 8)))
-                index = index + 1
-            }
+            __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(ablaRuntimeLoadI64(chunk + 16 +
+                index * 8)))
+            index = index + 1
         }
         val next = ablaRuntimeLoadI64(chunk)
         __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(chunk))
         chunk = next
     }
     0
+}
+
+/// How long the helper holds the native heap's lock at a time, in nanoseconds (the clock is read every 256 frees and every merge step).
+val __ablaRuntimeHostFreeWorkerHold: int = 1000000
+
+// The helper on the native heap, which the program allocates from meanwhile. The lock is taken once per hold, not once per block: a helper
+// that took it for each of a collection's millions of blocks fought the program's own allocation for it, about 10% more CPU time and wall
+// time in the compile-time interpreter. A hold is about a millisecond, then a waiting thread goes first. Shorter ones let the program run
+// ahead of the frees and take new memory instead (every 256 frees: 70% more at the peak of a loop that only allocates).
+// The heap is whole at every release: each block is allocated, parked on one list, or free in one bin.
+trusted fun __ablaRuntimeHostFreeWorkerShared(batch: int): void {
+    val freeing = __ablaRuntimeHostHeapLockAddress() + 16
+    var chunk = batch
+    var index = 0
+    var merging = false
+    __ablaRuntimeHostHeapAcquire()
+    ablaRuntimeStoreI64(freeing, 1)
+    __ablaRuntimeHostHeapLetGo()
+    while (chunk != 0) {
+        val count = ablaRuntimeLoadI64(chunk + 8)
+        // A block with a mapping of its own is freed (unmapped) outside the lock.
+        var mapped = 0
+        var held = true
+        __ablaRuntimeHostHeapAcquire()
+        val release = __ablaRuntimeHostGcNanoseconds() + __ablaRuntimeHostFreeWorkerHold
+        while (held) {
+            if (merging) {
+                // The merge a free makes at the trigger, in steps, until what is parked is not worth one.
+                if (__ablaRuntimeHostHeapConsolidateMiss() == 0 || __ablaRuntimeHostHeapParked < __ablaRuntimeHostHeapMergeAt()) {
+                    merging = false
+                    if (__ablaRuntimeHostHeapBinned > __ablaRuntimeHostHeapKeep()) __ablaRuntimeHostHeapGiveBack()
+                }
+            } else if (index == count) held = false
+            else {
+                val run = if (count - index > 256) index + 256 else count
+                while (index < run && mapped == 0) {
+                    val address = ablaRuntimeLoadI64(chunk + 16 + index * 8)
+                    if ((ablaRuntimeLoadI64(address - 8) & 2) != 0) mapped = address
+                    else {
+                        if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeapChunk(address)
+                        __ablaRuntimeHostHeapPark(address)
+                    }
+                    index = index + 1
+                }
+                if (__ablaRuntimeHostHeapParked >= __ablaRuntimeHostHeapTrigger) merging = true
+                if (mapped != 0) held = false
+            }
+            if (held && __ablaRuntimeHostGcNanoseconds() >= release) held = false
+        }
+        __ablaRuntimeHostHeapLetGo()
+        if (mapped != 0) __ablaRuntimeHostHeapFree(mapped)
+        __ablaRuntimeHostHeapGiveWay()
+        if (index == count && !merging) {
+            val next = ablaRuntimeLoadI64(chunk)
+            __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(chunk))
+            chunk = next
+            index = 0
+        }
+    }
+    __ablaRuntimeHostHeapAcquire()
+    ablaRuntimeStoreI64(freeing, 0)
+    __ablaRuntimeHostHeapLetGo()
+    return
 }
 
 // A block the sweep found unreachable, for the helper.

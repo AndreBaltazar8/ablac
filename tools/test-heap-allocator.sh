@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The runtime heap's allocator (stdlib/abla/runtime/platform/host.ab; #806 step 5): sizes 0 to 4096 and
 # large, aligned, disjoint, calloc zeroing, realloc growth and shrink, large blocks unmapped when freed,
-# and four threads allocating and freeing at once. Built release and --fast.
+# and four threads allocating and freeing at once; and the collector's helper freeing a batch while the program uses the heap (helper.ab).
+# Built release and --fast.
 set -euo pipefail
 compiler=${1:-build/ablac}
 project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -19,5 +20,11 @@ for mode in release fast; do
         exit 1
     }
     [[ $result == 'heap allocator ok' ]] || { echo "heap allocator ($mode): '$result'" >&2; exit 1; }
+    "$compiler" build "$project_root/tests/cases/heap-allocator/helper.ab" -o "$out/helper.$mode" "${flags[@]}"
+    result=$(${runner[@]+"${runner[@]}"} "$out/helper.$mode") || {
+        echo "heap allocator, the collector's helper ($mode): $result" >&2
+        exit 1
+    }
+    [[ $result == 'heap helper ok' ]] || { echo "heap allocator, the collector's helper ($mode): '$result'" >&2; exit 1; }
 done
 echo 'heap allocator ok'

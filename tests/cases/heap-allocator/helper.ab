@@ -1,0 +1,174 @@
+import "abla/io"
+import "abla/unsafe/memory/raw"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/sys/linux"
+
+// The collector's helper (__ablaRuntimeHostFreeWorker) freeing a batch while this thread uses the same heap. The batch is built by hand, so no
+// collection has to be timed. Each time this thread gets the lock while the helper works, the helper has just let it go: the lists, bins and
+// totals must agree there, and allocation, frees of the batch's neighbours, a trim and a fork must all be safe.
+private noescape extern:"intrinsic" fun ablaHostIsMacOS(): bool
+
+trusted fun allocate(size: int): int = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(size))
+trusted fun release(address: int): void = __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(address))
+
+// Whether the thread that ran the helper has returned.
+trusted fun doneWord(): int = nativeStaticAllocate(8)
+
+fun fail(what: string): int {
+    println("heap helper: $what")
+    1
+}
+
+val BLOCKS = 240000
+
+fun sizeOf(index: int): int = if (index % 6000 == 5999) 150000 else 24 + (index * 37) % 400
+
+// A batch as the sweep leaves it: chunks of [next chunk, count, blocks...]. A block of `kept` stands after every fourth one.
+trusted fun batchOf(var kept: array<int>): int {
+    var batch = 0
+    for (index in 0 until BLOCKS) {
+        val block = allocate(sizeOf(index))
+        if (block == 0) return 0
+        if (index % 4 == 0) {
+            val neighbour = allocate(40)
+            ablaRuntimeStoreI64(neighbour, index)
+            ablaRuntimeStoreI64(neighbour + 32, index)
+            kept.append(neighbour)
+        }
+        if (batch == 0 || ablaRuntimeLoadI64(batch + 8) == 65534) {
+            val fresh = allocate(65536 * 8)
+            ablaRuntimeStoreI64(fresh, batch)
+            ablaRuntimeStoreI64(fresh + 8, 0)
+            batch = fresh
+        }
+        val count = ablaRuntimeLoadI64(batch + 8)
+        ablaRuntimeStoreI64(batch + 16 + count * 8, block)
+        ablaRuntimeStoreI64(batch + 8, count + 1)
+    }
+    batch
+}
+
+trusted fun help(batch: int): int {
+    __ablaRuntimeHostFreeWorker(batch)
+    ablaRuntimeAtomicStoreI64(doneWord(), 1)
+    0
+}
+
+// The helper pauses for a waiting thread after every hold. A thread that never gets the lock is counted as waiting: a block with a mapping of its own
+// ends a hold, so 100 of them make 100 pauses of 32 sleeps of 20 us, 64 ms at the least on any machine, however busy. Without the pauses this takes a few.
+trusted fun givesWay(): int {
+    val batch = allocate(102 * 8)
+    ablaRuntimeStoreI64(batch, 0)
+    ablaRuntimeStoreI64(batch + 8, 100)
+    for (index in 0 until 100) ablaRuntimeStoreI64(batch + 16 + index * 8, allocate(200000))
+    val waiting = __ablaRuntimeHostHeapLockAddress() + 8
+    ablaRuntimeAtomicFetchAddI64(waiting, 1)
+    val began = __ablaRuntimeHostStwMilliseconds()
+    __ablaRuntimeHostFreeWorker(batch)
+    val took = __ablaRuntimeHostStwMilliseconds() - began
+    ablaRuntimeAtomicFetchAddI64(waiting, -1)
+    if (took < 60) return fail("100 holds beside a waiting thread took only $took ms: the helper does not let it in")
+    0
+}
+
+// A forked child has no helper: it allocates, frees and checks its copy of the heap (0 when all is well). Forked with the lock held, it keeps none
+// of the old free memory, but its lists agree all the same.
+trusted fun child(): int {
+    __ablaRuntimeHostForkCheck()
+    val lock = __ablaRuntimeHostHeapLockAddress()
+    // The parent's waiting threads and its helper are not the child's.
+    if (ablaRuntimeLoadI64(lock + 8) != 0 || ablaRuntimeLoadI64(lock + 16) != 0) return 4
+    val held: array<int> = []
+    for (index in 0 until 3000) {
+        val block = allocate(24 + (index * 53) % 900)
+        if (block == 0) return 2
+        ablaRuntimeStoreI64(block, index)
+        held.append(block)
+    }
+    for (index in 0 until held.size) {
+        if (ablaRuntimeLoadI64(held[index]) != index) return 3
+        release(held[index])
+    }
+    val code = __ablaRuntimeHostHeapVerify()
+    if (code != 0) 20 + code else 0
+}
+
+trusted fun forked(): int {
+    val process = linuxSyscall0(57)
+    if (process == 0) linuxSyscall1(231, child())
+    if (process < 0) return fail("fork gave $process")
+    val status = nativeStaticAllocate(8)
+    ablaRuntimeStoreI64(status, 0)
+    val waited = linuxSyscall4(61, process, status, 0, 0)
+    val code = ablaRuntimeLoadI64(status) & 4294967295
+    if (waited != process || code != 0) return fail("a forked child ended with status $code")
+    0
+}
+
+trusted fun main: int {
+    if (!__ablaRuntimeHostHeapNative()) {
+        println("heap helper ok")
+        return 0
+    }
+    val kept: array<int> = []
+    __ablaRuntimeHostHeapTrim()
+    val before = __ablaRuntimeHostHeapStat(0)
+    val batch = batchOf(kept)
+    if (batch == 0) return fail("no memory for the batch")
+    __ablaRuntimeHostHeapShare()
+    val freeing = __ablaRuntimeHostHeapLockAddress() + 16
+    val worker = thread { help(batch) }
+    var turns = 0
+    var bad = 0
+    var failures = 0
+    var next = 0
+    val held: array<int> = []
+    while (ablaRuntimeAtomicLoadI64(doneWord()) == 0 && failures == 0) {
+        __ablaRuntimeHostHeapAcquire()
+        val working = ablaRuntimeLoadI64(freeing) != 0
+        if (working) {
+            turns = turns + 1
+            if (turns <= 60) bad = __ablaRuntimeHostHeapVerify()
+        }
+        __ablaRuntimeHostHeapLetGo()
+        if (bad != 0) failures = fail("the lists and bins disagree at turn $turns (check $bad)")
+        if (working) {
+            // Neighbours of blocks the helper frees or merges, and blocks of every kind.
+            for (step in 0 until 20) {
+                if (next < kept.size) {
+                    val neighbour = kept[next]
+                    if (ablaRuntimeLoadI64(neighbour) != next * 4 || ablaRuntimeLoadI64(neighbour + 32) != next * 4) {
+                        failures = fail("a live block beside the batch was overwritten")
+                    }
+                    release(neighbour)
+                    next = next + 1
+                }
+                val block = allocate(if (step == 7) 200000 else 24 + (turns * 131 + step * 977) % 9000)
+                ablaRuntimeStoreI64(block, held.size)
+                held.append(block)
+            }
+            if (turns % 16 == 5) __ablaRuntimeHostHeapTrim()
+            if (!ablaHostIsMacOS() && turns % 8 == 3 && turns < 80) failures = failures + forked()
+        }
+    }
+    await worker
+    if (failures == 0) failures = givesWay()
+    for (index in 0 until held.size) {
+        if (ablaRuntimeLoadI64(held[index]) != index) return fail("a block allocated beside the helper was overwritten")
+        release(held[index])
+    }
+    while (next < kept.size) {
+        if (ablaRuntimeLoadI64(kept[next]) != next * 4) return fail("a live block beside the batch was overwritten")
+        release(kept[next])
+        next = next + 1
+    }
+    val code = __ablaRuntimeHostHeapVerify()
+    if (code != 0) failures = failures + fail("the lists and bins disagree at the end (check $code)")
+    // A block that left its list and was never merged is on no list to disagree: its chunk stays.
+    __ablaRuntimeHostHeapTrim()
+    val lost = __ablaRuntimeHostHeapStat(0) - before
+    if (failures == 0 && lost > 8388608) failures = fail("$lost bytes of chunks did not come back")
+    if (failures == 0) println("heap helper ok")
+    failures
+}
