@@ -98,6 +98,9 @@ temporaries a region may cost more than it saves. [Profile with
 `-g`](debugging.md#cpu-profiling-with-perf) and measure again with the
 default build.
 
+- **Reusable scratch arrays.** A parser can keep private arrays per reader and
+  call `truncate(0)` after each tag. Give returned events their own arrays.
+
 - **Large request bodies.** The event servers buffer a request body whole, up to
   `maximumBodyBytes` (1 MiB by default). For uploads, a streaming route
   (`server.streamRoute`, [networking.md](networking.md)) hands the body over in
