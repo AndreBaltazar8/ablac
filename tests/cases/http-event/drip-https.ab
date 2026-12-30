@@ -10,6 +10,7 @@
 //     (8 times the bytes), and 12000 one-byte chunks in 6-byte pieces at most 10 times what 3000 take (4 times the bytes), the best of
 //     two runs each, so a shared machine's noise does not matter.
 // Prints "http-event-tls drip ok".
+import "abla/bytes"
 import "abla/io"
 import "abla/text"
 import "abla/http"
@@ -106,6 +107,30 @@ fun proportion(small: () -> int, large: () -> int, limit: int, floor: int): Prop
 }
 
 fun main: int {
+    // Keep a sealed chunk and a short staged tail between the first and last reads.
+    // The following request shares the final read with the end of the body.
+    val held = newServer()
+    if (held.listener.descriptor < 0) return 1
+    val peer = tcpConnectIpv4("127.0.0.1", held.listener.localPort(), 2000)
+    if (!peer.setNoDelay()) return 1
+    val middle = "ab".repeat(256)
+    val bodyText = "x" + middle + "a\x00bz"
+    peer.write("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: ${bodyText.size}\r\n\r\nx")
+    for (i in 0 until 5) {
+        held.step(50)
+        if (held.needs.size > 0 && held.needs[0] > 0) break
+    }
+    peer.write(middle)
+    held.step(50)
+    peer.write("a\x00b")
+    held.step(50)
+    if (held.tails[0].size() != middle.size + 3) return 1
+    peer.write("z" + head(3) + "abc")
+    for (i in 0 until 5) held.step(20)
+    val replies = reply(peer)
+    peer.close()
+    if (!replies.contains("[$bodyText]HTTP/1.1 200") || !replies.contains("got 3") || held.tails[0].size() != 0) return 1
+
     // A request that ends with the start of the next one in the same write: both are answered.
     if (drip(head(10) + "01234", "56789" + head(3) + "abc", 5, "got 10") < 0) return 1
     val server = newServer()
