@@ -498,7 +498,7 @@ fun fuzzFmtPanicPlace(line: string): string {
                 val slots = when (name) {
                     "array_get_i64", "array_get_bool", "string_get_i64" -> 3
                     "array_get", "array_get_boxed", "index_get", "string_get", "array_set" -> 4
-                    "array_set_word" -> 5
+                    "array_set_word", "string_slice" -> 5
                     else -> 0
                 }
                 if (slots > 0 && line.slice(left, right).split(",").size == slots)
@@ -570,11 +570,44 @@ fun fuzzFmtIrLine(whole: string): string {
     out.toText()
 }
 
+/** The symbols of the array `slice` functions in a module: their direct calls end with the caller's packed line and column. */
+fun fuzzFmtSliceFunctions(lines: array<string>): Map<string, bool> {
+    val groups: Map<string, bool> = Map()
+    for (line in lines) {
+        if (line.startsWith("attributes #") && line.contains("\"abla.source\"=\"extension_array<") && line.contains("_slice__abla_on_array"))
+            groups.set(line.slice(11, line.indexOf(" =")), true)
+    }
+    val symbols: Map<string, bool> = Map()
+    if (groups.size == 0) return symbols
+    for (line in lines) {
+        if (!line.startsWith("define ") || !line.endsWith(" {")) continue
+        val group = line.lastIndexOf("#")
+        val open = line.indexOf("@abla_fn_")
+        if (group < 0 || open < 0 || !groups.has(line.slice(group, line.size - 2))) continue
+        symbols.set(line.slice(open, line.indexOf("(", open)), true)
+    }
+    symbols
+}
+
+/** `line` without the place a direct call of one of those functions ends with. */
+fun fuzzFmtSlicePlace(line: string, slices: Map<string, bool>): string {
+    if (slices.size == 0 || !line.contains("call ")) return line
+    val open = line.indexOf("@abla_fn_")
+    if (open < 0) return line
+    val left = line.indexOf("(", open)
+    if (left < 0 || !slices.has(line.slice(open, left))) return line
+    val end = line.lastIndexOf(", i64 ") + 6
+    if (end <= left || end >= line.size || line[end] < 49 || line[end] > 57) return line
+    line.slice(0, end) + "PLACE" + line.slice(fuzzFmtDigitsEnd(line, end), line.size)
+}
+
 /** The IR as it compares across formatting: each line normalised (fuzzFmtIrLine), sorted (functions keyed by such
  *  names may come in another order). */
 fun fuzzFmtIr(text: string): string {
     val lines: array<string> = []
-    for (line in text.split("\n")) lines.append(fuzzFmtIrLine(line))
+    val whole = text.split("\n")
+    val slices = fuzzFmtSliceFunctions(whole)
+    for (line in whole) lines.append(fuzzFmtIrLine(fuzzFmtSlicePlace(line, slices)))
     textJoin(sortedStrings(lines), "\n")
 }
 
