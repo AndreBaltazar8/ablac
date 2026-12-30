@@ -162,6 +162,43 @@ set +e
 "$work/program"; status=$?
 set -e
 [[ $status -eq 43 ]] || fail "changed stdlib returned $status"
+# The same raw record must expand a real literal after relocation.
+cat > "$work/main.ab" <<'AB'
+import "abla/json"
+fun main: int {
+    val text = $jsons {"id": 42}
+    if (text == "{\"id\":42}") 0 else 1
+}
+AB
+relocated_build registered > "$work/registered.out" 2> "$work/registered.err"
+grep -Fq "discovery.shipped-hit:$work/relocated/stdlib/abla/json/entry.ab" "$work/registered.err" ||
+    fail 'plain JSON registrations missed the shipped record'
+"$work/program"
+cp "$work/program.ll" "$work/registered.ll"
+relocated_build registered-direct --no-cache > "$work/direct.out" 2> "$work/direct.err"
+cmp "$work/program.ll" "$work/registered.ll"
+
+# A registration from a different module still conflicts at the importing
+# file, even when the library's registration came from a shipped record.
+cat > "$work/main.ab" <<'AB'
+import "abla/json"
+import "abla/compiler/parser"
+compile fun shadow(cursor: ParserCursor): SyntaxExpression = syntaxInteger(0)
+#compilerRegisterSubparser("json", shadow)
+fun main: int = 0
+AB
+collision() {
+    env -u ABLA_STDLIB ABLA_SYSROOT="$work/relocated" "$compiler" build "$work/main.ab" \
+        -o "$work/program" --o1 "$@"
+}
+status=0
+collision > "$work/clash.out" 2> "$work/clash.err" || status=$?
+[[ $status -eq 1 ]] || fail 'expected a registration clash'
+grep -Fq 'E_EXT_SUBPARSER_COLLISION' "$work/clash.err" || fail 'wrong registration diagnostic'
+status=0
+collision --no-cache > "$work/clash-direct.out" 2> "$work/clash-direct.err" || status=$?
+[[ $status -eq 1 ]] || fail 'missing registration clash without cache'
+cmp "$work/clash.err" "$work/clash-direct.err"
 
 "$compiler" build tests/cases/bootstrap/discovery-codec.ab -o "$work/codec" --fast --no-cache
 "$work/codec"

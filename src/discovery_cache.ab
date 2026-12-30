@@ -1,7 +1,7 @@
 // Content-validated raw discovery summaries. The module graph still reads
 // current source and resolves imports; this codec stores parser data only.
 // Invalid, unknown or oversized records are misses. The caller publishes only
-// successful action/input/edit-free discovery and honors build cache policy.
+// successful input/edit-free discovery. Only shipped records allow registrations.
 import "parser.ab"
 import "abla/bytes"
 import "abla/text"
@@ -304,7 +304,36 @@ fun bootstrapDiscoveryDecode(source: string, identity: string, record: string,
     BootstrapDiscoveryDecoded(true, BootstrapParseResult(declarations, actions, errors,
         extensionErrors, paths, contents, diagnostics))
 }
-fun bootstrapDiscoveryEligible(parsed: BootstrapParseResult): bool = parsed.errors == 0 &&
-    parsed.extensionErrors == 0 && parsed.diagnostics == "" && parsed.actions.size == 0 &&
+// A shipped record can also describe plain subparser registrations. The
+// codec stores the full action trees. Registration, checking for clashes
+// with imports and running the handlers all still happen in the importer.
+private fun bootstrapDiscoveryRegistrations(parsed: BootstrapParseResult): bool {
+    val names: Map<string, bool> = Map()
+    for (action in parsed.actions) {
+        if (action.kind != "compile" || action.children.size != 1) return false
+        val call = action.children[0]
+        if (call.kind != "call" || call.text != "compilerRegisterSubparser" ||
+            call.children.size != 2) return false
+        val name = call.children[0]
+        val handler = call.children[1]
+        if (name.kind != "string" || name.children.size != 0 || name.text == "" ||
+            handler.kind != "identifier" || handler.children.size != 0 ||
+            names.has(name.text)) return false
+        names.set(name.text, true)
+        var found = false
+        for (declaration in parsed.declarations) {
+            if (declaration.name == handler.text) {
+                if (found || declaration.kind != "compile.fun" || declaration.extensionOwner != "") return false
+                found = true
+            }
+        }
+        if (!found) return false
+    }
+    true
+}
+
+fun bootstrapDiscoveryEligible(parsed: BootstrapParseResult, shipped: bool = false): bool =
+    parsed.errors == 0 && parsed.extensionErrors == 0 && parsed.diagnostics == "" &&
     parsed.compileInputPaths.size == 0 && parsed.compileInputContents.size == 0 &&
-    parsed.declarationEdits.size == 0
+    parsed.declarationEdits.size == 0 &&
+    (parsed.actions.size == 0 || (shipped && bootstrapDiscoveryRegistrations(parsed)))
