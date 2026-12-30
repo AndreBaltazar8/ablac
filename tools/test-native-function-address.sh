@@ -134,6 +134,28 @@ for mode in check fast release; do
     grep -F 'pointer.ab:3:25' "$log" >/dev/null
     [[ $(grep -c '^error\[' "$log") == 1 ]] || { cat "$log" >&2; exit 1; }
 done
+# A naked function's address is its own first instruction, with no adapter that calls it: a signal return or an
+# interrupt entry finds the stack as the processor left it. (0xc3 is `ret` on x86-64; the bytes are never run.)
+cat > "$imports_directory/naked.ab" <<'ABLA'
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
+trusted noescape extern:"inline-assembly" fun assembly(template: string, constraints: string): void
+@naked
+trusted fun entry(): void = assembly(".byte 0xc3, 0x5a, 0xa5, 0x3c", "")
+trusted fun main: int {
+    val at = nativePointerFromAddress(nativeFunctionAddress(entry))
+    val marks = [195, 90, 165, 60]
+    for (i in 0 until 4) if (ablaUnsafeLoadU8(ablaUnsafePointerOffset(at, i)) != marks[i]) return 1
+    42
+}
+ABLA
+for mode in --fast --release; do
+    options=(); [[ $mode == --fast ]] && options=(--fast)
+    "$compiler" build "$imports_directory/naked.ab" -o "$imports_directory/naked" ${options[@]+"${options[@]}"} --no-cache
+    status=0; "$imports_directory/naked" || status=$?
+    [[ $status == 42 ]] || { echo "native function address: a naked function's address is not its body ($mode)" >&2; exit 1; }
+done
 cat > "$imports_directory/missing.ab" <<'ABLA'
 fun probe(): i32 = i32(42)
 fun main: int = if (nativeFunctionAddress(probe) != 0) 42 else 1
