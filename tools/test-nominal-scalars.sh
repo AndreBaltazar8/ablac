@@ -123,3 +123,31 @@ if grep -Fq '%AblaValue' "$output_directory/nominal-pin-choose.ll"; then
 fi
 
 echo 'nominal scalar typing and zero-cost lowering passed'
+
+# A value of the type a nominal type is built on is refused with the way to convert it, wherever a value is given. An enum has no
+# such conversion, and another type's value isn't told of one.
+cat > "$output_directory/convert.ab" <<'ABLA'
+type Id = int
+enum Color { Red, Green }
+fun f(x: Id): int = 0
+fun paint(c: Color): int = 0
+fun g(): Id = 3
+fun main: int {
+    val n = 4
+    val a: Id = n
+    val d = { x: Id -> 0 }
+    d(n + 1)
+    paint(n)
+    f("text")
+    f(7)
+}
+ABLA
+if "$compiler" --emit-llvm "$output_directory/convert.ab" >/dev/null 2>"$output_directory/convert.err"; then
+    echo 'nominal scalar: an int was accepted as an Id' >&2; exit 1
+fi
+for value in 3 n 'n + 1' 7; do
+    grep -qF "\`Id\` is a type of its own. Write \`Id($value)\` to convert the value." "$output_directory/convert.err" ||
+        { echo "nominal scalar: no conversion of $value" >&2; cat "$output_directory/convert.err" >&2; exit 1; }
+done
+[[ $(grep -c 'is a type of its own' "$output_directory/convert.err") == 4 && $(grep -c '^error\[' "$output_directory/convert.err") == 6 ]] ||
+    { echo 'nominal scalar: the conversion is named somewhere else too' >&2; cat "$output_directory/convert.err" >&2; exit 1; }
