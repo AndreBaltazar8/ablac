@@ -3306,18 +3306,25 @@ fun bootstrapLlvmInstructionProducing(
     value: int
 ): int = program.lookup.producerOf(value)
 
-fun bootstrapLlvmBootstrapGlobalsSymbol(
-    program: BootstrapIrProgram
-): string {
-    var result = ""
-    var function = 0
-    while (result == "" && function < program.functions.size) {
-        if (program.functions[function].name == "__bootstrap_globals") {
-            result = bootstrapLlvmFunctionSymbol(program.functions[function])
-        }
-        function = function + 1
+// A global constant and the emitted instruction must name one object even
+// when the initializer was cut into independently numbered functions.
+fun bootstrapLlvmGlobalStaticSite(program: BootstrapIrProgram, index: int, allocation: bool): string {
+    var owner = "__bootstrap_globals"
+    var id = program.instructions[index].result
+    var piece = program.lookup.pieces.size - 1
+    while (piece >= 0 && program.lookup.pieces[piece].begin > index) piece = piece - 1
+    if (piece >= 0) {
+        owner = program.lookup.pieces[piece].name
+        id = id - program.lookup.pieces[piece].base
     }
-    result
+    for (function in program.functions) {
+        if (function.name == owner) {
+            val symbol = bootstrapLlvmFunctionSymbol(function)
+            return if (allocation) bootstrapLlvmStaticAllocationSymbol(symbol, id)
+                else bootstrapLlvmStringSymbolFrom(symbol, id)
+        }
+    }
+    ""
 }
 
 fun bootstrapLlvmConstantInstructionScalarType(
@@ -3484,15 +3491,13 @@ fun bootstrapLlvmScalarInstructionConstant(
     if (bootstrapLlvmIsNativeInteger(scalar) &&
         (value.opcode == "native.static.bytes" ||
          value.opcode == "native.static.mutable.bytes")) {
-        val globalsSymbol = bootstrapLlvmBootstrapGlobalsSymbol(program)
-        if (globalsSymbol != "") {
+        val site = bootstrapLlvmGlobalStaticSite(program, valueIndex, false)
+        if (site != "") {
             val mutable =
                 value.opcode == "native.static.mutable.bytes"
             val suffix = if (mutable) ".native.mutable.bytes"
                 else ".native.bytes"
-            val name = "${bootstrapLlvmStringSymbolFrom(
-                globalsSymbol, value.result
-            )}$suffix"
+            val name = site + suffix
             val global = if (mutable) bootstrapLlvmGlobalMutableBytes(
                 backend, value.text, name
             ) else bootstrapLlvmGlobalBytes(
@@ -3518,15 +3523,13 @@ fun bootstrapLlvmScalarInstructionConstant(
             operand = operand + 1
         }
         if (valid) {
-            val globalsSymbol = bootstrapLlvmBootstrapGlobalsSymbol(program)
-            if (globalsSymbol != "") {
+            val site = bootstrapLlvmGlobalStaticSite(program, valueIndex, false)
+            if (site != "") {
                 val mutable =
                     value.opcode == "native.static.mutable.u32s"
                 val suffix = if (mutable) ".native.mutable.u32s"
                     else ".native.u32s"
-                val name = "${bootstrapLlvmStringSymbolFrom(
-                    globalsSymbol, value.result
-                )}$suffix"
+                val name = site + suffix
                 val global = if (mutable) {
                     bootstrapLlvmGlobalMutableU32s(
                         backend, words, name
@@ -3598,15 +3601,10 @@ fun bootstrapLlvmScalarInstructionConstant(
             var size = LLVMConstIntGetSExtValue(constant)
             if (size < 1) size = 1
             if (size <= 2147483647) {
-                val globalsSymbol = bootstrapLlvmBootstrapGlobalsSymbol(
-                    program
-                )
-                if (globalsSymbol != "") {
+                val site = bootstrapLlvmGlobalStaticSite(program, valueIndex, true)
+                if (site != "") {
                     val global = bootstrapLlvmGlobalZeroBytes(
-                        backend, size,
-                        bootstrapLlvmStaticAllocationSymbol(
-                            globalsSymbol, value.result
-                        )
+                        backend, size, site
                     )
                     result = LLVMConstPtrToInt(
                         global, backend.type(scalar)

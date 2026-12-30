@@ -451,6 +451,10 @@ class BootstrapIrProgram(
     val extensionFields: array<string> = []
 )
 
+// A cut of the module initializer. Its instructions start at begin in the
+// uncut list and its values are numbered from base there, from zero locally.
+class BootstrapIrGlobalPiece(val begin: int, val name: string, val base: int)
+
 // The instruction indices the LLVM backend looks up by key: each module
 // global's (last) store and each value's (last) producer. Built once per
 // program; scanning every instruction per query made emission quadratic.
@@ -464,7 +468,8 @@ class BootstrapIrLookup(
     // Each module global's (last) index in the program's global tables.
     val globalKeys: array<string>,
     val globalIndices: array<int>,
-    val globalSlots: array<int>
+    val globalSlots: array<int>,
+    val pieces: array<BootstrapIrGlobalPiece>
 ) {
     fun globalOf(name: string): int {
         var result = -1
@@ -589,7 +594,8 @@ fun bootstrapIrNameTable(most: int): BootstrapIrNameTable =
 
 fun bootstrapIrLookupOf(
     instructions: array<BootstrapInstruction>,
-    globalNames: array<string>
+    globalNames: array<string>,
+    pieces: array<BootstrapIrGlobalPiece> = []
 ): BootstrapIrLookup {
     val storeNames: array<string> = []
     val storeIndices: array<int> = []
@@ -671,7 +677,7 @@ fun bootstrapIrLookupOf(
         index = index + 1
     }
     BootstrapIrLookup(storeNames, storeIndices, storeSlots, valueKeys, valueIndices, valueSlots,
-        globalKeys, globalIndices, globalSlots)
+        globalKeys, globalIndices, globalSlots, pieces)
 }
 
 // `wasmImportModule` / `wasmImportName` come from `@wasmImport` on an
@@ -3221,19 +3227,23 @@ val BOOTSTRAP_IR_GLOBALS_CHUNK = 8000
 // application's takes, so such programs build as they did before cutting existed.
 val BOOTSTRAP_IR_GLOBALS_SPLIT = 131072
 
+private fun bootstrapIrValueBase(instructions: array<BootstrapInstruction>): int {
+    var base = -1
+    for (op in instructions) {
+        if (op.result >= 0 && (base < 0 || op.result < base)) base = op.result
+    }
+    if (base < 0) 0 else base
+}
+
 // `instructions` with their values and labels numbered from 0 (from the least each
 // holds), or an empty array when one reads a value or names a label from before them.
 fun bootstrapIrRenumbered(instructions: array<BootstrapInstruction>): array<BootstrapInstruction> {
-    var valueBase = -1
+    val valueBase = bootstrapIrValueBase(instructions)
     var labelBase = -1
     for (instruction in instructions) {
-        if (instruction.result >= 0 && (valueBase < 0 || instruction.result < valueBase)) {
-            valueBase = instruction.result
-        }
         if (instruction.opcode == "label" && instruction.target >= 0 &&
             (labelBase < 0 || instruction.target < labelBase)) labelBase = instruction.target
     }
-    if (valueBase < 0) valueBase = 0
     if (labelBase < 0) labelBase = 0
     val renumbered: array<BootstrapInstruction> = []
     val none: array<BootstrapInstruction> = []
@@ -10573,6 +10583,7 @@ class BootstrapLowerer(
         // would leave a value or local across two pieces is not taken; the piece then
         // grows by a quarter and tries the next end.
         val globalChunks: array<string> = []
+        val pieces: array<BootstrapIrGlobalPiece> = []
         // What the pieces held, as lowered: the module's instructions (BootstrapIrProgram)
         // stay all of the initializer's, in order, whatever it was cut into.
         val cutGlobalInstructions: array<BootstrapInstruction> = []
@@ -10608,6 +10619,8 @@ class BootstrapLowerer(
                     if (chunk.verificationErrors == 0) {
                         this.functions.append(chunk)
                         globalChunks.append(chunk.name)
+                        pieces.append(BootstrapIrGlobalPiece(pieceBegin, chunk.name,
+                            bootstrapIrValueBase(lowered)))
                         for (candidate in lowered) cutGlobalInstructions.append(candidate)
                         pieceBegin = end
                         cut = true
@@ -10653,14 +10666,8 @@ class BootstrapLowerer(
             var renumbered: array<BootstrapInstruction> = []
             if (globalChunks.size > 0) {
                 renumbered = bootstrapIrRenumbered(ordered)
-                globalBase = -1
-                for (candidate in ordered) {
-                    if (candidate.result >= 0 && (globalBase < 0 || candidate.result <
-                        globalBase)) {
-                        globalBase = candidate.result
-                    }
-                }
-                if (renumbered.size == 0 || globalBase < 0) globalBase = 0
+                if (renumbered.size > 0) globalBase = bootstrapIrValueBase(ordered)
+                pieces.append(BootstrapIrGlobalPiece(cutGlobalInstructions.size, "__bootstrap_globals", globalBase))
             }
             val globalParameters: array<string> = []
             val globalFunction = bootstrapFinalizeIrFunction(
@@ -10768,7 +10775,7 @@ class BootstrapLowerer(
             this.errors,
             bootstrapIrLookupOf(
                 if (globalChunks.size > 0) moduleInstructions else this.instructions,
-                globalNames
+                globalNames, pieces
             ),
             this.validationFailures,
             bootstrapIrExtensionFieldNames(parsed.declarations)

@@ -7,6 +7,7 @@
 # under what engines compile (V8: 7,654,321 bytes), the module instantiates, and its
 # checksum over every field is the native build's.
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS
 # Only the Wasm checks below read LLVM text. The native development build
 # keeps its module in process instead of rendering and reparsing it.
 
@@ -72,3 +73,40 @@ WebAssembly.instantiate(bytes, {}).then(({ instance }) =>
 ' "$output_directory/tables.wasm")
 [[ $wasm == "$native" ]] || fail "WebAssembly checksum $wasm, native $native"
 echo "global initializer split: largest WebAssembly function $largest bytes; checksum $native in both"
+
+# 16 arrays stay below 131072 instructions. 17 put the first val in
+# a piece and the final var back at value zero of the remaining function.
+# Exercise both the constant evaluator and ordinary instruction emission.
+for count in 16 17; do
+    file="$output_directory/storage-$count"
+    {
+        cat <<'ABLA'
+import "abla/io"
+import "abla/unsafe/memory/raw"
+val first = nativeStaticMutableBytes("A")
+val words = nativeStaticMutableU32s([5])
+val block = nativeStaticAllocate(8)
+ABLA
+        awk -v n="$count" 'BEGIN {
+            for (i=0;i<n;i++) {
+                printf "val fill%d = [", i
+                for (j=1;j<8100;j++) printf "7,"
+                print "7]"
+            }
+        }'
+        cat <<'ABLA'
+var last = nativeStaticMutableBytes("B")
+var other = nativeStaticMutableU32s([7])
+var tail = nativeStaticAllocate(8)
+trusted fun byteAt(x: int): int = ablaUnsafeLoadU8(nativePointerFromAddress(x))
+trusted fun wordAt(x: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(x))
+fun main {
+ABLA
+        awk -v n="$count" 'BEGIN { for (i=0;i<n;i++) print "    if (fill" i ".size != 8100) return" }'
+        echo '    println("${byteAt(first)} ${byteAt(last)} ${wordAt(words)} ${wordAt(other)} ${block != tail}")'
+        echo '}'
+    } > "$file.ab"
+    "$compiler" build "$file.ab" -o "$file"
+    actual=$("$file")
+    [[ $actual == '65 66 5 7 true' ]] || fail "$count arrays, read $actual"
+done

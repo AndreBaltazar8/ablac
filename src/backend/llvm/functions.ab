@@ -2092,17 +2092,22 @@ fun bootstrapLlvmBoxScalar(
     return
 }
 
-// Word `value` of a static u32 table. In the globals' initializer its value ids are the program's. In any other function
-// they are that function's own: the same numbers name other values in the program, so the word is the constant this
-// function lowered for it, or null when it is none.
+// Undo the initializer split before consulting the program's uncut
+// producer table. Other functions (including outlined table elements)
+// have their own unrelated value numbers.
+private fun bootstrapLlvmGlobalValueBase(program: BootstrapIrProgram, name: string): int {
+    for (piece in program.lookup.pieces) if (piece.name == name) return piece.base
+    if (name == "__bootstrap_globals") 0 else -1
+}
+
 fun bootstrapLlvmStaticTableWord(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
     storage: BootstrapLlvmFunctionStorage,
-    globals: bool,
+    globalBase: int,
     value: int
 ): i64* {
-    if (globals) return bootstrapLlvmStaticU32OperandConstant(backend, program, value, 0, true)
+    if (globalBase >= 0) return bootstrapLlvmStaticU32OperandConstant(backend, program, globalBase + value, 0, true)
     if (value < 0 || value >= storage.nativeValues.size || value >= storage.valueTypes.size) return nativeNullPointer()
     val native = storage.nativeValues[value]
     if (pointerIsNull(native) || LLVMIsConstant(native) == 0) return nativeNullPointer()
@@ -10115,15 +10120,16 @@ fun bootstrapLlvmEmitFunction(
              (opcodeHead == 110 && opcode == "native.static.mutable.u32s"))) {
             matched = true
             val words: array<i64*> = []
+            val globalBase = bootstrapLlvmGlobalValueBase(program, function.name)
             var operand = 0
             while (operand < instruction.operands.size) {
                 val word = bootstrapLlvmStaticTableWord(
-                    backend, program, storage, program.functions[functionId].name == "__bootstrap_globals",
+                    backend, program, storage, globalBase,
                     instruction.operands[operand]
                 )
                 if (pointerIsNull(word)) {
-                    val producerIndex = if (program.functions[functionId].name == "__bootstrap_globals")
-                        bootstrapLlvmInstructionProducing(program, instruction.operands[operand])
+                    val producerIndex = if (globalBase >= 0)
+                        bootstrapLlvmInstructionProducing(program, globalBase + instruction.operands[operand])
                     else -1
                     if (producerIndex >= 0) {
                         val producer = program.instructions[producerIndex]
@@ -10176,10 +10182,11 @@ fun bootstrapLlvmEmitFunction(
             "native.internal.section.u32s") {
             matched = true
             val words: array<i64*> = []
+            val globalBase = bootstrapLlvmGlobalValueBase(program, function.name)
             var operand = 0
             while (operand < instruction.operands.size) {
                 val word = bootstrapLlvmStaticTableWord(
-                    backend, program, storage, program.functions[functionId].name == "__bootstrap_globals",
+                    backend, program, storage, globalBase,
                     instruction.operands[operand]
                 )
                 if (pointerIsNull(word)) supported = false
