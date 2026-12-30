@@ -433,6 +433,17 @@ fun HttpEventServer.sendable(slot: int, response: HttpResponse, head: bool = fal
     httpResponseRefused()
 }
 
+// closeSlot can run in a no-escape read region. Restore the empty buffer
+// in place so the server never retains a buffer allocated in that region.
+// truncate clears every chunk reference. Drop the stage and both counts too.
+private trusted fun httpEventDiscardTail(var tail: ByteBuffer): void {
+    tail.chunks.truncate(0)
+    tail.stage = ""
+    tail.staged = 0
+    tail.byteCount = 0
+    return
+}
+
 // Closes and clears an active connection slot, ignoring invalid or already closed slots.
 fun HttpEventServer.closeSlot(slot: int): void {
     if (slot >= 0 && slot < this.descriptors.size &&
@@ -450,8 +461,7 @@ fun HttpEventServer.closeSlot(slot: int): void {
         this.writeWatching[slot] = false
         this.closing[slot] = false
         this.lastActivityMilliseconds[slot] = 0
-        // Nothing is allocated or stored here (closeSlot runs inside the region the no-escape server reads in): the held reads and the chunked-request
-        // state of the closed connection stay until allocateSlot gives the slot fresh ones.
+        if (this.tails[slot].size() > 0) httpEventDiscardTail(this.tails[slot])
         this.needs[slot] = 0
         this.deadlines.deadlineReset(slot)
         this.budget.paused[slot] = false
@@ -460,7 +470,7 @@ fun HttpEventServer.closeSlot(slot: int): void {
 }
 
 // The request bytes a connection holds that no handler has taken yet: the input waiting to be framed, the reads held back (see `needs`) and the chunked body assembled so far.
-// A closed slot holds none (its buffers stay until the slot is reused, and are not counted).
+// Closed slots do not count toward the budget.
 fun HttpEventServer.slotHeldBytes(slot: int): int =
     if (slot >= 0 && slot < this.descriptors.size && this.descriptors[slot] >= 0)
         this.inputs[slot].size + this.tails[slot].size() + this.chunkStates[slot].body.size()

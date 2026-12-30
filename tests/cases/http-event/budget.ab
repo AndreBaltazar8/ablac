@@ -7,6 +7,8 @@
 //     round, the streams past it are refused (REFUSED_STREAM), a new stream on a new connection is refused while the budget is used up, and answered once the clients are gone;
 //   - accounting: after requests that completed, were reset (HTTP/2 RST_STREAM), had their connection closed, were a parse error, and one that timed out, the bytes held are 0.
 // Each case is also run with the budget off (0): the held bytes then pass the bound, so the checks fail without the feature. Prints "http-event budget ok".
+import "abla/bytes"
+import "abla/memory"
 import "abla/io"
 import "abla/text"
 import "abla/crypto"
@@ -79,6 +81,31 @@ fun connect(port: int): TcpConnection {
 
 class Flood(val held: int, val answered: bool, val after: int)
 
+// Closed slots count as zero in the budget even if the server still keeps the
+// pieces. Measure live memory with the same slots reachable and none reused.
+@noinline
+fun tailBytes(tails: array<ByteBuffer>): int {
+    var total = 0
+    for (tail in tails) total += tail.size()
+    total
+}
+
+fun beforeAbort(tails: array<ByteBuffer>): int {
+    if (tailBytes(tails) < BUDGET) fail("flood did not hold enough body pieces")
+    memoryCollect()
+    memoryCollect()
+    memoryLiveBytes()
+}
+
+fun checkAbort(name: string, before: int, tails: array<ByteBuffer>): void {
+    memoryCollect()
+    memoryCollect()
+    val released = before - memoryLiveBytes()
+    if (released < BUDGET / 2) fail("$name: only $released bytes released after abort")
+    if (tailBytes(tails) != 0) fail("$name: closed slots kept body pieces")
+    return
+}
+
 fun plainFlood(budget: int): Flood {
     val router = httpRouter()
     router.get("/", answer)
@@ -107,9 +134,11 @@ fun plainFlood(budget: int): Flood {
         server.step(10)
         if (!answered) answered = fresh.readCompact(4096).indexOf("200") >= 0
     }
+    val before = if (budget == 0) beforeAbort(server.tails) else 0
     for (i in 0 until clients.size) clients[i].close()
     fresh.close()
     for (k in 0 until 30) server.step(10)
+    if (budget == 0) checkAbort("plain", before, server.tails)
     Flood(held, answered, server.heldRequestBytes())
 }
 
@@ -141,9 +170,11 @@ fun secureFlood(budget: int): Flood {
         server.step(10)
         if (!answered) answered = fresh.readCompact(4096).indexOf("200") >= 0
     }
+    val before = if (budget == 0) beforeAbort(server.tails) else 0
     for (i in 0 until clients.size) clients[i].close()
     fresh.close()
     for (k in 0 until 30) server.step(10)
+    if (budget == 0) checkAbort("https", before, server.tails)
     Flood(held, answered, server.heldRequestBytes())
 }
 
