@@ -4,8 +4,11 @@
 # strings are 290 MB and more. Then the safe point itself, at the adoption's entry: with a collection at every one, four threads' blocks and
 # strings promoted out of regions (also on Wasm) keep their bytes, and do not once the pin, or the rule that no collection runs in a region, is
 # taken out of a copy of the library.
+# (repeats.ab, export.ab, live.ab: the other ways an adoption repeats.)
 # Usage: tools/test-adopted-text.sh [compiler]
 set -euo pipefail
+# Half of these runs are release builds, also where a suite asks for development ones.
+unset ABLA_TEST_FAST_BUILDS
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -31,6 +34,26 @@ for case in descriptor:100000:409600000 websocket:100000:409600000 compact:10000
         [[ $status -eq 0 && $result == "$total" ]] || fail "$name (${mode:-release}): status $status after $rounds rounds in 100 MB: $(head -c 200 <<< "$result")"
     done
 done
+# Other ways to repeat an adoption: a loop two calls away, recursion, mutual recursion, a closure, a generator
+# and a callback C calls. The recursions keep 4,000 frames, so their rounds are 64 KB.
+for mode in --fast ""; do
+    build repeats "$out/repeats" ${mode:+"$mode"}
+    for shape in calls:100000:409600000 closure:100000:409600000 generator:100000:409600000 callback:100000:409600000 \
+        recursion:4000:262144000 mutual:4000:262144000; do
+        IFS=: read -r name rounds total <<< "$shape"
+        status=0
+        result=$( (ulimit -v 100000; exec timeout 60 "$out/repeats" "$name" "$rounds") 2>&1) || status=$?
+        [[ $status -eq 0 && $result == "$total" ]] || fail "repeats $name (${mode:-release}): status $status after $rounds rounds in 100 MB: $(head -c 200 <<< "$result")"
+    done
+done
+# An export JavaScript calls 100,000 times, 6.5 GB in all.
+build build "$out/export-driver"
+"$out/export-driver" || fail 'the export module did not build'
+[[ $(node tests/cases/adopted-text/export.mjs "$out/export.wasm" 2>&1) == '6553600000 true' ]] || fail 'an export called again and again keeps its strings'
+# A loop that goes on across a reload: only then does the function it calls adopt anything, 2.6 GB in all.
+cp tests/cases/adopted-text/live.ab "$out/live.ab"
+result=$( (ulimit -v 2500000; exec timeout 120 "$compiler" run --live "$out/live.ab" -- "$out/live.ab") 2>&1) || true
+[[ $result == *2621440010 ]] || fail "a loop across a reload: $(tail -c 300 <<< "$result")"
 # The same at compile time, in the compiler's own process (compiled evaluation: the interpreter does not cross the bridge).
 # (The launcher sets a limit of its own, which must fit in this one.)
 (ulimit -v 3000000; export ABLA_MAX_MEMORY_MB=2900; ABLA_COMPILE_EVAL=jit build bridge "$out/bridge") || fail 'compile-time strings do not stay in 3 GB'
@@ -40,10 +63,14 @@ held() { # expected-line program: runs it with a collection at every safe point
     result=$(ABLA_GC_STRESS=1 ABLA_GC_POISON=1 timeout 120 "$2" 2>&1) || status=$?
     [[ $status -eq 0 && $result == "$1" ]]
 }
-build stress "$out/stress"
-held 'adopted text: every byte held' "$out/stress" || fail 'a block lost its bytes at the safe point before it became a string'
-build region "$out/region"
-held 'promoted text: every byte held' "$out/region" || fail 'a promoted string lost its bytes'
+for mode in --fast ""; do
+    build stress "$out/stress" ${mode:+"$mode"}
+    held 'adopted text: every byte held' "$out/stress" || fail "a block lost its bytes at the safe point before it became a string (${mode:-release})"
+done
+for mode in --fast ""; do
+    build region "$out/region" ${mode:+"$mode"}
+    held 'promoted text: every byte held' "$out/region" || fail "a promoted string lost its bytes (${mode:-release})"
+done
 build region "$out/region.wasm" --target wasm32-wasi
 [[ $(timeout 120 wasmtime "$out/region.wasm" 2>&1) == 'promoted text: every byte held' ]] || fail 'a promoted string lost its bytes on Wasm'
 # The controls: the same programs over a library without the protection must fail.
@@ -65,4 +92,4 @@ changed region-wasm runtime/platform/wasm.ab 2 's/__ablaRuntimeWasmRegion != 0 |
 /^    if (__ablaRuntimeWasmRegion != 0) return 0$/d'
 ABLA_STDLIB="$out/region-wasm/stdlib" build region "$out/region-collecting.wasm" --target wasm32-wasi
 [[ $(timeout 120 wasmtime "$out/region-collecting.wasm" 2>&1) != 'promoted text: every byte held' ]] || fail 'the region program does not notice a collection in a region on Wasm'
-echo 'adopted text: loops of adopted strings stay in 100 MB, and blocks and promoted strings keep their bytes at every safe point'
+echo 'adopted text: loops of adopted strings stay in 100 MB however they repeat, and blocks and promoted strings keep their bytes at every safe point'
