@@ -6,6 +6,31 @@ project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ $compiler != /* ]]; then compiler="$project_root/$compiler"; fi
 output="$project_root/build/import-alias-tests"
 mkdir -p -- "$output"
+# The alias rewrites the provider before staged parsing. Its raw parse holds
+# a placeholder for $json, which the registered parser must still expand.
+mkdir -p "$output/rewritten"
+cat > "$output/rewritten/main.ab" <<'MAIN'
+import "provider.ab" as p
+fun main: int = p.answer()
+MAIN
+cat > "$output/rewritten/provider.ab" <<'PROVIDER'
+import "abla/json"
+fun answer(): int {
+    val document = $json {"value": 42}
+    document.getInt("value")
+}
+PROVIDER
+status=0
+"$compiler" run --fast --offline "$output/rewritten/main.ab" || status=$?
+[[ $status == 42 ]] || exit 1
+# A syntax error in the renamed provider must point back to its original text.
+printf 'fun answer(): int {\n    val n = 1 +\n    )\n    n\n}\n' > "$output/rewritten/provider.ab"
+status=0
+"$compiler" --emit-llvm --offline "$output/rewritten/main.ab" > /dev/null 2> "$output/rewritten/error" || status=$?
+[[ $status == 1 ]] || exit 1
+grep -Fq 'error[E_PARSE_EXPRESSION]' "$output/rewritten/error"
+grep -Fq 'provider.ab:3:5' "$output/rewritten/error"
+
 
 "$compiler" build \
     "$project_root/tests/cases/modules/import-aliases.ab" \

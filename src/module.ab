@@ -1252,9 +1252,11 @@ class BootstrapModuleState(
         snapshots: array<BootstrapModuleSnapshot>,
         shadows: array<BootstrapModuleShadow>,
         summary: BootstrapAliasSummary,
-        typesOnly: bool
+        typesOnly: bool,
+        var rewritten: Map<string, BootstrapModuleHeldParse>
     ): BootstrapModuleSnapshot {
-        var parses: Map<string, BootstrapModuleHeldParse>? = null
+        var parses: Map<string, BootstrapModuleHeldParse>? = if (this.syntaxOnly) this.discoveredParses
+            else if (bootstrapModuleDiscoveryKept || snapshot.rawSites.size > 0) null else rewritten
         // A watched build can retain the compact discovery of a rewritten library
         // source. Keep staged parsing, package grants and compile inputs downstream.
         if (!this.syntaxOnly && (!this.watchPrepares || !bootstrapStandardLibraryModuleSource(snapshot.path) ||
@@ -1269,7 +1271,6 @@ class BootstrapModuleState(
             if (original < 0 || this.snapshots[original].source != snapshot.source)
                 return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, parses)
         }
-        if (this.syntaxOnly) parses = this.discoveredParses
         val key = bootstrapModuleRewriteKey(snapshot, aliases, snapshots, shadows, summary)
         if (key == "") return bootstrapPrepareModuleSnapshot(snapshot, aliases, snapshots, shadows, summary, typesOnly, parses)
         val contractOnly = summary.isContractTarget(snapshot.path)
@@ -1525,7 +1526,8 @@ class BootstrapModuleState(
         currentDeclarationCount: int,
         registry: BootstrapSubparserRegistry,
         allowedCompileEffects: int,
-        refused: bool = false
+        refused: bool,
+        prepared: BootstrapModuleHeldParse?
     ): BootstrapParseResult {
         // A refused build neither reuses nor publishes a parse: what it parsed has no handler of the program's own expanded (the key of
         // a parse does not name that, nor the imports it was parsed under), and a later build of the same module must expand them.
@@ -1633,7 +1635,10 @@ class BootstrapModuleState(
                 registry,
                 allowedCompileEffects,
                 snapshot.hostSource,
-                snapshot.rawSites
+                snapshot.rawSites,
+                if (prepared != null && snapshot.hostSource == "" && snapshot.rawSites.size == 0 &&
+                    prepared.source == snapshot.source && prepared.parsed.errors == 0 &&
+                    prepared.parsed.stackDepthStoppedSources.size == 0) prepared.parsed else null
             )
             val replacement = BootstrapModuleFrontendSnapshot(
                 snapshot.path,
@@ -4626,8 +4631,8 @@ fun bootstrapPrepareModuleSnapshot(
     shadows: array<BootstrapModuleShadow>,
     summary: BootstrapAliasSummary,
     typesOnly: bool,
-    // The editor's discovery parses (BootstrapModuleState.discoveredParses): a rewritten module's full parse is kept there,
-    // for acquireParsed to take instead of parsing the rewritten source again.
+    // The editor retains discoveredParses. A build passes a map local to this graph parse.
+    // In both cases keep discovery independent of the full tree that typing can change.
     var keptParses: Map<string, BootstrapModuleHeldParse>?
 ): BootstrapModuleSnapshot {
     val source = bootstrapRewriteModuleSource(
@@ -7926,6 +7931,7 @@ class BootstrapModuleGraph(
         var generatedPrefixesReady = false
         val importedRegistrations: array<BootstrapSubparserRegistration> = []
         val preparedSnapshots: array<BootstrapModuleSnapshot> = []
+        val rewritten: Map<string, BootstrapModuleHeldParse> = Map()
         var aliasSummary = bootstrapAliasSummary(
             this.aliases, this.orderedSnapshots, this.index.fullModules
         )
@@ -7942,7 +7948,8 @@ class BootstrapModuleGraph(
                 this.orderedSnapshots,
                 shadows,
                 aliasSummary,
-                !this.index.contractRoots.has(this.orderedSnapshots[preparedIndex].path)
+                !this.index.contractRoots.has(this.orderedSnapshots[preparedIndex].path),
+                rewritten
             )
             preparedSnapshots.append(prepared)
             if (aliasSummary.twinnedTargets.has(prepared.path)) {
@@ -8216,6 +8223,8 @@ class BootstrapModuleGraph(
                 registrationIndex = registrationIndex + 1
             }
 
+            val preparedParse = rewritten.get(snapshot.path)
+            if (preparedParse != null) rewritten.remove(snapshot.path)
             val parsed = if (aliasSummary.isContractTarget(snapshot.path))
                 snapshot.discovery
             else this.state.acquireParsed(
@@ -8226,7 +8235,8 @@ class BootstrapModuleGraph(
                 snapshot.discovery.declarations.size,
                 BootstrapSubparserRegistry(moduleRegistrations, 0, ""),
                 ctNativeGrantsAt(snapshot.path, allowedCompileEffects),
-                refused
+                refused,
+                preparedParse
             )
             bootstrapFrontendTraceMemory(
                 "parse.module.end:$moduleIndex:${parsed.declarations.size}"
