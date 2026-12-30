@@ -20,11 +20,16 @@ mkdir -p "$output_directory"
 source "$project_root/tools/suite-wall-limit.sh"
 extend_suite_wall_limit "object layout" 1200 600
 
-run() { # program [environment...]
-    local program=$1 status
+run() { # program [environment or argument...]
+    local program=$1 status word
+    local -a environment=() arguments=()
     shift
+    for word in "$@"; do
+        if [[ $word == *=* ]]; then environment+=("$word"); else arguments+=("$word"); fi
+    done
     set +e
-    env "$@" ABLA_MAX_SECONDS=120 "$project_root/tools/run-limited.sh" "$program" 2>&1
+    env ${environment[@]+"${environment[@]}"} ABLA_MAX_SECONDS=120 "$project_root/tools/run-limited.sh" \
+        "$program" ${arguments[@]+"${arguments[@]}"} 2>&1
     status=$?
     set -e
     echo "status $status"
@@ -43,6 +48,25 @@ for stress in 0 1; do
     output=$(run "$output_directory/layout" ABLA_GC_STRESS=$stress)
     [[ $output == $'object layout: 0 failed\nobject sizes: 0 failed\nstatus 42' ]] ||
         { echo "object layout (ABLA_GC_STRESS=$stress): $output" >&2; exit 1; }
+done
+
+# The memory limit holds to the byte for objects on the heap and in a region.
+for mode in --fast ""; do
+    "$compiler" build "$project_root/tests/cases/object-layout/limit.ab" -o "$output_directory/limit" --no-cache ${mode:+"$mode"} \
+        > "$output_directory/limit.log" 2>&1 || { cat "$output_directory/limit.log" >&2; exit 1; }
+    for size in 24 48 128 136; do
+        for region in 0 1; do
+            output=$(run "$output_directory/limit" "$size" 10 0 "$region")
+            [[ $output == "$((size * 10))"$'\nstatus 0' ]] ||
+                { echo "object layout (${mode:-release}): ten $size-byte objects, region $region: $output" >&2; exit 1; }
+            for over in "11 0" "10 1"; do
+                read -r count less <<< "$over"
+                output=$(run "$output_directory/limit" "$size" "$count" "$less" "$region")
+                [[ $output == *'memory limit exceeded'*$'\nstatus 101' ]] ||
+                    { echo "object layout (${mode:-release}): $count $size-byte objects, $less bytes less, region $region: $output" >&2; exit 1; }
+            done
+        done
+    done
 done
 
 # Built at compile time (natively: the interpreter doesn't run the runtime's raw
@@ -64,4 +88,4 @@ if command -v node >/dev/null 2>&1; then wasm_runner=node; else wasm_runner=bun;
 wasm_output=$("$wasm_runner" "$project_root/tests/cases/object-layout/run.mjs" \
     "$output_directory/object-layout.wasm")
 [[ $wasm_output == 0 ]] || { echo "object layout (WebAssembly): $wasm_output failed" >&2; exit 1; }
-echo "object layout: every field kind typed, by name, collected (native, stressed, WebAssembly) and lifted; instances cost their fields' kinds"
+echo "object layout: every field kind typed, by name, collected (native, stressed, WebAssembly) and lifted; instances cost their fields' kinds; the memory limit holds to the byte"
