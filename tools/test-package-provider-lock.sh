@@ -122,3 +122,62 @@ cp "$app/abla.toml" "$only/"
     "$compiler" package update
     "$compiler" test --fast tests/only.test.ab
 )
+
+# A path import reads a sibling checkout that has a lock and a prepared copy of its own. Where both locks name the same revision
+# and digest, the project's copy is the one built: it is hash checked, its trusted code is judged by the project's grants, and
+# its classes are the ones the project's own import sees.
+native=$test_root/native
+lib=$test_root/lib
+user=$test_root/user
+mkdir -p "$native" "$lib" "$user"
+(
+    git -C "$native" init --quiet --initial-branch=main
+    printf 'name = "native"\nversion = "0.1.0"\nentry = "native.ab"\n' >"$native/abla.toml"
+    printf 'class Reading(val value: int)\ntrusted fun read(): Reading = Reading(7)\n' >"$native/native.ab"
+    commit() { git -C "$native" add -A && git -C "$native" -c user.name=t -c user.email=t@example.invalid commit --quiet -m c; }
+    commit
+    provider="import gitImportSource(\"native\", \"file://$native\", \"branch\", \"main\")"
+    grant='[dependencyCompileCapabilities]\nnative = ["trusted.native"]\n'
+    printf "name = \"lib\"\nversion = \"0.1.0\"\nentry = \"lib.ab\"\n\n$grant" >"$lib/abla.toml"
+    printf '%s\nfun libReading(): Reading = read()\n' "$provider" >"$lib/lib.ab"
+    printf "name = \"user\"\nversion = \"0.1.0\"\nentry = \"main.ab\"\n\n$grant" >"$user/abla.toml"
+    printf 'import "abla/io"\nimport "../lib/lib.ab"\n%s\nfun main { val r: Reading = libReading(); println("read=${r.value}") }\n' "$provider" >"$user/main.ab"
+    log=$test_root/sibling.log
+    (cd "$lib" && "$compiler" package update) >"$log" 2>&1 || fail 'the sibling has no lock' "$log"
+    (cd "$user" && "$compiler" package update) >"$log" 2>&1 || fail 'the project has no lock' "$log"
+    cd "$user"
+    n=0
+    reads() {
+        n=$((n + 1))
+        "$compiler" run --fast --offline --cache-dir "$test_root/cache-sibling-$n" "$@" >"$log" 2>&1 || fail "$what" "$log"
+        grep -q '^read=7$' "$log" || fail "$what" "$log"
+    }
+    refuses() {
+        n=$((n + 1))
+        if "$compiler" run --fast --offline --cache-dir "$test_root/cache-sibling-$n" --project . >"$log" 2>&1; then fail "$what" "$log"; fi
+        grep -Fq "$1" "$log" || fail "$what" "$log"
+    }
+    what='a sibling with the same locked package was refused'
+    reads --project .
+    reads main.ab
+    what="the sibling's unchecked copy was read"
+    theirs=$lib/.abla/packages/native/source/native.ab
+    chmod u+w "$theirs"
+    sed 's/Reading(7)/Reading(9)/' "$theirs" >"$theirs.new" && mv "$theirs.new" "$theirs"
+    reads --project .
+    what="the sibling's grant stood in for the project's"
+    cp abla.toml granted.toml
+    sed '/trusted.native/d' granted.toml >abla.toml
+    refuses E_PACKAGE_TRUSTED_DENIED
+    mv granted.toml abla.toml
+    what='a sibling that prepared nothing was refused'
+    mv "$lib/.abla" "$lib/prepared"
+    reads --project .
+    mv "$lib/prepared" "$lib/.abla"
+    what='a sibling locked at another revision was accepted'
+    printf '// later\n' >>"$native/native.ab"
+    commit
+    (cd "$lib" && "$compiler" package update) >"$log" 2>&1 || fail 'the sibling did not update' "$log"
+    refuses E_PACKAGE_LOCK_DISAGREEMENT
+)
+echo "package provider lock: a sibling checkout uses the project's copy of a package both lock"
