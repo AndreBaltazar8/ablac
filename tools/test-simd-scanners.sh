@@ -10,6 +10,12 @@ source "$root/tools/aarch64-test-runner.sh"
 cases=tests/cases/simd
 out=build/simd-scanners
 mkdir -p "$out"
+"$compiler" build "$cases/first-lane.ab" -o "$out/first-lane" --no-cache
+"$out/first-lane"
+if [[ $(uname -m) == x86_64 ]]; then
+    "$compiler" --emit-llvm "$cases/first-lane.ab" > "$out/first-lane.ll"
+    grep -F 'call i64 @llvm.cttz.i64(' "$out/first-lane.ll" > /dev/null
+fi
 "$compiler" build "$cases/scanners.ab" -o "$out/native" --no-cache
 "$out/native" "${ABLA_SCAN_FUZZ_CASES:-1200}" > "$out/native.out"
 if [[ $(uname -m) == x86_64 ]] && aarch64_runner_available; then

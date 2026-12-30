@@ -3,6 +3,7 @@ import "runtime.ab"
 import "escape.ab"
 import "debug.ab"
 import "../../ir.ab"
+import "../../module_paths.ab"
 import "analysis.ab"
 import "core.ab"
 import "bindings.ab"
@@ -8913,6 +8914,26 @@ fun bootstrapLlvmEmitFunction(
     )
     LLVMPositionBuilderAtEnd(backend.builder, entry)
     bootstrapLlvmDebugLocate(debug, backend, functionId, -1, -1)
+    // The x86 scanner only passes nonzero 16-lane masks. Keep the Abla
+    // body for the interpreter and older bootstrap compilers. A private
+    // function of the same name in another module is ordinary user code.
+    if (function.name.endsWith("__ablaRuntimeFirstByteLane") &&
+        backend.targetTriple.startsWith("x86_64") &&
+        bootstrapLlvmDeclaredName(function.name) == "__ablaRuntimeFirstByteLane") {
+        val file = bootstrapIrSourcePositionFile(function.position)
+        if (file >= 0 && file < bootstrapIrSourceFiles.size &&
+            bootstrapNormalizeModulePath(bootstrapIrSourceFiles[file]) ==
+                bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot() +
+                    "/abla/runtime/self/simd-scan-x86.ab")) {
+            val trailing = bootstrapLlvmDeclare(backend, "llvm.cttz.i64",
+                backend.i64Type, [backend.i64Type, backend.i1Type], false, [false, false])
+            val lane = bootstrapLlvmCall(backend, trailing,
+                [LLVMGetParam(llvmFunction, 0), LLVMConstInt(backend.i1Type, 0, 0)],
+                "first.lane", false, [false, false])
+            LLVMBuildRet(backend.builder, lane)
+            return 0
+        }
+    }
     if (function.name == "ablaRuntimeFloatReflectionEnabled") {
         LLVMBuildRet(backend.builder, LLVMBuildLoad2(backend.builder, backend.i1Type,
             bootstrapLlvmFloatReflectionFlag(backend), "float.reflection.enabled"))
