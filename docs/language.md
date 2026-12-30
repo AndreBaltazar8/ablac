@@ -4322,8 +4322,10 @@ the program (`nativeStaticAllocate`, `nativeStaticBytes`, `nativeStaticU32s` and
 their mutable, linked, section and thread-local forms, `nativeLinkerSymbolAddress`,
 `nativeFunctionAddress`), so a module value such as
 `val table = nativeStaticU32s([nativeFunctionAddress(handler)])` needs no trusted
-function: the address cannot dangle, and using it still needs trusted code. A
-field of a class whose raw constructor is restricted (`closed` of a buffer or a
+function: the address cannot dangle, and using it still needs trusted code.
+Use function addresses in these tables only on 32-bit targets, where each
+address fits in one word.
+A field of a class whose raw constructor is restricted (`closed` of a buffer or a
 cell, `error` of a `CudaKernelDevice`) can be read anywhere, but written only
 from trusted code (decision #161): its own functions rely on what it holds, so
 `buffer.closed = false` in an ordinary function is

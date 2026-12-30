@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# An instruction the LLVM backend cannot lower stops its function. The store
-# after it used to crash the compiler by consuming the missing value.
+# A store after an unsupported instruction used to crash the compiler.
+# Refuse the bad argument before lowering, even with that store present.
 set -euo pipefail
 
 compiler=${1:-build/ablac}
@@ -11,40 +11,60 @@ mkdir -p "$output_directory"
 fixture="$project_root/tests/cases/backend-unsupported-stops/main.ab"
 err="$output_directory/err"
 
-# Keep exercising the generic unsupported path as well as the diagnosed one.
 # Section alignment, like static capacity, needs a constant.
 sed 's/nativeStaticAllocate(text.size + 1)/nativeInternalSectionBytes("x", "test_cell", ".data.test", text.size)/' \
     "$fixture" > "$output_directory/section.ab"
 sed 's/nativeStaticAllocate(text.size + 1)/nativeStaticAllocate(2147483648)/' \
     "$fixture" > "$output_directory/large.ab"
 
-refused() {
-    local source=$1 code=$2 status=0
-    shift 2
-    "$compiler" build "$source" "$@" --no-cache -o "$output_directory/main" \
-        > "$output_directory/out" 2> "$err" || status=$?
-    if [[ $status != 1 ]] || ! grep -Fq "error[$code]:" "$err" ||
-        ! grep -Fq "  --> $source:7:14" "$err"; then
-        echo "expected $code at $source:7:14 ($*), got status $status" >&2
-        cat "$err" >&2
-        exit 1
-    fi
-}
-
-for mode in "" "--fast"; do
-    for source in "$fixture" "$output_directory/large.ab"; do
-        refused "$source" E_STATIC_CAPACITY ${mode:+"$mode"}
-        if [[ $(grep -c '^error\[' "$err") != 1 ]] ||
-            ! grep -Fq 'help: Use a compile-time integer up to 2147483647 directly at the call, e.g. nativeStaticAllocate(4 * 8).' "$err" ||
-            ! grep -Fq '1 IR, 1 total error(s)' "$err"; then
+# The declaration still takes an int or a string, but static data needs a
+# constant at the use. Check and both builds must point at that argument.
+storage_refused() {
+    local source=$1 code=$2 place=$3 phrase=$4 mode status
+    for mode in check fast build; do
+        local args=(build "$source" --no-cache -o "$output_directory/main")
+        if [[ $mode == check ]]; then args=(check "$source" --no-cache); fi
+        if [[ $mode == fast ]]; then args+=(--fast); fi
+        status=0
+        "$compiler" "${args[@]}" >"$output_directory/out" 2>"$err" || status=$?
+        if [[ $status != 1 || $(grep -c '^error\[' "$err") != 1 ]] ||
+            ! grep -Fq "error[$code]: $phrase" "$err" ||
+            ! grep -Fq "  --> $source:$place" "$err" ||
+            ! grep -Fq '1 semantic, 0 IR, 1 total error(s)' "$err"; then
+            echo "$mode $source: expected $code at $place (exit $status)" >&2
             cat "$err" >&2
             exit 1
         fi
     done
-    refused "$output_directory/section.ab" E_LLVM_INSTRUCTION_UNSUPPORTED ${mode:+"$mode"}
-    grep -Fq 'function `cString` cannot lower' "$err"
-    grep -Fq 'target `nativeInternalSectionBytes`' "$err"
+}
+for source in "$fixture" "$output_directory/large.ab"; do
+    storage_refused "$source" E_STATIC_CAPACITY 7:35 'Static storage needs a constant capacity of at most 2147483647 bytes.'
 done
+storage_refused "$output_directory/section.ab" E_LLVM_INSTRUCTION_UNSUPPORTED 7:73 'Use a constant alignment'
+operand() {
+    local prefix=$1 rest=$2
+    printf '%s\n' 'import "abla/unsafe/memory/raw"' 'import "abla/io"' \
+        "trusted fun f(s: string): int = $prefix$rest" 'trusted fun main: int = f("x")' >"$output_directory/argument.ab"
+    storage_refused "$output_directory/argument.ab" "$3" "3:$((33 + ${#prefix}))" "$4"
+}
+operand 'nativeStaticBytes(' 's)' E_IR_FUNCTION_VERIFICATION 'Pass a string literal'
+operand 'nativeStaticMutableU32s(' '[])' E_IR_FUNCTION_VERIFICATION 'Pass a nonempty array literal'
+operand 'nativeStaticU32s([' 'readLine().size])' E_LLVM_STATIC_INITIALIZER 'A static word'
+operand 'nativeInternalSectionU32s([1], ' 's, ".data.test")' E_IR_FUNCTION_VERIFICATION 'Pass a nonempty string literal'
+operand 'nativeLinkedStaticAllocate(8, ' 's)' E_LLVM_INSTRUCTION_UNSUPPORTED 'Pass a nonempty string literal'
+operand 'nativeInternalSectionBytes("x", "cell", ".data.test", ' '3)' E_LLVM_INSTRUCTION_UNSUPPORTED 'Use a constant alignment'
+
+# Keep constant expressions and a sum of literal byte strings.
+cat >"$output_directory/constants.ab" <<'AB'
+import "abla/unsafe/memory/raw"
+val words = nativeStaticU32s([1, 2])
+fun main {
+    nativeStaticAllocate(4 * 8)
+    nativeStaticBytes("a" + "b")
+}
+AB
+"$compiler" build "$output_directory/constants.ab" --offline -o "$output_directory/constants"
+
 # An intrinsic of another target is one ordinary error at its call.
 printf 'import "abla/unsafe/xtensa"\n\n@export("probe")\ntrusted fun probe: void {\n    nativeXtensaDelayCycles(8)\n}\n\nfun main: int = 0\n' \
     > "$output_directory/target.ab"

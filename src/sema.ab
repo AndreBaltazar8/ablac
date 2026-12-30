@@ -13393,6 +13393,19 @@ class BootstrapAnalyzer(
             code.slice(0, 27) == "delegate.initializer-scope:") {
             this.diagnostics =
                 "${this.diagnostics}error[E_DELEGATE_INITIALIZER_SCOPE]: ${code.slice(27, code.size)}\n"
+        } else if (code.startsWith("storage.")) {
+            val label = if (code == "storage.bytes" || code == "storage.list" || code == "storage.section")
+                "E_IR_FUNCTION_VERIFICATION" else if (code == "storage.capacity") "E_STATIC_CAPACITY"
+                else if (code == "storage.word") "E_LLVM_STATIC_INITIALIZER" else "E_LLVM_INSTRUCTION_UNSUPPORTED"
+            val message = if (code == "storage.bytes") "Pass a string literal or a sum of string literals directly for static bytes."
+                else if (code == "storage.list") "Pass a nonempty array literal such as `[1]` directly for static words."
+                else if (code == "storage.alignment") "Use a constant alignment that is a power of two from 1 through 1073741824."
+                else if (code == "storage.capacity" || code == "storage.linked")
+                    "Static storage needs a constant capacity of at most 2147483647 bytes. Pass an expression such as `4 * 8` directly."
+                else if (code == "storage.word" || code == "storage.section-word")
+                    "A static word cannot depend on runtime data. Use a constant or initialize writable storage at runtime."
+                else "Pass a nonempty string literal directly for this static storage argument."
+            this.diagnostics = this.diagnostics + "error[$label]: $message\n"
         } else if (code == "extern.kind") {
             this.diagnostics = this.diagnostics +
                 "error[E_LLVM_INSTRUCTION_UNSUPPORTED]: Unknown extern kind. For a C function use `extern:\"c\"`.\n"
@@ -23120,6 +23133,78 @@ private fun bootstrapContextServerRepair(var analyzer: BootstrapAnalyzer, call: 
     false
 }
 
+// Reject only operand shapes the native backend cannot use. In particular,
+// a word can be a relocation, and LLVM can fold more integers than sema.
+private fun bootstrapStorageRuntimeOperand(var analyzer: BootstrapAnalyzer, x: BootstrapExpression): bool {
+    if (x.kind == "identifier") return analyzer.localVisible(x.text)
+    if (x.kind == "member" && x.children.size == 1) {
+        val base = x.children[0]
+        return base.kind == "call" || (base.kind == "identifier" && analyzer.localVisible(base.text))
+    }
+    if (x.kind == "+" || x.kind == "-" || x.kind == "*") {
+        for (part in x.children) {
+            if (bootstrapStorageRuntimeOperand(analyzer, part)) return true
+        }
+    }
+    false
+}
+
+private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: BootstrapExpression) {
+    val name = bootstrapCanonicalDeclarationSourceName(call.text)
+    val args = call.children
+    val bytes = name == "nativeStaticBytes" || name == "nativeStaticMutableBytes"
+    val table = name == "nativeInternalSectionU32s"
+    val words = table || name == "nativeStaticU32s" || name == "nativeStaticMutableU32s"
+    val sectionBytes = name == "nativeInternalSectionBytes"
+    val aligned = sectionBytes || name == "nativeSectionLinkedThreadLocalAllocate" ||
+        name == "nativeInternalSectionThreadLocalAllocate"
+    val linked = name == "nativeLinkedStaticAllocate" || name == "nativeInternalLinkedStaticAllocate" ||
+        name == "nativeLinkedThreadLocalAllocate"
+    val symbol = name == "nativeLinkerSymbolAddress"
+    val plain = name == "nativeStaticAllocate"
+    if (!bytes && !words && !aligned && !linked && !symbol && !plain) return
+    if (args.size != (if (aligned) 4 else if (table) 3 else if (linked) 2 else 1)) return
+    val first = args[0]
+    if (bytes) {
+        if (!bootstrapStaticStringValid(first)) analyzer.failAtOffset("storage.bytes", first.begin)
+        return
+    }
+    if (words) {
+        if (first.kind != "array" || first.children.size == 0) {
+            analyzer.failAtOffset("storage.list", first.begin)
+            return
+        }
+        for (word in first.children) {
+            if (word.kind == "member" && bootstrapStorageRuntimeOperand(analyzer, word)) {
+                analyzer.failAtOffset(if (table) "storage.section-word" else "storage.word", word.begin)
+                return
+            }
+        }
+    } else if (!symbol && !sectionBytes) {
+        val n = bootstrapStaticInteger(analyzer, first, 0)
+        if (if (n.known) n.value > 2147483647 else bootstrapStorageRuntimeOperand(analyzer, first)) {
+            analyzer.failAtOffset(if (plain) "storage.capacity" else "storage.linked", first.begin)
+            return
+        }
+    }
+    val start = if (symbol || sectionBytes) 0 else 1
+    val end = if (aligned) 3 else args.size
+    for (i in start until end) {
+        val text = bootstrapStaticString(args[i])
+        if (!text.valid || text.text == "") {
+            analyzer.failAtOffset(if (table) "storage.section" else "storage.text", args[i].begin)
+            return
+        }
+    }
+    if (aligned) {
+        val n = bootstrapStaticInteger(analyzer, args[3], 0)
+        if (if (n.known) n.value < 1 || n.value > 1073741824 || (n.value & (n.value - 1)) != 0
+            else bootstrapStorageRuntimeOperand(analyzer, args[3])) {
+            analyzer.failAtOffset("storage.alignment", args[3].begin)
+        }
+    }
+}
+
 @noinline
 fun bootstrapInferCall(
     var analyzer: BootstrapAnalyzer,
@@ -23212,6 +23297,7 @@ fun bootstrapInferCall(
     val externalLibrary = if (localCallable) "" else analyzer.functionExternalLibrary(
         expression.text
     )
+    if (externalLibrary == "intrinsic" && expression.text.size >= 16) bootstrapCheckNativeStorage(analyzer, expression)
     if (externalLibrary == "intrinsic" && expression.children.size == 1 &&
         bootstrapCanonicalDeclarationHasSourceName(expression.text, "nativeFunctionAddress")) {
         val operand = expression.children[0]
