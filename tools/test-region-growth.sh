@@ -29,4 +29,13 @@ for test_case in main nested bytes shrink; do
         done
     done
 done
+# An empty buffer still pays for its first stage under the live-byte limit.
+"$compiler" build tests/cases/region-growth/stage-limit.ab -o "$out/limit" --no-cache
+status=0
+"$out/limit" >"$out/limit.log" 2>&1 || status=$?
+if [[ $status != 101 ]] || ! grep -q 'memory limit exceeded' "$out/limit.log"; then
+    cat "$out/limit.log" >&2
+    echo "first stage: expected a memory-limit panic, got $status" >&2
+    exit 1
+fi
 echo 'region growth: outer containers keep the storage they grew inside regions'
