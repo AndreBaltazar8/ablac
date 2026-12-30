@@ -1491,7 +1491,8 @@ fun bootstrapLlvmGcRootPlan(
     function: BootstrapIrFunction,
     functionIndex: BootstrapLlvmNameIndex,
     mayCollect: array<bool>,
-    loopSafePoints: array<bool>
+    loopSafePoints: array<bool>,
+    var collectorPrefix: array<int>
 ): array<bool> {
     val intervals = bootstrapLlvmValueIntervals(function)
     val definitions = intervals.definitions
@@ -1499,7 +1500,6 @@ fun bootstrapLlvmGcRootPlan(
     // collectorPrefix[n] counts collection-capable instructions before n.
     // That makes the old strict interval (definition, last use) an O(1)
     // lookup for every SSA value instead of rescanning the whole function.
-    val collectorPrefix: array<int> = []
     collectorPrefix.append(0)
     var instruction = 0
     while (instruction < function.instructions.size) {
@@ -1610,10 +1610,8 @@ fun bootstrapLlvmLocalUse(
 // the plan, and every pressure site counts as a collection.
 fun bootstrapLlvmLocalRootPlan(
     function: BootstrapIrFunction,
-    functionIndex: BootstrapLlvmNameIndex,
-    mayCollect: array<bool>,
+    valuePrefix: array<int>,
     pressureSites: array<bool>,
-    loopSafePoints: array<bool>,
     localIndex: BootstrapLlvmNameIndex,
     exact: bool,
     var uses: BootstrapLlvmRootUses
@@ -1624,7 +1622,9 @@ fun bootstrapLlvmLocalRootPlan(
     var last: array<int> = filledArray(count, -1)
     var seenIn: array<int> = filledArray(count, -1)
     val terminal: array<bool> = filledArray(count, false)
-    uses.collectors.append(0)
+    // A lazy push can add a safe point for locals only. Keep the value prefix
+    // intact for lazy block selection, including with exact liveness.
+    if (pressureSites.size > 0) uses.collectors.append(0)
     var index = 0
     while (index < count) {
         terminal[index] = (!exact && index < pressureSites.size && pressureSites[index] &&
@@ -1690,13 +1690,14 @@ fun bootstrapLlvmLocalRootPlan(
                 at = at + 1
             }
         }
-        var collectors = uses.collectors[index]
-        if (bootstrapLlvmInstructionMayCollect(instruction, functionIndex, mayCollect) ||
-            bootstrapLlvmLoopSafePoint(loopSafePoints, index) ||
-            index < pressureSites.size && pressureSites[index] && !terminal[index]) {
-            collectors = collectors + 1
+        if (pressureSites.size > 0) {
+            var collectors = uses.collectors[index]
+            if (valuePrefix[index + 1] > valuePrefix[index] ||
+                index < pressureSites.size && pressureSites[index] && !terminal[index]) {
+                collectors += 1
+            }
+            uses.collectors.append(collectors)
         }
-        uses.collectors.append(collectors)
         index = index + 1
     }
     // The locals used at all (each declaration its name finds).
@@ -1751,10 +1752,8 @@ fun bootstrapLlvmLocalRootPlan(
 // across a label: values pass between blocks in locals, which are rooted.
 fun bootstrapLlvmLazyRootSites(
     function: BootstrapIrFunction,
-    functionIndex: BootstrapLlvmNameIndex,
-    mayCollect: array<bool>,
-    pressure: bool,
-    loopSafePoints: array<bool>
+    collectorPrefix: array<int>,
+    pressure: bool
 ): array<bool> {
     val sites: array<bool> = filledArray(function.instructions.size, false)
     var block = 0
@@ -1762,9 +1761,8 @@ fun bootstrapLlvmLazyRootSites(
     while (index < function.instructions.size) {
         val instruction = function.instructions[index]
         if (instruction.opcode == "label") block = index
-        else if (bootstrapLlvmInstructionMayCollect(instruction, functionIndex, mayCollect) ||
-            pressure && bootstrapLlvmInstructionMayAllocate(instruction) ||
-            bootstrapLlvmLoopSafePoint(loopSafePoints, index)) {
+        else if (collectorPrefix[index + 1] > collectorPrefix[index] ||
+            pressure && bootstrapLlvmInstructionMayAllocate(instruction)) {
             sites[block] = true
         }
         index = index + 1
