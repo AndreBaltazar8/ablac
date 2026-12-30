@@ -279,3 +279,85 @@ for profile in release fast; do
     done
 done
 echo "dense array copy: guarded copy, overlapping left shift, boxed fallback and bounds diagnostics"
+
+# A short left row must take the original loop, not trap at the guard.
+# In "earlier" it is the right row that fails first.
+(
+    unset ABLA_TEST_FAST_BUILDS
+    row="$output_directory/guarded-row"
+    cat > "$row.ab" <<'AB'
+import "abla/io"
+import "abla/float/text"
+import "abla/process/arguments"
+import "abla/process/exit"
+import "abla/fs"
+fun dot(a: array<array<f64>>, b: array<array<f64>>, count: int, j: int): f64 {
+    val size = count
+    val row = a[0]
+    var sum = 0.0
+    var k = 0
+    while (k < size) {
+        sum = sum + row[k] * b[k][j]
+        k = k + 1
+    }
+    sum
+}
+fun worker(): void {
+    val job = thread { 42 }
+    if (await job != 42) exit(1)
+}
+fun main: int {
+    val mode = processArgument(0)
+    if (mode == "file" && !path(processArgument(1)).readTextResult().succeeded) exit(2)
+    if (mode == "before") worker()
+    println("before")
+    val v = when (mode) {
+        "empty" -> dot([[]], [], 0, 0)
+        "negative" -> dot([[]], [], -1, 0)
+        "one" -> dot([[1.0]], [[3.0]], 1, 0)
+        "short0" -> dot([[]], [], 1, 0)
+        "short1" -> dot([[1.0]], [[1.0], [3.0]], 2, 0)
+        "short2" -> dot([[1.0, 2.0]], [[1.0], [3.0], [5.0]], 3, 0)
+        "right" -> dot([[1.0, 2.0]], [[1.0], []], 2, 0)
+        "earlier" -> dot([[1.0]], [[], [3.0]], 2, 0)
+        "outer" -> dot([[1.0, 2.0]], [[2.0]], 2, 0)
+        "badcol" -> dot([[1.0]], [[3.0]], 1, -1)
+        else -> dot([[1.0, 2.0, 3.0]], [[1.0], [3.0]], 2, 0)
+    }
+    if (mode == "after") worker()
+    println("$v")
+    0
+}
+AB
+    ABLA_DEBUG=0 ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$row.ab" --no-cache -o "$row"
+    if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+        grep -Fq 'row.direct = load i64' "$row.ll" || { echo "missing guarded read"; exit 1; }
+        grep -Fq 'br i1 %row.shared, label %source.label' "$row.ll" ||
+            { echo "missing worker veto"; exit 1; }
+    fi
+    for mode in empty negative one extra file before after; do
+        case $mode in
+            empty|negative) value=0 ;;
+            one) value=3 ;;
+            *) value=7 ;;
+        esac
+        "$row" "$mode" "$row.ab" > "$row.out"
+        printf 'before\n%s\n' "$value" | diff -u - "$row.out"
+    done
+    for mode in short0 short1 short2 right earlier outer badcol; do
+        column=30
+        case $mode in
+            short*) index=${mode#short} size=${mode#short} column=21 ;;
+            right|earlier) index=0 size=0 ;;
+            outer) index=1 size=1 ;;
+            badcol) index=-1 size=1 ;;
+        esac
+        status=0
+        "$row" "$mode" > "$row.out" 2> "$row.err" || status=$?
+        [[ $status == 101 ]] || { echo "$mode exited $status"; exit 1; }
+        printf 'before\n' | diff -u - "$row.out"
+        printf 'panic: index %s out of bounds for array of size %s\nat guarded-row.ab:12:%s\n' \
+            "$index" "$size" "$column" | diff -u - "$row.err"
+    done
+)
+echo "dense rows: guarded reads, worker fallback and original failure order"

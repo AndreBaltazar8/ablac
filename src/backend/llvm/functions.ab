@@ -421,7 +421,9 @@ class BootstrapLlvmFunctionStorage(
     // allocates) lazily (`gcLazy`): at the first block that may collect or
     // allocate, not at entry. `gcPressure`: whether the push runs the safe point too.
     var gcLazy: bool = false,
-    var gcPressure: bool = false
+    var gcPressure: bool = false,
+    var rowValue: int = -1,
+    var rowAddress: i64* = nativeNullPointer()
 )
 
 fun BootstrapLlvmFunctionStorage.block(label: int): i64* {
@@ -2942,6 +2944,172 @@ private @noinline fun bootstrapLlvmDenseArrayCopy(
     result
 }
 
+// One straight-line loop, two copies. Only the chosen read differs. The
+// checked copy keeps the original trap order even when another read fails first.
+private class BootstrapLlvmRowPlan(val header: int, val back: int, val headSlot: int, val bodySlot: int,
+    val receiver: int, val bound: int, val read: int)
+
+private fun bootstrapLlvmGuardRow(backend: BootstrapLlvmBackend, fn: i64*, plan: BootstrapLlvmRowPlan,
+    storage: BootstrapLlvmFunctionStorage, fast: i64*, slow: i64*, enabled: string): i64* {
+    val b = backend.builder
+    val tagBlock = LLVMAppendBasicBlockInContext(backend.context, fn, "row.nonempty")
+    val valid = LLVMAppendBasicBlockInContext(backend.context, fn, "row.header")
+    val n = LLVMBuildLoad2(b, backend.i64Type, storage.nativeLocals[plan.bound], "row.limit")
+    val zero = LLVMConstInt(backend.i64Type, 0, 0)
+    LLVMBuildCondBr(b, LLVMBuildICmp(b, llvmIntSignedGreaterThan(), n, zero, "row.positive"), tagBlock, slow)
+    LLVMPositionBuilderAtEnd(b, tagBlock)
+    val checked = LLVMAppendBasicBlockInContext(backend.context, fn, "row.private")
+    // The host flag stays set after the first worker, even after join. No
+    // call in the loop can start a worker or change the array.
+    val shared = bootstrapLlvmCallNamed(backend, enabled, [], "row.shared", false, [])
+    LLVMBuildCondBr(b, shared, slow, checked)
+    LLVMPositionBuilderAtEnd(b, checked)
+    val array = storage.locals[plan.receiver]
+    val address = bootstrapLlvmDenseArrayAddress(backend, array)
+    val tag = LLVMBuildLoad2(b, backend.i32Type, array, "row.tag")
+    val isArray = LLVMBuildICmp(b, llvmIntEqual(), tag, LLVMConstInt(backend.i32Type, 7, 0), "row.array")
+    val present = LLVMBuildICmp(b, llvmIntNotEqual(), address, zero, "row.present")
+    LLVMBuildCondBr(b, LLVMBuildAnd(b, isArray, present, "row.valid"), valid, slow)
+    LLVMPositionBuilderAtEnd(b, valid)
+    val word = LLVMBuildAdd(b, address, LLVMConstInt(backend.i64Type, 8, 0), "row.capacity")
+    val field = LLVMBuildIntToPtr(b, word, backend.pointerType, "row.capacity.ptr")
+    val bits = LLVMBuildLoad2(b, backend.i64Type, field, "row.capacity.bits")
+    val kind = LLVMBuildLShr(b, bits, LLVMConstInt(backend.i64Type, 56, 0), "row.kind")
+    val dense = LLVMBuildICmp(b, llvmIntEqual(), kind, LLVMConstInt(backend.i64Type, 1, 0), "row.dense")
+    val fits = LLVMBuildICmp(b, llvmIntUnsignedLessOrEqual(), n,
+        bootstrapLlvmDenseArrayLength(backend, address), "row.fits")
+    LLVMBuildCondBr(b, LLVMBuildAnd(b, dense, fits, "row.fast"), fast, slow)
+    address
+}
+
+// Require k = 0, k < n and a single k = k + 1 backedge. Positive n fits
+// in the row, so every k is in range and the increment cannot overflow.
+private fun bootstrapLlvmPlanRow(function: BootstrapIrFunction, storage: BootstrapLlvmFunctionStorage,
+    polls: array<bool>, h: int, back: int): BootstrapLlvmRowPlan? {
+    val ops = function.instructions
+    if (h < 3 || back < h + 11 || back > h + 48 || back + 1 >= ops.size ||
+        ops[h - 1].opcode != "jump" || ops[h - 1].target != ops[h].target ||
+        ops[back].opcode != "jump" || ops[back].target != ops[h].target ||
+        ops[h + 1].opcode != "local.load" || ops[h + 2].opcode != "local.load" ||
+        ops[h + 3].opcode != "<" || ops[h + 3].left != ops[h + 1].result ||
+        ops[h + 3].right != ops[h + 2].result || ops[h + 4].opcode != "branch" ||
+        ops[h + 4].left != ops[h + 3].result || ops[h + 5].opcode != "label" ||
+        ops[h + 4].target != ops[h + 5].target || ops[back + 1].opcode != "label" ||
+        ops[h + 4].alternate != ops[back + 1].target) return null
+    var straight = false
+    for (i in 1 until function.blocks.size - 1) {
+        val head = function.blocks[i]
+        if (head.begin == h && head.end == h + 5 && head.reachable &&
+            head.predecessors.size == 2 && function.blocks[i - 1].reachable &&
+            function.blocks[i + 1].predecessors.size == 1 &&
+            function.blocks[i + 1].end == back + 1) straight = true
+    }
+    if (!straight) return null
+    val k = ops[h + 1].text
+    val n = ops[h + 2].text
+    if (k == n || ops[h - 3].opcode != "const.i64" || ops[h - 3].text != "0" ||
+        ops[h - 2].opcode != "local.declare" || ops[h - 2].text != k ||
+        ops[h - 2].left != ops[h - 3].result ||
+        ops[back - 4].opcode != "local.load" || ops[back - 4].text != k ||
+        ops[back - 3].opcode != "const.i64" || ops[back - 3].text != "1" ||
+        ops[back - 2].opcode != "+" || ops[back - 2].left != ops[back - 4].result ||
+        ops[back - 2].right != ops[back - 3].result ||
+        ops[back - 1].opcode != "local.assign" || ops[back - 1].text != k ||
+        ops[back - 1].left != ops[back - 2].result) return null
+    val limit = storage.localIndex.find(n)
+    val counter = storage.localIndex.find(k)
+    if (limit < 0 || counter != h - 2 || storage.localTypes[limit] != "i64" ||
+        storage.localTypes[counter] != "i64" || pointerIsNull(storage.nativeLocals[limit]) ||
+        pointerIsNull(storage.nativeLocals[counter])) return null
+    var read = -1
+    var receiver = -1
+    var name = ""
+    for (i in h - 1 until back + 1) {
+        val x = ops[i]
+        if (bootstrapLlvmLoopSafePoint(polls, i) || bootstrapLlvmSharedMemoryAccess(x)) return null
+        if (i <= h + 5 || i == back) continue
+        val op = x.opcode
+        if (op == "local.assign") {
+            if (x.text == n || (x.text == k && i != back - 1)) return null
+            val l = storage.localIndex.find(x.text)
+            if (l < 0 || pointerIsNull(storage.nativeLocals[l])) return null
+        } else if (op == "array.get.f64") {
+            if (read < 0 && i >= h + 8 && ops[i - 2].opcode == "place.root" &&
+                ops[i - 2].result == x.left && ops[i - 1].opcode == "local.load" &&
+                ops[i - 1].result == x.right && ops[i - 1].text == k) {
+                name = ops[i - 2].text
+                receiver = storage.localIndex.find(name)
+                read = x.result
+            }
+        } else if (op == "+" || op == "*" || op == "-" || op == "scalar.cast") {
+            if (x.result < 0 || (storage.valueTypes[x.result] != "i64" &&
+                storage.valueTypes[x.result] != "f64")) return null
+        } else if (op != "place.load" && op != "place.root" && op != "array.get.boxed" &&
+            op != "local.load" && op != "parameter.load" &&
+            op != "const.i64" && op != "const.f64") return null
+    }
+    if (receiver < 0 || read < 0 || pointerIsNull(storage.locals[receiver]) ||
+        storage.valueTypes[read] != "f64" || bootstrapLlvmParameterId(function, name) >= 0) return null
+    var made = -1
+    var sizeMade = -1
+    var lastResult = -1
+    var lastResultInLoop = -1
+    for (i in 0 until ops.size) {
+        val x = ops[i]
+        if (x.result >= 0) {
+            if (x.result <= lastResult) return null
+            lastResult = x.result
+            if (i < back) lastResultInLoop = x.result
+        }
+        if (x.text == name || x.text == n || x.text == k) {
+            if (x.opcode == "local.declare") {
+                if (x.text == name) made = i
+                if (x.text == n) sizeMade = i
+            } else if (x.opcode != "place.root" && x.opcode != "local.load" && !(i == back - 1 && x.text == k)) return null
+        }
+    }
+    if (made != receiver || sizeMade != limit || made >= h || sizeMade >= h ||
+        ops[made].left < 0 || ops[sizeMade].left < 0) return null
+    if (!bootstrapLlvmRowDominates(function, made, h) || !bootstrapLlvmRowDominates(function, sizeMade, h)) return null
+    // Emission reuses the value table. No SSA result may escape either copy.
+    val start = ops[h + 1].result
+    val end = lastResultInLoop
+    for (i in back + 1 until ops.size) {
+        val x = ops[i]
+        if ((x.left >= start && x.left <= end) || (x.right >= start && x.right <= end)) return null
+        for (v in x.operands) { if (v >= start && v <= end) return null }
+    }
+    var hslot = -1
+    var bslot = -1
+    for (i in 0 until storage.labels.size) {
+        if (storage.labels[i] == ops[h].target) hslot = i
+        if (storage.labels[i] == ops[h + 5].target) bslot = i
+    }
+    if (hslot < 0 || bslot < 0) return null
+    BootstrapLlvmRowPlan(h, back, hslot, bslot, receiver, limit, read)
+}
+
+// Every path to the loop must cross the declaration before the guard loads it.
+private fun bootstrapLlvmRowDominates(function: BootstrapIrFunction, index: int, header: int): bool {
+    val todo: array<int> = []
+    val seen = filledArray(function.blocks.size, false)
+    for (i in 0 until function.blocks.size) {
+        if (function.blocks[i].begin == header) todo.append(i)
+    }
+    if (todo.size == 0) return false
+    var next = 0
+    while (next < todo.size) {
+        val i = todo[next]
+        next = next + 1
+        val b = function.blocks[i]
+        if (seen[i] || (b.begin <= index && index < b.end)) continue
+        if (i == 0 || b.predecessors.size == 0) return false
+        seen[i] = true
+        for (p in b.predecessors) todo.append(p)
+    }
+    true
+}
+
 fun bootstrapLlvmEmitScalarOperation(
     backend: BootstrapLlvmBackend,
     llvmFunction: i64*,
@@ -3163,7 +3331,10 @@ fun bootstrapLlvmEmitScalarOperation(
             val arrayValue = instruction.left
             val array = storage.values[arrayValue]
             val index = bootstrapLlvmScalarOperand(backend, storage, instruction.right, "i64")
-            if ((instruction.opcode == "array.get.i64" || instruction.opcode == "array.get.f64") &&
+            if (instruction.result == storage.rowValue) {
+                val element = bootstrapLlvmDenseArraySlot(backend, storage.rowAddress, index)
+                native = LLVMBuildLoad2(backend.builder, backend.i64Type, element, "row.direct")
+            } else if ((instruction.opcode == "array.get.i64" || instruction.opcode == "array.get.f64") &&
                 arrayValue < storage.denseWords.size && storage.denseWords[arrayValue] >= 0) {
                 val element = bootstrapLlvmDenseArrayElement(
                     backend, llvmFunction, array, index, nativeNullPointer(), debug, instruction.position
@@ -9352,6 +9523,37 @@ fun bootstrapLlvmEmitFunction(
     val unlocated = LLVMConstInt(backend.i64Type, 0, 0)
     val chunk = bootstrapLlvmInitializerChunkFor(backend, function)
     var instructionIndex = 0
+    var picked: BootstrapLlvmRowPlan? = null
+    var enabled = ""
+    // noPanicRecovery rules out exports, libraries, live reload and recovery.
+    if (function.plainBody && backend.noPanicRecovery && !runtimeImplementation && !debug.enabled &&
+        !addressTaken[functionId] && !nativeFunctionRoots[functionId] && function.blocks.size >= 4 &&
+        function.instructions.size <= 384 && loopGlobal == null) {
+        for (x in function.instructions) {
+            if (x.opcode == "array.get.f64") {
+                if (!bootstrapLlvmTargetIsX8664Linux(backend.targetTriple)) break
+                val gate = functionIndex.find("__ablaRuntimePlatformThreadsEnabled")
+                if (gate < 0 || !bootstrapLlvmRuntimeFunction(program.functions[gate])) break
+                val file = bootstrapIrSourcePositionFile(program.functions[gate].position)
+                if (file < 0 || file >= bootstrapIrSourceFiles.size ||
+                    bootstrapNormalizeModulePath(bootstrapIrSourceFiles[file]) !=
+                    bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot() +
+                        "/abla/runtime/platform/host.ab")) break
+                enabled = bootstrapLlvmDirectFunctionSymbol(identities.symbols[gate])
+                if (pointerIsNull(LLVMGetNamedFunction(backend.module, enabled))) break
+                val loops = bootstrapLlvmLoops(function)
+                for (i in 0 until loops.starts.size) {
+                    picked = bootstrapLlvmPlanRow(function, storage, loopSafePoints, loops.starts[i], loops.ends[i])
+                    if (picked != null) break
+                }
+                break
+            }
+        }
+    }
+    val plan = picked
+    var oldHead = nativeNullPointer()
+    var oldBody = nativeNullPointer()
+    var replay = -1
     while (instructionIndex < function.instructions.size) {
         val instruction = function.instructions[instructionIndex]
         val opcode = instruction.opcode
@@ -10110,6 +10312,21 @@ fun bootstrapLlvmEmitFunction(
         }
         if (reachable && (opcodeHead == 106 && opcode == "jump")) {
             matched = true
+            if (plan != null && instructionIndex == plan.header - 1) {
+                // Redirect only the loop labels. Both copies exit to the original successor.
+                oldHead = storage.blocks[plan.headSlot]
+                oldBody = storage.blocks[plan.bodySlot]
+                val fast = LLVMAppendBasicBlockInContext(backend.context, llvmFunction, "row.guarded")
+                val body = LLVMAppendBasicBlockInContext(backend.context, llvmFunction, "row.iteration")
+                storage.rowAddress = bootstrapLlvmGuardRow(backend, llvmFunction, plan, storage, fast, oldHead, enabled)
+                storage.rowValue = plan.read
+                storage.blocks[plan.headSlot] = fast
+                storage.blocks[plan.bodySlot] = body
+                replay = plan.back
+                terminated = true
+                instructionIndex = instructionIndex + 1
+                continue
+            }
             val target = storage.block(instruction.target)
             if (pointerIsNull(target)) supported = false
             if (bootstrapLlvmLoopSafePoint(loopSafePoints, instructionIndex)) {
@@ -10120,6 +10337,14 @@ fun bootstrapLlvmEmitFunction(
             if (!pointerIsNull(target)) {
                 val jump = LLVMBuildBr(backend.builder, target)
                 bootstrapLlvmMarkUnroll(backend, jump, [instruction.target], unrollHeaders, unrollNodes)
+                if (instructionIndex == replay && plan != null) {
+                    // Restore the original labels and emit the unchanged checked loop.
+                    storage.rowValue = -1
+                    storage.blocks[plan.headSlot] = oldHead
+                    storage.blocks[plan.bodySlot] = oldBody
+                    replay = -1
+                    instructionIndex = plan.header - 1
+                }
             }
             terminated = true
         }
