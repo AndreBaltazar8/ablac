@@ -7,6 +7,24 @@ project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output_directory="$project_root/build/arrays-dense"
 mkdir -p "$output_directory"
 
+# Exercise the release bridge even when the suite defaults to fast builds.
+(
+    unset ABLA_TEST_FAST_BUILDS
+    ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$project_root/tests/cases/arrays-dense/literal-roots.ab" \
+        --no-cache -o "$output_directory/literal"
+    if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+        ir="$output_directory/literal.ll"
+        [[ $(grep -c '^define internal void @abla_array_create_shared(' "$ir") == 1 ]]
+        for count in 2 3; do
+            grep -Eq "call void @abla_array_create_shared\\(.*i64 $count\\)" "$ir" ||
+                { echo "array literal: missing shared call for $count elements" >&2; exit 1; }
+        done
+    fi
+    status=0
+    ABLA_GC_STRESS=1 "$output_directory/literal" || status=$?
+    [[ $status == 42 ]] || { echo "array literal under GC stress exited $status" >&2; exit 1; }
+)
+
 "$compiler" build "$project_root/tests/cases/modules/arrays-dense.ab" \
     -o "$output_directory/program"
 set +e

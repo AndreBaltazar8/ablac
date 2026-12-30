@@ -1055,6 +1055,7 @@ fun bootstrapLlvmEmitSelfHostedRuntimeBridges(
     identities: BootstrapLlvmFunctionIdentities
 ): void {
     var index = 0
+    var shared = false
     while (index < program.functions.size) {
         val implementation = program.functions[index]
         val symbol = bootstrapLlvmSelfHostedRuntimeSymbol(
@@ -1063,14 +1064,16 @@ fun bootstrapLlvmEmitSelfHostedRuntimeBridges(
         if (symbol != "" && bootstrapLlvmRuntimeBridgeUsed(
             program, symbol
         )) {
-            val bridge = bootstrapLlvmDeclareRuntimeBridge(
+            val bridge = if (shared) LLVMGetNamedFunction(backend.module, "abla_array_create_shared")
+                else bootstrapLlvmDeclareRuntimeBridge(
                 backend, symbol, implementation.parameters.size
             )
             LLVMSetLinkage(bridge, llvmInternalLinkage())
             val nativeInline = bootstrapLlvmNativeRuntimeInline(
                 backend.targetTriple, implementation.name
             )
-            if (implementation.inlineHint || nativeInline || bootstrapLlvmMcuRuntimeInline(
+            if (shared) bootstrapLlvmAddFunctionAttribute(backend, bridge, "noinline")
+            else if (implementation.inlineHint || nativeInline || bootstrapLlvmMcuRuntimeInline(
                 backend.targetTriple, implementation.name
             )) {
                 bootstrapLlvmAddFunctionAttribute(
@@ -1183,6 +1186,13 @@ fun bootstrapLlvmEmitSelfHostedRuntimeBridges(
             } else if (publicResult == "i64" || publicResult == "i1") {
                 LLVMBuildRet(backend.builder, result)
             } else LLVMBuildRetVoid(backend.builder)
+            // Emit the same bridge once more only when a literal requested the shared entry.
+            if (!shared && symbol == "abla_array_create" &&
+                !pointerIsNull(LLVMGetNamedFunction(backend.module, "abla_array_create_shared"))) {
+                shared = true
+                continue
+            }
+            shared = false
         }
         index = index + 1
     }
