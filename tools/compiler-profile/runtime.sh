@@ -23,22 +23,27 @@ ABLA_SYSROOT="$work/root" ABLA_STDLIB="$PWD/stdlib" ABLA_CACHE_DIR="$work/cache"
     "$producer" build --fast --offline --no-cache tests/cases/tour/01-hello.ab -o "$work/hello"
 [[ -s $work/runtime.bc ]] || { echo 'ORC payload: dynamic compiler did not emit runtime bitcode' >&2; exit 1; }
 cp "$work"/cache/fast-runtime-v1/*/host.ab "$work/host.ab"
+host=$(ABLA_CACHE_DIR="$work/cache" "$producer" run --fast --offline tools/compiler-profile/hash_host.ab -- "$work/host.ab")
+[[ $host =~ ^[0-9a-f]{64}$ && $host == "$(sha256sum "$work/host.ab" | cut -d' ' -f1)" ]] || {
+    echo "ORC payload: host digest disagrees with sha256sum" >&2
+    exit 1
+}
 llvm=${ABLA_LLVM_TOOLS:?use the pinned LLVM toolchain}
 "$llvm/opt" -passes='globaldce,default<O2>' "$work/runtime.bc" -o "$work/opt.bc"
 "$llvm/llc" -O2 -filetype=obj -relocation-model=pic -emulated-tls "$work/opt.bc" -o "$work/runtime.o"
 (
     cd "$work"
-    host=$(sha256sum host.ab | cut -d' ' -f1)
     object=$(sha256sum runtime.o | cut -d' ' -f1)
     # The static entry alone imports these bytes. No managed string is built at startup.
     {
         echo 'import "../../src/orc_main_static.ab" as compiler'
         echo 'import "../../src/orc_main.ab" as orc'
+        echo 'import "../../tools/compiler-profile/host_digest.ab"'
         echo 'import "abla/unsafe/memory/raw"'
         echo 'fun main: int {'
         printf '    orc.bootstrapEmbeddedRuntime(nativeStaticBytes("'
         od -v -An -tx1 runtime.o | tr -d '\n' | sed 's/ /\\x/g'
-        printf '"), %s, "%s", "%s")\n' "$(wc -c <runtime.o)" "$host" "$object"
+        printf '"), %s, "%s", "%s", profileHostDigest)\n' "$(wc -c <runtime.o)" "$host" "$object"
         echo '    compiler.main()'
         echo '}'
     } >entry.ab

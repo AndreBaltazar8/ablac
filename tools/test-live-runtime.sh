@@ -33,6 +33,16 @@ if [[ $# -lt 2 || ${2:-} == --dynamic ]]; then
     exit 0
 fi
 template=$2
+# For a generated entry built with the digest hook assignment omitted. A
+# valid template and embedded object alone must never authorize the split.
+if [[ ${3:-} == --unregistered ]]; then
+    cp "$template" "$host"
+    run_hello
+    grep -q "unsplit fallback" "$work/err"
+    if grep -q "verified split runtime" "$work/err"; then cat "$work/err"; exit 1; fi
+    echo "live runtime: unregistered host digest refused"
+    exit 0
+fi
 if tools/compiler-profile/build.sh "$compiler" "$work/invalid" "$work/missing" >"$work/log" 2>&1; then
     echo 'static entry accepted a missing ORC payload' >&2
     exit 1
