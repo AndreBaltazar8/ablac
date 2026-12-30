@@ -275,18 +275,31 @@ set -e
 [[ $environment_status -eq 7 ]] || exit 1
 
 # Process, clock, and randomness are deliberately ambient. Even when granted,
-# their presence disables native-object reuse/publication.
-"$compiler" build \
-    "$capabilities/ambient.ab" \
-    -o "$output_directory/ambient"
-printf '%s\n' 'ambient-cache-must-not-hit' > "$output_directory/ambient.ll"
-"$compiler" build \
-    "$capabilities/ambient.ab" \
-    -o "$output_directory/ambient"
-if grep -q '^ambient-cache-must-not-hit$' "$output_directory/ambient.ll"; then
-    echo 'ambient compile-time effects reused a native object' >&2
-    exit 1
-fi
+# their presence disables native-object reuse/publication: a second build of the same source has the values of its own compile time, where a
+# reused object would have the first one's. (Whether a build writes its .ll says nothing of this: a release that links a held module writes none.)
+"$compiler" build "$capabilities/ambient.ab" -o "$output_directory/ambient"
+ambient_effects=(
+    'clock|compilerClockMilliseconds()'
+    'random|compilerRandomInteger(1000000000000)'
+    "process.io|compilerRunProcess([\"sh\", \"$output_directory/ambient-runs.sh\"])"
+)
+# (Its status is how many times it ran.)
+printf '%s\n' 'runs=$(($(cat "$0.count") + 1))' 'echo "$runs" > "$0.count"' 'exit "$runs"' > "$output_directory/ambient-runs.sh"
+echo 0 > "$output_directory/ambient-runs.sh.count"
+for effect in "${ambient_effects[@]}"; do
+    name=${effect%%|*}
+    printf 'import "abla/compiler"\nimport "abla/io"\n\n#compilerGrant("%s")\n\nval ambient = #%s\n\nfun main() = println("$ambient")\n' \
+        "$name" "${effect#*|}" > "$capabilities/ambient-value.ab"
+    "$compiler" build "$capabilities/ambient-value.ab" -o "$output_directory/ambient-value"
+    first_value=$("$output_directory/ambient-value")
+    "$compiler" build "$capabilities/ambient-value.ab" -o "$output_directory/ambient-value"
+    second_value=$("$output_directory/ambient-value")
+    [[ $first_value =~ ^[0-9]+$ && $second_value =~ ^[0-9]+$ ]] || { echo "compile effects: $name gave no value" >&2; exit 1; }
+    if [[ $first_value == "$second_value" ]]; then
+        echo "ambient compile-time effects reused a native object ($name)" >&2
+        exit 1
+    fi
+done
 set +e
 ABLA_MAX_MEMORY_MB=${ABLA_MAX_MEMORY_MB:-1024} ABLA_MAX_SECONDS=30 \
     "$project_root/tools/run-limited.sh" "$output_directory/ambient"
@@ -330,16 +343,6 @@ grep -q 'E_BUILD_PATH_OUTSIDE' "$output_directory/write-output-invalid-path.log"
 "$compiler" build \
     "$capabilities/network-bounded.ab" \
     -o "$output_directory/network-bounded"
-printf '%s\n' 'network-cache-must-not-hit' > \
-    "$output_directory/network-bounded.ll"
-"$compiler" build \
-    "$capabilities/network-bounded.ab" \
-    -o "$output_directory/network-bounded"
-if grep -q '^network-cache-must-not-hit$' \
-    "$output_directory/network-bounded.ll"; then
-    echo 'network compile-time effect reused a native object' >&2
-    exit 1
-fi
 
 # The listener takes a port the system picks (tests run in parallel) and
 # writes it down; the case is built from a copy, beside the capabilities'
@@ -352,8 +355,9 @@ mkdir -p "$network_case"
 # below is the client (a compile-time TCP exchange), so the two share no protocol code.
 "$compiler" build "$capabilities/network-peer.ab" -o "$output_directory/network-peer" --fast
 cp "$manifest" "$network_case/abla.toml"
-# run_network_case [wrong]: serve one exchange (under a hard timeout), build the case
+# run_network_case [wrong | changing]: serve one exchange (under a hard timeout), build the case
 # against the port the peer published, and set network_live_status to the program's status.
+# With `changing` the peer serves a second one, with another answer, to a second build of the same source.
 run_network_case() {
     rm -f -- "$network_ready"
     timeout 60 "$output_directory/network-peer" "$network_ready" "$@" &
@@ -369,6 +373,12 @@ run_network_case() {
     "$compiler" build \
         "$network_case/network-live.ab" \
         -o "$output_directory/network-live"
+    if [[ ${1:-} == changing ]]; then
+        "$output_directory/network-live" && exit 1 || [[ $? -eq 42 ]] || exit 1
+        "$compiler" build "$network_case/network-live.ab" -o "$output_directory/network-live"
+        # (A build that asked nothing leaves the peer waiting for its second exchange.)
+        "$output_directory/network-live" || [[ $? -ne 42 ]] || kill "$network_server_pid" 2>/dev/null || true
+    fi
     wait "$network_server_pid" || true
     network_server_pid=''
     set +e
@@ -381,6 +391,8 @@ run_network_case wrong
 [[ $network_live_status -ne 42 ]] || { echo 'compile effects: the network case passed against a wrong peer' >&2; exit 1; }
 run_network_case
 [[ $network_live_status -eq 42 ]] || exit 1
+run_network_case changing
+[[ $network_live_status -eq 1 ]] || { echo 'network compile-time effect reused a native object' >&2; exit 1; }
 
 printf '%s\n' 'compileCapabilities = []' > "$manifest"
 set +e
