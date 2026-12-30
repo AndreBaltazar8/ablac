@@ -736,7 +736,8 @@ class BootstrapIrFunction(
     val position: int,
     // `@runtimeImplementation`: part of the runtime (see bootstrapLlvmRuntimeFunction): no safe points, no native brackets.
     val runtimeImplementation: bool = false,
-    val plainBody: bool = false
+    val plainBody: bool = false,
+    val scalarCaptures: int = 0
 )
 
 class BootstrapIrFunctionSnapshot(
@@ -901,7 +902,7 @@ fun bootstrapCloneIrFunction(
         function.verificationErrors,
         function.label,
         function.position,
-        function.runtimeImplementation, function.plainBody
+        function.runtimeImplementation, function.plainBody, function.scalarCaptures
     )
 }
 
@@ -3276,7 +3277,8 @@ fun bootstrapFinalizeIrFunction(
     label: string = "",
     position: int = -1,
     targetFeatures: string = "",
-    runtimeImplementation: bool = false
+    runtimeImplementation: bool = false,
+    scalarCaptures: int = 0
 ): BootstrapIrFunction {
     var canonical: array<BootstrapInstruction> = []
     var terminated = false
@@ -3443,7 +3445,7 @@ fun bootstrapFinalizeIrFunction(
         errors,
         label,
         position,
-        runtimeImplementation
+        runtimeImplementation, false, scalarCaptures
     )
 }
 
@@ -10745,7 +10747,7 @@ class BootstrapLowerer(
                 function.verificationErrors,
                 function.label,
                 function.position,
-                function.runtimeImplementation, function.plainBody
+                function.runtimeImplementation, function.plainBody, function.scalarCaptures
             ))
             runtimeFunction = runtimeFunction + 1
         }
@@ -11566,6 +11568,16 @@ fun bootstrapLowerLambdaFunction(
     val lambdaBase = if (lambdaOwner == "") 0 else lambdaRewrite.original(ownerBegin)
     val lambdaName =
         "$symbolPrefix${if (loweredIn == "") "" else "${loweredIn}_"}lambda_${lambdaRewrite.original(expression.begin) - lambdaBase}_${lambdaRewrite.originalEnd(expression.end) - lambdaBase}_${lambdaNumber}${if (lambdaOwner == "") "" else "__$lambdaOwner"}"
+    // A regular closure over scalar cells, never an owned or generator frame.
+    var scalarCaptures = if (expression.kind == "lambda" && symbolPrefix == "" &&
+        !lambdaLowerer.usedTrust) captureValues.size else 0
+    for (i in 0 until scalarCaptures) {
+        val type = bootstrapNormalizeType(lambdaParameterTypes[i])
+        if (!bootstrapIsIntegerScalarType(type) && type != "bool" && type != "f64" && type != "f32") {
+            scalarCaptures = 0
+            break
+        }
+    }
     val lambdaFunction = bootstrapFinalizeIrFunction(
         lambdaName,
         lambdaParameters,
@@ -11587,7 +11599,8 @@ fun bootstrapLowerLambdaFunction(
             else "${bootstrapIrSourceLabel}.lambda",
         bootstrapIrSourcePositionOf(
             bootstrapIrSourceFile, expression.begin
-        )
+        ),
+        scalarCaptures = scalarCaptures
     )
     lowerer.errors = lowerer.errors + lambdaFunction.verificationErrors
     lowerer.functions.append(lambdaFunction)

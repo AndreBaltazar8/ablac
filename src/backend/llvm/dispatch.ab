@@ -3,6 +3,7 @@ import "functions.ab"
 import "bindings.ab"
 import "core.ab"
 import "../../ir.ab"
+import "../../sema.ab"
 import "abla/unsafe/memory/raw"
 import "analysis.ab"
 import "runtime.ab"
@@ -293,12 +294,88 @@ fun bootstrapLlvmEmitClosureDispatchers(
     if (false) LLVMDisposeMessage(nativeNullPointer())
 }
 
+// The direct entry gets pointers to the capture boxes. Nothing can replace
+// those boxes before their last read. In particular a plain store, even one
+// that does not collect, can release the closure through an unrelated alias.
+private fun bootstrapLlvmReadOnlyLambda(f: BootstrapIrFunction): bool {
+    if (f.parameters.size > 8 || f.instructions.size > 32 ||
+        !bootstrapLlvmDirectResultUsesOutput(f) || bootstrapLlvmDirectNeedsArgumentCount(f)) return false
+    for (i in f.scalarCaptures until f.parameters.size) {
+        val type = bootstrapLlvmDirectParameterScalarType(f, i)
+        if (!bootstrapIsIntegerScalarType(type) && type != "f64" && type != "f32" && type != "bool") return false
+    }
+    for (op in f.instructions) {
+        val code = op.opcode
+        if (code != "parameter.load" && code != "cell.get" && code != "const.i64" &&
+            code != "const.f64" && code != "+" && code != "-" && code != "*" &&
+            code != "return") return false
+    }
+    true
+}
+
+private fun bootstrapLlvmSplitCaptures(
+    backend: BootstrapLlvmBackend, program: BootstrapIrProgram, taken: array<bool>,
+    identities: BootstrapLlvmFunctionIdentities, reachable: array<bool>, mayCollect: array<bool>,
+    fn: i64*, closure: i64*, captured: i64*, supplied: i64*, values: i64*, output: i64*, done: i64*
+): void {
+    // Bound the extra dispatch and call sites per program, independent of
+    // the number of signatures. Above the cap use the original switch alone.
+    val targets: array<int> = []
+    for (i in 0 until taken.size) {
+        if (!taken[i] || i >= reachable.size || !reachable[i]) continue
+        val f = program.functions[i]
+        if (f.scalarCaptures == 0 || mayCollect[i] || !bootstrapLlvmReadOnlyLambda(f)) continue
+        if (targets.size == 8) return
+        targets.append(i)
+    }
+    if (targets.size == 0) return
+    val b = backend.builder
+    val fallback = LLVMAppendBasicBlockInContext(backend.context, fn, "captures.merge")
+    val id = bootstrapLlvmCallNamed(backend, "abla_as_function", [closure], "captures.id", false, [true])
+    val selectTarget = LLVMBuildSwitch(b, id, fallback, i32(targets.size))
+    for (i in targets) {
+        val f = program.functions[i]
+        val match = LLVMAppendBasicBlockInContext(backend.context, fn, "captures.match")
+        LLVMAddCase(selectTarget, LLVMConstInt(backend.i32Type, identities.runtimeIds[i], 0), match)
+        LLVMPositionBuilderAtEnd(b, match)
+        val cells = f.scalarCaptures
+        val rightCells = LLVMBuildICmp(b, llvmIntEqual(), captured,
+            LLVMConstInt(backend.i64Type, cells, 0), "captures.exact")
+        val rightArgs = LLVMBuildICmp(b, llvmIntEqual(), supplied,
+            LLVMConstInt(backend.i64Type, f.parameters.size - cells, 0), "arguments.exact")
+        val hit = LLVMAppendBasicBlockInContext(backend.context, fn, "captures.borrow")
+        LLVMBuildCondBr(b, LLVMBuildAnd(b, rightCells, rightArgs, "captures.valid"), hit, fallback)
+        LLVMPositionBuilderAtEnd(b, hit)
+        // A last-use closure need not have a root across this call. No safe
+        // point, callback or store can intervene before the last cell read.
+        // The slow path still snapshots the boxes before entering user code.
+        val base = bootstrapLlvmCallNamed(backend, "abla_function_capture_pointer",
+            [closure], "captures.base", false, [true])
+        val args = [output]
+        for (j in 0 until bootstrapLlvmDirectParameterCount(f)) {
+            if (j < cells) args.append(bootstrapLlvmValueElement(backend, base, j, "capture"))
+            else {
+                val type = bootstrapLlvmDirectParameterScalarType(f, j)
+                val box = bootstrapLlvmValueElement(backend, values, j - cells, "argument")
+                args.append(bootstrapLlvmToDirect(backend,
+                    bootstrapLlvmUnboxScalar(backend, box, type, "argument.scalar"), type))
+            }
+        }
+        bootstrapLlvmEmitDirectCall(backend, f, LLVMGetNamedFunction(backend.module,
+            bootstrapLlvmDirectFunctionSymbol(identities.symbols[i])), args, output)
+        LLVMBuildBr(b, done)
+    }
+    LLVMPositionBuilderAtEnd(b, fallback)
+}
+
 fun bootstrapLlvmEmitIndirectDispatcher(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
     addressTaken: array<bool>,
     identities: BootstrapLlvmFunctionIdentities,
-    reachable: array<bool>
+    reachable: array<bool>,
+    mayCollect: array<bool>,
+    split: bool
 ): void {
     val function = LLVMGetNamedFunction(
         backend.module, "abla_llvm_call_indirect"
@@ -360,6 +437,9 @@ fun bootstrapLlvmEmitIndirectDispatcher(
         dispatch, copy
     )
     LLVMPositionBuilderAtEnd(backend.builder, copy)
+    if (split) bootstrapLlvmSplitCaptures(backend, program, addressTaken, identities,
+        reachable, mayCollect, function, closure, captureCount, count, arguments, output, done)
+    val mergeBlock = LLVMGetInsertBlock(backend.builder)
     val merged = LLVMBuildArrayAlloca(
         backend.builder, backend.valueType, total, "merged.arguments"
     )
@@ -377,7 +457,7 @@ fun bootstrapLlvmEmitIndirectDispatcher(
         backend.builder, backend.i64Type, "capture.index"
     )
     bootstrapLlvmAddPhiIncoming(
-        captureIndex, LLVMConstInt(backend.i64Type, 0, 0), copy
+        captureIndex, LLVMConstInt(backend.i64Type, 0, 0), mergeBlock
     )
     val captureMore = LLVMBuildICmp(
         backend.builder, llvmIntUnsignedLessThan(),
