@@ -12,6 +12,7 @@
 // HelloRetryRequest, compression, unexpected message order, a bad record or Finished, application data
 // before the handshake ends. Resumption: a ticket from the cache is offered as a PSK (psk_dhe_ke), with the binder, again after a HelloRetryRequest. Not: 0-RTT.
 
+import "abla/bytes"
 import "abla/crypto"
 import "abla/crypto/der"
 import "abla/crypto/hkdf"
@@ -548,6 +549,7 @@ private fun TlsClient.queueAlert(description: int): void {
 /** Fails the connection: queues a fatal alert and stops processing. */
 private fun TlsClient.fail(description: int, message: string): void {
     if (this.state == TLS_CLIENT_FAILED || this.state == TLS_CLIENT_CLOSED) return
+    this.inbox = ""
     this.queueAlert(description)
     this.state = TLS_CLIENT_FAILED
     this.error = message
@@ -1242,8 +1244,12 @@ fun TlsClient.feed(data: string): void {
             record = record + rest.slice(0, take)
             rest = rest.slice(take, rest.size)
         }
-        this.inbox = record
-        if (record.size < 5) return
+        // Keep only an incomplete record. A short suffix is a slice that
+        // could otherwise pin a whole batch of records until the next read.
+        if (record.size < 5) {
+            this.inbox = if (record.size > 0 && data.size > 4096) ablaByteChunksJoin([record], record.size) else record
+            return
+        }
         val header = tlsParseRecordHeader(record, 0)
         if (header.length > TLS_MAX_CIPHERTEXT) {
             this.fail(TLS_ALERT_RECORD_OVERFLOW, "tls: record overflow")
@@ -1259,7 +1265,7 @@ fun TlsClient.feed(data: string): void {
             if (take > 0) record = record + rest.slice(0, take)
             rest = rest.slice(take, rest.size)
             if (record.size < size) {
-                this.inbox = record
+                this.inbox = if (data.size > 4096 && record.size < data.size / 4) ablaByteChunksJoin([record], record.size) else record
                 return
             }
         } else if (record.size > size) {
@@ -1293,6 +1299,7 @@ fun TlsClient.send(data: string): bool {
 /** Queues close_notify; the connection takes no more application data. */
 fun TlsClient.close(): void {
     if (this.state == TLS_CLIENT_CONNECTED && !this.sentClose) {
+        this.inbox = ""
         this.queueAlert(TLS_ALERT_CLOSE_NOTIFY)
         this.sentClose = true
         this.state = TLS_CLIENT_CLOSED

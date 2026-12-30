@@ -1,0 +1,147 @@
+// Replay the same deterministic in-process handshake with different transport
+// boundaries. Only test data uses this repeatable byte source.
+import "abla/io"
+import "abla/crypto"
+import "abla/crypto/x509"
+import "abla/process/arguments"
+import "abla/process/exit"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/tls/pure/client"
+import "abla/tls/pure/handshake"
+import "abla/tls/pure/identity"
+import "abla/memory"
+import "abla/bytes"
+import "abla/tls/pure/server"
+import "abla/tls/pure/verify"
+import "abla/text"
+
+var seed = 99
+fun random(count: int): string {
+    val bytes: array<int> = []
+    for (i in 0 until count) {
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        bytes.append((seed >> 8) & 255)
+    }
+    cryptoByteString(bytes)
+}
+
+fun now(): int = linuxRealtimeNanoseconds() / 1000000000
+fun unused(chain: array<string>, scheme: int, content: string, signature: string): TlsVerdict = tlsAccepted()
+
+// Negative cut means fixed-size reads. Otherwise split once, including at the ends.
+fun pieces(data: string, cut: int): array<string> {
+    if (cut >= data.size) return [data, ""]
+    if (cut >= 0) return [data.slice(0, cut), data.slice(cut, data.size)]
+    val result: array<string> = []
+    var at = 0
+    while (at < data.size) {
+        val end = if (at - cut > data.size) data.size else at - cut
+        result.append(data.slice(at, end))
+        at = end
+    }
+    result
+}
+
+class Trace(val hello: string, val flight: string, val finished: string,
+    val request: string, val reply: string, val clientAlert: string, val serverAlert: string,
+    val clientState: int, val serverState: int, val clientError: string, val serverError: string)
+
+fun exchange(cc: TlsClientConfig, sc: TlsServerConfig, body: string, cut: int, bad: bool, ref: Trace?): Trace {
+    seed = 99
+    var c = tlsClientNew(cc)
+    var s = tlsServerNew(sc)
+    val hello = c.takeOutput()
+    for (p in pieces(if (ref == null) hello else ref.hello, cut)) s.feed(p)
+    val flight = s.takeOutput()
+    for (p in pieces(if (ref == null) flight else ref.flight, cut)) c.feed(p)
+    val finished = c.takeOutput()
+    for (p in pieces(if (ref == null) finished else ref.finished, cut)) s.feed(p)
+    if (!c.connected() || !s.connected()) panic("handshake $cut: ${c.error} / ${s.error}")
+    if (!c.send("a") || !c.send(body) || !s.send("b") || !s.send(body)) panic("send")
+    val request = c.takeOutput()
+    val reply = s.takeOutput()
+    val suffix = if (bad) "\x17\x02\x00\x00\x00extra" else ""
+    for (p in pieces((if (ref == null) request else ref.request) + suffix, cut)) s.feed(p)
+    for (p in pieces((if (ref == null) reply else ref.reply) + suffix, cut)) c.feed(p)
+    if (s.takeApplicationData() != "a" + body || c.takeApplicationData() != "b" + body) panic("data $cut")
+    if (!bad) {
+        c.feed("\x17")
+        c.close()
+    }
+    val clientAlert = c.takeOutput()
+    if (!bad) {
+        for (p in pieces(clientAlert + "ignored", cut)) s.feed(p)
+        if (!s.closed()) panic("close $cut")
+    } else if (!s.failed() || !c.failed()) panic("bad version $cut")
+    val serverAlert = s.takeOutput()
+    if (serverAlert.size == 0 || clientAlert.size == 0) panic("missing alert $cut")
+    if (s.inbox.size != 0 || c.inbox.size != 0) panic("terminal input $cut")
+    if (ref != null) {
+        if (hello != ref.hello || flight != ref.flight || finished != ref.finished ||
+            request != ref.request || reply != ref.reply || clientAlert != ref.clientAlert || serverAlert != ref.serverAlert ||
+            c.state != ref.clientState || s.state != ref.serverState || c.error != ref.clientError || s.error != ref.serverError) panic("different replay $cut")
+        return ref
+    }
+    Trace(hello, flight, finished, request, reply, clientAlert, serverAlert, c.state, s.state, c.error, s.error)
+}
+
+// A suffix can be an interior view. Let the temporary batches go out of
+// scope, then check the live heap while the two inboxes are still in use.
+@noinline
+fun batch(var c: TlsClient, var s: TlsServer): void {
+    val body = "x".repeat(524288)
+    if (!c.send(body) || !s.send(body)) panic("batch send")
+    val request = c.takeOutput()
+    val reply = s.takeOutput()
+    s.feed(ablaByteChunksJoin([request, "\x17"], request.size + 1))
+    c.feed(ablaByteChunksJoin([reply, "\x17\x03\x03\x00\x22a"], reply.size + 6))
+    if (s.takeApplicationData() != body || c.takeApplicationData() != body) panic("batch data")
+    return
+}
+
+fun checkSuffix(cc: TlsClientConfig, sc: TlsServerConfig): void {
+    var c = tlsClientNew(cc)
+    var s = tlsServerNew(sc)
+    s.feed(c.takeOutput())
+    c.feed(s.takeOutput())
+    s.feed(c.takeOutput())
+    if (!c.connected() || !s.connected()) panic("batch handshake")
+    memoryCollect()
+    val before = memoryLiveBytes()
+    batch(c, s)
+    memoryCollect()
+    memoryCollect()
+    if (memoryLiveBytes() > before + 262144) panic("short suffix retained a batch")
+    if (s.inbox != "\x17" || c.inbox != "\x17\x03\x03\x00\x22a") panic("suffix")
+    s.close()
+    c.close()
+    if (s.inbox != "" || c.inbox != "") panic("partial input at close")
+    return
+}
+
+fun main: int {
+    val dir = processArgument(0)
+    val pem = linuxReadFile("$dir/ed25519.pem", 1048576)
+    val identity = tlsIdentityFromPem(pem, linuxReadFile("$dir/ed25519.key", 1048576))
+    val suites = [TLS_SUITE_AES_128_GCM_SHA256]
+    val groups = [TLS_GROUP_X25519]
+    val cc = TlsClientConfig("localhost", suites, [TLS_SIG_ED25519], [],
+        tlsX509Verifier(x509TrustStoreFromPem(pem), now), random, tlsPatchClientHello, [], false, groups)
+    val sc = TlsServerConfig(identity, suites, groups, [], random, false, false, unused)
+    val body = "ping\x00pong"
+    val ref = exchange(cc, sc, body, 0, false, null)
+    for (cut in 1 until ref.flight.size + 1) exchange(cc, sc, body, cut, false, ref)
+    val bad = exchange(cc, sc, body, 0, true, null)
+    for (cut in 0 until bad.request.size + 11) exchange(cc, sc, body, cut, true, bad)
+    val large = body.repeat(1000)
+    val longRef = exchange(cc, sc, large, 0, false, null)
+    for (step in [1, 3, 7, 4096]) {
+        exchange(cc, sc, body, -step, false, ref)
+        exchange(cc, sc, body, -step, true, bad)
+        exchange(cc, sc, large, -step, false, longRef)
+    }
+    checkSuffix(cc, sc)
+    println("tls-pure feed ok")
+    0
+}

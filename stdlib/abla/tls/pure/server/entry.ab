@@ -11,6 +11,7 @@
 // is sent; no 0-RTT). Refuses a client that does not
 // offer TLS 1.3, no common suite, group or signature scheme, a bad Finished, wrong message order, bad records.
 
+import "abla/bytes"
 import "abla/crypto"
 import "abla/text"
 import "abla/crypto/hkdf"
@@ -332,6 +333,7 @@ private fun TlsServer.queueAlert(description: int): void {
 
 private fun TlsServer.fail(description: int, message: string): void {
     if (this.state == TLS_SERVER_FAILED || this.state == TLS_SERVER_CLOSED) return
+    this.inbox = ""
     this.queueAlert(description)
     this.state = TLS_SERVER_FAILED
     this.error = message
@@ -1006,8 +1008,12 @@ fun TlsServer.feed(data: string): void {
             record = record + rest.slice(0, take)
             rest = rest.slice(take, rest.size)
         }
-        this.inbox = record
-        if (record.size < 5) return
+        // Keep only an incomplete record. A short suffix is a slice that
+        // could otherwise pin a whole batch of records until the next read.
+        if (record.size < 5) {
+            this.inbox = if (record.size > 0 && data.size > 4096) ablaByteChunksJoin([record], record.size) else record
+            return
+        }
         val header = tlsParseRecordHeader(record, 0)
         if (header.length > TLS_MAX_CIPHERTEXT) {
             this.fail(TLS_ALERT_RECORD_OVERFLOW, "tls: record overflow")
@@ -1023,7 +1029,7 @@ fun TlsServer.feed(data: string): void {
             if (take > 0) record = record + rest.slice(0, take)
             rest = rest.slice(take, rest.size)
             if (record.size < size) {
-                this.inbox = record
+                this.inbox = if (data.size > 4096 && record.size < data.size / 4) ablaByteChunksJoin([record], record.size) else record
                 return
             }
         } else if (record.size > size) {
@@ -1058,6 +1064,7 @@ fun TlsServer.send(data: string): bool {
 /** Queues close_notify; the connection takes no more application data. */
 fun TlsServer.close(): void {
     if (this.state == TLS_SERVER_CONNECTED && !this.sentClose) {
+        this.inbox = ""
         this.queueAlert(TLS_ALERT_CLOSE_NOTIFY)
         this.sentClose = true
         this.state = TLS_SERVER_CLOSED

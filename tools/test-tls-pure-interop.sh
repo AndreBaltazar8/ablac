@@ -28,7 +28,7 @@ for kind in ed25519 p256 p384 rsa; do
 done
 # The programs, built up front, four at once: they read nothing at compile time, and built one before each use they
 # were most of this test's wall time (11 release builds of about 10 s, 2026-11-15).
-programs=(interop dropnotify binding-interop api identity mtls tls12prf server sni wipe serve unix bulk)
+programs=(feed interop dropnotify binding-interop api identity mtls tls12prf server sni wipe serve unix bulk)
 # server.ab and wipe.ab drive the machines from outside (a KeyUpdate flood, a sequence number near its limit) and check what
 # their key material holds, which is private to abla/tls/pure/client and server (decision #165): they build against a copy of
 # the library whose machines' private extension fields are open (tools/lib/tls-open-stdlib.sh).
@@ -235,6 +235,9 @@ result=$("$root/tools/run-limited.sh" "$out/tls12prf" "${prf_args[@]}") || { ech
 echo "$result"
 # The sans-IO server against the sans-IO client in one process (tests/cases/tls-pure/server.ab): every key kind x suite x
 # group (HelloRetryRequest), 70 KB each way, ALPN, client certificates, KeyUpdate, refusals, damaged input.
+result=$("$root/tools/run-limited.sh" "$out/feed" "$out") || { echo "tls-pure feed: $result" >&2; exit 1; }
+[[ $result == "tls-pure feed ok" ]] || { echo "tls-pure feed: $result" >&2; exit 1; }
+echo "$result"
 result=$("$root/tools/run-limited.sh" "$out/server" "$out") || { echo "tls-pure server (in process): $result" >&2; exit 1; }
 [[ $result == 'tls-pure server ok' ]] || { echo "tls-pure server (in process): $result" >&2; exit 1; }
 echo "$result"
