@@ -14,6 +14,7 @@ import "abla/unsafe/memory"
 import "abla/bytes"
 import "abla/unsafe/memory/raw"
 import "./dispatch.ab"
+import "./watch.ab" as watching
 import "../../sys/linux/net/shutdown.ab" as signalState
 
 // Calls on descriptors this module's values own: only trusted code passes a descriptor number to abla/sys (#1310).
@@ -1515,6 +1516,34 @@ fun HttpEventServer.writeOutput(slot: int): bool {
     false
 }
 
+// Whether `descriptor` has bytes to read, without taking any: false at the end of the peer's input or after an error.
+private trusted fun httpEventHasInput(descriptor: int): bool {
+    val byte = nativeByteBuffer(1)
+    // recvfrom with MSG_PEEK and MSG_DONTWAIT.
+    val received = linuxSyscall6(45, descriptor, nativePointerAddress(byte.address), 1, 66, 0, 0)
+    byte.close()
+    received > 0
+}
+
+// The peer has ended its sending side. The requests it sent before are still answered, and the connection closes once
+// nothing is left to read or write. A peer that closed the whole connection looks the same until something is sent to it.
+private fun HttpEventServer.peerEnded(slot: int, writable: bool): void {
+    if (this.outputs[slot].size > 0) {
+        if (writable) this.writeReady(slot)
+    } else if (!this.budget.paused[slot] && httpEventHasInput(this.descriptors[slot])) this.readReady(slot)
+    else {
+        this.closeSlot(slot)
+        return
+    }
+    if (this.descriptors[slot] < 0) return
+    if (this.outputs[slot].size > 0) {
+        this.writeWatching[slot] = watching.httpEventWatchOutput(this.poller.descriptor, this.descriptors[slot])
+        if (!this.writeWatching[slot]) this.closeSlot(slot)
+        else this.notePendingDeadline(slot)
+    } else if (this.budget.paused[slot] || !httpEventHasInput(this.descriptors[slot])) this.closeSlot(slot)
+    return
+}
+
 // Polls for up to `timeoutMilliseconds`, handles ready connections, and expires idle ones. Returns the number of handled readiness events.
 fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int =
     this.pollStep(timeoutMilliseconds, false, -1)
@@ -1562,11 +1591,10 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
         val descriptor = if (index < 0) singleDescriptor else ablaUnsafeLoadU32(nativePointerFromAddress(record + 4))
         val readable = (flags & 1) != 0
         val writable = (flags & 4) != 0
-        // Linux reports an orderly peer half-close as EPOLLRDHUP (8192),
-        // while an abrupt hangup uses EPOLLHUP (16). The former hosted C
-        // adapter normalized both to bit 16; the all-Abla raw epoll path
-        // preserves native flags, so handle both without leaking the slot.
-        val closed = (flags & 16) != 0 || (flags & 8192) != 0
+        // EPOLLHUP (16): both directions are gone. EPOLLRDHUP (8192): the peer
+        // sends no more, but may still read (see peerEnded).
+        val closed = (flags & 16) != 0
+        val ended = (flags & 8192) != 0
         val error = (flags & 8) != 0
         if (descriptor == signal) {
             shutdownReady = true
@@ -1578,6 +1606,7 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
             val slot = this.findDescriptor(descriptor)
             if (slot >= 0) {
                 if (error || closed) this.closeSlot(slot)
+                else if (ended) this.peerEnded(slot, writable)
                 else {
                     if (readable) this.readReady(slot)
                     if (writable && slot < this.descriptors.size &&

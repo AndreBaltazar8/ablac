@@ -1521,6 +1521,11 @@ The last two are off because a large upload or download on a slow link is legiti
 per client address: on an open network run it behind a proxy that does, and that enforces a minimum data rate. `HttpsEventServer` takes the same options
 in its `base` options. For its HTTP/2 connections only `responseTimeoutMilliseconds` applies: a connection whose response the client's flow-control windows hold back for that long (no response byte going out) is closed with GOAWAY (`ENHANCE_YOUR_CALM`); HTTP/2 connections otherwise have their own idle and ping rules.
 
+A client may end its sending side after its requests and still read (`shutdown(SHUT_WR)`, `nc -N`). Over HTTP/1.1 without TLS both event servers
+answer the whole requests it sent, send answers that are finished whole, and then close. A streaming handler of `HttpsEventServer` that has not finished its answer
+hears `onAbort` at once instead, because a client that closed the connection entirely looks the same until something is sent to it. With TLS, a client's
+`close_notify` ends the connection in both directions, so an answer still being sent is cut short.
+
 The per-connection limits bound one connection, and a server takes `maximumConnections` of them. `HttpEventServerOptions.maximumBufferedRequestBytes` (default 256 MiB,
 0 = no limit) bounds them together: the request bytes the server holds for requests whose handler has not run (heads and buffered bodies, over all connections, plain,
 HTTPS and HTTP/2), and request bytes that connections hold otherwise, also after a handler has started, such as unused or queued ones and the header bytes of an HTTP/2 request until its stream is removed. At the limit a new HTTP/2 stream is refused (`REFUSED_STREAM`, which a client retries) and HTTP/2 receive credit is withheld, and an HTTP/1 connection

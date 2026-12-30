@@ -1,0 +1,184 @@
+// A client that has sent its requests may end its sending side (shutdown(SHUT_WR)) and still read. Both event servers answer every whole request
+// it sent and send finished answers whole, then close; the plain server with a router and with a no-escape handler, the HTTPS server without TLS. While the client reads nothing, a pass has nothing to do. A request cut off by the end is
+// not answered, a reset closes at once, and a streaming handler still working on its answer hears onAbort. Prints "http-event half-close ok".
+import "abla/io"
+import "abla/text"
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/tls"
+import "abla/net"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+val BIG = 3000000
+val big = "x".repeat(BIG)
+
+fun answer(request: HttpRequest): HttpResponse = httpText(if (request.path == "/big") big else "hello")
+noescape fun answerNoEscape(request: HttpRequest): HttpResponse = httpText(if (request.path == "/big") "x".repeat(BIG) else "hello")
+
+trusted fun halfClose(descriptor: int): bool = linuxSyscall2(48, descriptor, 1) == 0
+
+// SO_LINGER on with no time: the close that follows sends a reset.
+trusted fun resetOnClose(descriptor: int): void {
+    val value = nativeByteBuffer(8)
+    for (i in 0 until 8) value.store(i, if (i == 0) 1 else 0)
+    linuxSyscall5(54, descriptor, 1, 13, nativePointerAddress(value.address), 8)
+    value.close()
+    return
+}
+
+var failures = 0
+
+fun expect(good: bool, what: string): void {
+    if (!good) {
+        println("FAIL $what")
+        failures += 1
+    }
+    return
+}
+
+fun options(): HttpEventServerOptions = HttpEventServerOptions(16, 65536, 1048576, 8388608, 1000, 10000, 0, 1000)
+
+// The server under test: the plain one, or the HTTPS one when `secure`.
+resource class Server(val name: string, val plain: HttpEventServer, val https: HttpsEventServer, val secure: bool) {
+    fun port(): int = if (this.secure) this.https.listener.localPort() else this.plain.listener.localPort()
+    fun step(): int = if (this.secure) this.https.step(0) else this.plain.step(0)
+    fun open(): int = if (this.secure) this.https.activeConnections() else this.plain.activeConnections()
+}
+
+class Got(var bytes: int, var text: string)
+
+// Passes and reads until the connection has closed and nothing more comes.
+fun drain(client: TcpConnection, var server: Server): Got {
+    val got = Got(0, "")
+    val start = linuxMonotonicMilliseconds()
+    var quiet = 0
+    while (quiet < 3 && linuxMonotonicMilliseconds() - start < 8000) {
+        server.step()
+        val piece = client.readCompact(65536)
+        got.bytes += piece.size
+        if (got.text.size < 400) got.text += piece
+        quiet = if (piece.size == 0 && server.open() == 0) quiet + 1 else 0
+    }
+    got
+}
+
+fun connect(var server: Server): TcpConnection {
+    val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    client.setNonblocking()
+    client
+}
+
+fun passes(var server: Server): int {
+    var work = 0
+    for (k in 0 until 6) work += server.step()
+    work
+}
+
+// Sends `sent` and ends the client's side before the server has read it (`before`), or after its first passes. `answers` answers have to come;
+// `body` is the size of a big body among them, or 0.
+fun one(var server: Server, what: string, sent: string, before: bool, answers: int, body: int): void {
+    val label = "${server.name}, $what"
+    val client = connect(server)
+    client.write(sent)
+    if (before) halfClose(client.descriptor)
+    passes(server)
+    if (!before) halfClose(client.descriptor)
+    passes(server)
+    if (body > 0) {
+        // The socket is full and the client reads nothing: no pass may find work, or the server spins.
+        val work = passes(server)
+        expect(work == 0 && server.open() == 1, "$label: $work events with nothing to do, ${server.open()} open")
+    }
+    val got = drain(client, server)
+    if (body == 0) expect(got.text.split("HTTP/1.1 200").size - 1 == answers, "$label: '${got.text}'")
+    else expect(got.text.startsWith("HTTP/1.1 200") && got.bytes > body && got.bytes < body + 400 * answers &&
+        (answers == 1 || got.bytes > body + 160), "$label: ${got.bytes} bytes")
+    expect(server.open() == 0, "$label: the connection stays open")
+    client.close()
+    return
+}
+
+fun rows(var server: Server): void {
+    val request = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    val bigRequest = "GET /big HTTP/1.1\r\nHost: a\r\n\r\n"
+    one(server, "a request, then the end", request, true, 1, 0)
+    one(server, "the end after the answer", request, false, 1, 0)
+    one(server, "three requests, then the end", request + request + request, true, 3, 0)
+    one(server, "a big answer", bigRequest, true, 1, BIG)
+    one(server, "the end during a big answer", bigRequest, false, 1, BIG)
+    one(server, "a big answer and a request after it", bigRequest + request, true, 2, BIG)
+    one(server, "a cut-off request", "GET / HTTP/1.1\r\nHo", true, 0, 0)
+    one(server, "a request and a cut-off one", request + "GET / HT", true, 1, 0)
+    one(server, "nothing", "", true, 0, 0)
+    val client = connect(server)
+    client.write(bigRequest)
+    passes(server)
+    halfClose(client.descriptor)
+    passes(server)
+    expect(server.open() == 1, "${server.name}, a reset: closed before it")
+    resetOnClose(client.descriptor)
+    client.close()
+    passes(server)
+    expect(server.open() == 0, "${server.name}, a reset: still open")
+    return
+}
+
+class Seen(var id: int, var aborts: int)
+
+val seen = Seen(-1, 0)
+
+class Worker : HttpStreamHandler {
+    fun onRequest(exchange: HttpStreamExchange): HttpStreamStep {
+        seen.id = exchange.id
+        HttpStreamStep()
+    }
+    fun onData(exchange: HttpStreamExchange, chunk: string): HttpStreamStep = HttpStreamStep()
+    fun onEnd(exchange: HttpStreamExchange, trailers: array<HttpHeader>): HttpStreamStep = HttpStreamStep()
+    fun onWritable(exchange: HttpStreamExchange): HttpStreamStep = HttpStreamStep()
+    fun onAbort(exchange: HttpStreamExchange, reason: string): void {
+        seen.aborts += 1
+        return
+    }
+}
+
+// A streaming route: `finished` answers with all of `big` before the end, else the handler has not answered yet.
+fun stream(finished: bool): void {
+    val name = if (finished) "a finished stream" else "a working handler"
+    seen.id = -1
+    seen.aborts = 0
+    val https = httpsEventServer(httpRouter(), ipv4Loopback(0), null, HttpsEventServerOptions(options()))
+    https.streamRoute("GET", "/up", Worker())
+    var server = Server(name, httpEventServer(httpRouter(), ipv4Loopback(0), options()), move(https), true)
+    val client = connect(server)
+    client.write("GET /up HTTP/1.1\r\nHost: a\r\n\r\n")
+    passes(server)
+    expect(seen.id >= 0, "$name: no request")
+    if (finished) server.https.streamStep(seen.id, HttpStreamStep(respond = true, status = 200, length = BIG, write = big, finish = true))
+    halfClose(client.descriptor)
+    val got = drain(client, server)
+    if (finished) expect(got.bytes > BIG && seen.aborts == 0, "$name: ${got.bytes} bytes, ${seen.aborts} aborts")
+    else expect(got.bytes == 0 && seen.aborts == 1, "$name: ${got.bytes} bytes, ${seen.aborts} aborts")
+    client.close()
+    return
+}
+
+fun main: int {
+    val router = httpRouter()
+    router.get("/", answer)
+    router.get("/big", answer)
+    for (k in 0 until 3) {
+        val plain = if (k == 1) httpEventServerNoEscapeHandler(answerNoEscape, ipv4Loopback(0), options())
+            else httpEventServer(router, ipv4Loopback(0), options())
+        val https = httpsEventServer(router, ipv4Loopback(0), null, HttpsEventServerOptions(options()))
+        var server = Server(["router", "no-escape handler", "HTTPS server"][k], move(plain), move(https), k == 2)
+        rows(server)
+    }
+    stream(true)
+    stream(false)
+    if (failures > 0) return 1
+    println("http-event half-close ok")
+    0
+}
