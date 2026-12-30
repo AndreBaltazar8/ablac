@@ -91,4 +91,22 @@ rejected type-item E_PARSE_CLASS_MEMBER
 if grep -qF 'NOT_YET_SUPPORTED' "$output_directory/type-item.err"; then
     echo "extension fields: type Item is still reserved syntax"; cat "$output_directory/type-item.err"; exit 1
 fi
+for mode in "" --fast; do
+    "$compiler" build "$cases/scalar.ab" -o "$output_directory/scalar" --no-cache $mode
+    status=0
+    "$output_directory/scalar" || status=$?
+    [[ $status == 42 ]] || { echo "extension fields: scalar $mode exited $status, not 42"; exit 1; }
+done
+# A comparison of an int or bool field with a scalar needs no boxed equality.
+"$compiler" --emit-llvm "$cases/scalar.ab" > "$output_directory/scalar.ll"
+for name in skip marked; do
+    group=$(sed -n "s/^attributes \(#[0-9]*\) = .*\"abla.source\"=\"\([^\"]*__\)*$name\".*/\1/p" "$output_directory/scalar.ll")
+    [[ $group == '#'* ]] || { echo "extension fields: no function $name in the IR"; exit 1; }
+    awk -v group=" $group " '/^define/ && index($0, group) { inside = 1 } inside { print } /^}/ { inside = 0 }' \
+        "$output_directory/scalar.ll" > "$output_directory/scalar-$name.ll"
+    grep -q '^define' "$output_directory/scalar-$name.ll" || { echo "extension fields: no body for $name"; exit 1; }
+    if grep -q '@abla_equal(' "$output_directory/scalar-$name.ll"; then
+        echo "extension fields: $name compares boxed values"; exit 1
+    fi
+done
 echo "extension fields: reads, writes, defaults, mutations, val, modules, drops, # (both tiers), compiler API, diagnostics, reserved syntax"
