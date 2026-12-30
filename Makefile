@@ -483,6 +483,7 @@ test-serial: ablac
 	tools/test-compile-eval-jit.sh $(COMPILER)
 	tools/test-nested-block-types.sh $(COMPILER)
 	tools/test-compile-eval-units.sh $(COMPILER)
+	tools/test-compile-eval-failure.sh $(COMPILER)
 	tools/test-import-hints.sh $(COMPILER)
 	tools/test-semantic-help.sh $(COMPILER)
 	tools/test-service-hints.sh $(COMPILER)

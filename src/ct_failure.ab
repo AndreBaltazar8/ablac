@@ -1,0 +1,100 @@
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/text"
+
+// One per attempted generation. The first failing operation owns the report,
+// even when other children are still running or cleanup discovers missing files.
+class BootstrapCtFailure(
+    val generation: int,
+    var step: string = "",
+    var unit: int = -1,
+    var status: int = 0,
+    var errno: int = 0,
+    var signal: int = 0,
+    var detail: string = ""
+) {
+    fun message(): string {
+        val where = if (unit < 0) "" else " unit $unit"
+        val killed = if (signal == 0) "" else " killed (${bootstrapCtSignalName(signal)})"
+        val code = if (errno > 0) ", errno $errno" else ""
+        val why = if (detail == "") "" else ": $detail"
+        "compile-time evaluation failed during native $step$where$killed (generation $generation, status $status$code)$why"
+    }
+}
+
+fun bootstrapCtSignalName(signal: int): string =
+    if (signal == 9) "SIGKILL" else if (signal == 11) "SIGSEGV" else if (signal == 6) "SIGABRT"
+    else if (signal == 4) "SIGILL" else if (signal == 7) "SIGBUS" else if (signal == 15) "SIGTERM"
+    else "signal $signal"
+
+fun bootstrapCtRecordFailure(var failure: BootstrapCtFailure?, step: string, status: int,
+    unit: int = -1, errno: int = 0, signal: int = 0, detail: string = ""): void {
+    if (failure == null || failure.status != 0 || status == 0) return
+    failure.step = step
+    failure.unit = unit
+    failure.status = status
+    failure.errno = errno
+    failure.signal = signal
+    // LLVM may supply a multiline message. Keep the primary diagnostic on one line.
+    var end = 0
+    while (end < detail.size && end < 1023 && detail[end] != 10 && detail[end] != 13) end += 1
+    failure.detail = detail.slice(0, end)
+    // The static libc's strerror spells an errno "Error N". Only decode that exact form.
+    if (errno == 0 && detail.startsWith("Error ") && detail.size > 6 && detail.size <= 10) {
+        var number = 0
+        var i = 6
+        while (i < detail.size) {
+            if (detail[i] < 48 || detail[i] > 57) return
+            number = number * 10 + detail[i] - 48
+            i += 1
+        }
+        failure.errno = number
+    }
+    // LLVM on a hosted compiler returns strerror text instead of the static form.
+    if (failure.errno == 0 && detail == "No space left on device") failure.errno = 28
+    if (failure.errno == 0 && detail == "Input/output error") failure.errno = 5
+    if (failure.errno == 28) failure.detail = "No space left on device"
+    if (failure.errno == 5) failure.detail = "Input/output error"
+    if (failure.errno == 20) failure.detail = "Not a directory"
+}
+
+// These are private compiler paths. Keep the first errno from the operation
+// that failed, without probing the file afterwards or extending Path's API.
+trusted fun bootstrapCtMakeDirectories(path: string): int {
+    var end = 1
+    while (end <= path.size) {
+        if (end == path.size || path[end] == 47) {
+            val part = path.slice(0, end)
+            if (part != "" && part != ".") {
+                val name = nativeCStringAddress(part)
+                var status = linuxSyscall2(83, name, 0o777)
+                while (status == -4) status = linuxSyscall2(83, name, 0o777)
+                if (status != 0 && status != -17) return status
+            }
+        }
+        end += 1
+    }
+    0
+}
+
+// Plans and cache records always have an existing generation or unit directory.
+// Open with O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC. Never retry close.
+trusted fun bootstrapCtWriteRecord(path: string, text: string): int {
+    var fd = linuxOpen(path, 524865, 0o666).descriptor
+    while (fd == -4) fd = linuxOpen(path, 524865, 0o666).descriptor
+    if (fd < 0) return fd
+    val data = nativeStringDataAddress(text)
+    var offset = 0
+    var status = 0
+    while (offset < text.size) {
+        val n = linuxSyscall3(1, fd, data + offset, text.size - offset)
+        if (n == -4) continue
+        if (n <= 0) {
+            status = if (n == 0) -5 else n
+            break
+        }
+        offset += n
+    }
+    val closed = linuxSyscall1(3, fd)
+    if (status != 0) status else closed
+}

@@ -6819,6 +6819,7 @@ class BootstrapEvaluator(
         }
         if (!unwinding && this.errors > errorsBefore &&
             this.diagnostics.size == diagnosticsBefore) {
+            if (errorsBefore == 0 && bootstrapEvalNativeFailure(this, expression)) return BOOTSTRAP_EVAL_STOPPED
             bootstrapEvalExpressionFailed(this, expression)
         }
         result
@@ -7984,6 +7985,35 @@ fun bootstrapEvalPlaceNewDiagnostics(
 val BOOTSTRAP_EVAL_FAILED_FRAMES = 32
 var bootstrapEvalFailedFrames = 0
 
+// Only an otherwise undiagnosed, unsupported intrinsic after a native failure.
+// Stop at the first one, before an invalid value can poison later raw calls.
+@noinline
+fun bootstrapEvalNativeFailure(var evaluator: BootstrapEvaluator, expression: BootstrapExpression): bool {
+    val index = bootstrapCtFallbackSite
+    if (index < 0 || index >= bootstrapCtSites.size || expression.kind != "call") return false
+    val site = bootstrapCtSites[index]
+    val failure = site.nativeFailure
+    if (failure == null) return false
+    val name = bootstrapCanonicalDeclarationSourceName(expression.text)
+    if (ctNativeIntrinsic(name) || ctNativePrimitive(name) || ctNativeScalarConversion(name) ||
+        bootstrapSimdPureIntrinsic(name) || bootstrapWideIntrinsicType(name) != "") return false
+    var node = evaluator.firstNamed(expression.text)
+    while (node >= 0) {
+        val declaration = evaluator.declarations[evaluator.namedDeclaration(node)]
+        if (declaration.kind == "extern" && declaration.externalLibrary == "intrinsic" &&
+            declaration.name == expression.text && declaration.parameters.size == expression.children.size) {
+            // Some callers consume a stopped result while unwinding. Stop this
+            // evaluation through its outermost frame, as on a depth stop.
+            if (bootstrapEvalDepth > 0) bootstrapEvalDepthHalted = true
+            evaluator.recordEvaluatorDiagnostic("E_EVAL_EXPRESSION", failure.message())
+            if (site.sourceIdentity != "") evaluator.diagnostics = "${evaluator.diagnostics}source[eval-site]:${site.sourceIdentity}:${site.node.begin}:${site.node.end}\n"
+            return true
+        }
+        node = evaluator.nextNamed(node)
+    }
+    false
+}
+
 @noinline
 fun bootstrapEvalExpressionFailed(
     var evaluator: BootstrapEvaluator,
@@ -8229,8 +8259,10 @@ fun bootstrapEvaluateCompileSiteValue(var evaluator: BootstrapEvaluator, site: B
     }
     // A site the live native generation runs: its entry, so the slice (which may reach the same site through a global
     // or a function it keeps, bootstrapCtOnceSource) and this evaluation share one run.
+    var failedSite = -1
     if (bootstrapCtMode() != "interp") {
         val outcome = bootstrapCtTryEvaluate(site.children[0], evaluator.declarations, evaluator.allowedCompileEffects)
+        failedSite = outcome.fallbackSite
         if (outcome.taken) {
             evaluator.errors = evaluator.errors + outcome.result.errors
             evaluator.diagnostics = "${evaluator.diagnostics}${outcome.result.diagnostics}"
@@ -8241,7 +8273,10 @@ fun bootstrapEvaluateCompileSiteValue(var evaluator: BootstrapEvaluator, site: B
             return adopted
         }
     }
+    val previous = bootstrapCtFallbackSite
+    bootstrapCtFallbackSite = failedSite
     val value = evaluator.evaluate(site.children[0])
+    bootstrapCtFallbackSite = previous
     if (!bootstrapEvalLeaves(value) && value.kind != "invalid") {
         evaluator.globalKeys.append(key)
         evaluator.globalValues.append(value)

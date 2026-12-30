@@ -16,6 +16,7 @@ import "ct_reproducible.ab"
 // interpreter's lift would have built the value.
 
 import "eval.ab"
+import "ct_failure.ab"
 import "ct_lift.ab"
 import "abla/unsafe/memory"
 import "abla/runtime/memory"
@@ -72,8 +73,13 @@ class BootstrapCtSite(
     var tried: BootstrapEvalResult? = null,
     // Whether the slice keeps the site's `#` node (in a kept global's initializer or function's body): then the node
     // and the site's entry both call one accessor that runs the site's code once (ct_jit.ab, bootstrapCtOnceSource).
-    var once: bool = false
+    var once: bool = false,
+    var nativeFailure: BootstrapCtFailure? = null
 )
+
+// Scoped to the interpreter invocation. A nested site restores its caller's
+// attribution, and an ineligible site never borrows a failed generation.
+var bootstrapCtFallbackSite: int = -1
 
 val BOOTSTRAP_CT_UNPREPARED = "the program has semantic errors"
 
@@ -102,7 +108,8 @@ class BootstrapCtCallResult(val value: int, val how: int)
 class BootstrapCtOutcome(
     val taken: bool,
     val reason: string,
-    val result: BootstrapEvalResult
+    val result: BootstrapEvalResult,
+    val fallbackSite: int = -1
 )
 
 var bootstrapCtTraceValue: int = -1
@@ -447,7 +454,12 @@ trusted fun bootstrapCtTryEvaluate(
         bootstrapCtSiteTier = "evaluator, a trial"
         return BootstrapCtOutcome(true, "", tried)
     }
-    if (site.reason != "") return bootstrapCtNotTaken(site.reason)
+    if (site.reason != "") {
+        if (site.nativeFailure != null) return BootstrapCtOutcome(
+            false, site.reason, BootstrapEvalResult(bootstrapEvalInvalid(), 0, "", [], [], []), found
+        )
+        return bootstrapCtNotTaken(site.reason)
+    }
     if (site.entry == 0) return bootstrapCtNotTaken("the site has no entry")
     if (bootstrapCtGenerationSpent != "") return bootstrapCtNotTaken(bootstrapCtGenerationSpent)
     if (bootstrapCtFunctions.epoch != bootstrapCompileDeclarationEpoch) {
@@ -777,20 +789,25 @@ fun bootstrapCtEvaluateWithEffects(
     source: string = ""
 ): BootstrapEvalResult {
     var fallback = ""
+    var failedSite = -1
     if (bootstrapCtMode() != "interp") {
         val outcome = bootstrapCtTryEvaluate(
             expression, declarations, allowedCompileEffects
         )
         if (outcome.taken) return outcome.result
         fallback = outcome.reason
+        failedSite = outcome.fallbackSite
     }
     val started = linuxMonotonicMilliseconds()
     val timed = bootstrapCtInterpretBegin()
+    val previous = bootstrapCtFallbackSite
+    bootstrapCtFallbackSite = failedSite
     val result = bootstrapEvaluateWithEffectsIn(
         bootstrapSharedEvalContextFor(declarations), expression, declarations, allowedCompileEffects, source
     )
+    bootstrapCtFallbackSite = previous
     bootstrapCtInterpretEnd(timed)
-    bootstrapCtNoteFallback(expression, fallback, started, source)
+    bootstrapCtNoteFallback(expression, fallback, started, source, result.errors != 0)
     result
 }
 
@@ -799,11 +816,11 @@ fun bootstrapCtEvaluateWithEffects(
 // times slower than native code, and a build that spends its time there should say so. (Not under interp, which
 // asks for the evaluator.)
 fun bootstrapCtNoteFallback(expression: BootstrapExpression, reason: string, started: int,
-    source: string = ""): void {
+    source: string = "", siteFailed: bool = false): void {
     if (bootstrapCtMode() == "interp") return
     val spent = linuxMonotonicMilliseconds() - started
     bootstrapCtNote("interpreted at ${expression.begin}: $reason ($spent ms)")
-    if (spent >= BOOTSTRAP_CT_SLOW_FALLBACK_MILLISECONDS && reason != "") {
+    if (!siteFailed && spent >= BOOTSTRAP_CT_SLOW_FALLBACK_MILLISECONDS && reason != "") {
         var place = if (source == "") "${expression.begin}" else "$source:${expression.begin}"
         if (source != "") {
             var sources = BootstrapDiagnosticSources([], [], [])
@@ -879,16 +896,20 @@ fun bootstrapCtEvaluateGranted(
     siteKey: string = ""
 ): BootstrapEvalResult {
     var fallback = ""
+    var failedSite = -1
     if (bootstrapCtMode() != "interp") {
         val outcome = bootstrapCtTryEvaluate(
             expression, declarations, allowedCompileEffects
         )
         if (outcome.taken) return outcome.result
         fallback = outcome.reason
+        failedSite = outcome.fallbackSite
     }
     val started = linuxMonotonicMilliseconds()
     val timed = bootstrapCtInterpretBegin()
     bootstrapCompileSiteEvaluating = siteKey
+    val previous = bootstrapCtFallbackSite
+    bootstrapCtFallbackSite = failedSite
     val result = bootstrapEvaluateWithEffectsIn(
         bootstrapEvalContext(declarations),
         expression,
@@ -896,8 +917,9 @@ fun bootstrapCtEvaluateGranted(
         allowedCompileEffects,
         source
     )
+    bootstrapCtFallbackSite = previous
     bootstrapCtInterpretEnd(timed)
-    bootstrapCtNoteFallback(expression, fallback, started, source)
+    bootstrapCtNoteFallback(expression, fallback, started, source, result.errors != 0)
     result
 }
 

@@ -148,6 +148,8 @@ private noescape extern:"c" fun LLVMOrcLLJITLookup(
 ): i64*
 /// Disposes a non-null LLVM error without reporting its message.
 private noescape extern:"c" fun LLVMConsumeError(error: i64*): void
+private noescape extern:"c" fun LLVMGetErrorMessage(error: i64*): i64*
+private noescape extern:"c" fun LLVMDisposeErrorMessage(message: i64*): void
 /// Transfers an object buffer to the JIT under the specified tracker and returns a null error on success.
 private noescape extern:"c" fun LLVMOrcLLJITAddObjectFileWithRT(
     jit: i64*,
@@ -247,7 +249,7 @@ trusted fun llvmVersionPart(parts: NativeByteBuffer, offset: int): int =
         parts.load(offset + 2) * 65536 + parts.load(offset + 3) * 16777216
 
 // Copies an LLVM-owned message (a C string) into an Abla string and disposes it.
-private trusted fun llvmTakeMessage(message: i64*): string {
+private trusted fun llvmTakeMessage(message: i64*, error: bool = false): string {
     var result = ""
     if (!pointerIsNull(message)) {
         var length = 0
@@ -259,7 +261,7 @@ private trusted fun llvmTakeMessage(message: i64*): string {
             length)
         copy.store(length, 0)
         result = copy.adoptString(length)
-        LLVMDisposeMessage(message)
+        if (error) LLVMDisposeErrorMessage(message) else LLVMDisposeMessage(message)
     }
     result
 }
@@ -321,7 +323,10 @@ class LlvmOrcGeneration(
     val status: int,
     var closed: bool,
     // Shared with its session while open (see llvmOrcHoldDrop); null when it holds no tracker.
-    val hold: i64*
+    val hold: i64*,
+    // When adding a group fails, the index in paths (-1 before any object) and LLVM's explanation.
+    val failedObject: int = -1,
+    val message: string = ""
 )
 
 // What the add functions return (LlvmOrcGeneration is made only by trusted code). An open one shares a native hold
@@ -329,8 +334,9 @@ class LlvmOrcGeneration(
 // managed object shared by both would make every add's result a view of its session.) A reload makes one per edit:
 // the session drops the holds of those removed since whenever its list doubles. (The generation is made by a function
 // of its own, not a method of the session: an add's result would then be a view of its session.)
-private trusted fun llvmOrcGenerationMade(tracker: i64*, status: int, closed: bool, hold: i64*): LlvmOrcGeneration =
-    LlvmOrcGeneration(tracker, status, closed, hold)
+private trusted fun llvmOrcGenerationMade(tracker: i64*, status: int, closed: bool, hold: i64*,
+    failedObject: int = -1, message: string = ""): LlvmOrcGeneration =
+    LlvmOrcGeneration(tracker, status, closed, hold, failedObject, message)
 
 // The hold for a generation of this session (none for a closed one).
 private trusted fun LlvmOrcSession.holdFor(tracker: i64*, closed: bool): i64* {
@@ -642,6 +648,8 @@ trusted fun LlvmOrcSession.addObjectFilesWith(paths: array<string>, context: i64
     val nullPointer = nativeNullPointer()
     var status = if (this.closed || this.status != 0) 128 else 0
     var tracker = nullPointer
+    var detail = ""
+    var index = 0
     if (status == 0) {
         tracker = LLVMOrcJITDylibCreateResourceTracker(this.dylib)
         if (pointerIsNull(tracker)) status = 124
@@ -651,23 +659,34 @@ trusted fun LlvmOrcSession.addObjectFilesWith(paths: array<string>, context: i64
             val threadContext = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(context)
             val threadModule = LLVMOrcCreateNewThreadSafeModule(module, threadContext)
             // (Consumes the thread-safe module even on failure.)
-            status = llvmConsumeError(LLVMOrcLLJITAddLLVMIRModuleWithRT(this.jit, tracker, threadModule), 124)
+            val error = LLVMOrcLLJITAddLLVMIRModuleWithRT(this.jit, tracker, threadModule)
+            if (!pointerIsNull(error)) {
+                detail = llvmTakeMessage(LLVMGetErrorMessage(error), true)
+                status = 124
+            }
             LLVMOrcDisposeThreadSafeContext(threadContext)
         } else {
             LLVMDisposeModule(module)
             LLVMContextDispose(context)
         }
     }
+    var failedObject = -1
     for (path in paths) {
         if (status == 0) {
             val buffer = nativePointerCell(nullPointer)
             val message = nativePointerCell(nullPointer)
             if (LLVMCreateMemoryBufferWithContentsOfFile(path, buffer.address, message.address) != 0) status = 120
-            if (!pointerIsNull(message.load())) LLVMDisposeMessage(message.load())
+            if (!pointerIsNull(message.load())) detail = llvmTakeMessage(message.load())
             // (Consumes the buffer even on failure.)
-            if (status == 0) status = llvmConsumeError(
-                LLVMOrcLLJITAddObjectFileWithRT(this.jit, tracker, buffer.load()), 124
-            )
+            if (status == 0) {
+                val error = LLVMOrcLLJITAddObjectFileWithRT(this.jit, tracker, buffer.load())
+                if (!pointerIsNull(error)) {
+                    detail = llvmTakeMessage(LLVMGetErrorMessage(error), true)
+                    status = 124
+                }
+            }
+            if (status != 0) failedObject = index
+            index += 1
             buffer.close()
             message.close()
         }
@@ -677,7 +696,7 @@ trusted fun LlvmOrcSession.addObjectFilesWith(paths: array<string>, context: i64
         LLVMOrcReleaseResourceTracker(tracker)
         tracker = nullPointer
     }
-    llvmOrcGenerationMade(tracker, status, status != 0, this.holdFor(tracker, status != 0))
+    llvmOrcGenerationMade(tracker, status, status != 0, this.holdFor(tracker, status != 0), failedObject, detail)
 }
 
 // Adds the object file at `path` (one `lookupCapturing` wrote, say) without

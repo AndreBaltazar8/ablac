@@ -1,4 +1,5 @@
 import "image_id.ab"
+import "ct_failure.ab"
 import "wasm_javascript.ab"
 import "cli_arguments.ab"
 import "source_rewrite.ab"
@@ -1778,7 +1779,8 @@ trusted fun bootstrapEmitHeldWasmObject(
     if (units) {
         val wasmKind = if (bootstrapLlvmWasmThreads) "wasm-threads" else "wasm"
         val kind = if (exceptions) "$wasmKind-eh" else wasmKind
-        val counts = bootstrapWriteCodegenUnits(module, objectPath)
+        var noReport: BootstrapCtFailure? = null
+        val counts = bootstrapWriteCodegenUnits(module, objectPath, false, noReport)
         bootstrapDisposeHeldModule()
         status = if (counts.size == 0) 145 else bootstrapRunCodegenUnits(
             kind, llvmTriple, objectPath, places, counts
@@ -1990,7 +1992,8 @@ trusted fun bootstrapEmitHeldNativeObject(
     // A large module is generated as units, by child compilers at once.
     val units = status == 0 && unitsAllowed && bootstrapCodegenUnitsFor(module)
     if (units) {
-        val counts = bootstrapWriteCodegenUnits(module, objectPath)
+        var noReport: BootstrapCtFailure? = null
+        val counts = bootstrapWriteCodegenUnits(module, objectPath, false, noReport)
         bootstrapDisposeHeldModule()
         status = if (counts.size == 0) 145 else bootstrapRunCodegenUnits(
             if (ablaHostIsMacOS()) "native" else "native-elf",
@@ -2324,6 +2327,7 @@ trusted fun bootstrapEmitCodegenUnit(
     val threaded = kind == "wasm-threads" || kind == "wasm-threads-eh"
     val exceptions = wasm && kind.endsWith("-eh")
     val plan = bootstrapReadCodegenUnitPlan(planPath)
+    var step = "bitcode read"
     var status = if (index >= 0) 0 else 2
     if (status == 0 && LLVMCreateMemoryBufferWithContentsOfFile(
         bitcodePath, buffer.address, message.address
@@ -2332,6 +2336,7 @@ trusted fun bootstrapEmitCodegenUnit(
     if (status == 0 && LLVMGetBitcodeModuleInContext2(
         context, buffer.load(), lazy.address
     ) != 0) {
+        step = "bitcode parse"
         LLVMDisposeMemoryBuffer(buffer.load())
         status = 145
     }
@@ -2346,6 +2351,7 @@ trusted fun bootstrapEmitCodegenUnit(
     var module = nullPointer
     // (A compile-time generation's thread-locals are its in-session unit's: bootstrapCtAddGeneration.)
     if (status == 0 && !bootstrapCodegenUnitStrip(lazy.load(), plan, index, if (kind == "native-jit") 1 else 0)) {
+        step = "plan application"
         LLVMDisposeModule(lazy.load())
         status = 2
     }
@@ -2354,6 +2360,7 @@ trusted fun bootstrapEmitCodegenUnit(
         // takes the target, data layout, module flags and inline assembly along, and
         // leaves out what nothing kept names. (The lazy module is gone either way.)
         module = LLVMModuleCreateWithNameInContext("unit", context)
+        step = "bitcode link"
         if (LLVMLinkModules2(module, lazy.load()) != 0) status = 145
     }
     val triple = LLVMNormalizeTargetTriple(llvmTriple)
@@ -2411,9 +2418,25 @@ trusted fun bootstrapEmitCodegenUnit(
     if (status == 0 && entry != "" && !reused) {
         bootstrapCachePublish(entry, objectPath, true)
     }
-    if (status == 0 && entry != "" &&
-        !Path("$objectPath.path").writeText("$entry\n${if (reused) "1" else "0"}")) status = 145
-    if (status != 0 && !pointerIsNull(message.load())) {
+    var written = 0
+    if (status == 0 && entry != "") {
+        val record = "$entry\n${if (reused) "1" else "0"}"
+        written = if (jit) bootstrapCtWriteRecord("$objectPath.path", record)
+            else if (Path("$objectPath.path").writeText(record)) 0 else -1
+        if (written != 0) {
+            step = "object record write"
+            status = 145
+        }
+    }
+    if (status != 0 && jit) {
+        // The parent owns the diagnostic. One bounded report even on a full disk.
+        if (status == 166) step = "target setup"
+        if (status == 168) step = "object write"
+        if (status == 169) step = "cache key"
+        val detail = if (pointerIsNull(message.load())) "" else nativeCString(message.load())
+        val report = "$step\n${-written}\n${if (detail.size > 384) detail.slice(0, 384) else detail}"
+        linuxWriteAll(1, report)
+    } else if (status != 0 && !pointerIsNull(message.load())) {
         linuxPrintStandardError(
             "error[E_LLVM_CODEGEN]: unit $index: ${nativeCString(message.load())}\n"
         )

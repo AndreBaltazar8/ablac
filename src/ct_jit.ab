@@ -18,12 +18,14 @@ import "module_paths.ab"
 
 import "backend/llvm/coverage.ab"
 import "ct_eval.ab"
+import "ct_failure.ab"
 import "ct_reproducible.ab"
 import "backend/llvm/backend.ab"
 import "abla/llvm/orc"
 import "llvm_queries.ab"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
 import "parser.ab"
 import "sema.ab"
 import "ir.ab"
@@ -1940,11 +1942,46 @@ fun bootstrapCtFirstLine(text: string): string {
     text.slice(0, end)
 }
 
+// LLJIT reports the actual relocation error to the session before lookup
+// returns the less useful "Failed to materialize symbols". The compiler's
+// compile-time session is synchronous, with a single generation under
+// construction. Keep only the first line in process-lifetime native storage.
+// The callback neither allocates managed values nor retains LLVM pointers.
+private noescape extern:"c" fun LLVMOrcLLJITGetExecutionSession(jit: i64*): i64*
+private noescape extern:"c" fun LLVMOrcExecutionSessionSetErrorReporter(session: i64*, reporter: int, context: int): void
+private noescape extern:"c" fun LLVMGetErrorMessage(error: i64*): i64*
+private noescape extern:"c" fun LLVMDisposeErrorMessage(message: i64*): void
+
+private trusted fun bootstrapCtLinkBuffer(): int = nativeStaticAllocate(1024)
+
+private trusted fun bootstrapCtLinkReport(context: int, error: int): void {
+    val value = nativePointerFromAddress(error)
+    if (ablaUnsafeLoadU8(nativePointerFromAddress(context)) != 0) {
+        LLVMConsumeError(value)
+        return
+    }
+    val message = LLVMGetErrorMessage(value)
+    if (pointerIsNull(message)) return
+    var i = 0
+    while (i < 1023) {
+        val byte = ablaUnsafeLoadU8(ablaUnsafePointerOffset(message, i))
+        if (byte == 0 || byte == 10 || byte == 13) break
+        ablaUnsafeStoreU8(nativePointerFromAddress(context + i), byte)
+        i += 1
+    }
+    ablaUnsafeStoreU8(nativePointerFromAddress(context + i), 0)
+    LLVMDisposeErrorMessage(message)
+}
+
 trusted fun bootstrapCtSession(): bool {
     if (!bootstrapCtSessionLive) {
         bootstrapCtSessionState = llvmOrcCreateSession()
         bootstrapCtHostIsDarwin = bootstrapTextContains(bootstrapLlvmHostTriple(), "apple")
         bootstrapCtSessionLive = bootstrapCtSessionState.status == 0
+        if (bootstrapCtSessionLive) {
+            LLVMOrcExecutionSessionSetErrorReporter(LLVMOrcLLJITGetExecutionSession(bootstrapCtSessionState.jit),
+                nativeFunctionAddress(bootstrapCtLinkReport), bootstrapCtLinkBuffer())
+        }
     }
     bootstrapCtSessionLive
 }
@@ -2556,7 +2593,8 @@ fun bootstrapCtPrepareWith(parsed: BootstrapParseResult, targetTriple: string,
         ownedIndex = ownedIndex + 1
     }
     if (ready > 0 && !bootstrapCtSession()) {
-        bootstrapCtFailReady("the ORC session could not be created")
+        bootstrapCtReportFailure(BootstrapCtFailure(bootstrapCtGenerationNumber + 1,
+            "session creation", -1, bootstrapCtSessionState.status))
         ready = 0
     }
     if (ready == 0) return
@@ -2919,9 +2957,11 @@ fun bootstrapCtPrepareWith(parsed: BootstrapParseResult, targetTriple: string,
     // symbols as the interpreter's calls find them (ct_native.ab). Else a site calling one failed the
     // generation: "Symbols not found".
     val _libraries = bootstrapCtNativeLibraries(parsed)
-    val added = bootstrapCtAddGeneration(context, module, generation, program)
+    var nativeFailure: BootstrapCtFailure? = BootstrapCtFailure(generation)
+    val added = bootstrapCtAddGeneration(context, module, generation, program, nativeFailure)
     if (added.status != 0) {
-        bootstrapCtFailReady("ORC rejected the slice (status ${added.status})")
+        bootstrapCtRecordFailure(nativeFailure, "module registration", added.status)
+        bootstrapCtReportFailure(nativeFailure)
         return
     }
     bootstrapCtGenerationState = added
@@ -2938,8 +2978,8 @@ fun bootstrapCtPrepareWith(parsed: BootstrapParseResult, targetTriple: string,
             bootstrapCompileGlobalLoad(global.key, parsed.declarations, [])
         )
     }
-    bootstrapCtFreeAddress = bootstrapCtLookup("abla_ct_free_$generation")
-    bootstrapCtGuardAddress = bootstrapCtLookup("abla_ct_guard_$generation")
+    bootstrapCtFreeAddress = bootstrapCtRequiredLookup("abla_ct_free_$generation", nativeFailure)
+    bootstrapCtGuardAddress = bootstrapCtRequiredLookup("abla_ct_guard_$generation", nativeFailure)
     bootstrapCtAlarmAddress = bootstrapCtLookup("abla_ct_alarm_$generation")
     bootstrapCtWatchAddress = bootstrapCtLookup("abla_ct_watch_$generation")
     bootstrapCtFaultAddress = bootstrapCtLookup("abla_ct_fault_$generation")
@@ -2955,18 +2995,22 @@ fun bootstrapCtPrepareWith(parsed: BootstrapParseResult, targetTriple: string,
     bootstrapCtPathCountAddress = bootstrapCtLookup("abla_ct_path_count_$generation")
     bootstrapCtGenerationSpent = ""
     if (bootstrapCtFreeAddress == 0 || bootstrapCtGuardAddress == 0) {
-        bootstrapCtFailReady("the slice's support entries are missing")
+        bootstrapCtReportFailure(nativeFailure)
+        return
     }
     var missing = false
     for (site in bootstrapCtSites) {
         if (site.reason == "") {
-            site.entry = bootstrapCtLookup("abla_ct_eval_${site.id}")
+            site.entry = bootstrapCtRequiredLookup("abla_ct_eval_${site.id}", nativeFailure)
             if (site.entry == 0) missing = true
         }
     }
     // Every site or none: the sites share the globals the native tier owns for the pass (G1), so one site left to
     // the interpreter would read the interpreter's copy while the others change the generation's.
-    if (missing) bootstrapCtFailReady("a site's entry is missing")
+    if (missing) {
+        bootstrapCtReportFailure(nativeFailure)
+        return
+    }
     var getter = 0
     while (getter < bootstrapCtGlobals.size) {
         bootstrapCtGlobals[getter].getter =
@@ -3030,7 +3074,8 @@ trusted fun bootstrapCtCpuMilliseconds(): int {
 val BOOTSTRAP_CT_UNITS_MINIMUM = 60000
 
 trusted fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: int,
-    program: BootstrapIrProgram): LlvmOrcGeneration {
+    program: BootstrapIrProgram, var failure: BootstrapCtFailure?): LlvmOrcGeneration {
+    ablaUnsafeStoreU8(nativePointerFromAddress(bootstrapCtLinkBuffer()), 0)
     val configured = linuxEnvironment("ABLA_COMPILE_EVAL_UNITS")
     val wanted = !(configured.found && configured.value == "0")
     val size = if (wanted) bootstrapCodegenModuleSize(module) else 0
@@ -3040,6 +3085,7 @@ trusted fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: in
     val started = linuxMonotonicMilliseconds()
     val nullPointer = nativeNullPointer()
     var status = bootstrapCtOptimizeSlice(module, program)
+    if (status != 0) bootstrapCtRecordFailure(failure, "optimization", status)
     // After the passes, so the table holds the functions they kept: built before, it kept every function the slice
     // defined alive, and code generation took two thirds longer.
     if (status == 0) bootstrapCtInstallFunctionTable(context, module, generation, program)
@@ -3049,11 +3095,17 @@ trusted fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: in
     }
     val directory = "${bootstrapCacheDirectory()}/ct-units/${linuxProcessId()}-$generation"
     Path(directory).removeTree()
-    if (status == 0 && !Path(directory).createDirectories()) status = 145
+    if (status == 0) {
+        val created = bootstrapCtMakeDirectories(directory)
+        if (created != 0) {
+            status = 145
+            bootstrapCtRecordFailure(failure, "generation directory creation", status, -1, -created)
+        }
+    }
     val objectPath = "$directory/generation"
     // (The functions that use a thread-local go to one more unit, which this process cuts and the session generates:
     // JITLink takes no TLS relocation, and LLJIT emulates thread-locals.)
-    val unitCounts = if (status == 0) bootstrapWriteCodegenUnits(module, objectPath, true) else []
+    val unitCounts = if (status == 0) bootstrapWriteCodegenUnits(module, objectPath, true, failure) else []
     if (status == 0 && unitCounts.size == 0) status = 145
     LLVMDisposeModule(module)
     LLVMContextDispose(context)
@@ -3065,7 +3117,7 @@ trusted fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: in
     }
     var session = BootstrapCodegenSessionUnit(0, nullPointer, nullPointer)
     if (status == 0 && unitCounts[unitCounts.size - 1] > 0) {
-        session = bootstrapCodegenSessionUnit(objectPath, counts.size)
+        session = bootstrapCodegenSessionUnit(objectPath, counts.size, failure)
         status = session.status
     }
     val written = linuxMonotonicMilliseconds()
@@ -3075,7 +3127,7 @@ trusted fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: in
     var entries: array<string> = []
     if (status == 0) {
         val generated = bootstrapGenerateCodegenUnits(
-            "native-jit", bootstrapLlvmHostTriple(), objectPath, places, counts
+            "native-jit", bootstrapLlvmHostTriple(), objectPath, places, counts, failure
         )
         status = generated.status
         parts = generated.parts
@@ -3090,11 +3142,46 @@ trusted fun bootstrapCtAddGeneration(context: i64*, module: i64*, generation: in
             }
             bootstrapFailedOrcGeneration(status)
         }
+    if (status == 0 && added.status != 0) {
+        val index = added.failedObject
+        val step = if (index < 0) "session registration" else if (added.status == 120) "object read" else "object registration"
+        bootstrapCtRecordFailure(failure, step, added.status,
+            if (index < 0) -1 else bootstrapCodegenPartIndex(parts[index]), 0, 0, added.message)
+    }
     Path(directory).removeTree()
     if (added.status == 0 && entries.size > 0) bootstrapCodegenSweepCache(places.cache, entries)
     val inSession = if (unitCounts.size > 0) unitCounts[unitCounts.size - 1] else 0
     bootstrapCtNote("generation $generation ($size instructions) in ${parts.size} units and $inSession functions in the session: passes and writing ${written - started} ms, units ${unitsDone - written} ms, loading ${linuxMonotonicMilliseconds() - unitsDone} ms${if (added.status != 0) " (failed: status ${added.status})" else ""}")
     added
+}
+
+private trusted fun bootstrapCtCpuDescription(): string = "CPU ${llvmHostCpuName()} ${llvmHostCpuFeatures()}"
+
+private trusted fun bootstrapCtReportFailure(report: BootstrapCtFailure?): void {
+    if (report == null) return
+    val reason = report.message()
+    if (bootstrapCtTrace()) bootstrapCtNote("$reason (${bootstrapCtCpuDescription()})")
+    for (site in bootstrapCtSites) {
+        if (site.reason == "") {
+            site.reason = reason
+            site.nativeFailure = BootstrapCtFailure(report.generation, report.step, report.unit, report.status,
+                report.errno, report.signal, report.detail)
+        }
+    }
+}
+
+private trusted fun bootstrapCtRequiredLookup(symbol: string, var failure: BootstrapCtFailure?): int {
+    val found = bootstrapCtSessionState.lookup(symbol)
+    if (found.status == 0 && found.address != 0) return found.address
+    val detail = nativeCString(nativePointerFromAddress(bootstrapCtLinkBuffer()))
+    // JITLink names an object by its path, or names the in-session module.
+    val marker = "/generation.units/unit"
+    val at = detail.indexOf(marker)
+    val end = if (at < 0) -1 else detail.indexOf(".o,", at + marker.size)
+    val unit = if (end < 0) -1 else bootstrapCodegenDigits(detail.slice(at + marker.size, end))
+    bootstrapCtRecordFailure(failure, "link of $symbol", if (found.status == 0) 125 else found.status, unit,
+        detail = if (detail == "") "entry not found" else detail)
+    0
 }
 
 trusted fun bootstrapCtLookup(symbol: string): int {

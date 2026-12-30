@@ -28,6 +28,7 @@
 // machine's: ABLA_CODEGEN_JOBS, else the cores, at most one a unit.
 
 import "abla/sys/linux"
+import "ct_failure.ab"
 import "abla/sys/linux/fs"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
@@ -595,58 +596,91 @@ trusted fun bootstrapCodegenUnitStrip(module: i64*, plan: array<int>, index: int
     true
 }
 
-/** Starts the unit child `arguments` (this compiler, `--codegen-unit …`): its
- *  process, or 0 when it can't start. */
-fun bootstrapCodegenStartUnit(arguments: array<string>): int {
+class BootstrapCodegenChild(val process: int, val unit: int = -1, val report: int = -1)
+
+// Only the private native-jit child writes a report on stdout. Its one write
+// is bounded below PIPE_BUF, so we can wait before reading, even with many
+// workers. The launcher's separate CLOEXEC pipe distinguishes exec failure.
+trusted fun bootstrapCodegenStartUnit(arguments: array<string>, var failure: BootstrapCtFailure?): BootstrapCodegenChild {
     val child = linuxCommand("/proc/self/exe")
     for (argument in arguments) child.argument(argument)
-    val process = child.start().process
-    if (process > 0) process else 0
+    if (failure == null) return BootstrapCodegenChild(child.start().process)
+    val unit = bootstrapCodegenDigits(arguments[5])
+    val pipeline = linuxPipelineStart([child], false, true, false)
+    if (pipeline.launchError != "") {
+        bootstrapCtRecordFailure(failure, "compiler launch", 127, unit, 0, 0, pipeline.launchError)
+        pipeline.wait()
+        return BootstrapCodegenChild(0)
+    }
+    BootstrapCodegenChild(pipeline.processes[0], unit, pipeline.outputDescriptor)
 }
 
-/** Runs the unit children, at most `jobs` at once: 0 when every one succeeds,
- *  else the first failure's status (the rest are still waited for). */
-fun bootstrapCodegenRunUnits(commands: array<array<string>>, jobs: int): int {
+private trusted fun bootstrapCodegenReadReport(descriptor: int): string {
+    val buffer = nativeByteBuffer(513)
+    val address = nativePointerAddress(buffer.address)
+    var amount = linuxSyscall3(0, descriptor, address, 512)
+    while (amount == -4) amount = linuxSyscall3(0, descriptor, address, 512)
+    linuxExactString(buffer, if (amount > 0) amount else 0, 513)
+}
+
+// Preserve the raw wait kind. Exit 137 and SIGKILL have the same decoded
+// status. Neither tells us why the process ended.
+private trusted fun bootstrapCodegenPoll(child: BootstrapCodegenChild, var failure: BootstrapCtFailure?): int {
+    if (child.report < 0) {
+        val result = linuxWaitProcess(child.process, true)
+        return if (result.output == "pending") -2 else result.status
+    }
+    val buffer = nativeByteBuffer(8)
+    buffer.storeI64(0, 0)
+    val address = nativePointerAddress(buffer.address)
+    var waited = linuxSyscall4(61, child.process, address, 1, 0)
+    while (waited == -4) waited = linuxSyscall4(61, child.process, address, 1, 0)
+    val encoded = buffer.loadI64(0)
+    buffer.close()
+    if (waited == 0) return -2
+    val signal = encoded & 127
+    val status = if (waited < 0) -1 else if (signal == 0) (encoded >> 8) & 255 else 128 + signal
+    if (waited < 0) bootstrapCtRecordFailure(failure, "compiler wait", status, child.unit, -waited)
+    else if (status != 0) {
+        val report = bootstrapCodegenReadReport(child.report).split("\n")
+        if (signal == 0 && report.size >= 2 && report[0] != "") {
+            bootstrapCtRecordFailure(failure, report[0], status, child.unit, bootstrapCodegenDigits(report[1]),
+                0, if (report.size > 2) report[2] else "")
+        } else bootstrapCtRecordFailure(failure, "compiler", status, child.unit, 0, signal)
+    }
+    linuxSyscall1(3, child.report)
+    status
+}
+
+/** Runs at most jobs children. Keep the first failure and reap all active siblings. */
+fun bootstrapCodegenRunUnits(commands: array<array<string>>, jobs: int, var failure: BootstrapCtFailure?): int {
     var status = 0
     var next = 0
-    val running: array<int> = []
-    while (next < commands.size && running.size < jobs) {
-        val process = bootstrapCodegenStartUnit(commands[next])
-        if (process == 0 && status == 0) status = 127
-        running.append(process)
-        next = next + 1
-    }
-    var active = 0
-    for (process in running) if (process > 0) active = active + 1
-    while (active > 0) {
+    val running: array<BootstrapCodegenChild> = []
+    while (running.size > 0 || (status == 0 && next < commands.size)) {
+        while (status == 0 && next < commands.size && running.size < jobs) {
+            val child = bootstrapCodegenStartUnit(commands[next], failure)
+            if (child.process <= 0) status = 127
+            else running.append(child)
+            next += 1
+        }
         var progressed = false
         var slot = 0
         while (slot < running.size) {
-            if (running[slot] > 0) {
-                val observed = linuxWaitProcess(running[slot], true)
-                if (observed.output != "pending") {
-                    progressed = true
-                    if (observed.status != 0 && status == 0) status = observed.status
-                    running[slot] = 0
-                    active = active - 1
-                    // After a failure the remaining units are not started.
-                    if (status == 0 && next < commands.size) {
-                        val process = bootstrapCodegenStartUnit(commands[next])
-                        if (process == 0) status = 127
-                        else {
-                            running[slot] = process
-                            active = active + 1
-                        }
-                        next = next + 1
-                    }
-                }
+            val observed = bootstrapCodegenPoll(running[slot], failure)
+            if (observed == -2) slot += 1
+            else {
+                if (status == 0) status = observed
+                running[slot] = running[running.size - 1]
+                running.truncate(running.size - 1)
+                progressed = true
             }
-            slot = slot + 1
         }
-        if (active > 0 && !progressed) linuxSleepMillisecondsChecked(1)
+        if (running.size > 0 && !progressed) linuxSleepMillisecondsChecked(1)
     }
     status
 }
+
 
 // The archive writer in the compiler's own process (#92): the statically linked compiler carries LLVM's (runtime/abla_lld_shim.cpp) and installs it here
 // (src/static_lld.ab), so combining the units of a build starts no llvm-ar. It takes the archive's path and its members', one a line, and returns 0, or non-zero
@@ -826,7 +860,8 @@ trusted fun bootstrapCodegenCollectFunctionUsers(value: i64*, var functions: Map
  *  found supported), the functions that use a thread-local global go to one more unit, past the last
  *  (bootstrapCodegenUnitCount() + 1), which no child generates: the caller cuts it out with bootstrapCodegenUnitStrip
  *  (threadLocals 2) and adds it as IR; its count is the last of the counts. */
-trusted fun bootstrapWriteCodegenUnits(module: i64*, objectPath: string, sessionThreadLocals: bool = false): array<int> {
+trusted fun bootstrapWriteCodegenUnits(module: i64*, objectPath: string, sessionThreadLocals: bool,
+    var failure: BootstrapCtFailure?): array<int> {
     bootstrapCodegenUnitPromote(module)
     val units = bootstrapCodegenUnitCount()
     val counts: array<int> = [1]
@@ -850,8 +885,14 @@ trusted fun bootstrapWriteCodegenUnits(module: i64*, objectPath: string, session
         plan = "$plan$unit\n"
         counts[unit] = counts[unit] + 1
     }
-    if (LLVMWriteBitcodeToFile(module, "$objectPath.units.bc") == i32(0) &&
-        Path("$objectPath.units.plan").writeText(plan)) counts else []
+    if (LLVMWriteBitcodeToFile(module, "$objectPath.units.bc") != i32(0)) {
+        bootstrapCtRecordFailure(failure, "bitcode write", 145)
+        return []
+    }
+    val written = if (failure != null) bootstrapCtWriteRecord("$objectPath.units.plan", plan)
+        else if (Path("$objectPath.units.plan").writeText(plan)) 0 else -1
+    if (written != 0) bootstrapCtRecordFailure(failure, "plan write", 145, -1, -written)
+    if (written == 0) counts else []
 }
 
 /** A unit cut out in this process (bootstrapCodegenSessionUnit): its module and context (null when status isn't 0). */
@@ -860,7 +901,8 @@ class BootstrapCodegenSessionUnit(val status: int, val context: i64*, val module
 /** Unit `index` of what bootstrapWriteCodegenUnits wrote for `objectPath` (with `sessionThreadLocals`), cut as a
  *  child cuts its own (bootstrapEmitCodegenUnit), with the thread-locals defined (bootstrapCodegenUnitStrip, 2): the
  *  in-session unit of a compile-time generation, in a context of its own. */
-trusted fun bootstrapCodegenSessionUnit(objectPath: string, index: int): BootstrapCodegenSessionUnit {
+trusted fun bootstrapCodegenSessionUnit(objectPath: string, index: int,
+    var failure: BootstrapCtFailure?): BootstrapCodegenSessionUnit {
     val nullPointer = nativeNullPointer()
     val buffer = nativePointerCell(nullPointer)
     val message = nativePointerCell(nullPointer)
@@ -871,19 +913,24 @@ trusted fun bootstrapCodegenSessionUnit(objectPath: string, index: int): Bootstr
     var status = 0
     if (LLVMCreateMemoryBufferWithContentsOfFile("$objectPath.units.bc", buffer.address, message.address) != 0) {
         status = 145
+        bootstrapCtRecordFailure(failure, "session bitcode read", status, index, 0, 0,
+            if (pointerIsNull(message.load())) "" else nativeCString(message.load()))
     }
     if (status == 0 && LLVMGetBitcodeModuleInContext2(context, buffer.load(), lazy.address) != 0) {
         LLVMDisposeMemoryBuffer(buffer.load())
         status = 145
+        bootstrapCtRecordFailure(failure, "session bitcode parse", status, index)
     }
     var module = nullPointer
     if (status == 0 && !bootstrapCodegenUnitStrip(lazy.load(), plan, index, 2)) {
         LLVMDisposeModule(lazy.load())
         status = 2
+        bootstrapCtRecordFailure(failure, "session plan", status, index)
     }
     if (status == 0) {
         module = LLVMModuleCreateWithNameInContext("session", context)
         if (LLVMLinkModules2(module, lazy.load()) != 0) status = 145
+        if (status != 0) bootstrapCtRecordFailure(failure, "session link", status, index)
     }
     if (!pointerIsNull(message.load())) LLVMDisposeMessage(message.load())
     buffer.close()
@@ -966,7 +1013,8 @@ fun bootstrapRunCodegenUnits(
     places: BootstrapCodegenUnitPlaces,
     counts: array<int>
 ): int {
-    val generated = bootstrapGenerateCodegenUnits(kind, triple, objectPath, places, counts)
+    var noReport: BootstrapCtFailure? = null
+    val generated = bootstrapGenerateCodegenUnits(kind, triple, objectPath, places, counts, noReport)
     var status = generated.status
     if (status == 0) status = bootstrapCodegenCombineUnits(kind, generated.parts, objectPath)
     Path("$objectPath.units").removeTree()
@@ -985,7 +1033,8 @@ fun bootstrapGenerateCodegenUnits(
     triple: string,
     objectPath: string,
     places: BootstrapCodegenUnitPlaces,
-    counts: array<int>
+    counts: array<int>,
+    var failure: BootstrapCtFailure?
 ): BootstrapCodegenUnitParts {
     val units = counts.size - 1
     val bitcodePath = "$objectPath.units.bc"
@@ -993,7 +1042,10 @@ fun bootstrapGenerateCodegenUnits(
     val directory = "$objectPath.units"
     var cached = places.cache != ""
     Path(directory).removeTree()
-    var status = if (Path(directory).createDirectories()) 0 else 145
+    val created = if (failure != null) bootstrapCtMakeDirectories(directory)
+        else if (Path(directory).createDirectories()) 0 else -1
+    var status = if (created == 0) 0 else 145
+    if (status != 0) bootstrapCtRecordFailure(failure, "object directory creation", status, -1, -created)
     if (cached && !Path(places.cache).createDirectories()) cached = false
     val parts: array<string> = []
     val commands: array<array<string>> = []
@@ -1011,7 +1063,7 @@ fun bootstrapGenerateCodegenUnits(
     }
     val count = parts.size
     val jobs = bootstrapCodegenJobs(count)
-    if (status == 0) status = bootstrapCodegenRunUnits(commands, jobs)
+    if (status == 0) status = bootstrapCodegenRunUnits(commands, jobs, failure)
     if (status == 0 && cached) status = bootstrapCodegenTestBarrier()
     Path(bitcodePath).remove()
     Path(planPath).remove()
@@ -1029,8 +1081,14 @@ fun bootstrapGenerateCodegenUnits(
                 entries.append(entry)
                 if (said[end + 1] == 49) reused = reused + 1
                 else generated = "$generated ${Path(part).name()}"
-                if (status == 0 && !Path(part).info().isFile()) status = 145
-            } else if (status == 0) status = 145
+                if (status == 0 && !Path(part).info().isFile()) {
+                    status = 145
+                    bootstrapCtRecordFailure(failure, "object verification", status, bootstrapCodegenPartIndex(part))
+                }
+            } else if (status == 0) {
+                status = 145
+                bootstrapCtRecordFailure(failure, "object record read", status, bootstrapCodegenPartIndex(part))
+            }
         }
     }
     // ABLA_CODEGEN_UNITS_TRACE=1 says so on standard error, and which units the
@@ -1044,4 +1102,10 @@ fun bootstrapGenerateCodegenUnits(
             "") linuxPrintStandardError("codegen units generated:$generated\n")
     }
     BootstrapCodegenUnitParts(status, parts, if (cached) entries else [])
+}
+
+// Empty units are skipped, so a path's array index is not its unit number.
+fun bootstrapCodegenPartIndex(part: string): int {
+    val name = Path(part).name()
+    bootstrapCodegenDigits(name.slice(4, name.size - 2))
 }
