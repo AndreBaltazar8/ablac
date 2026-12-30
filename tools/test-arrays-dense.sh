@@ -25,6 +25,40 @@ mkdir -p "$output_directory"
     [[ $status == 42 ]] || { echo "array literal under GC stress exited $status" >&2; exit 1; }
 )
 
+# An empty array is made by one function that returns its address: natively in every profile, also under GC stress and with
+# freed memory poisoned, and on WebAssembly.
+(
+    unset ABLA_TEST_FAST_BUILDS
+    for profile in release fast o1; do
+        flags=()
+        [[ $profile == release ]] || flags=(--"$profile")
+        for case in empty empty-limit; do
+            ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$project_root/tests/cases/arrays-dense/$case.ab" --no-cache \
+                -o "$output_directory/$case-$profile" ${flags[@]+"${flags[@]}"}
+        done
+        for setting in ABLA_GC_STRESS=0 ABLA_GC_STRESS=1 ABLA_GC_POISON=1; do
+            status=0
+            env "$setting" "$output_directory/empty-$profile" || status=$?
+            [[ $status == 42 ]] || { echo "empty arrays ($profile, $setting): check $status failed" >&2; exit 1; }
+        done
+        status=0
+        "$output_directory/empty-limit-$profile" > "$output_directory/limit.out" 2>&1 || status=$?
+        [[ $status == 101 ]] && grep 'memory limit exceeded' "$output_directory/limit.out" > /dev/null ||
+            { echo "empty arrays ($profile): over the limit exited $status" >&2; exit 1; }
+    done
+    ir="$output_directory/empty-release.ll"
+    grep 'call i64 @abla_array_empty()' "$ir" > /dev/null || { echo "empty arrays: no call of their own function" >&2; exit 1; }
+    ! grep -E 'call void @abla_array_create(_shared)?\(.*i64 0\)' "$ir" > /dev/null ||
+        { echo "empty arrays: made by the general function" >&2; exit 1; }
+    cd "$project_root"
+    "$compiler" build tests/cases/arrays-dense/wasm.ab -o "$output_directory/wasm-driver" --no-cache
+    "$output_directory/wasm-driver"
+    if command -v node > /dev/null 2>&1; then runner=node; else runner=bun; fi
+    output=$("$runner" "$project_root/tests/cases/object-layout/run.mjs" "$output_directory/empty.wasm")
+    [[ $output == 42 ]] || { echo "empty arrays (WebAssembly): check $output failed" >&2; exit 1; }
+)
+echo "empty arrays: one function makes them, 24 bytes each, on the heap and in regions"
+
 "$compiler" build "$project_root/tests/cases/modules/arrays-dense.ab" \
     -o "$output_directory/program"
 set +e
