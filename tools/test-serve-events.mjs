@@ -133,6 +133,7 @@ try {
     await delay(1200)
     assert.equal(attempts()-initial,1,log.slice(-1500))
     assert.equal(rejected(),2)
+    assert(log.includes('`dep.ab` is a folder'),log.slice(-1500))
     fs.rmdirSync('dep.ab')
     replace('dep.ab','fun answer: string = "regular"\n')
     await result('regular')
