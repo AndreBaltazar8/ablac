@@ -1495,9 +1495,9 @@ fun HttpEventServer.writeOutput(slot: int): bool {
 
 // Polls for up to `timeoutMilliseconds`, handles ready connections, and expires idle ones. Returns the number of handled readiness events.
 fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int =
-    this.pollStep(timeoutMilliseconds)
+    this.pollStep(timeoutMilliseconds, false)
 
-private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int): int {
+private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinite: bool): int {
     var handled = 0
     var maximumEvents = this.options.maximumConnections + 1
     if (maximumEvents > 1024) maximumEvents = 1024
@@ -1505,7 +1505,7 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int): int {
     // Re-read the clock here: the caller or a handler may have taken time.
     var due = this.deadlines.next
     if (this.draining && (due == 0 || this.drainDeadlineMilliseconds < due)) due = this.drainDeadlineMilliseconds
-    var wait = timeoutMilliseconds
+    var wait = if (indefinite) -1 else timeoutMilliseconds
     if (wait > 0 && wait <= 600000 && due != HTTP_EVENT_NEVER && due > 0) {
         val remaining = due - linuxMonotonicMilliseconds()
         if (remaining < wait) wait = if (remaining > 0) remaining else 0
@@ -1516,7 +1516,7 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int): int {
     ablaUnsafeStoreI64(nativePointerFromAddress(single), 0)
     ablaUnsafeStoreI64(nativePointerFromAddress(single + 8), -1)
     val poll = this.poller.descriptor
-    val events = if (poll >= 0 && wait >= 0 && wait <= 600000)
+    val events = if (poll >= 0 && (indefinite || wait >= 0) && wait <= 600000)
         readyEvents.linuxReadyEvents(poll, maximumEvents, wait, single) else ""
     val singleFlags = ablaUnsafeLoadI64(nativePointerFromAddress(single))
     val singleDescriptor = ablaUnsafeLoadI64(nativePointerFromAddress(single + 8))
@@ -1695,11 +1695,65 @@ fun HttpEventServer.listenError(): int =
     else if (this.poller.descriptor < 0) 0 - this.poller.descriptor
     else 0
 
+private noescape extern:"intrinsic" fun ablaHostOwnsRuntime(): bool
+private noescape extern:"intrinsic" fun ablaHostIsMacOS(): bool
+private noescape extern:"intrinsic" fun ablaSimdTargetArch(): int
+
+private trusted fun httpEventLinuxWait(): bool =
+    ablaHostOwnsRuntime() && ablaSimdTargetArch() == 1 &&
+    !ablaHostIsMacOS() && !linuxHostIsWindows()
+
+// A one-shot timer belongs to run(), never to a connection. Closing
+// its only descriptor also removes its epoll watch.
+private trusted fun httpEventTimer(poller: SocketPoller): int {
+    val timer = linuxSyscall2(283, 1, 526336) // timerfd_create, MONOTONIC, NONBLOCK | CLOEXEC
+    if (timer < 0) return -1
+    if (poller.watchDescriptor(timer)) return timer
+    httpEventCloseDescriptor(timer)
+    -1
+}
+
+// Same monotonic milliseconds as slotDeadlineCheck. A due event is
+// level-triggered until the due scan advances next. Setting the next
+// expiry (zero disarms) clears the old notification without a read.
+private trusted fun httpEventArm(timer: int, due: int): bool {
+    val spec = nativeStackAllocate(32)
+    ablaUnsafeStoreI64(nativePointerFromAddress(spec), 0)
+    ablaUnsafeStoreI64(nativePointerFromAddress(spec + 8), 0)
+    ablaUnsafeStoreI64(nativePointerFromAddress(spec + 16), due / 1000)
+    ablaUnsafeStoreI64(nativePointerFromAddress(spec + 24), due % 1000 * 1000000)
+    linuxSyscall4(286, timer, 1, spec, 0) == 0 // timerfd_settime, ABSTIME
+}
+
 // Runs the readiness loop until stop or graceful shutdown. Returns 1 for a startup listen or poller error and zero after shutdown.
 fun HttpEventServer.run(): int {
     if (!this.stopped && this.listenError() != 0) return 1
-    this.poller.watchGracefulShutdown()
-    while (!this.stopped && !tcpShutdownRequested()) this.step(1000)
+    val watched = this.poller.watchGracefulShutdown()
+    val canWait = watched && httpEventLinuxWait()
+    var timer = -1
+    var armed = 0
+    var available = canWait
+    while (!this.stopped && !tcpShutdownRequested()) {
+        // The budget stall clock is independent of deadlines.next. Keep
+        // the bounded pass during pressure, drain or a failed watch.
+        val due = this.deadlines.next
+        var indefinite = canWait && !this.draining &&
+            this.budget.overSince == 0 && !this.budget.waiting
+        val target = if (indefinite && due > 0 && due != HTTP_EVENT_NEVER) due else 0
+        if (target != armed && available) {
+            if (timer < 0) timer = httpEventTimer(this.poller)
+            if (timer >= 0 && httpEventArm(timer, target)) armed = target
+            else {
+                if (timer >= 0) httpEventCloseDescriptor(timer)
+                timer = -1
+                armed = 0
+                available = false
+            }
+        }
+        if (target != armed) indefinite = false
+        this.pollStep(1000, indefinite)
+    }
+    if (timer >= 0) httpEventCloseDescriptor(timer)
     if (!this.stopped) this.drain() else 0
 }
 

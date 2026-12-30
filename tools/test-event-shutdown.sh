@@ -60,3 +60,9 @@ for mode in http websocket; do
         echo "$mode: idle SIGTERM shutdown ${elapsed}ms"
     done
 done
+
+# The native x86-64 Linux run loop owns an optional timer per worker.
+if [[ $(uname -m) == x86_64 ]]; then
+    "$compiler" build "$root/tests/cases/http-event/wake.ab" -o "$out/wake" --fast --no-cache
+    node "$root/tests/cases/http-event/wake.mjs" "$out/wake"
+fi
