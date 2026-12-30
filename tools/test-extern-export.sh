@@ -14,6 +14,27 @@ rm -rf "$output_directory"
 mkdir -p "$output_directory"
 export ABLA_MAX_MEMORY_MB=${ABLA_MAX_MEMORY_MB:-2048}
 
+# A misspelt kind must not reach lowering, even if nobody calls the function.
+for kind in C missing; do
+    printf '// declaration\nnoescape extern:"%s" fun score(): int\n' "$kind" >"$output_directory/kind.ab"
+    if [[ $kind == C ]]; then
+        echo 'trusted fun main: int = score()' >>"$output_directory/kind.ab"
+    else
+        echo 'fun main {}' >>"$output_directory/kind.ab"
+    fi
+    for mode in check fast build; do
+        args=(build "$output_directory/kind.ab" -o "$output_directory/program")
+        if [[ $mode == check ]]; then args=(check "$output_directory/kind.ab"); fi
+        if [[ $mode == fast ]]; then args+=(--fast); fi
+        log=$output_directory/$kind-$mode.log
+        status=0
+        "$compiler" "${args[@]}" --offline >"$log" 2>&1 || status=$?
+        [[ $status == 1 && $(grep -c '^error\[' "$log") == 1 ]] &&
+            grep -Fq 'error[E_LLVM_INSTRUCTION_UNSUPPORTED]: Unknown extern kind. For a C function use `extern:"c"`.' "$log" &&
+            grep -Fq "  --> $output_directory/kind.ab:2:" "$log" ||
+            { echo "extern-export: $kind $mode"; cat "$log"; exit 1; }
+    done
+done
 runs() { # $1 = case, $2 = exit status
     "$compiler" build "$cases/$1.ab" -o "$output_directory/$1" --no-cache > "$output_directory/$1.err" 2>&1 ||
         { echo "extern-export: $1 didn't build"; cat "$output_directory/$1.err"; exit 1; }
