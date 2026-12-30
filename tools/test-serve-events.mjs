@@ -9,7 +9,7 @@ const source = value => 'import "abla/io"\nfun main { println("' + value + '") }
 const main = 'main.ab'
 fs.mkdirSync('build', {recursive:true})
 fs.writeFileSync(main, source('before'))
-const child = spawn(process.argv[2], ['serve', main], {detached:true, stdio:['ignore','pipe','pipe']})
+const child = spawn(process.argv[2], ['serve', main], {detached:true, env:{...process.env,ABLA_COMPILER_MEMORY_TRACE:'1'}, stdio:['ignore','pipe','pipe']})
 let log = '', out = ''
 child.stdout.on('data', data => out += data)
 child.stderr.on('data', data => log += data)
@@ -122,6 +122,20 @@ try {
     await delay(300)
     assert(replies()-before<=2,log)
     assert.equal(rejected(),1,log)
+    // A non-regular import target has a real revision. Rechecking an
+    // unchanged error must neither swallow it nor trigger another build.
+    fs.unlinkSync('dep.ab')
+    fs.mkdirSync('dep.ab')
+    const attempts = () => (log.match(/graph\.acquire:main\.ab /g) || []).length
+    const initial = attempts()
+    replace(main,'import "abla/io"\nimport "dep.ab"\nfun main { println(answer()) }\n')
+    await until(() => rejected()===2 || attempts()>initial+1,'directory import')
+    await delay(1200)
+    assert.equal(attempts()-initial,1,log.slice(-1500))
+    assert.equal(rejected(),2)
+    fs.rmdirSync('dep.ab')
+    replace('dep.ab','fun answer: string = "regular"\n')
+    await result('regular')
     console.log('serve events passed')
 } finally {
     try { process.kill(-child.pid,'SIGTERM') } catch {}
