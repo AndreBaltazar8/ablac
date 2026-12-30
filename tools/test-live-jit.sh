@@ -184,6 +184,29 @@ if [[ $modules -eq 0 || $named -eq 0 || $numbered -ne 0 ]]; then
     grep -hE ' thread_local[ (]' "$out"/module-*.ll 2> /dev/null | grep -Ev '^@(__abla_unit\.)?abla_thread_local_' | head -n 5 >&2
     exit 1
 fi
+# The first reload uses the program's thread-local storage. Compile the dumped
+# module with LLJIT's emulated TLS and check the actual ELF relocations. Even
+# if this run mapped the objects close together, a PC32 reference to another
+# object would be out of range when the mappings are more than 2 GiB apart.
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+    llc -filetype=obj -relocation-model=pic -emulated-tls "$out/module-1.ll" -o "$out/reload.o"
+    llvm-readelf --symbols --relocations --wide "$out/reload.o" > "$out/reload.elf"
+    awk '
+        $7 == "UND" && $8 != "" { external[$8] = 1 }
+        $3 ~ /^R_X86_64_/ { referenced[$5] = 1 }
+        $3 == "R_X86_64_PC32" { near[$5] = 1 }
+        END {
+            for (name in external) {
+                if (name ~ /^__emutls_v\./ && name in referenced) tls = 1
+                if (name in near) {
+                    print "live jit: PC32 to external symbol " name
+                    failed = 1
+                }
+            }
+            if (!tls) print "live jit: the reload did not reference emulated TLS in the program"
+            exit (failed || !tls)
+        }' "$out/reload.elf" >&2
+fi
 rm -f "$out"/module-*.ll
 # ABLA_LIVE_JIT_REPEAT=n: the cold --o1 reload n times more, for an intermittent failure in a new lambda's call
 # (run 44586994389). Each round edits its own source and records its own stdout, diagnostics, and exit status.
