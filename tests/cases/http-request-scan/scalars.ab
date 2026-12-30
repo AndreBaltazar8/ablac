@@ -1,5 +1,6 @@
 import "abla/bytes"
 import "abla/http"
+import "abla/json"
 
 // Preserve the previous digit-by-digit overflow and limit decisions.
 private fun oldLength(text: string, maximum: int): int {
@@ -21,18 +22,57 @@ private fun sameLength(text: string): bool {
     true
 }
 
+// Like the previous readBoolean, a bad token beginning in t returns true
+// and records a failure without consuming the token.
+private fun sameBoolean(text: string, expecting: bool, failed: bool): bool {
+    val reader = jsonObjectReader("{\"b\":$text")
+    reader.nextExpectedRaw("b")
+    reader.expectingValue = expecting
+    if (failed) reader.state.fail("prior", "earlier error", 1)
+    val state = JsonParserState(reader.state.source, reader.state.limits,
+        reader.state.offset, reader.state.nodes, reader.state.errorCode,
+        reader.state.errorMessage, reader.state.errorOffset)
+    if (!expecting) state.fail("unexpected_token",
+        "JSON object reader has no current value", state.offset)
+    jsonSkipWhitespace(state)
+    val value = state.errorCode.size == 0 && state.offset < state.source.size &&
+        state.source[state.offset] == 116
+    if (state.errorCode.size == 0) {
+        val word = if (value) "true" else "false"
+        val end = state.offset + word.size
+        if (end <= state.source.size && state.source.slice(state.offset, end) == word) {
+            state.offset = end
+        } else state.fail("unexpected_token", "unexpected token in JSON input", state.offset)
+    }
+    val actual = reader.readBoolean()
+    actual == value && !reader.expectingValue && reader.state.offset == state.offset &&
+        reader.state.errorCode == state.errorCode && reader.state.errorMessage == state.errorMessage &&
+        reader.state.errorOffset == state.errorOffset && reader.state.nodes == state.nodes
+}
+
 fun checkScalars(count: int): int {
     for (text in ["", "-1", "+0", "0", "7", "8", "248", "249", " 0", "999999999",
             "1000000000", "00000000000000001", "9223372036854775807", "9223372036854775808"]) {
         if (!sameLength(text)) return 1
     }
+    for (word in ["true", "false"]) {
+        for (i in 0 until word.size + 1) {
+            if (!sameBoolean(word.slice(0, i), true, false)) return 2
+        }
+        if (!sameBoolean(word, false, false) || !sameBoolean(word, true, true) ||
+            !sameBoolean(" \t$word!", true, false)) return 3
+    }
     for (b in 0 until count) {
         val out = byteBuffer()
         out.appendByteValue(b)
         val byte = out.toText()
-        val word = "123456789"
-        for (i in 0 until word.size) {
-            if (!sameLength(word.slice(0, i) + byte + word.slice(i + 1))) return 4
+        for (word in ["123456789", "true", "false"]) {
+            for (i in 0 until word.size) {
+                val changed = word.slice(0, i) + byte + word.slice(i + 1)
+                if (word.size == 9) {
+                    if (!sameLength(changed)) return 4
+                } else if (!sameBoolean(changed, true, false)) return 5
+            }
         }
     }
     0
