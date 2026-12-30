@@ -274,6 +274,20 @@ grep -q 'compile.effect-denied:trusted.native:poke->nativeByteBuffer' "$output_d
 run_case "$cases/static-storage" "$output_directory/static-storage" build > /dev/null
 expect_42 "$cases/static-storage" "$output_directory/static-storage"
 
+# A word that needs a link-time address cannot use part of the compiler's
+# address instead. Check all tiers, including the native tier's fallback.
+for mode in interp jit auto; do
+    status=0
+    ABLA_COMPILE_EVAL=$mode run_case "$cases/static-address" "$output_directory/static-address" build \
+        > "$output_directory/static-address-$mode.log" 2>&1 || status=$?
+    if [[ $status != 1 ]] || ! grep -qF 'error[E_EVAL_NATIVE_ADDRESS]: Use integer constants in a compile-time table.' \
+        "$output_directory/static-address-$mode.log"; then
+        echo "static-address: expected a refusal under $mode, got status $status" >&2
+        cat "$output_directory/static-address-$mode.log" >&2
+        exit 1
+    fi
+done
+
 # A null address (a store through it, a call to a symbol dlsym didn't find) is an
 # evaluation error, never a crashed compiler.
 set +e

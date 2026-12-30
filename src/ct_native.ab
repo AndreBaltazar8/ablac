@@ -148,7 +148,7 @@ fun ctNativeTrialStop(var evaluator: BootstrapEvaluator, what: string): bool {
 
 fun ctNativeTrialIntrinsic(name: string): bool =
     name == "ablaLinuxSyscall" || name.startsWith("ablaDarwin") || name.startsWith("ablaUnsafeCall") ||
-    name.startsWith("nativeStatic") || name == "nativeThreadLocalBytes"
+    name.startsWith("nativeStatic") || name == "nativeInternalSectionU32s" || name == "nativeThreadLocalBytes"
 
 // The compile capabilities granted to the `#` expressions of the program being
 // lowered: its source requests intersected with the manifest's authorization,
@@ -315,6 +315,50 @@ fun ctNativeSetEntry(path: string): void {
     return
 }
 
+// A table word may be a relocation in a compiled program. Copying the low
+// bits of a compiler-process address instead would silently give another
+// value. Prove the leaves numeric before evaluating, including under casts.
+fun ctNativeWordTable(name: string): bool =
+    name == "nativeStaticU32s" || name == "nativeStaticMutableU32s" || name == "nativeInternalSectionU32s"
+
+private fun ctNativeNumericWord(x: BootstrapExpression, declarations: array<BootstrapDeclaration>,
+    locals: array<string>, var known: Map<string, bool>, depth: int): bool {
+    if (depth > 64) return false
+    if (x.kind == "integer") return true
+    if (x.kind == "identifier") {
+        for (local in locals) if (local == x.text) return false
+        val prior = known.get(x.text)
+        if (prior != null) return prior
+        for (d in declarations) {
+            if (d.kind == "val" && d.name == x.text && d.extensionOwner == "") {
+                known.set(x.text, false)
+                val valid = ctNativeNumericWord(d.expression, declarations, locals, known, depth + 1)
+                known.set(x.text, valid)
+                return valid
+            }
+        }
+        return false
+    }
+    if (x.kind == "call" && !bootstrapIsIntegerScalarType(x.text)) return false
+    if (x.kind != "call" && x.kind != "unary-" && x.kind != "unary~" &&
+        x.kind != "^" && x.kind != "+" && x.kind != "-" && x.kind != "*") return false
+    for (child in x.children) {
+        if (!ctNativeNumericWord(child, declarations, locals, known, depth + 1)) return false
+    }
+    x.children.size > 0
+}
+
+fun ctNativeNonNumericWord(call: BootstrapExpression, declarations: array<BootstrapDeclaration>,
+    locals: array<string> = []): int {
+    if (call.children.size == 0 || call.children[0].kind != "array") return 0
+    val words = call.children[0].children
+    var known = Map<string, bool>()
+    for (i in 0 until words.size) {
+        if (!ctNativeNumericWord(words[i], declarations, locals, known, 0)) return i
+    }
+    -1
+}
+
 fun ctNativeIntrinsicPrefix(name: string): bool =
     name.startsWith("ablaUnsafe") || name.startsWith("ablaLinux") ||
     name.startsWith("ablaRuntimePointer") || name.startsWith("__ablaRuntime") ||
@@ -325,7 +369,7 @@ fun ctNativeIntrinsicPrefix(name: string): bool =
     name == "ablaHostValueArgumentsIndirect" ||
     name == "nativeStackAllocate" || name == "nativeStaticAllocate" ||
     name == "nativeThreadLocalBytes" || name == "nativeFunctionAddress" ||
-    name == "nativeStaticBytes" || name == "nativeStaticMutableBytes"
+    name == "nativeStaticBytes" || name == "nativeStaticMutableBytes" || ctNativeWordTable(name)
 
 // The raw intrinsics evaluated here (the extern:"intrinsic" declarations of
 // abla/unsafe/memory, abla/unsafe/native and abla/sys/linux, and the runtime's
@@ -357,7 +401,7 @@ fun ctNativeIntrinsic(name: string): bool =
     name == "ablaRuntimeFence" || name == "ablaRuntimeFenceAcquire" || name == "ablaRuntimeFenceRelease" ||
     name == "nativeStackAllocate" || name == "nativeStaticAllocate" ||
     name == "nativeThreadLocalBytes" || name == "nativeFunctionAddress" ||
-    name == "nativeStaticBytes" || name == "nativeStaticMutableBytes" ||
+    name == "nativeStaticBytes" || name == "nativeStaticMutableBytes" || ctNativeWordTable(name) ||
     name == "ablaUnsafeCallVoid0" || name == "ablaUnsafeCallI32" ||
     name == "ablaUnsafeCallVoidPointer3" ||
     name == "ablaLinuxSyscall" || name == "ablaRuntimeTrap" ||
@@ -880,6 +924,33 @@ trusted fun ctNativeEvaluateIntrinsic(
             ablaUnsafeSetMemory(nativePointerFromAddress(storage), 0, rounded / 8 * 8)
             ctNativeGraph.staticStorage.set(site, storage)
         }
+        result = bootstrapEvalInteger(storage)
+    } else if (ctNativeWordTable(name)) {
+        val site = "$name:${evaluator.sourceIdentity}:${expression.begin}"
+        val known = ctNativeGraph.staticStorage.get(site)
+        if (known != null) return bootstrapEvalInteger(known)
+        val bad = ctNativeNonNumericWord(expression, evaluator.declarations, evaluator.names)
+        if (bad >= 0) {
+            evaluator.errors = evaluator.errors + 1
+            evaluator.recordEvaluatorDiagnostic("E_EVAL_NATIVE_ADDRESS",
+                "Use integer constants in a compile-time table. A linked address has no compile-time value.")
+            val at = if (expression.children.size > 0 && bad < expression.children[0].children.size)
+                expression.children[0].children[bad] else expression
+            bootstrapEvalAtRange(evaluator, at.begin, at.end)
+            return bootstrapEvalInvalid()
+        }
+        val words = bootstrapEvalUnwrapBorrow(evaluator.evaluate(expression.children[0]))
+        if (evaluator.errors > 0 || words.kind != "array") return bootstrapEvalInvalid()
+        val size = (words.elements.size * 4 + 8) / 8 * 8
+        val storage = __ablaRuntimeAllocateLayout(size, 10)
+        ablaUnsafeSetMemory(nativePointerFromAddress(storage), 0, size)
+        for (i in 0 until words.elements.size) {
+            val word = words.elements[i].integer
+            for (j in 0 until 4) {
+                ablaUnsafeStoreU8(nativePointerFromAddress(storage + i * 4 + j), (word >>> (8 * j)) & 255)
+            }
+        }
+        ctNativeGraph.staticStorage.set(site, storage)
         result = bootstrapEvalInteger(storage)
     } else if (name == "nativeThreadLocalBytes" || name == "nativeStaticBytes" ||
                name == "nativeStaticMutableBytes") {
