@@ -29,6 +29,8 @@ for mode in release fast; do
     "$compiler" build tests/cases/json-encode/records.ab -o "$out/records" "${flags[@]}"
     [[ $(tools/run-limited.sh "$out/records") == "records ok" ]]
 done
+"$compiler" build tests/cases/json-encode/fields.ab -o "$out/fields" --no-cache
+[[ $(tools/run-limited.sh "$out/fields") == "field pairs ok" ]]
 node tests/cases/json-encode/shapes.mjs "$compiler" "$out"
 
 refuse() {

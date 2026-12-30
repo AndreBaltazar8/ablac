@@ -82,7 +82,7 @@ private class RecordWriter(
     }
 
     fun write(type: BootstrapGenericType, input: string, indices: string, label: string,
-        owner: BootstrapDeclaration, field: int, stack: string, depth: int, counted: bool = false): void {
+        owner: BootstrapDeclaration, field: int, stack: string, depth: int, counted: bool = false, token: string = ""): void {
         if (this.diagnostics != "") return
         if (depth > 32 || this.count >= 512) {
             this.reject(owner, field, "$label: the record schema is too large")
@@ -112,13 +112,19 @@ private class RecordWriter(
         } else if (recordScalar(kind) != "") {
             if (kind == "string") {
                 this.guard("$v.size > limits.maximumStringBytes", path, 3)
-                this.guard("$v.size > limits.maximumBytes - out.size()", path, 0)
-                this.guard("!$v.isValidUtf8()", path, 4)
+                if (token == "") {
+                    this.guard("$v.size > limits.maximumBytes - out.size()", path, 0)
+                    this.guard("!$v.isValidUtf8()", path, 4)
+                } else {
+                    this.guard("$v.size > limits.maximumBytes - out.size() - ${owner.parameters[field].size + 4}", path, 0)
+                    this.guard("!recordStringField(out, $token, $v)", path, 4)
+                }
             } else if (kind == "f64") {
                 this.guard("!recordFinite($v)", path, 5)
             }
             if (kind == "f64") this.lines.append("out.appendF64($v)")
-            else this.lines.append("ablaJsonWriteValue(out, $v)")
+            else if (token == "") this.lines.append("ablaJsonWriteValue(out, $v)")
+            else if (kind == "i64") this.lines.append("recordIntField(out, $token, $v)")
         } else {
             val row = this.schema(kind)
             if (bootstrapIsSecretType(kind)) {
@@ -146,9 +152,12 @@ private class RecordWriter(
                 // A field name is a source identifier. It cannot contain a
                 // quote or escape, so include its punctuation in one append.
                 val prefix = if (i == 0) "{" else ","
-                this.lines.append("out.appendText(\"$prefix\\\"$key\\\":\")")
                 val child = bootstrapGenericParse(bootstrapNormalizeType(row.parameterTypes[i]))
-                this.write(child, "$v.$key", indices, "$label.$key", row, i, "$stack$kind|", depth + 1)
+                val pair = key.size <= 60 && (child.head == "i64" || child.head == "string")
+                val fragment = "\"$prefix\\\"$key\\\":\""
+                if (!pair) this.lines.append("out.appendText($fragment)")
+                this.write(child, "$v.$key", indices, "$label.$key", row, i, "$stack$kind|", depth + 1,
+                    false, if (pair) fragment else "")
             }
             this.lines.append("out.appendText(\"}\")")
         }

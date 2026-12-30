@@ -1,0 +1,57 @@
+import "abla/process/exit"
+import "abla/io"
+import "abla/json"
+import "abla/json/records"
+import "abla/result"
+
+class Pair(val text: string, val n: int, val ok: bool, val rest: string?, val finalText: string)
+class SetOfPairs(val entries: array<Pair>)
+
+// Nullable fields with the same non-null values use the ordinary separate
+// prefix and value writes. They count the same nodes at the same depths.
+class Separate(val text: string?, val n: int?, val ok: bool, val rest: string?, val finalText: string?)
+class Reference(val entries: array<Separate>)
+
+fun check(p: SetOfPairs, limits: JsonLimits): void {
+    val rows: array<Separate> = []
+    for (row in p.entries) rows.append(Separate(row.text, row.n, row.ok, row.rest, row.finalText))
+    val ref = jsonEncodeAs(Reference(rows), limits)
+    val got = jsonEncodeAs(p, limits)
+    if (ref is Err) {
+        val expected = ref.failureOrNull() ?? panic("missing reference error")
+        val actual = got.failureOrNull() ?? panic("accepted: ${expected.message}")
+        if (expected.code != actual.code || expected.message != actual.message) {
+            panic("expected ${expected.code} ${expected.message}, got ${actual.code} ${actual.message}")
+        }
+        return
+    }
+    if (got is Err) panic("rejected a valid record")
+    if (ref.value != got.value) panic("field bytes differ")
+}
+
+fun main {
+    for (s in ["", "a", "aa", "abc", "\\", "a\x00b", "é", "\n", "quote\"", "\xff", "\xc0\x80", "abcdefgh", "abcdefghi"]) {
+        for (n in [-9223372036854775807 - 1, -1, 0, 9, 10, 99, 100, 999, 1000, 9999, 10000, 9223372036854775807]) {
+            val p = SetOfPairs([Pair(s, n, true, null, s), Pair("q", n, false, s, s)])
+            for (i in 1 until 221) check(p, JsonLimits(i, 7, 40, 100, 8, true))
+            for (i in 1 until 17) {
+                check(p, JsonLimits(512, 7, i, 100, 8, true))
+                check(p, JsonLimits(512, 7, 40, i, 8, true))
+                check(p, JsonLimits(512, i, 40, 100, 8, true))
+                check(p, JsonLimits(512, 7, 40, 100, i, true))
+                check(p, JsonLimits(i, i, i, i, i, true))
+            }
+        }
+    }
+    // Cross both sides of the first growths and the stage ceiling.
+    var pad = ""
+    for (i in 0 until 4100) {
+        if (i < 145 || i > 3980) {
+            for (s in ["", "\xff", "a", "a\x00b", "café", "abcdefg", "abcdefgh", "abcdefghi"]) {
+                check(SetOfPairs([Pair(pad, 1234, false, s, s)]), jsonDefaultLimits())
+            }
+        }
+        pad += "p"
+    }
+    println("field pairs ok")
+}
