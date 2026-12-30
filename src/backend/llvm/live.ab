@@ -101,12 +101,34 @@ fun bootstrapLlvmLiveFunction(function: BootstrapIrFunction, stdlibRoot: string)
 // new lambdas ids of their own).
 fun bootstrapLlvmLiveLambda(name: string): bool = name.contains("lambda_")
 
+// The static shim replaces each function pointer with an LLVM message.
+// Keep the module unchanged until every body has been printed.
+private fun bootstrapLlvmNoPrinter(module: i64*, entries: i64*, count: int): int = 0
+var bootstrapLlvmPrintFunctions: (i64*, i64*, int) -> int = bootstrapLlvmNoPrinter
+
+trusted fun bootstrapLlvmFunctionTexts(module: i64*, bodies: array<i64*>): Map<string, string> {
+    val result: Map<string, string> = Map()
+    if (bodies.size < 2) return result
+    val entries = llvmPointerVector(bodies.size)
+    for (i in 0 until bodies.size) entries.set(i, bodies[i])
+    if (bootstrapLlvmPrintFunctions(module, entries.pointer(), bodies.size) == 1) {
+        for (i in 0 until bodies.size) {
+            val text = ablaUnsafeLoadPointer(ablaUnsafePointerOffset(entries.pointer(), i * 8))
+            if (!pointerIsNull(text)) {
+                result.set(bootstrapLlvmDebugValueName(bodies[i]), nativeCString(text))
+                LLVMDisposeMessage(text)
+            }
+        }
+    }
+    result
+}
+
 // Printing each function separately makes LLVM number the whole module once
 // per body. For many live functions, take the same definitions from one print.
 // Ordinary small programs avoid printing the runtime and standard library.
-private trusted fun bootstrapLlvmLiveBodies(module: i64*, count: int): Map<string, string> {
+private trusted fun bootstrapLlvmLiveBodies(module: i64*, bodies: array<i64*>): Map<string, string> {
+    if (bodies.size < 128) return bootstrapLlvmFunctionTexts(module, bodies)
     val result: Map<string, string> = Map()
-    if (count < 128) return result
     val printed = LLVMPrintModuleToString(module)
     if (pointerIsNull(printed)) return result
     val text = nativeCString(printed)
@@ -133,7 +155,7 @@ private trusted fun bootstrapLlvmLiveBodies(module: i64*, count: int): Map<strin
     result
 }
 
-private trusted fun bootstrapLlvmLivePrint(body: i64*): string {
+trusted fun bootstrapLlvmLivePrint(body: i64*): string {
     val printed = LLVMPrintValueToString(body)
     val text = nativeCString(printed)
     LLVMDisposeMessage(printed)
@@ -449,7 +471,7 @@ trusted fun bootstrapLlvmLiveIndirect(
     }
     // A reload's entries whose code changed though their source did not (E_LIVE_CALLER, below), and the
     // functions whose source the edit changed.
-    val texts = bootstrapLlvmLiveBodies(backend.module, count)
+    val texts = bootstrapLlvmLiveBodies(backend.module, bodies)
     val callers: array<int> = []
     val edited: Map<string, int> = Map()
     entry = 0

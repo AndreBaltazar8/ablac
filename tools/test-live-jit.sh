@@ -288,6 +288,26 @@ for n in 1 160; do
         limited "$compiler" run --fast --live "$out/hash.ab" 2>"$out/hash-$n/run.err" || { cat "$out/hash-$n/run.err" >&2; exit 1; }
     awk -F '\t' '$1=="entry" && $5=="hashAnchor" {print $3}' "$out/hash-$n"/*.o.live > "$out/hash-$n/hash"
     test -s "$out/hash-$n/hash"
+    if [[ $n == 1 ]]; then
+        # A same-width literal edit must invalidate exactly the changed body.
+        # Compare actual reload keys, not just the value printed by the program.
+        mkdir -p "$out/hash-edited"
+        sed 's/x + 17$/x + 18/' "$out/hash.ab" > "$out/edited"
+        mv "$out/edited" "$out/hash.ab"
+        status=0
+        ABLA_JIT_CACHE=1 ABLA_CACHE_DIR=$PWD/$out/hash-edited \
+            limited "$compiler" run --fast --live "$out/hash.ab" 2>"$out/hash-edited/run.err" || status=$?
+        [[ $status == 1 ]] || { cat "$out/hash-edited/run.err" >&2; exit 1; }
+        awk -F '\t' '
+            $1 == "entry" && NR == FNR { before[$2] = $3; next }
+            $1 == "entry" {
+                if (!($2 in before) || (before[$2] != $3) != ($5 == "hashAnchor")) exit 1
+                seen += ($5 == "hashAnchor")
+                delete before[$2]
+            }
+            END { if (seen != 1) exit 1; for (i in before) exit 1 }
+        ' "$out/hash-1"/*.o.live "$out/hash-edited"/*.o.live
+    fi
     # Check machine code for the initial generation, after the live record
     # was made. These additions never need the boxed bitwise AND bridge.
     if [[ $n == 1 && $(uname -s) == Linux ]]; then

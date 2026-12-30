@@ -131,6 +131,14 @@ if ((${#runner[@]} == 0)) || ((empty_path)); then
     fi
 fi
 
+# Check live body printing with the pinned LLVM used by the static compiler.
+if [[ -n ${ABLA_STATIC_LLVM_INCLUDE:-} && -n ${ABLA_STATIC_LLVM_LIB:-} && -n ${ABLA_STATIC_ZLIB:-} && $(uname -m) == x86_64 && $machine == *X86-64* ]]; then
+    c++ -std=c++17 -fno-exceptions -fno-rtti -I"$ABLA_STATIC_LLVM_INCLUDE" tools/test-live-printer.cpp \
+        -Wl,--start-group "$ABLA_STATIC_LLVM_LIB"/libLLVM*.a -Wl,--end-group "$ABLA_STATIC_ZLIB/libz.a" \
+        -lm -ldl -lpthread -o "$out/test-live-printer"
+    "$out/test-live-printer" || fail "live function printer differs from LLVM"
+fi
+
 # 3. the fixpoint
 if ((fixpoint)); then
     [[ -n ${ABLA_STATIC_LLVM_LIB:-} && -f ${ABLA_STATIC_LLVM_LIB}/libLLVMSupport.a ]] ||
