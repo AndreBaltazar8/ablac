@@ -62,6 +62,15 @@ fun main: int {
 EOF
 in_time many-literals "$out/many/main.ab" 40
 
+# The same with 160000 sums of two calls (a `$json` array is calls): their types do take cache entries, and while the array was typed each
+# query walked the entries of all the elements before it (164 s on a busy machine). 10 s now on a slot; 100 s here.
+mkdir -p "$out/calls"
+sed -e 's/^fun manySum/fun manyOne(value: int): int = value\n\n&/' -e 's/"many"/"calls"/; s/`\$many;`/`$calls;`/; s/integer literals/sums/' \
+    -e 's/values\.append(syntaxInteger(i % 7))/values.append(syntaxBinary("+", syntaxCall("manyOne", [syntaxInteger(i % 7)]), syntaxCall("manyOne", [syntaxInteger(i % 5)])))/' "$out/many/provider.ab" > "$out/calls/provider.ab"
+sed 's/\$many;/$calls;/' "$out/many/main.ab" > "$out/calls/main.ab"
+grep -q 'syntaxCall("manyOne"' "$out/calls/provider.ab" || fail "many-calls: the provider makes no calls"
+in_time many-calls "$out/calls/main.ab" 100
+
 # A subparser that reads a field holding a 60000-element array at each step, as the compiler of a `$regex` reads `this.program` (a
 # 40000-byte pattern took 113 s): the compile-time evaluator asked whether each field read was affine, which looks at each element of an
 # array (no answer in 60 s). 1 s now on a free slot; 30 s here.
@@ -135,4 +144,4 @@ set -e
 repeats=$(grep -c '^error\[E_SUBPARSER_FAILURE\]: duplicate key "status"' "$out/repeated-key.txt" || true)
 [[ $repeats -eq 2999 ]] || fail "repeated-key: $repeats duplicate-key errors, expected 2999 (one for each repeat)"
 echo "compile-time long data: repeated-key in $((SECONDS - begin)) s (limit $limit s)"
-echo "compile-time long data: 160000 literals of a subparser, 60000 field reads in a subparser, a \$regex of 16384 bytes and \$jsons objects of 12000 keys and of 3000 repeats in time; a \$regex of 16385 bytes refused at its place"
+echo "compile-time long data: 160000 literals and 160000 sums of calls of a subparser, 60000 field reads in a subparser, a \$regex of 16384 bytes and \$jsons objects of 12000 keys and of 3000 repeats in time; a \$regex of 16385 bytes refused at its place"
