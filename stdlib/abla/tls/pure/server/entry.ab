@@ -289,7 +289,7 @@ fun tlsServerRefuseClients(chain: array<string>, scheme: int, content: string, s
 fun TlsServer.failed(): bool = this.state == TLS_SERVER_FAILED
 // Returns true when the server has completed the handshake.
 fun TlsServer.connected(): bool = this.state == TLS_SERVER_CONNECTED
-// Returns true if the peer has closed the TLS stream.
+// Returns true if the peer has closed its sending side. In TLS 1.3 connected() stays true for writes until local close().
 fun TlsServer.closed(): bool = this.peerClosed
 
 /** The bytes to send to the peer; empties the queue. */
@@ -367,16 +367,21 @@ private fun TlsServer.queueRecord(type: int, content: string): void {
 
 // ---- clearing the secrets (keysched's tlsWipe): each when nothing reads it again, and all of them when the connection
 // fails or closes ----
+private fun TlsServer.wipeReadSecrets(): void {
+    tlsServerWipeOwned(this.clientApplicationSecret)
+    tlsServerWipeOwned(this.readKey)
+    tlsServerWipeOwned(this.readIv)
+    tlsRecordProtectionRelease(this.read)
+    return
+}
+
 private fun TlsServer.wipeSecrets(): void {
+    this.wipeReadSecrets()
     tlsServerWipeOwned(this.ticketMaster)
     tlsServerWipeOwned(this.handshakeSecret)
     tlsServerWipeOwned(this.clientHandshakeSecret)
     tlsServerWipeOwned(this.serverHandshakeSecret)
-    tlsServerWipeOwned(this.clientApplicationSecret)
     tlsServerWipeOwned(this.serverApplicationSecret)
-    tlsServerWipeOwned(this.readKey)
-    tlsServerWipeOwned(this.readIv)
-    tlsRecordProtectionRelease(this.read)
     tlsServerWipeOwned(this.writeKey)
     tlsServerWipeOwned(this.writeIv)
     tlsRecordProtectionRelease(this.write)
@@ -895,6 +900,12 @@ private fun TlsServer.handleAlert(content: string): void {
             return
         }
         this.peerClosed = true
+        // TLS 1.3 closes each direction independently (RFC 8446 section 6.1).
+        // Keep the write protection until the application finishes its reply.
+        if (!this.v12) {
+            this.wipeReadSecrets()
+            return
+        }
         if (!this.sentClose) this.queueAlert(TLS_ALERT_CLOSE_NOTIFY)
         this.sentClose = true
         this.terminate("")
@@ -998,12 +1009,12 @@ private fun TlsServer.handleRecord(record: string, header: TlsRecordHeader): voi
     return
 }
 
-/** Feeds bytes received from the peer: every complete record in them is processed. */
+/** Feeds bytes received from the peer: ignore all bytes after close_notify. */
 fun TlsServer.feed(data: string): void {
-    if (this.state == TLS_SERVER_FAILED || this.state == TLS_SERVER_CLOSED) return
+    if (this.peerClosed || this.state == TLS_SERVER_FAILED || this.state == TLS_SERVER_CLOSED) return
     // An unfinished record is joined with the bytes it still needs, not with the whole read.
     var rest = data
-    while (this.state != TLS_SERVER_FAILED && this.state != TLS_SERVER_CLOSED) {
+    while (!this.peerClosed && this.state != TLS_SERVER_FAILED && this.state != TLS_SERVER_CLOSED) {
         var record = this.inbox
         if (record.size == 0) {
             record = rest

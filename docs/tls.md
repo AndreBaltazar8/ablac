@@ -91,6 +91,14 @@ A session client offers protocols with `tlsSessionClient(descriptor, host, mode,
 `HttpAsyncOptions.http2`) and reads the server's choice with `TlsSession.alpn()` once the handshake is done ("" if none). A server offers its list with `tlsServerConfigWithAlpn(config, alpn)` and
 reads the client's pick with `TlsServerSession.alpn()` (`abla/http/event/tls` serves `h2` and `http/1.1` this way).
 
+## Closing a server connection
+
+After a TLS 1.3 handshake, a client can send `close_notify` and keep reading. On the server, `TlsServer.closed()` then
+returns true for the end of input while `connected()` stays true for writes. Take any application data already received,
+finish the reply, then call `close()` and send the bytes from `takeOutput()`. If you drive a `TlsServerSession`, finish
+writing after `readReady` reports EOF and call `close()` or `discard()` before releasing the socket. TLS 1.2 still
+answers the alert immediately and accepts no more writes.
+
 ## Key exchange groups and the hybrid X25519MLKEM768
 
 The default client offers `X25519MLKEM768`, `x25519`, `secp256r1`, `secp384r1` in that order and sends key shares for the first
