@@ -28,6 +28,19 @@ check() {
     [[ ! -e "$dir/invalid" && ! -e "$dir/invalid-atomic" ]]
     [[ $(cat "$dir/secret") == secret && $(cat "$dir/atomic") == atomic ]]
 }
+# Interrupt the first parent creation, file open and write of the same call.
+# Filter by path to leave the dynamic loader and the test runner alone.
+if [[ $(uname -sm) == 'Linux x86_64' ]] && command -v strace >/dev/null &&
+    strace -o /dev/null -e inject=write:error=EINTR:when=999 true 2>/dev/null; then
+    dir=$PWD/$out/interrupted
+    rm -rf "$dir"
+    ABLA_FILE_MODE_ROOT=$dir strace -qq -o "$out/eintr.trace" -P "$dir" -P "$dir/secret" \
+        -e trace=mkdir,openat,write -e inject=mkdir,openat,write:error=EINTR:when=1 "$out/main"
+    for call in mkdir openat write; do
+        grep -Eq "^$call\\(.*EINTR.*INJECTED" "$out/eintr.trace"
+    done
+    [[ $(cat "$dir/secret") == secret && $(mode_of "$dir/secret") == 600 ]]
+fi
 for mask in 000 022 077; do
     dir="$out/native-$mask"
     rm -rf "$dir"
