@@ -14,6 +14,7 @@ import "abla/unsafe/memory"
 import "abla/bytes"
 import "abla/unsafe/memory/raw"
 import "./dispatch.ab"
+import "../../sys/linux/net/shutdown.ab" as signalState
 
 // Calls on descriptors this module's values own: only trusted code passes a descriptor number to abla/sys (#1310).
 private trusted fun httpEventReadCompact(descriptor: int, maximum: int): string = ablaLinuxTcpReadCompact(descriptor, maximum)
@@ -1495,9 +1496,9 @@ fun HttpEventServer.writeOutput(slot: int): bool {
 
 // Polls for up to `timeoutMilliseconds`, handles ready connections, and expires idle ones. Returns the number of handled readiness events.
 fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int =
-    this.pollStep(timeoutMilliseconds, false)
+    this.pollStep(timeoutMilliseconds, false, -1)
 
-private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinite: bool): int {
+private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinite: bool, signal: int): int {
     var handled = 0
     var maximumEvents = this.options.maximumConnections + 1
     if (maximumEvents > 1024) maximumEvents = 1024
@@ -1545,7 +1546,9 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
         // preserves native flags, so handle both without leaking the slot.
         val closed = (flags & 16) != 0 || (flags & 8192) != 0
         val error = (flags & 8) != 0
-        if (!this.draining &&
+        if (descriptor == signal) {
+            tcpShutdownRequested()
+        } else if (!this.draining &&
             descriptor == this.listener.descriptor && readable) {
             accept = true
             handled = handled + 1
@@ -1733,7 +1736,10 @@ fun HttpEventServer.run(): int {
     var timer = -1
     var armed = 0
     var available = canWait
-    while (!this.stopped && !tcpShutdownRequested()) {
+    // Level-triggered epoll reports an unread signal again, even across
+    // full batches. A handler can drain it itself, so also check the latch.
+    val signal = if (canWait) signalState.linuxTcpShutdownDescriptor else -1
+    while (!this.stopped && !(if (canWait) signalState.linuxTcpShutdownSeen else tcpShutdownRequested())) {
         // The budget stall clock is independent of deadlines.next. Keep
         // the bounded pass during pressure, drain or a failed watch.
         val due = this.deadlines.next
@@ -1751,7 +1757,7 @@ fun HttpEventServer.run(): int {
             }
         }
         if (target != armed) indefinite = false
-        this.pollStep(1000, indefinite)
+        this.pollStep(1000, indefinite, signal)
     }
     if (timer >= 0) httpEventCloseDescriptor(timer)
     if (!this.stopped) this.drain() else 0

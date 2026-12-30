@@ -10,6 +10,7 @@ import "abla/sys/linux/net/received" as received
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "abla/runtime/memory"
+import "./shutdown.ab" as signalState
 
 // A peer IP and port; family is 4 or 6, with an IPv6 scope when present.
 class SocketPeerAddress(val address: string, val port: int, val family: int, val scopeId: int = 0)
@@ -290,9 +291,6 @@ trusted fun closedTcpConnection(): TcpConnection = TcpConnection(-1)
 
 // A listener that holds no descriptor: the placeholder for one not made yet or one that failed.
 trusted fun closedTcpListener(): TcpListener = TcpListener(-1)
-
-private var linuxTcpShutdownDescriptor: int = -1
-private var linuxTcpShutdownSeen: bool = false
 
 // Stores the low 16 bits of `value` little endian at `offset` in `buffer`. Returns false on a failed store, which may leave an earlier byte written.
 trusted fun linuxNetStoreU16(
@@ -2247,7 +2245,7 @@ trusted fun UdpSocket.close(): bool {
 
 // Enables the kernel notification used for graceful shutdown. Returns whether setup succeeded.
 trusted fun tcpEnableGracefulShutdown(): bool {
-    var success = linuxTcpShutdownDescriptor >= 0
+    var success = signalState.linuxTcpShutdownDescriptor >= 0
     if (!success) {
         // Block SIGTERM (signal 15) and receive it synchronously through a
         // nonblocking close-on-exec signalfd. The kernel x86-64 sigset is 8 B.
@@ -2261,14 +2259,14 @@ trusted fun tcpEnableGracefulShutdown(): bool {
             8
         )
         if (blocked == 0) {
-            linuxTcpShutdownDescriptor = linuxSyscall4(
+            signalState.linuxTcpShutdownDescriptor = linuxSyscall4(
                 289,
                 -1,
                 nativePointerAddress(signals.address),
                 8,
                 526336
             )
-            if (linuxTcpShutdownDescriptor < 0) {
+            if (signalState.linuxTcpShutdownDescriptor < 0) {
                 // Do not leave SIGTERM blocked if signalfd creation failed.
                 linuxSyscall4(
                     14,
@@ -2280,7 +2278,7 @@ trusted fun tcpEnableGracefulShutdown(): bool {
             }
         }
         signals.close()
-        success = linuxTcpShutdownDescriptor >= 0
+        success = signalState.linuxTcpShutdownDescriptor >= 0
     }
     success
 }
@@ -2289,24 +2287,24 @@ trusted fun tcpEnableGracefulShutdown(): bool {
 // The loop still consumes the notification through tcpShutdownRequested().
 fun SocketPoller.watchGracefulShutdown(): bool {
     if (!tcpEnableGracefulShutdown()) return false
-    this.watchDescriptor(linuxTcpShutdownDescriptor) ||
-        this.modifyDescriptor(linuxTcpShutdownDescriptor)
+    this.watchDescriptor(signalState.linuxTcpShutdownDescriptor) ||
+        this.modifyDescriptor(signalState.linuxTcpShutdownDescriptor)
 }
 
 private trusted fun linuxTcpDrainShutdown(): bool {
-    if (!linuxTcpShutdownSeen && linuxTcpShutdownDescriptor >= 0) {
-        // The 128-byte signalfd record on this frame's stack: an event server asks every pass, and a heap buffer
+    if (!signalState.linuxTcpShutdownSeen && signalState.linuxTcpShutdownDescriptor >= 0) {
+        // The 128-byte signalfd record on this frame's stack: a heap buffer
         // (an object and its memory) each time was two allocations a request.
         val signal = nativeStackAllocate(128)
         val measured = linuxSyscall3(
             0,
-            linuxTcpShutdownDescriptor,
+            signalState.linuxTcpShutdownDescriptor,
             signal,
             128
         )
-        if (measured >= 128) linuxTcpShutdownSeen = true
+        if (measured >= 128) signalState.linuxTcpShutdownSeen = true
     }
-    linuxTcpShutdownSeen
+    signalState.linuxTcpShutdownSeen
 }
 
 // Checks and drains the graceful-shutdown notification. Returns true once a shutdown request has been seen.
@@ -2315,7 +2313,7 @@ fun tcpShutdownRequested(): bool = linuxTcpDrainShutdown()
 // Waits for a client or shutdown and returns a connected descriptor, or a negative descriptor if stopping or accepting fails.
 trusted fun TcpListener.acceptUntilShutdown(): TcpConnection {
     var connection = closedTcpConnection()
-    var waiting = this.descriptor >= 0 && !linuxTcpShutdownSeen
+    var waiting = this.descriptor >= 0 && !signalState.linuxTcpShutdownSeen
     while (waiting) {
         val descriptors = nativeByteBuffer(16)
         linuxNetStoreU32(descriptors, 0, this.descriptor)
@@ -2324,7 +2322,7 @@ trusted fun TcpListener.acceptUntilShutdown(): TcpConnection {
         linuxNetStoreU32(
             descriptors,
             8,
-            linuxTcpShutdownDescriptor
+            signalState.linuxTcpShutdownDescriptor
         )
         linuxNetStoreU16(descriptors, 12, 1)
         linuxNetStoreU16(descriptors, 14, 0)

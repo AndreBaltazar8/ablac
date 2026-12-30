@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
-import {readdirSync, readlinkSync} from 'node:fs'
+import {readdirSync, readlinkSync, readFileSync} from 'node:fs'
 import {connect} from 'node:net'
 import {createInterface} from 'node:readline'
 import {setTimeout as delay} from 'node:timers/promises'
@@ -104,6 +104,46 @@ try {
     assert.equal(data.length - data.indexOf('\r\n\r\n') - 4, 6000000)
     assert(data.subarray(data.indexOf('\r\n\r\n') + 4).equals(Buffer.alloc(6000000, 120)))
     await finish(p)
+
+    // A handler can consume SIGTERM itself. run must observe the latch
+    // without waiting for another edge.
+    const handler = await worker()
+    const caller = await peer(handler)
+    send(caller, '/consume')
+    assert.equal((await handler.lines.next()).value, 'consume')
+    handler.kill()
+    assert.equal(await finish(handler), 1)
+
+    // Queue more than the maximum 1024 events before SIGTERM. Refill
+    // each peer as it gets a reply, so waiting for an empty batch would
+    // never stop. Under level-triggered epoll's round-robin selection
+    // the signal must reach the server within two batches.
+    if (process.argv[3] === 'full') {
+        const busy = await worker()
+        const clients = []
+        for (let i = 0; i < 1100; ++i) {
+            const c = await peer(busy)
+            c.on('error', e => { if (!['EPIPE', 'ECONNRESET'].includes(e.code)) throw e })
+            let response = ''
+            c.on('data', data => {
+                response += data
+                if (response.endsWith('\r\n\r\nok')) {
+                    response = ''
+                    if (c.writable) send(c)
+                }
+            })
+            clients.push(c)
+        }
+        await until(() => sockets(busy) === 1101)
+        busy.kill('SIGSTOP')
+        await until(() => /State:\s+T/.test(readFileSync('/proc/' + busy.pid + '/status', 'utf8')))
+        for (const c of clients) send(c)
+        busy.kill()
+        busy.kill('SIGCONT')
+        const served = await finish(busy)
+        assert(1024 <= served && served <= 2048, 'two-batch shutdown: ' + served)
+        console.log('HTTP SIGTERM after full batch:', served)
+    }
 
     // Each process on the shared port owns its own timer, independent
     // of how many clients were assigned to it.

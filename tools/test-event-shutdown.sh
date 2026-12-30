@@ -64,5 +64,15 @@ done
 # The native x86-64 Linux run loop owns an optional timer per worker.
 if [[ $(uname -m) == x86_64 ]]; then
     "$compiler" build "$root/tests/cases/http-event/wake.ab" -o "$out/wake" --fast --no-cache
-    node "$root/tests/cases/http-event/wake.mjs" "$out/wake"
+    (
+        hard=$(ulimit -Hn)
+        mode=small
+        if [[ $hard == unlimited ]] || ((hard >= 1152)); then
+            ulimit -Sn 1152
+            mode=full
+        else
+            echo "event shutdown: 1100 peers need a hard descriptor limit of 1152"
+        fi
+        node "$root/tests/cases/http-event/wake.mjs" "$out/wake" "$mode"
+    )
 fi
