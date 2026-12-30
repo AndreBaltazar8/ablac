@@ -2973,7 +2973,15 @@ trusted fun __ablaRuntimeOverflowWord(object: int): int = object + 8
 // The compiler emits the size and the descriptor from the same class layout.
 // The high bit of the i32 argument identifies a size. Bootstrap compilers
 // pass the class symbol. The instance's first word holds the descriptor + 2^62.
+// Bit 30 beside a size: the constructor's field stores follow at once and cover
+// every byte from offset 16 but the padding after the bools
+// (bootstrapLlvmObjectFilled), so only what they leave is cleared here.
 trusted fun __ablaRuntimeObjectCreate(encoded: int, marked: int): any {
+    if (encoded >= 3221225472) {
+        val filled = __ablaRuntimeObjectBlockFilled(encoded - 3221225472)
+        ablaRuntimeStoreI64(filled, marked)
+        return ablaRuntimeMakeValue(8, 0, filled, 0)
+    }
     val size = if (encoded >= 2147483648) encoded - 2147483648 else {
         val descriptor = marked - 4611686018427387904
         if (descriptor == 0 || __ablaRuntimeDescriptorSymbol(descriptor) != encoded) ablaRuntimeTrap()
@@ -2982,6 +2990,29 @@ trusted fun __ablaRuntimeObjectCreate(encoded: int, marked: int): any {
     val object = __ablaRuntimeObjectBlock(size)
     ablaRuntimeStoreI64(object, marked)
     ablaRuntimeMakeValue(8, 0, object, 0)
+}
+
+// Storage for an instance whose constructor stores every field before anything
+// can collect, allocate or see it. The collector reads an instance's words only
+// with every thread at a safe point, and a sweep reads the block's header, so
+// until those stores are done nothing reads what the memory held before. Clears
+// the overflow word, which an instance starts without, and the last word, which
+// may end in padding.
+//   Tools: a build for valgrind marks the whole block unwritten when it is
+// allocated, so memcheck reports the use of a word no store reached; the poison
+// modes (ABLA_GC_POISON, ABLA_GC_STRESS) fill blocks when they are freed, and
+// nothing takes a new block's contents for zero.
+//   Others that walk the heap: a crash report prints frames and reads no
+// object. A forked child drops the other threads' records, so its collector
+// reaches no object one of them was making. The census (memoryCensus) reads
+// contents only while the other threads are stopped, and in a forked child only
+// after a collection has freed such objects.
+@noinline
+trusted fun __ablaRuntimeObjectBlockFilled(size: int): int {
+    val object = __ablaRuntimeAllocateLayout(size, 5)
+    ablaRuntimeStoreI64(__ablaRuntimeOverflowWord(object), 0)
+    ablaRuntimeStoreI64(object + size - 8, 0)
+    object
 }
 
 // An instance's zeroed storage.

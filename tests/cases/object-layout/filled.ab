@@ -1,0 +1,87 @@
+import "abla/io"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory/raw"
+
+// A constructor clears only the bytes its field stores leave (__ablaRuntimeObjectBlockFilled). Each object here is made
+// twice, in a block just freed that holds one pattern and then another: a byte that nothing wrote differs between the two.
+class Empty()
+class Words(val a: int, val b: f64, val c: f32)
+class Bools1(val a: bool)
+class Bools7(val a: bool, val b: bool, val c: bool, val d: bool, val e: bool, val f: bool, val g: bool)
+class Bools8(val a: bool, val b: bool, val c: bool, val d: bool, val e: bool, val f: bool, val g: bool, val h: bool)
+class Bools9(
+    val a: bool, val b: bool, val c: bool, val d: bool, val e: bool, val f: bool, val g: bool, val h: bool, val i: bool
+)
+class Mixed(val on: bool, val count: int, val name: string, val off: bool, val next: Empty?)
+class Boxed(val any: any, val maybe: int?, val text: string?, val list: array<int>, val made: Empty)
+class Swapped(second: int, first: int, val a: int = first, val b: int = second, val c: string = "c")
+class Wide(
+    val a: string, val b: string, val c: string, val d: any, val e: any, val f: int?, val g: array<string>, val h: Empty?,
+    val i: bool, val j: bool
+)
+class Generic<T>(val value: T, val flag: bool)
+
+val list = [1, 2, 3]
+val names = ["a", "b"]
+val shared = Empty()
+val kinds = 14
+
+@noinline
+fun make(kind: int, number: int, text: string): any =
+    if (kind == 0) Empty()
+    else if (kind == 1) Words(number, 1.5, f32(2.5))
+    else if (kind == 2) Bools1(number > 0)
+    else if (kind == 3) Bools7(true, false, true, false, true, false, number > 0)
+    else if (kind == 4) Bools8(true, false, true, false, true, false, true, number > 0)
+    else if (kind == 5) Bools9(true, false, true, false, true, false, true, false, number > 0)
+    else if (kind == 6) Mixed(true, number, text, false, null)
+    else if (kind == 7) Mixed(false, number, text, true, shared)
+    else if (kind == 8) Boxed(number, null, null, list, shared)
+    else if (kind == 9) Boxed(text, number, text, list, shared)
+    else if (kind == 10) Swapped(number, 2)
+    else if (kind == 11) Wide(text, "", text, 1.5, null, null, names, null, true, number > 0)
+    else if (kind == 12) Generic<int?>(null, true)
+    else Generic<string>(text, false)
+
+// Held while its bytes are read.
+var held: any = 0
+
+// The bytes of object `kind` made in a block of `size` bytes, just freed, that `pattern` filled; empty when the object is of
+// another size, and so in another block. An instance's first word is its class's descriptor + 2^62, and the word of a block that
+// is still free is an address or 0; the size is at +8 of the descriptor.
+trusted fun bytesOver(kind: int, size: int, pattern: int): array<int> {
+    val block = __ablaRuntimeObjectBlock(size)
+    for (at in 0 until size) ablaUnsafeStoreU8(nativePointerFromAddress(block + at), pattern)
+    __ablaRuntimeFree(block)
+    held = make(kind, 7, "text")
+    val descriptor = ablaRuntimeLoadI64(block) - 4611686018427387904
+    val bytes: array<int> = []
+    if (descriptor <= 0 || descriptor >= 140737488355328 || ablaRuntimeLoadI32(descriptor + 8) != size) return bytes
+    for (at in 0 until size) bytes.append(int(ablaUnsafeLoadU8(nativePointerFromAddress(block + at))))
+    bytes
+}
+
+fun main {
+    var failed = 0
+    var compared = 0
+    for (kind in 0 until kinds) {
+        var size = 16
+        while (size < 512 && bytesOver(kind, size, 165).size == 0) size += 8
+        val one = bytesOver(kind, size, 165)
+        val two = bytesOver(kind, size, 90)
+        if (one.size != size || two.size != size) {
+            println("kind $kind: not found in a block just freed")
+            failed += 1
+            continue
+        }
+        for (at in 0 until size) {
+            compared += 1
+            if (one[at] != two[at]) {
+                println("kind $kind: byte $at of $size keeps what the memory held")
+                failed += 1
+            }
+        }
+    }
+    println("filled objects: $compared bytes, $failed failed")
+}

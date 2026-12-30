@@ -915,6 +915,30 @@ fun bootstrapLlvmAddressPointer(backend: BootstrapLlvmBackend, address: i64*, na
     LLVMBuildIntToPtr(backend.builder, address, backend.pointerType, name)
 }
 
+// Whether the field stores an object.create emits right after its allocation write every byte of the instance from its header
+// (16 bytes: the class word, which the runtime writes, and the overflow word, which it clears) to its size, but for the padding
+// after the bools, which it clears too (__ablaRuntimeObjectBlockFilled). Each store writes its field's whole slot whatever the
+// value holds and calls nothing that allocates (__ablaRuntimeFieldStore). An object.allocate's stores are instructions of their
+// own, with others between them, so it is never one.
+private fun bootstrapLlvmObjectFilled(made: BootstrapIrClass, instruction: BootstrapInstruction): bool {
+    val count = made.fields.size
+    if (instruction.opcode != "object.create" || made.size < BOOTSTRAP_IR_OBJECT_HEADER || made.size >= 1073741824 ||
+        made.size % 8 != 0 || made.fieldParameters.size != count || made.fieldPlaces.size < count) return false
+    // The slots follow each other in two rounds, the bools last (bootstrapIrClassLayout).
+    var end = BOOTSTRAP_IR_OBJECT_HEADER
+    for (round in 0 until 2) {
+        for (field in 0 until count) {
+            val kind = bootstrapIrFieldPlaceKind(made.fieldPlaces[field])
+            if ((kind == BOOTSTRAP_IR_FIELD_BOOL) != (round == 1)) continue
+            val argument = made.fieldParameters[field]
+            if (argument < 0 || argument >= instruction.operands.size) return false
+            if (made.fieldPlaces[field] % 4294967296 != end) return false
+            end = end + bootstrapIrFieldKindSize(kind)
+        }
+    }
+    (end + 7) / 8 * 8 == made.size
+}
+
 // The image of the object of constants that is value `result`, as abla_object_create and abla_field_initialize would leave it
 // (bootstrapIrFieldPlace). For 64-bit targets, all little-endian.
 private fun bootstrapLlvmConstantObjectImage(
@@ -10781,8 +10805,10 @@ fun bootstrapLlvmEmitFunction(
                 )
             } else if (found >= 0) {
                 val foundClass = program.classes[found]
-                // The high bit distinguishes a known size from a class symbol.
-                val layout = if (foundClass.size < 2147483648) 2147483648 + foundClass.size
+                // The high bit distinguishes a known size from a class symbol, and the next one says that the stores below
+                // fill the instance.
+                val layout = if (bootstrapLlvmObjectFilled(foundClass, instruction)) 3221225472 + foundClass.size
+                    else if (foundClass.size < 1073741824) 2147483648 + foundClass.size
                     else bootstrapLlvmStableClassId(instruction.text)
                 bootstrapLlvmCallNamed(
                     backend, "abla_object_create",

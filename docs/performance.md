@@ -1340,6 +1340,29 @@ end's instructions 1.7%. The event server's JSON and plaintext requests took
 the front end. `tools/test-exact-roots.sh` runs each case with a collection at
 every safe point.
 
+## Constructors that fill their object (2026-12-30)
+
+A new instance was cleared before its constructor stored its fields, so most of its
+words were written twice, and an instance over 64 bytes was cleared by a call of
+`memset`. The compiler now tells the runtime when the field stores that follow the
+allocation cover the instance: every field has a constructor argument, and the
+fields lie next to each other from the header to the instance's size. The runtime
+then clears two words only: the overflow word (extension fields) and the last word,
+which can end in padding after the bools. Any other instance is cleared whole.
+
+No collection can see the object in between. The stores follow the allocation
+directly, and none of them allocates or reaches a safe point; another thread's
+collection waits until this one is at a safe point; and a sweep reads the block's
+header, not its contents.
+
+Against the compiler it was branched from, on one E-core over eight code layouts: a
+loop over a function that returns a failing `Result` with a text took 13.2% ± 2.3
+fewer user cycles, the event server's JSON and plaintext requests 3.4% ± 0.8 fewer,
+and a loop over a class of two ints showed no difference. The compiler's own front
+end ran 0.2% fewer instructions, and its code grew by 1 KB.
+`tools/test-object-layout.sh` makes objects of every field kind over memory filled
+with two patterns and compares every byte.
+
 ## Typed instance layout (2026-10-27)
 
 A class instance held each declared field as a 32-byte slot (the field's
