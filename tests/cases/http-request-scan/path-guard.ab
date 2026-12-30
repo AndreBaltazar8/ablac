@@ -1,0 +1,40 @@
+// Both inputs end at the last mapped byte, including the no-slash case.
+// Adopt the views while their trailing zeros are still accessible.
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/http"
+import "abla/text"
+
+trusted noescape extern:"c" fun mmap(address: int, length: int, protection: int, flags: int, descriptor: int, offset: int): int
+trusted noescape extern:"c" fun munmap(address: int, length: int): int
+
+private trusted fun check(pattern: string, path: string, name: string, value: string): bool {
+    val base = mmap(0, 262144, 3, 34, -1, 0)
+    if (base == -1) return false
+    val p = base + 65536 - pattern.size
+    val q = base + 196608 - path.size
+    ablaUnsafeCopyMemory(p, ablaUnsafeStringAddress(pattern), pattern.size)
+    ablaUnsafeCopyMemory(q, ablaUnsafeStringAddress(path), path.size)
+    val left = ablaUnsafeAdoptString(nativePointerFromAddress(p), pattern.size)
+    val right = ablaUnsafeAdoptString(nativePointerFromAddress(q), path.size)
+    if (munmap(base + 65536, 65536) != 0 || munmap(base + 196608, 65536) != 0) return false
+    val hit = httpMatchPath(left, right)
+    val ok = hit.matched && hit.names.size == 1 && hit.values.size == 1 &&
+        hit.names[0] == name && hit.values[0] == value
+    munmap(base, 65536)
+    munmap(base + 131072, 65536)
+    ok
+}
+
+fun main: int {
+    for (n in 0 until 10) {
+        for (m in 0 until 10) {
+            val name = "n".repeat(n)
+            val value = "v".repeat(m)
+            for (tail in ["", "/", "/x", "/longer-than-a-word"]) {
+                if (!check("/:$name$tail", "/$value$tail", name, value)) return 1
+            }
+        }
+    }
+    0
+}

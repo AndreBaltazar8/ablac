@@ -9,6 +9,10 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out="$root/build/http-request-scan"
 mkdir -p "$out"
 cd "$root"
+if [[ $(uname -s) == Linux ]]; then
+    "$compiler" build tests/cases/http-request-scan/path-guard.ab -o "$out/path-guard" --no-cache
+    "$out/path-guard"
+fi
 for mode in interp jit; do
     if [[ $mode == interp ]]; then
         ABLA_COMPILE_EVAL=$mode "$compiler" build tests/cases/http-request-scan/main.ab \
