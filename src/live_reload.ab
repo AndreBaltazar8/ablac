@@ -1,3 +1,7 @@
+import "abla/sys/linux"
+import "ct_failure.ab"
+import "codegen_units.ab"
+import "llvm_queries.ab"
 import "abla/sys/linux/fs"
 // The compiler's side of `ablac run --live` (docs/design/live-jit.md): `ablac_live_reload`, which a
 // live program reaches through abla/live (`ablaLiveHost()` is its address, the base module's
@@ -206,7 +210,86 @@ private fun bootstrapLiveKeepGeneration(): void {
     for (name in bootstrapLiveDefinedNames) bootstrapLiveKeptNames.set(name, "$name.kept$bootstrapLiveKeptCount")
 }
 
-trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string): LlvmOrcGeneration {
+private noescape extern:"c" fun LLVMCreateMemoryBufferWithMemoryRangeCopy(data: cstring, length: int, name: cstring): i64*
+
+// The four-child peak on a 60k instruction program is about 45 MiB of extra
+// physical memory. Leave headroom for bigger parts and for the running program.
+private fun bootstrapRunWorkers(): int {
+    val limit = bootstrapCodegenUnitCount()
+    val cores = bootstrapCodegenHostCores()
+    if (cores < 2) return 1
+    val capacity = if (cores < 4) cores else 4
+    val ceiling = if (limit < capacity) limit else capacity
+    val requested = bootstrapCodegenEnvironmentCount("ABLA_CODEGEN_JOBS", 0)
+    val jobs = if (requested > 0 && requested < ceiling) requested else ceiling
+    if (jobs < 2) return 1
+    for (line in Path("/proc/meminfo").readText().split("\n")) {
+        if (line.startsWith("MemAvailable:")) {
+            for (word in line.split(" ")) {
+                val kb = bootstrapCodegenDigits(word)
+                if (kb >= 0) {
+                    if (kb < 262144) return 1
+                    if (kb < 524288 && jobs > 2) return 2
+                    return jobs
+                }
+            }
+        }
+    }
+    1
+}
+
+private fun bootstrapRunTraceFallback(reason: string): void {
+    val trace = linuxEnvironment("ABLA_CODEGEN_UNITS_TRACE")
+    if (trace.found && trace.value == "1") {
+        linuxPrintStandardError("codegen units: falling back to LLJIT ($reason)\n")
+    }
+}
+
+private trusted fun bootstrapRunFallback(var session: LlvmOrcSession, context: i64*, module: i64*,
+    reason: string): LlvmOrcGeneration {
+    bootstrapRunTraceFallback(reason)
+    session.addModule(context, module, "")
+}
+
+// Only the first generation of a static split-runtime run can use this route.
+// Never publish individual parts. Each attempt owns a fresh scratch directory,
+// and the run cache captures the one linked object through the usual lookup.
+private trusted fun bootstrapRunParts(var session: LlvmOrcSession, module: i64*, context: i64*,
+    directory: string, workers: int): LlvmOrcGeneration {
+    val path = "$directory/joined.o"
+    var noReport: BootstrapCtFailure? = null
+    // An alias stays with its definition (bootstrapCodegenUnitStrip). Unit zero holds the data.
+    // Neither promotion nor planning removes definitions. Until the complete
+    // object is in hand, the original module can still go directly to LLJIT.
+    val counts = bootstrapWriteCodegenUnits(module, path, false, noReport, workers)
+    if (counts.size == 0) return bootstrapRunFallback(session, context, module, "bitcode or plan write")
+    val units = bootstrapGenerateCodegenUnits("native-run", bootstrapLlvmHostTriple(), path,
+        BootstrapCodegenUnitPlaces("", "${linuxProcessId()}"), counts, noReport)
+    if (units.status != 0) return bootstrapRunFallback(session, context, module, "worker status ${units.status}")
+    // A fatal write error in lld must not take the running compiler with it.
+    val link = linuxCommand("/proc/self/exe")
+    link.argument("--llvm-tool")
+    link.argument("native-run-link")
+    link.argument("${linuxProcessId()}")
+    link.argument("-r")
+    link.argument("-o")
+    link.argument(path)
+    for (file in units.parts) link.argument(file)
+    link.errors("/dev/null")
+    val status = link.run()
+    if (status != 0) return bootstrapRunFallback(session, context, module, "link status $status")
+    val joined = Path(path).readTextResult()
+    if (!joined.succeeded || joined.text.size == 0 || joined.text.size != Path(path).info().size) {
+        return bootstrapRunFallback(session, context, module, "object read")
+    }
+    val buffer = LLVMCreateMemoryBufferWithMemoryRangeCopy(joined.text, joined.text.size, "program.o")
+    if (pointerIsNull(buffer)) return bootstrapRunFallback(session, context, module, "object buffer")
+    LLVMDisposeModule(module)
+    LLVMContextDispose(context)
+    session.addObjectBuffer(buffer)
+}
+
+trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string, splitRuntime: bool = false): LlvmOrcGeneration {
     val context = bootstrapLlvmHeldContext
     val module = bootstrapLlvmHeldModule
     bootstrapRunRenameEmutls(module)
@@ -242,6 +325,37 @@ trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string): Ll
     }
     bootstrapLlvmHeldContext = nativeNullPointer()
     bootstrapLlvmHeldModule = nativeNullPointer()
+    // Below 20k instructions starting child compilers can cost as much as code generation.
+    // Watch, REPL and later live generations always use the in-session module.
+    if (splitRuntime && fast && bootstrapRunMachineInstalled && bootstrapHostTargetName() == "x86_64-linux" &&
+        bootstrapCodegenModuleSize(module, 20000) >= 20000) {
+        val workers = bootstrapRunWorkers()
+        val directory = Path(bootstrapCacheDirectory()).child("run-scratch")
+        if (workers > 1 && linuxProcessId() != 1) {
+            if (!directory.createDirectories()) return bootstrapRunFallback(session, context, module, "scratch directory")
+            val path = directory.child(bootstrapScratchPrefix + "orc").text
+            bootstrapRemoveBuildTemporaries(path)
+            val scratch = bootstrapOpenBuildScratch(path)
+            if (scratch.directory != "") {
+                // In its own process group, the ordinary scratch waiter also runs
+                // after Ctrl-C, a fatal LLVM write error or SIGKILL of the compiler.
+                val marker = Path(scratch.directory).child(BOOTSTRAP_BUILD_SCRATCH_LOCK)
+                val waiter = linuxStartConfiguredProcess(scratch.directory,
+                    ["/proc/self/exe", "--scratch-cleanup", "${marker.info().inode}"]).process
+                if (waiter > 0) {
+                    defer {
+                        bootstrapCloseBuildScratch(scratch)
+                        val _waited = linuxWaitProcess(waiter)
+                    }
+                    return bootstrapRunParts(session, module, context, scratch.directory, workers)
+                }
+                bootstrapCloseBuildScratch(scratch)
+                bootstrapRunTraceFallback("cleanup process start")
+            } else {
+                bootstrapRunTraceFallback("scratch lock")
+            }
+        }
+    }
     session.addModule(context, module, if (fast) "" else passes)
 }
 

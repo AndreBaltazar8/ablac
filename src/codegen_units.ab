@@ -324,14 +324,17 @@ trusted fun bootstrapCodegenNameConstants(module: i64*): void {
 /** Gives every function, global variable and alias with local linkage (internal or
  *  private) a hidden external name, `__abla_unit.<name>`, so a unit can name
  *  what another defines. Hidden symbols stay inside the one image the units
- *  are linked into. */
-trusted fun bootstrapCodegenUnitPromote(module: i64*, stableConstants: bool = true): void {
+ *  are linked into. A run plan can leave a function private when every use
+ *  is a direct instruction in its own part. */
+trusted fun bootstrapCodegenUnitPromote(module: i64*, stableConstants: bool = true, local: Map<int, bool>? = null): void {
     if (stableConstants) bootstrapCodegenNameConstants(module)
     var anonymous = 0
     var function = LLVMGetFirstFunction(module)
     while (!pointerIsNull(function)) {
         if (LLVMIsDeclaration(function) == i32(0)) {
-            anonymous = bootstrapCodegenPromoteValue(function, anonymous)
+            if (local == null || !(local.get(nativePointerAddress(function)) ?? false)) {
+                anonymous = bootstrapCodegenPromoteValue(function, anonymous)
+            }
         }
         function = LLVMGetNextFunction(function)
     }
@@ -604,6 +607,7 @@ class BootstrapCodegenChild(val process: int, val unit: int = -1, val report: in
 trusted fun bootstrapCodegenStartUnit(arguments: array<string>, var failure: BootstrapCtFailure?): BootstrapCodegenChild {
     val child = linuxCommand("/proc/self/exe")
     for (argument in arguments) child.argument(argument)
+    if (arguments[1] == "native-run") child.errors("/dev/null")
     if (failure == null) return BootstrapCodegenChild(child.start().process)
     val unit = bootstrapCodegenDigits(arguments[5])
     val pipeline = linuxPipelineStart([child], false, true, false)
@@ -855,19 +859,123 @@ trusted fun bootstrapCodegenCollectFunctionUsers(value: i64*, var functions: Map
     true
 }
 
+// A run miss publishes only the joined object. Unlike the independent AOT cache entries,
+// its parts can move on each edit. Keep direct references in one section where possible:
+// each call across a boundary costs a relocation on every subsequent cache hit.
+private trusted fun bootstrapRunUnitPlan(module: i64*, units: int, var local: Map<int, bool>): array<int> {
+    val index: Map<int, int> = Map()
+    val functions: array<int> = []
+    val weights: array<int> = []
+    val edges: array<array<int>> = []
+    val callers: array<array<int>> = []
+    var total = 0
+    var function = LLVMGetFirstFunction(module)
+    while (!pointerIsNull(function)) {
+        if (LLVMIsDeclaration(function) == 0) {
+            val address = nativePointerAddress(function)
+            index.set(address, functions.size)
+            functions.append(address)
+            // Allow for the fixed cost of starting a function too.
+            val weight = 10 + bootstrapCodegenFunctionSize(function)
+            weights.append(weight)
+            total = total + weight
+            edges.append([])
+            callers.append([])
+        }
+        function = LLVMGetNextFunction(function)
+    }
+    val plan: array<int> = []
+    val load: array<int> = [0]
+    val hits: array<int> = [0]
+    while (load.size <= units) {
+        load.append(0)
+        hits.append(0)
+    }
+    var unit = 1
+    var i = 0
+    while (i < functions.size) {
+        plan.append(unit)
+        load[unit] = load[unit] + weights[i]
+        if (load[unit] >= total / units && unit < units) unit = unit + 1
+        var use = LLVMGetFirstUse(nativePointerFromAddress(functions[i]))
+        var direct = true
+        while (!pointerIsNull(use)) {
+            val user = LLVMGetUser(use)
+            val caller = if (pointerIsNull(LLVMIsAInstruction(user))) -1
+                else index.get(nativePointerAddress(LLVMGetBasicBlockParent(LLVMGetInstructionParent(user)))) ?? -1
+            // A table, alias or constant expression may reference this from any unit.
+            if (caller < 0) direct = false
+            else if (caller != i) {
+                edges[i].append(caller)
+                callers[i].append(caller)
+                edges[caller].append(i)
+            }
+            use = LLVMGetNextUse(use)
+        }
+        if (direct) local.set(functions[i], true)
+        i = i + 1
+    }
+    // Move only for a strict reduction in crossing edges. Bound both the work and the load imbalance.
+    var pass = 0
+    while (pass < 12) {
+        var changed = false
+        var k = 0
+        while (k < functions.size) {
+            i = if (pass % 2 == 0) functions.size - k - 1 else k
+            for (j in edges[i]) hits[plan[j]] = hits[plan[j]] + 1
+            val old = plan[i]
+            var best = old
+            unit = 1
+            while (unit <= units) {
+                if (load[unit] + weights[i] <= total * 108 / (100 * units) && hits[unit] > hits[best]) best = unit
+                unit = unit + 1
+            }
+            unit = 1
+            while (unit <= units) {
+                hits[unit] = 0
+                unit = unit + 1
+            }
+            if (best != old) {
+                load[old] = load[old] - weights[i]
+                load[best] = load[best] + weights[i]
+                plan[i] = best
+                changed = true
+            }
+            k = k + 1
+        }
+        if (!changed) break
+        pass = pass + 1
+    }
+    i = 0
+    while (i < functions.size) {
+        for (j in callers[i]) {
+            if (plan[i] != plan[j]) local.set(functions[i], false)
+        }
+        i = i + 1
+    }
+    plan
+}
+
 /** Writes the module and its plan for the unit children: the counts of functions per unit (unit 0 also counting the
  *  data). With `sessionThreadLocals` (a compile-time generation, whose thread-local users bootstrapCodegenThreadLocalUsers
  *  found supported), the functions that use a thread-local global go to one more unit, past the last
  *  (bootstrapCodegenUnitCount() + 1), which no child generates: the caller cuts it out with bootstrapCodegenUnitStrip
  *  (threadLocals 2) and adds it as IR; its count is the last of the counts. */
 trusted fun bootstrapWriteCodegenUnits(module: i64*, objectPath: string, sessionThreadLocals: bool,
-    var failure: BootstrapCtFailure?): array<int> {
-    bootstrapCodegenUnitPromote(module)
-    val units = bootstrapCodegenUnitCount()
+    var failure: BootstrapCtFailure?, runUnits: int = 0): array<int> {
+    val units = if (runUnits > 0) runUnits else bootstrapCodegenUnitCount()
+    val assigned = if (runUnits > 0) {
+        val local: Map<int, bool> = Map()
+        val plan = bootstrapRunUnitPlan(module, units, local)
+        bootstrapCodegenUnitPromote(module, true, local)
+        plan
+    } else {
+        bootstrapCodegenUnitPromote(module)
+        bootstrapCodegenUnitPlan(module, units)
+    }
     val counts: array<int> = [1]
     while (counts.size <= units) counts.append(0)
     if (sessionThreadLocals) counts.append(0)
-    val assigned = bootstrapCodegenUnitPlan(module, units)
     if (sessionThreadLocals) {
         val users = bootstrapCodegenThreadLocalUsers(module).functions
         var defined = 0
@@ -885,7 +993,16 @@ trusted fun bootstrapWriteCodegenUnits(module: i64*, objectPath: string, session
         plan = "$plan$unit\n"
         counts[unit] = counts[unit] + 1
     }
-    if (LLVMWriteBitcodeToFile(module, "$objectPath.units.bc") != i32(0)) {
+    if (runUnits > 0) {
+        // LLVM file streams can terminate the compiler on a delayed ENOSPC. Keep the
+        // buffer alive through a checked write so the session can still use the module.
+        val buffer = LLVMWriteBitcodeToMemoryBuffer(module)
+        if (pointerIsNull(buffer)) return []
+        val result = bootstrapCtWriteRecord("$objectPath.units.bc", "",
+            nativePointerAddress(LLVMGetBufferStart(buffer)), LLVMGetBufferSize(buffer))
+        LLVMDisposeMemoryBuffer(buffer)
+        if (result != 0) return []
+    } else if (LLVMWriteBitcodeToFile(module, "$objectPath.units.bc") != i32(0)) {
         bootstrapCtRecordFailure(failure, "bitcode write", 145)
         return []
     }
@@ -1062,7 +1179,8 @@ fun bootstrapGenerateCodegenUnits(
         unit = unit + 1
     }
     val count = parts.size
-    val jobs = bootstrapCodegenJobs(count)
+    // The run plan already capped its number of parts by the workers available.
+    val jobs = if (kind == "native-run") units else bootstrapCodegenJobs(count)
     if (status == 0) status = bootstrapCodegenRunUnits(commands, jobs, failure)
     if (status == 0 && cached) status = bootstrapCodegenTestBarrier()
     Path(bitcodePath).remove()

@@ -346,6 +346,9 @@ fun bootstrapInProcessEmitterOn(): bool {
 fun bootstrapNoInProcessLinker(arguments: string, errors: string): int = -1
 var bootstrapInProcessLinker: (string, string) -> int = bootstrapNoInProcessLinker
 var bootstrapInProcessLinkerInstalled: bool = false
+fun bootstrapNoRunMachine(module: i64*, machine: i64*): int = -1
+var bootstrapRunMachine: (i64*, i64*) -> int = bootstrapNoRunMachine
+var bootstrapRunMachineInstalled = false
 
 fun bootstrapLinkerProgram(command: LinuxCommand): string {
     if (command.arguments.size == 0) return ""
@@ -2382,10 +2385,11 @@ trusted fun bootstrapEmitCodegenUnit(
     if (status == 0) {
         val features = if (threaded) BOOTSTRAP_WASM_THREAD_FEATURES else ""
         machine = if (wasm) LLVMCreateTargetMachine(target.load(), triple, "", features, 0, 1, 0)
-            else if (jit) LLVMCreateTargetMachine(target.load(), triple, llvmHostCpuName(), llvmHostCpuFeatures(), 2, 2, 0)
+            else if (jit || kind == "native-run") LLVMCreateTargetMachine(target.load(), triple, llvmHostCpuName(), llvmHostCpuFeatures(), 2, 2, 0)
             else LLVMCreateTargetMachine(target.load(), triple, "generic", llvmAotHostedFeatures(nativeCString(triple)), 0, 2, 0)
         if (pointerIsNull(machine)) status = 166
         else if (!wasm) LLVMSetTargetMachineGlobalISel(machine, 0)
+        if (status == 0 && kind == "native-run" && bootstrapRunMachine(module, machine) != 0) status = 166
     }
     if (status == 0) {
         layout = LLVMCreateTargetDataLayout(machine)
@@ -2929,6 +2933,7 @@ fun bootstrapTemporaryOwner(name: string, start: int): int {
 class BootstrapBuildScratch(val directory: string, val lock: FileLock)
 
 // The file that says the directory's build is running: never one of the build's files (they all start with the output's name).
+val bootstrapScratchPrefix = ".abla-scratch-"
 val BOOTSTRAP_BUILD_SCRATCH_LOCK = ".lock"
 
 // Whether `lock`'s descriptor is still the file at `path` (not one that was removed, or replaced, before it was held).
@@ -7535,8 +7540,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                     else if (aarch64Linux) bootstrapStaticLibcDataAarch64() else bootstrapStaticLibcData()
                 if (!Path(dataPath).writeText(libcData + lldStub +
                     (if (lldObject != "" || riscv64Linux) "" else if (aarch64Linux)
-                        ".text\n.globl abla_release_collector\n.type abla_release_collector,%function\nabla_release_collector:\nmov x0, #0\nret\n"
-                    else ".text\n.globl abla_release_collector\n.type abla_release_collector,@function\nabla_release_collector:\nxorq %rax, %rax\nret\n"))) {
+                        ".text\n.globl abla_run_machine\nabla_run_machine:\n.globl abla_release_collector\n.type abla_release_collector,%function\nabla_release_collector:\nmov x0, #0\nret\n"
+                    else ".text\n.globl abla_run_machine\nabla_run_machine:\n.globl abla_release_collector\n.type abla_release_collector,@function\nabla_release_collector:\nxorq %rax, %rax\nret\n"))) {
                     linuxPrintStandardError("cannot write $dataPath\n")
                     status = 145
                 }

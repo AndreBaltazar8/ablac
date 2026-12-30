@@ -86,4 +86,112 @@ sed "s/i < 50/i < $edits/;s/result == 67/result == $((edits+17))/" tests/cases/l
     { tail -n 10 "$work/result" "$work/log"; exit 1; }
 require_split "$work/log"
 grep -q "worker $((edits+17)) drops 1" "$work/result"
+# A static run miss large enough to exercise separate objects. The HTTP code
+# must be reachable but never actually bind a socket. getpid also exists in
+# the host, whose positive answer would break both initializers.
+{
+    echo 'import "abla/process"'
+    echo 'import "abla/io"'
+    sed -n "1,/^}/p" tests/cases/thread-local-image/main.ab
+    sed 's/fun main: int/fun serve: int/' examples/event-http-server.ab
+    cat <<'AB'
+extern:"c" fun getpid(): i32
+@export("getpid")
+fun localPid(): i32 = -13
+fun mark(x: int): int {
+    println(x)
+    x
+}
+val first = mark(tick() - 5 - int(getpid()))
+val second = mark(first + tick() + 5)
+fun leaf(x: int): int {
+    if (x == 24) panic("expected")
+    0
+}
+fun relay(x: int): int = leaf(x)
+fun main: int = if (processArgumentCount() == 999) serve() else relay(second)
+AB
+} >"$work/parts.ab"
+site=$(grep -n 'panic("expected")' "$work/parts.ab" | cut -d: -f1)
+cores=$(nproc || echo 1)
+free_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+for units in 1 4; do
+    for trace in stored hit; do
+        status=0
+        ABLA_CODEGEN_UNITS=$units ABLA_CODEGEN_JOBS=$units ABLA_CODEGEN_UNITS_TRACE=1 \
+            ABLA_CACHE_DIR="$work/parts-$units" "$compiler" run --fast --offline "$work/parts.ab" \
+            >"$work/result" 2>"$work/log" || status=$?
+        if [[ $status != 101 || $(cat "$work/result") != $'13\n24' ]]; then
+            cat "$work/result" "$work/log" >&2
+            exit 1
+        fi
+        require_split "$work/log"
+        grep -Fq "[jit-cache] $trace " "$work/log"
+        grep -Fxq 'panic: expected' "$work/log"
+        grep -F "parts.ab:$site:" "$work/log" >"$work/site"
+        if [[ $units == 4 && $trace == stored ]] && ((cores >= 2 && free_kib >= 262144)); then
+            grep -q '[234] units and the data.*(native-run)' "$work/log"
+        elif grep -q '(native-run)' "$work/log"; then
+            exit 1
+        fi
+        if [[ $units == 1 ]]; then cp "$work/site" "$work/baseline"; else cmp "$work/baseline" "$work/site"; fi
+    done
+done
+# The compiler still owns a usable module until the joined object is complete.
+# A worker failure must look like an ordinary serial run, including TLS, the
+# program's own getpid and the application panic. No trace in normal stderr.
+if ((cores >= 2 && free_kib >= 262144)); then
+    (
+        unset ABLA_JIT_CACHE_TRACE ABLA_LIVE_TRACE ABLA_CODEGEN_UNITS_TRACE
+        export ABLA_CODEGEN_UNITS=2 ABLA_CODEGEN_JOBS=2
+        check_fallback() {
+            local status=$1
+            if [[ $status != 101 ]] || ! cmp "$work/result" "$work/fallback.out" ||
+                ! cmp "$work/expected.err" "$work/fallback.err"; then
+                cat "$work/fallback.out" "$work/fallback.err" >&2
+                exit 1
+            fi
+            [[ -z $(find "$ABLA_CACHE_DIR/run-scratch" -mindepth 1 -print -quit) ]]
+        }
+        { echo 'panic: expected'; cat "$work/baseline"; } >"$work/expected.err"
+        export ABLA_CACHE_DIR="$work/killed"
+        "$compiler" run --fast --offline "$work/parts.ab" >"$work/fallback.out" 2>"$work/fallback.err" &
+        parent=$!
+        killed=
+        while [[ -r /proc/$parent/task/$parent/children && ! $killed ]]; do
+            for child in $(cat "/proc/$parent/task/$parent/children" 2>/dev/null); do
+                if grep -qa -- --codegen-unit "/proc/$child/cmdline" 2>/dev/null && kill -KILL "$child"; then
+                    killed=$child
+                    break
+                fi
+            done
+            sleep .01
+        done
+        status=0
+        wait "$parent" || status=$?
+        [[ $killed && ! -d /proc/$killed ]]
+        check_fallback "$status"
+
+        # Locate writes and forks from this invocation, without depending on
+        # how many the driver performs before reaching the run plan.
+        if command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null; then
+            export ABLA_CACHE_DIR="$work/count"
+            status=0
+            strace -qq -y -e trace=fork,write -o "$work/calls" -- "$compiler" run --fast --offline "$work/parts.ab" \
+                >"$work/fallback.out" 2>"$work/fallback.err" || status=$?
+            check_fallback "$status"
+            bitcode=$(awk '/^write\(/ {n++} /^write\(.*joined.o.units.bc>/ {print n;exit}' "$work/calls")
+            worker=$(awk '/^fork\(/ {n++} /^write\(.*joined.o.units.plan>/ {print n+1;exit}' "$work/calls")
+            [[ $bitcode && $worker ]]
+            for injection in "write:error=ENOSPC:when=$bitcode" "fork:error=EAGAIN:when=$worker"; do
+                export ABLA_CACHE_DIR="$work/$injection"
+                status=0
+                strace -qq -e trace=write,fork -e "inject=$injection" -o "$work/injected" -- \
+                    "$compiler" run --fast --offline "$work/parts.ab" >"$work/fallback.out" 2>"$work/fallback.err" || status=$?
+                grep -q INJECTED "$work/injected"
+                check_fallback "$status"
+            done
+        fi
+    )
+fi
 echo "live runtime: startup, fallback, restart, rollback and $edits edits with a worker passed"

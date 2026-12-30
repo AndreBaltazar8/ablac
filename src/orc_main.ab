@@ -116,7 +116,6 @@ private class CommandScratch(
     val directory: string = "", val lock: FileLock? = null, val helper: int = -1,
     val error: int = 0, val madeBuild: string = ""
 )
-private val scratchPrefix = ".abla-scratch-"
 
 private fun scratchReason(status: int): string = FileWriteResult(false, "mkdir", 0 - status).errorMessage()
 
@@ -126,7 +125,7 @@ private fun scratchReason(status: int): string = FileWriteResult(false, "mkdir",
 private trusted fun scratchCleanup(inode: string): int {
     val directory = currentDirectory()
     val path = directory.child(".lock")
-    if (!directory.name().startsWith(scratchPrefix) || !path.exists() ||
+    if (!directory.name().startsWith(bootstrapScratchPrefix) || !path.exists() ||
         "${path.info().inode}" != inode) return 1
     // run calls the user's main in this process and may need scratch again on reload.
     // Reparent the waiter before entering main, so waitpid(-1, ...) sees only the user's children.
@@ -153,7 +152,7 @@ private trusted fun CommandScratch.finish(): void {
 }
 
 private trusted fun tryScratch(base: string, detach: bool = false): CommandScratch {
-    val name = "$scratchPrefix${linuxProcessId()}"
+    val name = "$bootstrapScratchPrefix${linuxProcessId()}"
     var index = 0
     while (index < 1000) {
         val path = Path(base).child("$name-$index")
@@ -363,7 +362,7 @@ trusted fun bootstrapRunInProcess(
     if (requested && runtime == "" && (live || repl || watch) && bootstrapLiveTracing()) {
         linuxPrintStandardError("live: unsplit fallback (unsupported mode or runtime identity mismatch)\n")
     }
-    val profile = if (runtime != "") "fast-split-3\n$bootstrapSplitHostDigest\n$bootstrapSplitObjectDigest"
+    val profile = if (runtime != "") "fast-split-4\n$bootstrapSplitHostDigest\n$bootstrapSplitObjectDigest"
         else if (fast) "globaldce,$passes\ncodegen:optnone" else passes
     val key = jitRunKey(sourcePath, if (repl) "$profile\nrepl" else if (live) "$profile\nlive" else profile)
     val session = llvmOrcCreateSession()
@@ -426,7 +425,7 @@ trusted fun bootstrapRunInProcess(
         }
         if (status == 0) {
             // The session owns the held module from here on.
-            generation = bootstrapRunAddHeld(session, passes)
+            generation = bootstrapRunAddHeld(session, passes, runtime != "")
             status = generation.status
             if (status == 0 && live) bootstrapLiveBegin(session, sourcePath, passes)
         }
@@ -798,8 +797,8 @@ private fun testPanicReport(output: string, source: string, entry: string, tail:
     }
 }
 
-private trusted fun testWatchParent(parent: int): bool =
-    parent > 0 && (ablaHostIsMacOS() || linuxSyscall2(157, 1, signalHangup) == 0) && linuxSyscall0(110) == parent
+private trusted fun watchCompilerParent(parent: int, signal: int = signalHangup): bool =
+    parent > 0 && (ablaHostIsMacOS() || linuxSyscall2(157, 1, signal) == 0) && linuxSyscall0(110) == parent
 
 // A timed test has a single-threaded supervisor. It leaves the terminal's
 // session without changing its foreground group or the inherited stdio.
@@ -821,7 +820,7 @@ private trusted fun testSupervisor(): int {
     bootstrapOrcBalanced = linuxArgument(6) == "o1"
     if (parent <= 0 || timeout <= 0) return 2
     val signals = watchSignals([signalHangup, signalInterrupt, signalTerminate])
-    if (!signals.started || !testWatchParent(parent) || linuxSyscall0(112) < 0) {
+    if (!signals.started || !watchCompilerParent(parent) || linuxSyscall0(112) < 0) {
         linuxPrintStandardError("ablac test: could not isolate timed test $source\n")
         return 2
     }
@@ -2051,7 +2050,7 @@ fun main: int {
     // A timed watch runs this compiler as its child. A signal directed
     // just at the watcher must reach the running test as well.
     if (argument0 == "--watched-test" && (ablaHostIsMacOS() || bootstrapHostTargetName().endsWith("-linux"))) {
-        if (!testWatchParent(argument1.parseDigits() ?? 0)) return 2
+        if (!watchCompilerParent(argument1.parseDigits() ?? 0)) return 2
         bootstrapCommandOffset += 1
         return bootstrapOrcTest(argumentCount - 1)
     }
@@ -2107,6 +2106,10 @@ fun main: int {
         status = bootstrapSeedStandardLibraryDiscovery()
     }
     if (argumentCount == 9 && argument0 == "--codegen-unit") {
+        // Run workers cannot outlive their compiler. Arm SIGKILL before the
+        // parent check so even a death during exec is observed.
+        if (argument1 == "native-run" && (bootstrapHostTargetName() != "x86_64-linux" ||
+            !watchCompilerParent(bootstrapCodegenDigits(bootstrapArgument(8)), 9))) return 1
         status = bootstrapEmitCodegenUnit(
             argument1,
             bootstrapArgument(2),
@@ -2121,12 +2124,16 @@ fun main: int {
     if (argumentCount >= 2 && argument0 == "--llvm-tool") {
         // opt or llc of this compiler (the static one carries them: the cross targets' code generation without LLVM's tools), the tool's arguments after its name.
         var packed = ""
-        var position = 2
+        val runLink = argument1 == "native-run-link"
+        if (runLink && (bootstrapHostTargetName() != "x86_64-linux" || argumentCount < 4 ||
+            !watchCompilerParent(bootstrapCodegenDigits(bootstrapArgument(2)), 9))) return 1
+        val start = if (runLink) 3 else 2
+        var position = start
         while (position < argumentCount) {
-            packed = if (position == 2) bootstrapArgument(position) else "$packed\n${bootstrapArgument(position)}"
+            packed = if (position == start) bootstrapArgument(position) else "$packed\n${bootstrapArgument(position)}"
             position = position + 1
         }
-        status = bootstrapInProcessTool(argument1, packed)
+        status = bootstrapInProcessTool(if (runLink) "ld.lld" else argument1, packed)
         if (status < 0) {
             linuxPrintStandardError("ablac: this compiler carries no $argument1\n")
             status = 127
