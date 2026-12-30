@@ -11,7 +11,16 @@ let client
 createInterface({input: server.stdout}).on('line', line => {
     if (line === 'queued') {
         // Keep the first response blocked until the clock has started.
-        setTimeout(() => client.resume(), 20)
+        // Read one body worth of bytes (the head counts too), then pause.
+        // A client left flowing can drain the entire second response in one pass.
+        setTimeout(() => {
+            let received = 0
+            client.on('data', chunk => {
+                received += chunk.length
+                if (received >= 1500000) client.pause()
+            })
+            client.resume()
+        }, 20)
         return
     }
     if (!line.startsWith('listening ')) throw Error(line)
