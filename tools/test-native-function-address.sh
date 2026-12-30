@@ -106,7 +106,33 @@ EOF
         echo "native function address imports: accepted invalid $invalid operand" >&2
         exit 1
     fi
-    grep -qF 'error[E_IR_EMISSION]' "$imports_directory/invalid-$invalid.log"
+    log=$imports_directory/invalid-$invalid.log
+    grep -F 'error[E_SEMANTIC]: `nativeFunctionAddress` needs a named top-level function' "$log" >/dev/null
+    grep -F 'i32, u32, int (i64), u64, f32 or f64' "$log" >/dev/null
+    grep -F "invalid-$invalid.ab:5:" "$log" >/dev/null
+    if grep -F 'error[E_IR_' "$log"; then exit 1; fi
+done
+
+# Catch invalid callback types in analysis too, before any backend runs.
+cat > "$imports_directory/pointer.ab" <<'ABLA'
+import "abla/unsafe/native/function-address"
+fun compare(left: i64*, right: i64*): i32 = i32(0)
+trusted fun main: int = nativeFunctionAddress(compare)
+ABLA
+for mode in check fast release; do
+    case $mode in
+        check) args=(check) ;;
+        fast) args=(build --fast) ;;
+        release) args=(build) ;;
+    esac
+    log=$imports_directory/pointer-$mode.log
+    if "$compiler" "${args[@]}" "$imports_directory/pointer.ab" >"$log" 2>&1; then
+        echo "native function address: accepted pointer parameters in $mode" >&2
+        exit 1
+    fi
+    grep -F 'error[E_SEMANTIC]: `nativeFunctionAddress` needs a named top-level function' "$log" >/dev/null
+    grep -F 'pointer.ab:3:25' "$log" >/dev/null
+    [[ $(grep -c '^error\[' "$log") == 1 ]] || { cat "$log" >&2; exit 1; }
 done
 cat > "$imports_directory/missing.ab" <<'ABLA'
 fun probe(): i32 = i32(42)

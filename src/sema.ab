@@ -2242,6 +2242,37 @@ fun bootstrapTypeConstructorWord(word: string): bool =
     word == "Shared" || word == "Weak" || word == "Mutex" || word == "Cell" || word == "Map" || word == "Generator" || word == "Task" ||
     word == "Thread"
 
+fun bootstrapExportScalarTypeValid(type: string): bool =
+    type == "bool" || type == "i8" || type == "u8" ||
+    type == "char" || type == "i16" || type == "u16" ||
+    type == "i32" || type == "u32" || type == "i64" || type == "u64" ||
+    type == "f32" || type == "f64"
+
+fun bootstrapExportRuntimeType(
+    declarations: array<BootstrapDeclaration>,
+    type: string
+): string {
+    val normalized = bootstrapNormalizeType(type)
+    val underlying = bootstrapScalarTypeUnderlying(
+        declarations, normalized
+    )
+    if (underlying == "") normalized else underlying
+}
+
+// The C adapter passes scalar values only. Keep the semantic check and the
+// lowering backstop on the same predicate, including named scalar types.
+fun bootstrapNativeAddressable(declarations: array<BootstrapDeclaration>, index: int, name: string): bool {
+    if (index < 0) return false
+    val target = declarations[index]
+    if (target.extensionOwner != "" || target.kind != "fun" || target.name != name) return false
+    if (target.resultType != "void" &&
+        !bootstrapExportScalarTypeValid(bootstrapExportRuntimeType(declarations, target.resultType))) return false
+    for (type in target.parameterTypes) {
+        if (!bootstrapExportScalarTypeValid(bootstrapExportRuntimeType(declarations, type))) return false
+    }
+    true
+}
+
 fun bootstrapScalarTypeUnderlyingValid(type: string): bool =
     type == "bool" || type == "char" ||
     type == "i8" || type == "u8" ||
@@ -23140,6 +23171,18 @@ fun bootstrapInferCall(
     val externalLibrary = if (localCallable) "" else analyzer.functionExternalLibrary(
         expression.text
     )
+    if (externalLibrary == "intrinsic" && expression.children.size == 1 &&
+        bootstrapCanonicalDeclarationHasSourceName(expression.text, "nativeFunctionAddress")) {
+        val operand = expression.children[0]
+        if (operand.kind != "identifier" || analyzer.shadowsGlobal(operand.text) ||
+            !bootstrapNativeAddressable(analyzer.declarations, analyzer.functionIndexOf(operand.text), operand.text)) {
+            analyzer.headline(
+                "`nativeFunctionAddress` needs a named top-level function with scalar parameters and a scalar or void result. " +
+                "Use bool, char, i8, u8, i16, u16, i32, u32, int (i64), u64, f32 or f64, or a named type based on one of them."
+            )
+            analyzer.failAtOffset("native.function-address", expression.begin)
+        }
+    }
     if (externalLibrary == "inline-assembly") {
         val assemblyTemplate = if (expression.children.size > 0) {
             bootstrapStaticString(expression.children[0])
