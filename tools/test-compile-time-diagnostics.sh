@@ -85,7 +85,7 @@ build_fails parse-error-before-main.ab "$log"
 
 # The source declaration, before private names and overloads get internal names.
 entry_failure() {
-    local name=$1 text=$2 phrase=$3 line=$4 mode
+    local name=$1 text=$2 phrase=$3 line=$4 mode phase
     printf '// entry\n%s\n' "$text" >"$output/$name.ab"
     for mode in check fast build; do
         local args=(build "$name.ab" -o main)
@@ -97,6 +97,10 @@ entry_failure() {
         fi
         grep -Fq 'error[E_NO_MAIN]:' "$log" && grep -Fq -- "$phrase" "$log" &&
             grep -Fq "  --> $name.ab:$line:" "$log" || fail "$mode: $name" "$log"
+        phase=Build
+        if [[ $mode == check ]]; then phase=Check; fi
+        grep -Fxq "$phase failed: 0 parser, 0 extension, 0 semantic, 1 IR, 1 total error(s)" "$log" ||
+            fail "$mode: wrong summary for $name" "$log"
     done
 }
 entry_failure overload $'fun main {}\nfun main(x: int) {}' 'Several functions' 2
@@ -107,6 +111,15 @@ entry_failure ct 'compile fun main {}' 'compile-time function' 2
 entry_failure upper 'fun Main {}' 'lowercase' 2
 entry_failure example_test 'fun example {}' 'ablac test example_test.ab' 1
 entry_failure library 'fun helper {}' '--emit object' 1
+
+for mode in check build; do
+    log=$output/library-legacy-$mode.log
+    if (cd "$output" && "$compiler" --diagnostic-format=legacy "$mode" library.ab --offline) >"$log" 2>&1; then
+        fail "$mode: accepted library in legacy mode" "$log"
+    fi
+    grep -Fxq 'LLVM compilation failed: 0 parser, 0 extension, 0 semantic, 1 IR, 1 total error(s)' "$log" ||
+        fail "$mode: changed legacy summary" "$log"
+done
 
 log=$output/no-main.log
 build_fails no-main.ab "$log"

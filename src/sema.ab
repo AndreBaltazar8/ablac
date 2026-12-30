@@ -12353,7 +12353,9 @@ class BootstrapAnalyzer(
     // other analyses must not inherit its reasons for omitting errors.
     var reportedSignatureTypes: BootstrapStringSet? = null,
     // The next effect denial can name a user call in a different file from its compile site.
-    var pendingLocation: string = ""
+    var pendingLocation: string = "",
+    // Only the retained template has const parameters. Its emitted copies contain literals.
+    var currentConstTemplate: BootstrapDeclaration? = null
 ) {
     /** functionDeclarations.find, remembering the last name: a call asks for its function's parameter count, then each
      *  parameter's type, then its library, of the same name (hashing it each time was 4% of the analysis of a JSON build). */
@@ -13436,8 +13438,11 @@ class BootstrapAnalyzer(
         } else if (code.startsWith("storage.")) {
             val label = if (code == "storage.bytes" || code == "storage.list" || code == "storage.section")
                 "E_IR_FUNCTION_VERIFICATION" else if (code == "storage.capacity") "E_STATIC_CAPACITY"
-                else if (code == "storage.word") "E_LLVM_STATIC_INITIALIZER" else "E_LLVM_INSTRUCTION_UNSUPPORTED"
-            val message = if (code == "storage.bytes") "Pass a string literal or a sum of string literals directly for static bytes."
+                else if (code == "storage.word" || code.startsWith("storage.word:")) "E_LLVM_STATIC_INITIALIZER" else "E_LLVM_INSTRUCTION_UNSUPPORTED"
+            val message = if (code.startsWith("storage.word:") || code.startsWith("storage.section-word:")) {
+                val name = code.slice(code.indexOf(":") + 1, code.size)
+                "A static word must be known at compile time. Parameter `$name` is supplied at runtime. Use a constant or initialize writable storage at runtime."
+            } else if (code == "storage.bytes") "Pass a string literal or a sum of string literals directly for static bytes."
                 else if (code == "storage.list") "Pass a nonempty array literal such as `[1]` directly for static words."
                 else if (code == "storage.alignment") "Use a constant alignment that is a power of two from 1 through 1073741824."
                 else if (code == "storage.capacity" || code == "storage.linked")
@@ -21142,6 +21147,9 @@ class BootstrapAnalyzer(
                             this.fail("ownership.mutable-borrow-default:${declaration.name}")
                         }
                     }
+                    if (parameter < declaration.parameterKinds.size && declaration.parameterKinds[parameter] == "const") {
+                        this.currentConstTemplate = declaration
+                    }
                     functionLocals.append(BootstrapSymbol(
                         declaration.parameters[parameter],
                         parameterKind,
@@ -21284,6 +21292,7 @@ class BootstrapAnalyzer(
                         "function.${declaration.name}"
                     )
                 }
+                this.currentConstTemplate = null
             }
             index = index + 1
         }
@@ -23189,6 +23198,26 @@ private fun bootstrapStorageRuntimeOperand(var analyzer: BootstrapAnalyzer, x: B
     false
 }
 
+// Walk integer arithmetic, but leave calls alone: they may supply link-time addresses.
+private fun bootstrapStorageWordParameter(var analyzer: BootstrapAnalyzer, x: BootstrapExpression): BootstrapExpression? {
+    if (x.kind == "identifier") {
+        val template = analyzer.currentConstTemplate
+        if (template != null) {
+            for (i in 0 until template.parameterKinds.size) {
+                if (template.parameterKinds[i] == "const" && template.parameters[i] == x.text) return null
+            }
+        }
+        val kind = analyzer.visibleLocalKind(x.text)
+        if (kind == "parameter" || kind == "mutable.parameter" || kind == "owned.parameter") return x
+    } else if (x.kind == "+" || x.kind == "-" || x.kind == "*" || x.kind == "unary-") {
+        for (part in x.children) {
+            val found = bootstrapStorageWordParameter(analyzer, part)
+            if (found != null) return found
+        }
+    }
+    null
+}
+
 private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: BootstrapExpression) {
     val name = bootstrapCanonicalDeclarationSourceName(call.text)
     val args = call.children
@@ -23215,6 +23244,12 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
             return
         }
         for (word in first.children) {
+            val parameter = bootstrapStorageWordParameter(analyzer, word)
+            if (parameter != null) {
+                val code = if (table) "storage.section-word" else "storage.word"
+                analyzer.failAtOffset(code + ":" + parameter.text, parameter.begin)
+                return
+            }
             if (word.kind == "member" && bootstrapStorageRuntimeOperand(analyzer, word)) {
                 analyzer.failAtOffset(if (table) "storage.section-word" else "storage.word", word.begin)
                 return

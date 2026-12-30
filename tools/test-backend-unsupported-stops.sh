@@ -2,6 +2,7 @@
 # A store after an unsupported instruction used to crash the compiler.
 # Refuse the bad argument before lowering, even with that store present.
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS # Exercise both native lowering modes, including the optimized readback.
 
 compiler=${1:-build/ablac}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -53,6 +54,46 @@ operand 'nativeStaticU32s([' 'readLine().size])' E_LLVM_STATIC_INITIALIZER 'A st
 operand 'nativeInternalSectionU32s([1], ' 's, ".data.test")' E_IR_FUNCTION_VERIFICATION 'Pass a nonempty string literal'
 operand 'nativeLinkedStaticAllocate(8, ' 's)' E_LLVM_INSTRUCTION_UNSUPPORTED 'Pass a nonempty string literal'
 operand 'nativeInternalSectionBytes("x", "cell", ".data.test", ' '3)' E_LLVM_INSTRUCTION_UNSUPPORTED 'Use a constant alignment'
+# A static table cannot take a word from its caller, even if all callers pass literals.
+word_parameter() {
+    local prefix="fun table(amount: int): int = $1" source="$output_directory/word.ab"
+    printf '%s\n' 'import "abla/unsafe/memory/raw"' "${prefix}amount$2" \
+        'fun main { table(5); table(9) }' >"$source"
+    storage_refused "$source" "$3" "2:$((${#prefix} + 1))" \
+        'A static word must be known at compile time. Parameter `amount` is supplied at runtime.'
+}
+word_parameter 'nativeStaticU32s([' '])' E_LLVM_STATIC_INITIALIZER
+word_parameter 'nativeStaticMutableU32s([5, 1 + ' '])' E_LLVM_STATIC_INITIALIZER
+word_parameter 'nativeInternalSectionU32s([' '], "words", ".words")' E_LLVM_INSTRUCTION_UNSUPPORTED
+# The exported entry can be called without specialization, so amount is a runtime input there.
+prefix='fun exported(const amount: int): int = nativeStaticU32s(['
+printf '%s\n' 'import "abla/unsafe/memory/raw"' '@export("exportedWord")' "${prefix}amount])" \
+    'fun main {}' >"$output_directory/exported.ab"
+storage_refused "$output_directory/exported.ab" E_LLVM_STATIC_INITIALIZER "3:$((${#prefix} + 1))" \
+    'A static word must be known at compile time. Parameter `amount` is supplied at runtime.'
+
+# The retained template is checked too. Only the const parameter has a known word in each copy.
+cat >"$output_directory/known.ab" <<'AB'
+import "abla/unsafe/memory/raw"
+import "abla/io"
+fun table(unused: int, const amount: int): int = nativeStaticU32s([amount])
+trusted fun word(at: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(at))
+fun main {
+    println("${word(table(0, 5))} ${word(table(0, 9))}")
+}
+AB
+"$compiler" check "$output_directory/known.ab"
+for mode in fast build run; do
+    if [[ $mode == run ]]; then
+        actual=$("$compiler" run "$output_directory/known.ab")
+    else
+        options=()
+        if [[ $mode == fast ]]; then options+=(--fast); fi
+        "$compiler" build "$output_directory/known.ab" ${options[@]+"${options[@]}"} -o "$output_directory/known"
+        actual=$("$output_directory/known")
+    fi
+    [[ $actual == '5 9' ]] || { echo "static const words ($mode): got $actual" >&2; exit 1; }
+done
 
 # Keep constant expressions and a sum of literal byte strings.
 cat >"$output_directory/constants.ab" <<'AB'
