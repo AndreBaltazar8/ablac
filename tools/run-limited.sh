@@ -84,7 +84,7 @@ else
     foreground=()
     [[ ${ABLA_RUN_LIMITED_FOREGROUND:-} == 1 ]] && foreground=(--foreground)
     unset ABLA_RUN_LIMITED_FOREGROUND
-    limited=(timeout "${foreground[@]}" \
+    limited=(timeout ${foreground[@]+"${foreground[@]}"} \
         --signal=TERM \
         --kill-after="${kill_grace_seconds}s" \
         "${wall_seconds}s" \

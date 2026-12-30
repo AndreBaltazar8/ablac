@@ -26,6 +26,38 @@ status=$?
 set -e
 [[ $status -eq 42 ]] || exit 1
 
+# The command gets exactly its arguments (none, one, several, with spaces, empty ones and glob characters), with and
+# without the foreground option. The runner is started by this test's own bash.
+check_arguments() { # foreground [argument...]
+    local foreground=$1 expected actual status=0
+    shift
+    expected=$(printf '%s:' "$#"; for argument in ${1+"$@"}; do printf '<%s>' "$argument"; done)
+    actual=$(
+        if [[ -n $foreground ]]; then export ABLA_RUN_LIMITED_FOREGROUND=1; else unset ABLA_RUN_LIMITED_FOREGROUND; fi
+        ABLA_MAX_MEMORY_MB=64 ABLA_MAX_SECONDS=10 "$BASH" "$runner" \
+            sh -c 'printf "%s:" "$#"; for argument do printf "<%s>" "$argument"; done; exit 7' sh ${1+"$@"} 2>&1
+    ) || status=$?
+    [[ $status -eq 7 && $actual == "$expected" ]] || {
+        printf '[test-run-limited] foreground=%s: expected status 7 and %s, got status %s and %s\n' \
+            "${foreground:-no}" "$expected" "$status" "$actual" >&2
+        exit 1
+    }
+}
+for foreground in '' 1; do
+    check_arguments "$foreground"
+    check_arguments "$foreground" one
+    check_arguments "$foreground" 'two words' '' '*' '?[a-z]*' ' ' '' '--foreground' '$HOME'
+    # A command with no arguments of its own, and no command at all.
+    status=0
+    ABLA_RUN_LIMITED_FOREGROUND=$foreground "$BASH" "$runner" false > /dev/null 2>&1 || status=$?
+    [[ $status -eq 1 ]] || { printf '[test-run-limited] foreground=%s: false gave status %s\n' "${foreground:-no}" "$status" >&2; exit 1; }
+    ABLA_RUN_LIMITED_FOREGROUND=$foreground "$BASH" "$runner" true ||
+        { printf '[test-run-limited] foreground=%s: true failed\n' "${foreground:-no}" >&2; exit 1; }
+    status=0
+    usage_output=$(ABLA_RUN_LIMITED_FOREGROUND=$foreground "$BASH" "$runner" 2>&1) || status=$?
+    [[ $status -eq 2 && $usage_output == usage:* ]] || { printf '[test-run-limited] no command: status %s, %s\n' "$status" "$usage_output" >&2; exit 1; }
+done
+
 nested_memory=$(
     unset ABLA_MAX_MEMORY_MB
     "$runner" bash -c '
