@@ -277,6 +277,65 @@ trusted fun bootstrapLlvmFastRuntimeLinkage(value: i64*, exported: Map<string, b
     }
 }
 
+// Pick exactly the assembly this image supplies, including when checking
+// without an LLVM context. An object for another linker can omit it.
+private fun bootstrapLlvmRuntimeAssembly(
+    triple: string, executable: bool, program: BootstrapIrProgram
+): array<string> {
+    val parts: array<string> = []
+    if (bootstrapLlvmTargetIsX8664Linux(triple)) {
+        // The host keeps its own memcpy. A shared library binds a hidden
+        // copy but never brings the executable's thread routines.
+        if (if (executable) bootstrapLlvmOwnMemoryRoutines else bootstrapLlvmLibraryRoutines) {
+            parts.append(bootstrapLlvmLinuxMemoryRoutinesAssembly())
+            parts.append(bootstrapLlvmLinuxJumpRoutinesAssembly())
+            if (executable && bootstrapLlvmFreestandingStart) parts.append(bootstrapLlvmLinuxThreadRoutinesAssembly())
+        }
+    } else if (bootstrapLlvmOwnMachORoutines && bootstrapLlvmTargetIsMacOS(triple) && !bootstrapLlvmTargetIsIOS(triple)) {
+        val arm = bootstrapLlvmMachOIsArm(triple)
+        parts.append(bootstrapLlvmMachORoutinesAssembly(arm))
+        if (!bootstrapLlvmNeedsLlvm(program)) parts.append(bootstrapLlvmMachOJumpAssembly(arm))
+    } else if (bootstrapLlvmTargetIsAarch64Linux(triple)) {
+        if (executable && bootstrapLlvmAarch64Hosted) parts.append(bootstrapLlvmAarch64RoutinesAssembly())
+        if (!executable && bootstrapLlvmAarch64LibraryTarget) parts.append(bootstrapLlvmAarch64LibraryAssembly(false))
+    } else if (!executable && bootstrapLlvmAndroidArm64Triple(triple)) {
+        parts.append(bootstrapLlvmAarch64LibraryAssembly(true))
+    } else if (executable && bootstrapLlvmRiscv64Hosted && triple.startsWith("riscv64-") && triple.contains("linux")) {
+        parts.append(bootstrapLlvmRiscv64RoutinesAssembly())
+    }
+    parts
+}
+
+// An export can be an alias or a wrapper. An alias can silently replace a
+// runtime definition or make the assembler fail on its .size directive.
+// Check the actual .globl declarations before either form is emitted.
+private fun bootstrapLlvmRuntimeExportError(
+    exports: array<BootstrapExportRequest>, parts: array<string>, windows: string, darwin: bool
+): string {
+    val names: Map<string, bool> = Map()
+    for (i in 0..parts.size) {
+        val part = if (i == parts.size) windows else parts[i]
+        for (raw in part.split("\n")) {
+            val line = raw.trim()
+            if (!line.startsWith(".globl ")) continue
+            val name = line.slice(7, line.size).trim()
+            names.set(if (darwin && name.startsWith("_")) name.slice(1, name.size) else name, true)
+        }
+    }
+    for (export in exports) {
+        val name = export.name
+        if (!names.has(name)) continue
+        val origin = bootstrapExportOrigins.get(name)
+        var at = ""
+        if (origin != null) {
+            val fields = origin.split("\t")
+            if (fields.size == 4) at = "source[export]:${fields[1]}:${fields[2]}:${fields[3]}\n"
+        }
+        return "error[E_EXPORT_ANNOTATION]: `$name` is already defined by Abla's runtime on this target. Export it under another name.\n$at"
+    }
+    ""
+}
+
 trusted fun bootstrapEmitLlvmProgramPrepared(
     given: BootstrapIrProgram,
     targetTriple: string,
@@ -480,6 +539,16 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     val interruptCode = bootstrapLlvmXtensaInterruptCode(
         program, functionIndex, interruptHandlerRoots, exports
     )
+    val executableTls = bootstrapLlvmFastRuntimeExports.size > 0 ||
+        (requireMain && bootstrapTextContains(targetTriple, "linux") && functionIndex.find("main") >= 0)
+    val routines: array<string> = if (checkOnly && exports.size == 0) [] else
+        bootstrapLlvmRuntimeAssembly(targetTriple, executableTls, program)
+    val windows = if (windowsArguments >= 0 && functionIndex.find("main") >= 0)
+        bootstrapLlvmWindowsRoutinesAssembly(targetTriple) else ""
+    if (exports.size > 0 && (routines.size > 0 || windows != "")) {
+        val conflict = bootstrapLlvmRuntimeExportError(exports, routines, windows, bootstrapLlvmTargetIsMacOS(targetTriple))
+        if (conflict != "") return BootstrapLlvmEmission("", program.errors + 1, bootstrapLlvmExportAbi(exports), exportDiagnostic = conflict)
+    }
     // Target availability and export reachability also determine diagnostics.
     // Stop before allocating a context or constructing the final module.
     if (checkOnly) {
@@ -499,9 +568,7 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
         bootstrapLlvmTargetIsX8664Linux(targetTriple) && bootstrapLlvmStackGuardKernel(backend) &&
         bootstrapLlvmLoopGlobalsClosed(program, emittedFunctions, functionIndex,
             addressTaken, nativeFunctionRoots)
-    backend.executableTls = bootstrapLlvmFastRuntimeExports.size > 0 ||
-        (requireMain && !backend.macOS && bootstrapTextContains(targetTriple, "linux") &&
-            functionIndex.find("main") >= 0)
+    backend.executableTls = executableTls
     // Foreign-callable and freestanding firmware artifacts benefit from
     // static scalar-var initialization because it can eliminate their lazy
     // export guard. Keep ordinary main executables on their established code
@@ -574,44 +641,11 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     bootstrapLlvmEmitRuntimeProcessSupport(
         backend, functionIndex.find("main") >= 0
     )
-    // Only into an x86-64 Linux executable module, whatever the flags say.
-    val ownRoutines = bootstrapLlvmOwnMemoryRoutines && backend.executableTls &&
-        bootstrapLlvmTargetIsX8664Linux(targetTriple)
-    // A library has the memory and jump routines too, hidden so that each library binds its own copy and the host
-    // keeps its memcpy; never the entry or thread routines (the host process owns those).
-    val libraryRoutines = bootstrapLlvmLibraryRoutines && !backend.executableTls &&
-        bootstrapLlvmTargetIsX8664Linux(targetTriple)
-    if (ownRoutines || libraryRoutines) {
-        bootstrapLlvmEmitLinuxMemoryRoutines(backend)
-        bootstrapLlvmEmitLinuxJumpRoutines(backend)
-    }
-    // A macOS executable or dylib has the memory and C-runtime routines too, hidden (#811, #833).
-    val machORoutines = bootstrapLlvmOwnMachORoutines && bootstrapLlvmTargetIsMacOS(targetTriple) &&
-        !bootstrapLlvmTargetIsIOS(targetTriple)
-    if (machORoutines) bootstrapLlvmEmitMachORoutines(backend)
-    // And its own _setjmp and _longjmp, unless it links LLVM (core.ab).
-    if (machORoutines &&
-        !bootstrapLlvmNeedsLlvm(program)) bootstrapLlvmEmitMachOJumpRoutines(backend)
-    // An AArch64 Linux executable keeps x86-64 system call numbers (aarch64.ab).
-    if (bootstrapLlvmAarch64LinuxExecutable(backend)) {
-        bootstrapLlvmEmitAarch64Routines(backend)
-    }
     if (bootstrapLlvmRiscv64LinuxExecutable(backend)) {
         LLVMAddModuleFlag(backend.module, 0, "target-abi", 10,
             LLVMMDStringInContext2(backend.context, "lp64d", 5))
-        bootstrapLlvmEmitRiscv64Routines(backend)
     }
-    // An aarch64 Android library: the translator, memory and jump routines only (aarch64.ab).
-    if (bootstrapLlvmAndroidArm64Library(backend)) {
-        bootstrapLlvmEmitAarch64LibraryRoutines(backend, true)
-    }
-    // An aarch64-linux library: the same, without the Android host table (it calls its host's pthread functions).
-    if (bootstrapLlvmAarch64LinuxLibrary(backend)) {
-        bootstrapLlvmEmitAarch64LibraryRoutines(backend, false)
-    }
-    if (ownRoutines && bootstrapLlvmFreestandingStart) {
-        bootstrapLlvmEmitLinuxThreadRoutines(backend)
-    }
+    for (assembly in routines) LLVMAppendModuleInlineAsm(backend.module, assembly, assembly.size)
     bootstrapLlvmDeclareDispatchers(backend)
     bootstrapLlvmDeclareProgramBoundaries(backend, program, exports)
     if (bootstrapLlvmCoverage) {
@@ -703,9 +737,7 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
         bootstrapLlvmDirectFunctionSymbol(identities.symbols[windowsArguments]) else ""
     // A Windows executable (or library) carries the memory, jump and thread-local routines a C runtime would give; an executable
     // with a main also its entry (windows.ab).
-    if (windowsArguments >= 0 && functionIndex.find("main") >= 0) {
-        bootstrapLlvmEmitWindowsRoutines(backend)
-    }
+    if (windows != "") LLVMAppendModuleInlineAsm(backend.module, windows, windows.size)
     // Global constants may contain nativeFunctionAddress relocations. Declare
     // every requested adapter before materializing globals so those addresses
     // become LLVM constants instead of forcing runtime initialization.
@@ -2148,7 +2180,8 @@ fun bootstrapCompileLlvmParsedCached(
     bootstrapLlvmHoldModule = enclosingHold
     // Code generation's own diagnosed errors are named already.
     val emissionErrors = bootstrapTakeDiagnosedLoweringErrors() + (if (emitted.mainDiagnostic == "") 0 else 1)
-    val irErrors = emitted.errors - frontendErrors
+    val exportErrors = if (emitted.exportDiagnostic == "") 0 else 1
+    val irErrors = emitted.errors - frontendErrors - exportErrors
     val totalErrors = emitted.errors + prepared.annotationErrors
     var diagnostics = bootstrapEnsurePrimaryDiagnostics(
         prepared.diagnostics,
@@ -2156,7 +2189,7 @@ fun bootstrapCompileLlvmParsedCached(
         "E_COMPILER_UNCLASSIFIED",
         "parser, extension, or semantic analysis"
     )
-    diagnostics = "${diagnostics}${bootstrapTakeDriverDiagnostics()}${emitted.mainDiagnostic}"
+    diagnostics = "${diagnostics}${bootstrapTakeDriverDiagnostics()}${emitted.mainDiagnostic}${emitted.exportDiagnostic}"
     if (irErrors > emissionErrors) {
         diagnostics = "$diagnostics${bootstrapIrVerificationDiagnosticsWithOrigins(
             program,
@@ -2180,7 +2213,7 @@ fun bootstrapCompileLlvmParsedCached(
         totalErrors,
         prepared.parserErrors,
         prepared.extensionErrors,
-        prepared.semanticErrors,
+        prepared.semanticErrors + exportErrors,
         irErrors,
         diagnostics,
         // iOS rejects reachable LLVM calls before emission. Unused native

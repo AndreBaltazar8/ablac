@@ -7,6 +7,7 @@
 #   3. a single definer builds and runs (the mutation check of 1 and 2: nothing is reported for a unique name).
 # Usage: tools/test-export-duplicate.sh [compiler]       (default build/ablac)
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 compiler=${1:-build/ablac}
@@ -120,3 +121,35 @@ fun helper(f: (int) -> int): int = f(3)
 @export("run")
 fun run(transform: (int) -> int): int = helper(transform)
 ABLA
+
+# ELF runtime definitions are also present in development builds. A
+# user export used to replace them there and abort llc under optimization.
+if [[ $(uname -s) == Linux ]]; then
+    for name in strlen memcpy; do
+        cat > "$out/collision.ab" <<ABLA
+// The annotation is on line 2.
+@export("$name")
+fun identity(x: int): int = x
+fun main {}
+ABLA
+        for mode in check 'build --fast' build; do
+            if "$compiler" $mode "$out/collision.ab" > "$out/log" 2>&1; then
+                fail "$mode accepted $name"
+            fi
+            grep -Fq "error[E_EXPORT_ANNOTATION]: \`$name\` is already defined by Abla's runtime on this target. Export it under another name." "$out/log" &&
+                grep -Eq '^  --> .*collision.ab:2:' "$out/log" || fail "$mode $name" "$out/log"
+        done
+        # A plain object leaves this symbol to its eventual linker.
+        "$compiler" build "$out/collision.ab" --emit object -o "$out/$name.o"
+    done
+    cat > "$out/private.ab" <<'ABLA'
+private fun memcpy(x: int): int = x
+fun main: int = memcpy(19)
+ABLA
+    for mode in 'build --fast' build; do
+        "$compiler" $mode "$out/private.ab" -o "$out/program"
+        status=0
+        "$out/program" || status=$?
+        [[ $status == 19 ]] || fail "$mode: private memcpy returned $status"
+    done
+fi
