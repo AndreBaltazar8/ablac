@@ -81,13 +81,7 @@ grep -Fq "release-collector.hit" "$out/hello-hit.log" || fail "cached hello did 
 # The collector is installed but declines this module. A single available
 # CPU keeps stripping in the parent. More jobs can strip in the children
 # without changing the LTO cache member or what the final link sees.
-{
-    grep '^import ' examples/event-http-server.ab
-    sed '/^fun main:/,$d' tests/benchmarks/json-megabyte.ab
-    echo 'fun trending(request: HttpRequest): HttpResponse = httpText("${benchStream(request.body)}")'
-    sed -n '/^fun main:/,$p' examples/event-http-server.ab
-} > "$out/server.ab"
-parts_source="$out/server.ab"
+parts_source=tests/cases/concurrency/thread-plain-capture.ab
 mkdir -p "$out/cores"
 ln -s "$(command -v nproc)" "$out/cores/nproc"
 cpu=$(awk '/^Cpus_allowed_list:/ {split($2, first, /[-,]/); print first[1]}' /proc/self/status)
