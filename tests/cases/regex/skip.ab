@@ -1,0 +1,47 @@
+import "abla/io"
+import "abla/process/exit"
+import "abla/regex"
+
+// The old scanner stopped on every high byte, regardless of the table.
+// Also compare with skipping disabled, so a bug shared by both scans is visible.
+fun same(left: RegexMatch?, right: RegexMatch?): bool {
+    if (left == null) return right == null
+    if (right == null) return false
+    if (left.spans.size != right.spans.size) return false
+    for (i in 0 until left.spans.size) if (left.spans[i] != right.spans[i]) return false
+    true
+}
+
+fun main {
+    var high = "\x01"
+    for (i in 0 until 7) high = high + high
+    var pairs = 0
+    // Inline flags are unsupported. Include their non-ASCII alternatives explicitly.
+    for (head in ["", "a?", "é?", "\\b", "\\B", "^", "(a|aa)*", "x|", "(?:é|a)?", "a*"]) {
+        for (atom in ["a", "é", "�", "(k|K|K)", "[sSſ]", "[^b]", "a\\b", "a\\B", "(a|ab)", "😀"]) {
+            for (tail in ["", "b?", "(b*)", "|", "a+"]) {
+                val pattern = head + atom + tail
+                val result = regexCompile(pattern)
+                if (!result.succeeded) panic("compile $pattern")
+                val re = result.regex
+                val first = if (re.first.size == 256) re.first.slice(0,128) + high else ""
+                val old = Regex(pattern, re.groupCount, re.program, re.classes, first)
+                val full = Regex(pattern, re.groupCount, re.program, re.classes, "")
+                for (prefix in ["", "!", "é", "😀", "K", "ſ", "aa", "é!", "\xe2", "\xe2\x82", "\x80", "\xc0\xaf",
+                    "\xf0\x80\x80\x80", "\xed\xa0\x80", "\xff", "é\x80"]) {
+                    for (suffix in ["", "a", "ab", "a!", "éa", "aaaab", "K", "ſ", "😀", "x", "k", "S", "K", "s"]) {
+                        val text = prefix + suffix
+                        for (start in 0 until text.size + 1) {
+                            val hit = re.find(text, start)
+                            if (!same(hit, old.find(text, start)) || !same(hit, full.find(text, start))) {
+                                panic("skip mismatch for $pattern at offset $start in pair $pairs")
+                            }
+                        }
+                        pairs += 1
+                    }
+                }
+            }
+        }
+    }
+    println("skip: $pairs pairs")
+}

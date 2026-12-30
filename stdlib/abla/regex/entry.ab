@@ -30,7 +30,7 @@ class Regex(
     val groupCount: int,
     val program: array<int>,
     val classes: array<array<int>>,
-    // 256 bytes, one per byte value: 1 when a match can start with that byte (every byte of 128 and over is 1),
+    // 256 bytes, one per byte value: 1 when a match can start with that byte (high bytes are either all set or all clear),
     // or "" when a match can start anywhere (an empty match, an assertion or `.` is reachable at the start).
     val first: string,
     // Literal choices, or a byte plan for matches (a frozen DFA or
@@ -1063,15 +1063,16 @@ private trusted fun regexByteTable(set: array<int>): string {
     buffer.adoptString(set.size)
 }
 
-// Whether a match can start at `i`: inside the text (a forged Regex can give a negative `i`), and not an ASCII byte outside `first`.
+// A forged Regex can give a negative index. The caller has checked the table length.
 private trusted fun regexStartsAt(text: string, first: string, i: int, size: int): bool {
     if (i < 0 || i >= size) return false
     val byte = ablaUnsafeLoadU8(nativePointerFromAddress(ablaUnsafeStringAddress(text) + i))
-    byte >= 128 || ablaUnsafeLoadU8(nativePointerFromAddress(ablaUnsafeStringAddress(first) + byte)) != 0
+    ablaUnsafeLoadU8(nativePointerFromAddress(ablaUnsafeStringAddress(first) + byte)) != 0
 }
 
-// The first position at or after `i` that is not an ASCII byte outside `first`, or `size`. A position after an ASCII
-// byte is a code point boundary, so the search loop may start there as it would have by stepping to it.
+// regexFirstBytes marks all high bytes for any possible non-ASCII start. Otherwise we can skip
+// them all, even from inside a character. A valid sequence cannot contain an ASCII byte after its
+// lead, and a malformed byte consumes just itself, so no candidate or assertion context is lost.
 private trusted fun regexSkipTo(text: string, first: string, i: int, size: int): int {
     var at = if (i < 0) 0 else i
     val data = ablaUnsafeStringAddress(text)
@@ -1079,7 +1080,7 @@ private trusted fun regexSkipTo(text: string, first: string, i: int, size: int):
     var scanning = true
     while (scanning && at < size) {
         val byte = ablaUnsafeLoadU8(nativePointerFromAddress(data + at))
-        if (byte < 128 && ablaUnsafeLoadU8(nativePointerFromAddress(table + byte)) == 0) at += 1
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(table + byte)) == 0) at += 1
         else scanning = false
     }
     at
@@ -1290,7 +1291,7 @@ private fun regexRun(re: Regex, var vm: RegexVm, from: int, anchored: bool, need
             i = regexSkipTo(vm.text, re.first, i, size)
             if (i >= size) running = false
         }
-        // A start thread at an ASCII byte outside the first-byte set dies at once and no thread behind it is affected.
+        // A start thread at a byte outside the first-byte set dies at once and no thread behind it is affected.
         if (running && !matched && (!anchored || i == from) &&
             (!skipping || regexStartsAt(vm.text, re.first, i, size))) {
             if (simple) vm.add2(current, 0, -1, i)

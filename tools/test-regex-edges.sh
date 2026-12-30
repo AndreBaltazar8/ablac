@@ -57,3 +57,7 @@ cat "$out/within-all-release.txt"
 "$out/class-diff" | tee "$out/class-diff.txt" | grep -E '^class-diff: 2400 classes, [0-9]+ \(class, code point\) pairs, 0 differences$' >/dev/null ||
     { echo "regex edges: class differential failed:" >&2; head -12 "$out/class-diff.txt" >&2; exit 1; }
 cat "$out/class-diff.txt"
+
+# Compare every byte offset with the previous high-byte rule and with skipping disabled.
+"$compiler" build tests/cases/regex/skip.ab -o "$out/skip" --no-cache
+"$out/skip" | tee "$out/skip.txt" | grep -Fx 'skip: 112000 pairs'
