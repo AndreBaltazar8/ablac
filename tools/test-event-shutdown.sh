@@ -63,6 +63,41 @@ done
 
 # The native x86-64 Linux run loop owns an optional timer per worker.
 if [[ $(uname -m) == x86_64 ]]; then
+    # An unbounded epoll wait depends on no thread consuming SIGTERM.
+    # Check transitive calls too, and require the specific shared state.
+    for action in run requested; do
+        if [[ $action == run ]]; then
+            body='val server = httpEventServer(httpRouter(), ipv4Loopback(0)); server.run()'
+        else
+            body='if (tcpShutdownRequested()) 1 else 0'
+        fi
+        for via in direct helper; do
+            helper= call=$body
+            if [[ $via == helper ]]; then
+                helper="fun inside(): int { $body }"
+                call='inside()'
+            fi
+            test="$out/$action-$via"
+            cat >"$test.ab" <<AB
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+$helper
+fun main: int {
+    val worker = thread { $call }
+    await worker
+}
+AB
+            if "$compiler" build "$test.ab" --fast --no-cache -o "$test" >"$test.log" 2>&1; then
+                fail "$action in worker ($via) compiled"
+            fi
+            for name in linuxTcpShutdownSeen linuxTcpShutdownDescriptor; do
+                grep -Fq "thread.shared-global:$name@" "$test.log" ||
+                    { cat "$test.log" >&2; fail "missing shared-global refusal for $name in $action ($via)"; }
+            done
+        done
+    done
+    "$compiler" build "$root/tests/cases/http-event/step-worker.ab" -o "$out/step-worker" --fast --no-cache
     "$compiler" build "$root/tests/cases/http-event/wake.ab" -o "$out/wake" --fast --no-cache
     (
         hard=$(ulimit -Hn)
@@ -73,6 +108,6 @@ if [[ $(uname -m) == x86_64 ]]; then
         else
             echo "event shutdown: 1100 peers need a hard descriptor limit of 1152"
         fi
-        node "$root/tests/cases/http-event/wake.mjs" "$out/wake" "$mode"
+        node "$root/tests/cases/http-event/wake.mjs" "$out/wake" "$mode" "$out/step-worker"
     )
 fi

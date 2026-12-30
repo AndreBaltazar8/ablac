@@ -1531,6 +1531,7 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
     this.deadlines.checked = 0
     if (due > 0 && this.passMilliseconds >= due) this.scanDeadlines()
     var accept = false
+    var shutdownReady = false
     var index = if (singleDescriptor >= 0) -12 else 0
     while (index + 12 <= events.size) {
         // Both words of an owned record lie in the checked twelve bytes.
@@ -1547,7 +1548,7 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
         val closed = (flags & 16) != 0 || (flags & 8192) != 0
         val error = (flags & 8) != 0
         if (descriptor == signal) {
-            tcpShutdownRequested()
+            shutdownReady = true
         } else if (!this.draining &&
             descriptor == this.listener.descriptor && readable) {
             accept = true
@@ -1572,7 +1573,9 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
     }
     if (accept) this.acceptReady()
     this.budgetEnforce()
-    handled
+    // Only run supplies a signal descriptor. Keep the shared shutdown
+    // state entirely out of step's call graph so a worker can use it.
+    if (shutdownReady) -1 else handled
 }
 
 // During step, clocks start on accept or I/O. Record the actual
@@ -1736,6 +1739,8 @@ fun HttpEventServer.run(): int {
     var timer = -1
     var armed = 0
     var available = canWait
+    // Waiting indefinitely relies on the shared-global check: a worker
+    // thread cannot call run or tcpShutdownRequested to take our signal.
     // Level-triggered epoll reports an unread signal again, even across
     // full batches. A handler can drain it itself, so also check the latch.
     val signal = if (canWait) signalState.linuxTcpShutdownDescriptor else -1
@@ -1757,7 +1762,7 @@ fun HttpEventServer.run(): int {
             }
         }
         if (target != armed) indefinite = false
-        this.pollStep(1000, indefinite, signal)
+        if (this.pollStep(1000, indefinite, signal) < 0) tcpShutdownRequested()
     }
     if (timer >= 0) httpEventCloseDescriptor(timer)
     if (!this.stopped) this.drain() else 0

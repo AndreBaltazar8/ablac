@@ -27,10 +27,10 @@ async function until(test) {
         await delay(5)
     }
 }
-async function worker({port = 0, idle = 30000, head = 30000, limited = false} = {}) {
+async function worker({port = 0, idle = 30000, head = 30000, limited = false, binary = process.argv[2]} = {}) {
     // Limit to stdin/out/err, listener, poller, signalfd and one accepted
     // peer. timerfd_create has to fail, leaving the timed wait in force.
-    const cmd = [process.argv[2], port, idle, head]
+    const cmd = [binary, port, idle, head]
     if (limited) cmd.unshift('bash', '-ec', 'ulimit -Sn 7; exec "$@"', '_')
     const p = spawn(cmd[0], cmd.slice(1), {
         stdio: ['ignore', 'pipe', 'inherit'], timeout: 20000, killSignal: 'SIGKILL'
@@ -104,6 +104,22 @@ try {
     assert.equal(data.length - data.indexOf('\r\n\r\n') - 4, 6000000)
     assert(data.subarray(data.indexOf('\r\n\r\n') + 4).equals(Buffer.alloc(6000000, 120)))
     await finish(p)
+
+    // The main loop is idle with connected clients. Its worker has a
+    // separate poller driven by step and must not consume the signal.
+    const main = await worker({binary: process.argv[4]})
+    const message = (await main.lines.next()).value
+    assert.match(message, /^step [1-9][0-9]*$/)
+    const remote = await peer({port: Number(message.slice(5))})
+    await roundtrip(remote)
+    for (let i = 0; i < 3; ++i) await peer(main)
+    await until(() => sockets(main) === 6 && /ep(oll|_poll)/.test(
+        readFileSync('/proc/' + main.pid + '/wchan', 'utf8')))
+    const stopped = performance.now()
+    main.kill()
+    assert.deepEqual(await main.done, [0, null])
+    workers.delete(main)
+    assert(performance.now() - stopped < 500, 'step worker delayed shutdown')
 
     // A handler can consume SIGTERM itself. run must observe the latch
     // without waiting for another edge.

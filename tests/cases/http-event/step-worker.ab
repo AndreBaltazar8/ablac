@@ -1,0 +1,33 @@
+// Independent pollers in one process. Only main may consume SIGTERM.
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+import "abla/io"
+
+var done: bool by TVar(false)
+var workerPort: int by TVar(0)
+
+fun workerReply(request: HttpRequest): HttpResponse = httpText("ok")
+
+fun main: int {
+    if (!tcpEnableGracefulShutdown()) return 1
+    val worker = thread {
+        val routes = httpRouter()
+        routes.get("/", workerReply)
+        val other = httpEventServer(routes, ipv4Loopback(0))
+        val port = other.localPort()
+        atomic { workerPort = port }
+        while (!atomic { done }) other.step(10)
+        other.listenError()
+    }
+    val server = httpEventServer(httpRouter(), ipv4Loopback(0))
+    while (atomic { workerPort } == 0) server.step(1)
+    val remote = atomic { workerPort }
+    println("port ${server.localPort()}")
+    println("step $remote")
+    val status = server.run()
+    atomic { done = true }
+    val otherStatus = await worker
+    if (status != 0 || otherStatus != 0 || !tcpShutdownRequested()) return 2
+    0
+}
