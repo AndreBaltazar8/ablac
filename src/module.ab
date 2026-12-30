@@ -776,8 +776,8 @@ fun bootstrapModuleDiscoveryDeclaration(
 }
 
 /** Set by the editor's service: the discovery of a module is kept (one per module) while its source and host source stay the same, as the
- *  service asks for it again, for each of the modules that have raw provider sites or are reached from one, in every analysis. A build
- *  asks once and keeps nothing. */
+ *  service asks for it again, for each of the modules that have raw provider sites or are reached from one, in every analysis. A build also repeats
+ *  discovery when several raw import scopes reach the same provider. Those previews belong to one graph load only. */
 var bootstrapModuleDiscoveryKept: bool = false
 val bootstrapModuleDiscoveries: Map<string, BootstrapModuleRawDiscovery> = Map()
 
@@ -6821,7 +6821,8 @@ class BootstrapModuleGraphIndex(
     var runtimeFrozenIdle: bool = false,
     // The program starts no thread: host.ab's ./thread-blocks.ab import loads thread-blocks-idle.ab (bootstrapNativeGraphStartsThreads),
     // and ./waits.ab waits-idle.ab.
-    var runtimeThreadBlocksIdle: bool = false
+    var runtimeThreadBlocksIdle: bool = false,
+    var rawPreviews: Map<string, BootstrapModuleRawDiscovery>? = null
 )
 
 // A new graph's index: it also starts a new graph for the evaluator's shared contexts (bootstrapEvalNewGraph).
@@ -6994,6 +6995,7 @@ fun bootstrapRawFile(
     BootstrapModuleSnapshot(path, source, [], 0, true, source.size, 0, 0, 0, discovery, chunks, host)
 
 class BootstrapRawImportScope(
+    val previews: Map<string, BootstrapModuleRawDiscovery>?,
     val syntaxOnly: bool,
     val overlayPaths: array<string>,
     val overlaySources: array<string>,
@@ -7010,6 +7012,18 @@ class BootstrapRawImportScope(
     var collectingDeclarations: bool = false,
     var aliasedImports: bool = false
 ) {
+    // Each scope has its own import order and bindings. Share only the unprepared
+    // declaration surface: even identical source can have different raw site boundaries.
+    fun preview(path: string, source: string, host: string): BootstrapParseResult {
+        val cache = this.previews
+        if (cache == null) return bootstrapModuleDiscovery(source, path, host)
+        val kept = cache.get(path)
+        if (kept != null && kept.source == source && kept.host == host) return kept.discovery
+        val parsed = bootstrapModuleDiscovery(source, path, host)
+        cache.set(path, BootstrapModuleRawDiscovery(source, host, parsed))
+        parsed
+    }
+
     // Token-form sites need no evaluator context. Keep sources in import
     // order until a raw registration needs the declarations they define.
     fun materializeDeclarations(): void {
@@ -7018,7 +7032,7 @@ class BootstrapRawImportScope(
         for (pending in this.pendingDeclarations) {
             this.files.append(bootstrapRawFile(
                 pending.path, pending.source, pending.host, pending.chunks,
-                bootstrapModuleDiscovery(pending.source, pending.path, pending.host)
+                this.preview(pending.path, pending.source, pending.host)
             ))
         }
         this.pendingDeclarations.truncate(0)
@@ -7094,7 +7108,7 @@ class BootstrapRawImportScope(
             this.pendingDeclarations.append(BootstrapRawPreviewSource(path, source, host, chunks))
             return
         }
-        val discovery = bootstrapModuleDiscovery(source, path, host)
+        val discovery = this.preview(path, source, host)
         if (!this.collectingDeclarations && !bootstrapActionsRegisterSubparser(discovery.actions, true)) {
             this.pendingDeclarations.append(BootstrapRawPreviewSource(path, source, host, chunks))
             return
@@ -7219,7 +7233,7 @@ class BootstrapModuleGraph(
         }
         val scope = bootstrapRawImportScopes.size
         bootstrapRawImportScopes.append(BootstrapRawImportScope(
-            this.state.syntaxOnly, overlayPaths, overlaySources, this.state
+            this.index.rawPreviews, this.state.syntaxOnly, overlayPaths, overlaySources, this.state
         ))
         bootstrapRawImportScopes[scope].seen.set(path, true)
         val plan = bootstrapRawScanImportFrame(scope, path, source)
