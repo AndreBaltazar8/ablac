@@ -116,8 +116,11 @@ AB
         grep -F -- "$mode" err | grep nativeLibraries > /dev/null
     done
     # serve already links each generation. Check the actual program output.
-    python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$compiler" serve --project app >out 2>err &
+    # (In a process group of its own, so that the end stops its programs too.)
+    set -m
+    "$compiler" serve --project app >out 2>err &
     server=$!
+    set +m
     trap 'kill -TERM -- "-$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
     for ((attempt=0; attempt<600; ++attempt)); do
         grep -qx 'value 42' out && break

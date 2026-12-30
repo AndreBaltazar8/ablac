@@ -32,7 +32,8 @@ for case in descriptor:100000:409600000 websocket:100000:409600000 compact:10000
     done
 done
 # The same at compile time, in the compiler's own process (compiled evaluation: the interpreter does not cross the bridge).
-(ulimit -v 3000000; ABLA_COMPILE_EVAL=jit build bridge "$out/bridge") || fail 'compile-time strings do not stay in 3 GB'
+# (The launcher sets a limit of its own, which must fit in this one.)
+(ulimit -v 3000000; export ABLA_MAX_MEMORY_MB=2900; ABLA_COMPILE_EVAL=jit build bridge "$out/bridge") || fail 'compile-time strings do not stay in 3 GB'
 [[ $("$out/bridge") == 4096000000 ]] || fail 'the compile-time loop has the wrong total'
 held() { # expected-line program: runs it with a collection at every safe point
     local status=0 result
