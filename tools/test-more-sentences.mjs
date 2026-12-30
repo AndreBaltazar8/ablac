@@ -84,7 +84,9 @@ for (const [i, [code, source, sentence, help]] of cases.entries()) {
     continue
   }
   assert.deepEqual(human.match(/^detail: .*$/gm), headers.map(h => h.replace('error[E_SEMANTIC]: ', 'detail: ')), human)
-  assert.deepEqual(human.match(/^(?:source\[|  --> |note: |LLVM compilation).*$/gm), legacy.match(/^(?:source\[|  --> |note: |LLVM compilation).*$/gm))
+  // (The summary starts with `Build failed`, and with `LLVM compilation failed` in the legacy form.)
+  const places = text => text.match(/^(?:source\[|  --> |note: |LLVM compilation|Build failed).*$/gm)?.map(line => line.replace(/^LLVM compilation/, 'Build'))
+  assert.deepEqual(places(human), places(legacy))
   assert.deepEqual(human.match(/^error\[E_SEMANTIC\]: .*$/gm),
     Array(1).fill('error[E_SEMANTIC]: ' + sentence.replaceAll('@', String.fromCharCode(96))), human)
   if (help) assert.ok(human.split('\n').some(line => line.startsWith('help: ') && line.includes(help)), human)

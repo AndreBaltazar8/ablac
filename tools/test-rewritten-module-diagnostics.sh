@@ -40,7 +40,12 @@ out=build/rewritten-diagnostics
 cp tests/cases/ct-rerun-place/budget.ab "$out/eval-site.ab"
 cp tests/cases/ct-rerun-place/inlined.ab "$out/eval-rerun.ab"
 cp tests/cases/modules/invalid-finalizer-parser-call.ab "$out/evaluator.ab"
-cp tests/cases/backend-unsupported-stops/main.ab "$out/target.ab"
+cat >"$out/target.ab" <<'AB'
+import "abla/unsafe/xtensa"
+@export("probe")
+trusted fun probe: void { nativeXtensaDelayCycles(8) }
+fun main {}
+AB
 cat >"$out/export.ab" <<'AB'
 import "abla/compiler"
 fun before(): int = 0

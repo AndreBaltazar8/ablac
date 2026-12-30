@@ -17,7 +17,7 @@ function check(name, source, code, sentence) {
   }
   const legacy = emit('--diagnostic-format=legacy')
   const human = emit()
-  const places = text => text.match(/^(?:source\[|  --> |note: |LLVM compilation).*$/gm)
+  const places = text => text.match(/^(?:source\[|  --> |note: |LLVM compilation|Build failed).*$/gm)?.map(line => line.replace(/^LLVM compilation/, 'Build'))
   assert.deepEqual(places(human), places(legacy))
   const raw = legacy.split('\n').find(line => line.includes(']: ' + code))
   assert.ok(raw, legacy)

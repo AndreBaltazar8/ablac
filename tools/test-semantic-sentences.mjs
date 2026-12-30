@@ -19,6 +19,9 @@ function inventory(source) {
     // Some families set the sentence once inside BootstrapAnalyzer.fail.
     const handler = source.slice(source.indexOf('fun fail(code: string)'), source.indexOf('val sentence = this.nextSentence'));
     const central = new Set(Array.from(handler.matchAll(/code\.startsWith\("([\w.-]+):"\)\)\s*this\.headline\("/g), m => m[1]));
+    // Others write their whole message there, chosen by the exact code.
+    const written = new Set(Array.from(source.slice(source.indexOf('fun fail(code: string)')).split('\n    }\n')[0]
+        .matchAll(/code == "([\w.-]+)"\) (?:"[A-Z]|\{\s*this\.diagnostics = this\.diagnostics \+\s*"error\[\w+\]: [A-Z])/g), m => m[1]));
     const ownership = new Set();
     if (handler.includes('val text = bootstrapOwnershipSentence(code, this)') &&
         handler.includes('if (text != "") this.headline(text)')) {
@@ -42,7 +45,7 @@ function inventory(source) {
         for (const match of statement.matchAll(/\b(fail|failAtOffset|failScalarExpression)\s*\(\s*"([^":@]+)/g)) {
             const code = match[2];
             if (!/^[\w.${}-]*\.[\w.${}-]+$/.test(code)) continue;
-            if (ownership.has(code) || explained.has(code)) continue;
+            if (ownership.has(code) || explained.has(code) || written.has(code)) continue;
             if (central.has(code) && statement[match.index + match[0].length] === ":") continue;
             const receiver = statement.slice(0, match.index);
             if (indent === previousIndent && /^\w+\.$/.test(receiver) && previous.startsWith(receiver) &&
