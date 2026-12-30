@@ -37,10 +37,15 @@ assert_compiler_diagnostic_accounting() {
     ! grep -q 'error\[E_NATIVE_TOOLCHAIN\]' "$diagnostic_file"
 }
 
-# The missing body fails once. Its invalid return to the evaluator is the
-# same failure, so the finalizer contributes one extension diagnostic.
-cat > "$output_directory/missing-body.ab" <<'ABLA'
-compile fun finish(payload: string, expression: SyntaxExpression)
+# A finalizer that fails contributes one extension diagnostic: its invalid
+# return to the evaluator is the same failure.
+cat > "$output_directory/failed-finalizer.ab" <<'ABLA'
+import "abla/compiler"
+import "abla/compiler/parser"
+compile fun finish(payload: string, expression: SyntaxExpression): GeneratedModuleBuilder {
+    val none: array<GeneratedModuleBuilder> = []
+    none[0]
+}
 compile fun parseExample(cursor: ParserCursor): SyntaxExpression {
     parserExpect(cursor, "(")
     val expression = parserParseAblaExpression(cursor)
@@ -51,14 +56,22 @@ compile fun parseExample(cursor: ParserCursor): SyntaxExpression {
 #compilerRegisterSubparser("example", parseExample)
 fun main: int = $example(42)
 ABLA
+failure="$output_directory/failed-finalizer.err"
+status=0
+"$compiler" --emit-llvm "$output_directory/failed-finalizer.ab" > /dev/null 2> "$failure" || status=$?
+[[ $status == 1 ]]
+grep -Fq 'error[E_EVAL_OUT_OF_BOUNDS]' "$failure"
+grep -Fq 'context[generated-extension-finalizer]: `finish`' "$failure"
+grep -Fq '0 parser, 1 extension, 0 semantic, 0 IR, 1 total error' "$failure"
+assert_compiler_diagnostic_accounting "$failure"
+# One with no body is a parse error, and nothing of that file runs: the parse error is all there is to say.
+sed -e '3s/ {$//' -e '4,6d' "$output_directory/failed-finalizer.ab" > "$output_directory/missing-body.ab"
 failure="$output_directory/missing-body.err"
 status=0
 "$compiler" --emit-llvm "$output_directory/missing-body.ab" > /dev/null 2> "$failure" || status=$?
 [[ $status == 1 ]]
 grep -Fq 'error[E_PARSE_MISSING_BODY]' "$failure"
-grep -Fq 'error[E_EVAL_EXPRESSION]' "$failure"
-grep -Fq 'context[generated-extension-finalizer]: `finish`' "$failure"
-grep -Fq '1 parser, 1 extension, 0 semantic, 0 IR, 2 total error' "$failure"
+grep -Fq '1 parser, 0 extension, 0 semantic, 0 IR, 1 total error' "$failure"
 assert_compiler_diagnostic_accounting "$failure"
 
 "$compiler" --emit-llvm "$source_file" > "$output_directory/first.ll"

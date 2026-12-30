@@ -8103,6 +8103,11 @@ class BootstrapModuleGraph(
         // none of the program's own compile-time code: its subparsers stay unexpanded, as the editor leaves them, and what is reported is
         // what was found without running code. (The editor itself keeps its diagnostics: it never runs that code.)
         val refused = parseErrors > 0 && !this.state.syntaxOnly
+        // A module whose own text did not parse runs none of its compile-time code either (staged_parser.ab), while a handler of a
+        // module that did parse still reads its `$name` in a file with an error elsewhere.
+        bootstrapStagedBrokenModules = Map()
+        // Whether code was left out that declares things: a use of one is then no error.
+        var skippedCode = false
         var moduleIndex = 0
         var currentDeclarationBegin = 0
         // The extension functions of the program's own modules that bear a prelude function's name.
@@ -8156,15 +8161,24 @@ class BootstrapModuleGraph(
                     snapshot.path
                 )
             }
-            parseErrors = parseErrors + localRegistry.errors
-            extensionErrors = extensionErrors + localRegistry.errors
-            parseDiagnostics =
-                "$parseDiagnostics${localRegistry.diagnostics}"
+            val broken = localRegistry.registrations.size + localRegistry.errors > 0 && snapshot.discovery.errors > 0 &&
+                bootstrapBrokenBeforeSubparsers(snapshot.source, snapshot.discovery.diagnostics)
+            if (broken) bootstrapStagedBrokenModules.set(snapshot.path, true)
+            // (In a module that did not parse, a handler the registration doesn't find may be the part that is missing.)
+            if (!broken) {
+                parseErrors = parseErrors + localRegistry.errors
+                extensionErrors = extensionErrors + localRegistry.errors
+                parseDiagnostics =
+                    "$parseDiagnostics${localRegistry.diagnostics}"
+            }
+            var withheld = false
             val moduleRegistrations: array<BootstrapSubparserRegistration> = []
             var declarationIndex = 0
             var registrationIndex = 0
             while (registrationIndex < importedRegistrations.size) {
-                moduleRegistrations.append(
+                if (bootstrapStagedBrokenModules.has(bootstrapSubparserHandlerModule(
+                    completeDeclarations, importedRegistrations[registrationIndex].handler))) withheld = true
+                else moduleRegistrations.append(
                     importedRegistrations[registrationIndex]
                 )
                 registrationIndex = registrationIndex + 1
@@ -8186,7 +8200,9 @@ class BootstrapModuleGraph(
                         "${parseDiagnostics}error[E_EXT_SUBPARSER_COLLISION]: imported subparser `${registration.name}` is registered more than once\nsource[module]:${snapshot.path}:0:0\n"
                     0
                 } else {
-                    moduleRegistrations.append(registration)
+                    if (bootstrapStagedBrokenModules.has(bootstrapSubparserHandlerModule(completeDeclarations, registration.handler)))
+                        withheld = true
+                    else moduleRegistrations.append(registration)
                     importedRegistrations.append(
                         BootstrapSubparserRegistration(
                             registration.name,
@@ -8236,6 +8252,15 @@ class BootstrapModuleGraph(
             }
             if (parsed.isolatedMemberDot) missingMember = true
             parseErrors = parseErrors + parsed.errors
+            if (parsed.errors > parsed.extensionErrors) bootstrapStagedBrokenModules.set(snapshot.path, true)
+            if (withheld || ((refused || bootstrapStagedBrokenModules.size > 0) && bootstrapActionsTransform(snapshot.discovery.actions)))
+                skippedCode = true
+            // The text of a `$name` left unread may hold words that are no names: what was found there waits for the next build.
+            if (withheld) {
+                val left: array<BootstrapStrictDeferredFinding> = []
+                for (finding in bootstrapStrictDeferredFindings) if (finding.path != snapshot.path) left.append(finding)
+                bootstrapStrictDeferredFindings = left
+            }
             if (bootstrapJsonConstructionRequested) bootstrapJsonConstructionSubparsers.set(snapshot.path, parsed.subparserSpans)
             if (bootstrapStrictDeferredFindings.size > 0) {
                 val settled = bootstrapStrictSettleDeferred(snapshot.path, parsed)
@@ -8425,7 +8450,7 @@ class BootstrapModuleGraph(
         // parse boundary, until the caller has inspected blocked CT sites.
         val normalized = if (this.state.syntaxOnly) assembled
             else bootstrapNormalizeNamedArguments(assembled,
-                if (parseErrors > 0) bootstrapFailedProviderAliases(parseDiagnostics, this.orderedSnapshots) else null)
+                if (parseErrors > 0) bootstrapFailedProviderAliases(parseDiagnostics, this.orderedSnapshots) else null, skippedCode)
         bootstrapFrontendTraceMemory("parse.normalize.end")
         normalized
     }

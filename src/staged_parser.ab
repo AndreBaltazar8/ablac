@@ -916,6 +916,53 @@ fun bootstrapAttachGeneratedFieldOrigins(
         declaration.typeParameters)
 }
 
+/** The modules of this graph whose own text did not parse. What such a file means isn't known, so none of its compile-time code runs:
+ *  not the transforms it asks for, nor a transform or subparser handler it declares for another module. (module.ab fills it in
+ *  dependency order; the parse errors themselves are all reported.) */
+var bootstrapStagedBrokenModules: Map<string, bool> = Map()
+
+/** Whether a `#compiler.transform(handler)` names a handler of a module that did not parse. */
+private fun bootstrapTransformOfBrokenModule(action: BootstrapExpression, declarations: array<BootstrapDeclaration>): bool {
+    if (bootstrapStagedBrokenModules.size == 0) return false
+    val call = if (action.kind == "compile" && action.children.size == 1) action.children[0] else action
+    if (call.kind != "member.call" || call.text != "transform" || call.children.size != 2) return false
+    for (declaration in declarations) {
+        if (declaration.kind == "compile.fun" && declaration.name == call.children[1].text && declaration.extensionOwner == "" &&
+            bootstrapStagedBrokenModules.has(bootstrapGenericSourceFile(declaration.sourceIdentity))) return true
+    }
+    false
+}
+
+/** Whether `actions` ask for a `#compiler.transform`. */
+fun bootstrapActionsTransform(actions: array<BootstrapExpression>): bool {
+    for (action in actions) {
+        val call = if (action.kind == "compile" && action.children.size == 1) action.children[0] else action
+        if (call.kind == "member.call" && call.text == "transform") return true
+    }
+    false
+}
+
+/** Whether module text `source` has a parse error before its first `$name`. The parse that finds a module's declarations reads a
+ *  subparser's text as Abla, so an error from there on may be only that; one before it is an error whatever the `$name` expands to. */
+fun bootstrapBrokenBeforeSubparsers(source: string, diagnostics: string): bool {
+    val tokens = bootstrapLexShared(source)
+    var first = source.size + 1
+    for (index in 0 until tokens.size - 1) {
+        if (tokens[index].kind() == BOOTSTRAP_TOKEN_DOLLAR && tokens[index + 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER) {
+            first = tokens[index].begin()
+            break
+        }
+    }
+    for (line in diagnostics.split("\n")) {
+        if (!line.startsWith("source[parser]:")) continue
+        // source[parser]:<module>:<begin>:<end>, and a module's name may have a `:`.
+        val parts = line.split(":")
+        val begin = if (parts.size < 4) null else parts[parts.size - 2].parseInt()
+        if (begin != null && begin < first) return true
+    }
+    false
+}
+
 /** The module a subparser handler is declared in when it is not the standard library's (whose subparsers the editor runs), else "". */
 var bootstrapSubparserHandlerModules: Map<string, string> = Map()
 
@@ -1315,9 +1362,11 @@ fun bootstrapApplyGeneratedModules(
     }
     bootstrapCompilerTransformEditable = editable
     bootstrapCompilerTransformActionFile = identity
-    // (A refused build runs none of the program's transforms.)
+    // (A refused build runs none of the program's transforms, and a module that did not parse none of its own.)
     val transformActions: array<BootstrapExpression> = []
-    if (!bootstrapStagedRefused) for (action in actions) transformActions.append(action)
+    if (!bootstrapStagedRefused && parsed.errors == parsed.extensionErrors) for (action in actions) {
+        if (!bootstrapTransformOfBrokenModule(action, transformDeclarations)) transformActions.append(action)
+    }
     val transformed = bootstrapApplyCompilerTransforms(
         transformDeclarations,
         transformActions,

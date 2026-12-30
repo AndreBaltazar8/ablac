@@ -45,4 +45,64 @@ for tier in interp jit; do
         fail "the program's transform ran after the graph was refused ($tier)"
     fi
 done
-echo "staged after refusal: a refused graph runs no handler or transform of the program's own; the controls' run"
+# A file that doesn't parse runs none of its own compile-time code either: no transform it asks for or declares, no subparser it declares. Every parse
+# error is reported and nothing follows from what didn't run. Each case also runs without its error, where the code must run.
+p="$out/parse"
+mkdir -p "$p"
+transform='import "abla/io"
+import "abla/compiler"
+compile fun gen(): void {
+    println("RAN")
+    compiler.generateModule("made", "class Made(val a: int, val b: int)\nfun made(first: int, second: int): int = first")
+}'
+subparser='import "abla/io"
+import "abla/compiler"
+import "abla/compiler/parser"
+compile fun early(c: ParserCursor): SyntaxExpression {
+    println("RAN")
+    parserParseAblaExpression(c)
+}
+#compilerRegisterSubparser("early", early)'
+uses='fun use(m: Made): int = m.a
+fun main: int = made(second = 1, first = 2) + use(Made(b = 1, a = 2))'
+printf '%s\n%s\n@\n%s\n' "$transform" '#compiler.transform(gen)' "$uses" > "$p/own.in"
+printf '%s\n@\n' "$transform" > "$p/transforms.in"
+printf '%s\n%s\n%s\n' 'import "abla/compiler"
+import "./transforms.ab"' '#compiler.transform(gen)' "$uses" > "$p/imported.in"
+printf '%s\n@\n%s\n' "$subparser" 'val y = $early(1)
+fun main: int = y' > "$p/own-subparser.in"
+printf '%s\n@\n' "$subparser" > "$p/subparsers.in"
+printf '%s\n' 'import "./subparsers.ab"
+val y = $early(1)
+fun main: int = y' > "$p/imported-subparser.in"
+for kind in good bad; do
+    for source in "$p"/*.in; do
+        if [[ $kind == good ]]; then sed '/^@$/d' "$source"; else sed 's/^@$/fun one = = 3\nfun two = = 4/' "$source"; fi > "${source%.in}.ab"
+    done
+    for name in own imported own-subparser imported-subparser; do
+        status=0
+        "$compiler" --emit-llvm "$p/$name.ab" > "$p/$name.out" 2>&1 || status=$?
+        if [[ $kind == good ]]; then
+            (( status == 0 )) && grep -aq '^RAN' "$p/$name.out" || { grep -a -A3 '^error' "$p/$name.out" >&2; fail "$name: its compile-time code did not run"; }
+        else
+            (( status != 0 )) && ! grep -aq '^RAN' "$p/$name.out" || fail "$name: compile-time code of a file that doesn't parse ran"
+            [[ $(grep -c '^error\[E_PARSE_EXPRESSION\]' "$p/$name.out") == 2 && $(grep -c '^error\[' "$p/$name.out") == 2 ]] ||
+                { cat "$p/$name.out" >&2; fail "$name: not the file's two parse errors alone"; }
+        fi
+    done
+done
+# A subparser of a module that does parse still reads its text in a file that doesn't, in a build and in the editor: both errors show.
+printf 'name = "t"\nentry = "half.ab"\n' > "$p/abla.toml"
+printf '%s\n' 'import "abla/json"' 'fun data(): Json = $json {"a": 1 "b": 2}' 'fun half(x: int): int = x +' 'fun main: int = 0' > "$p/half.ab"
+status=0
+"$compiler" --emit-llvm "$p/half.ab" > /dev/null 2> "$p/half.build" || status=$?
+(( status != 0 )) || fail "a half-typed file built"
+(cd "$p" && printf '%s\n' "{\"schema\":1,\"id\":1,\"method\":\"initialize\",\"params\":{\"workspaceRoots\":[\"$p\"],\"clientName\":\"t\",\"clientVersion\":\"1\",\"analysisMode\":\"graph-v2\"}}" \
+    '{"schema":1,"id":2,"method":"analyze","params":{}}' '{"schema":1,"id":3,"method":"shutdown","params":{}}' |
+    timeout 60 "$compiler" analyze --stdio > half.service 2> half.service.err) || fail "the editor service did not answer"
+for answer in build service; do
+    for code in E_PARSE_EXPRESSION E_SUBPARSER_FAILURE; do
+        grep -q "error\[$code\]" "$p/half.$answer" || { cat "$p/half.$answer" >&2; fail "a half-typed file: no $code ($answer)"; }
+    done
+done
+echo "staged after refusal: a refused graph runs no handler or transform of the program's own; the controls' run; a file that doesn't parse runs none of its own, and intact subparsers still report in it"

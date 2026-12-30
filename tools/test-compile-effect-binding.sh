@@ -39,11 +39,15 @@ echo "compile effect binding: a lambda's untyped parameter is called as its infe
 
 # Recovery reads the repeated fragments as parameters. Typing the extension request
 # binds them all together. Rebuilding each name's bindings per occurrence exhausted 2 GiB.
-{
-    cat <<'SOURCE'
-compile fun finalizeImmutableCapture(
-    )
-compile fun parseImmutableCapture(cursor:>> ParserCursor): SyntaxExpression {
+# (The subparser is in a module of its own: one in a file that doesn't parse isn't run.)
+cat > "$out/capture.ab" <<'SOURCE'
+import "abla/compiler"
+import "abla/compiler/parser"
+compile fun finalizeImmutableCapture(payload: string, expression: SyntaxExpression): GeneratedModuleBuilder {
+    val none: array<GeneratedModuleBuilder> = []
+    none[0]
+}
+compile fun parseImmutableCapture(cursor: ParserCursor): SyntaxExpression {
     val expression = parserParseAblaExpression(cursor)
     compilerRecordGeneratedExtensionRequest(
         "reactive.invalid.immutable",
@@ -51,10 +55,12 @@ compile fun parseImmutableCapture(cursor:>> ParserCursor): SyntaxExpression {
         expression,
         finalizeImmutableCapture
     )
+    expression
 }
 #compilerRegisterSubparser("immutableCapture", parseImmutableCapture)
 SOURCE
-    printf 'fun inspect(var state'
+{
+    printf 'import "./capture.ab"\nfun inspect(var state'
     for ((i=0; i<2048; i++)); do printf '{ x -> '; done
     printf '%s\n' ': MutableLiftState): void {' '    $immutableCapture(mutateLiftState(state))'
 } >"$out/recovery.ab"
