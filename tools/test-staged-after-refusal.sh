@@ -75,18 +75,33 @@ printf '%s\n@\n' "$subparser" > "$p/subparsers.in"
 printf '%s\n' 'import "./subparsers.ab"
 val y = $early(1)
 fun main: int = y' > "$p/imported-subparser.in"
+# (Read as Abla, `$box()` ends the string too soon, and the brackets it leaves open are reported where they opened, before the `$box`.)
+printf '%s\n' 'import "abla/io"
+import "abla/compiler/parser"
+compile fun box(c: ParserCursor): SyntaxExpression {
+    println("RAN")
+    parserExpect(c, "(")
+    parserExpect(c, ")")
+    syntaxInteger(3)
+}
+#compilerRegisterSubparser("box", box)
+@
+fun main {
+    println("${$box()}")
+}' > "$p/own-text.in"
 for kind in good bad; do
     for source in "$p"/*.in; do
         if [[ $kind == good ]]; then sed '/^@$/d' "$source"; else sed 's/^@$/fun one = = 3\nfun two = = 4/' "$source"; fi > "${source%.in}.ab"
     done
-    for name in own imported own-subparser imported-subparser; do
+    for name in own imported own-subparser imported-subparser own-text; do
         status=0
         "$compiler" --emit-llvm "$p/$name.ab" > "$p/$name.out" 2>&1 || status=$?
         if [[ $kind == good ]]; then
             (( status == 0 )) && grep -aq '^RAN' "$p/$name.out" || { grep -a -A3 '^error' "$p/$name.out" >&2; fail "$name: its compile-time code did not run"; }
         else
             (( status != 0 )) && ! grep -aq '^RAN' "$p/$name.out" || fail "$name: compile-time code of a file that doesn't parse ran"
-            [[ $(grep -c '^error\[E_PARSE_EXPRESSION\]' "$p/$name.out") == 2 && $(grep -c '^error\[' "$p/$name.out") == 2 ]] ||
+            # (own-text's unread `$box()` leaves its string open, which adds errors of its own.)
+            [[ $(grep -c '^error\[E_PARSE_EXPRESSION\]' "$p/$name.out") == 2 && ($name == own-text || $(grep -c '^error\[' "$p/$name.out") == 2) ]] ||
                 { cat "$p/$name.out" >&2; fail "$name: not the file's two parse errors alone"; }
         fi
     done
