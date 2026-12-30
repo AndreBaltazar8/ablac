@@ -1466,10 +1466,10 @@ private trusted fun httpEventWatchOutput(poller: int, descriptor: int): bool {
     changed
 }
 
-// Whether an HTTP/1 connection without TLS only has bytes of finished answers left to send: no handler is still working on it. (A TLS session ends
-// both ways at the peer's close_notify.)
+// Only finished HTTP/1 answers can drain. TLS 1.2 must reciprocate close_notify immediately.
 private fun HttpsEventServer.owesOutput(slot: int): bool {
-    if (this.tls != null || this.descriptors[slot] < 0 || this.states[slot] != httpsHttp1) return false
+    if (this.descriptors[slot] < 0 || this.states[slot] != httpsHttp1) return false
+    if (this.tls != null && (this.sessions[slot].server.v12 || !this.sessions[slot].server.connected())) return false
     val index = this.exchangeAt(slot, 0)
     if (index < 0) return this.outputs[slot].size > 0
     this.exchanges[index].reqEnded && (this.exchanges[index].finishing || this.exchanges[index].responseDone) &&
@@ -1568,11 +1568,12 @@ trusted fun HttpsEventServer.acceptReady(): void {
     return
 }
 
-/** Whether the slot's TLS session holds decrypted bytes nobody has taken and the slot can take them (nothing of its own waits to be written). The socket has nothing to
+/** Whether the slot's TLS session holds decrypted bytes or a peer close (which need not come with a TCP FIN) and the slot can take them (nothing of its own waits to be written). The socket has nothing to
  *  say about them: readSlot reads at most 64 times per event, and what the session had already read from the socket stays in it. */
 private fun HttpsEventServer.buffered(slot: int): bool =
     this.tls != null && this.descriptors[slot] >= 0 && this.outputs[slot].size == 0 && !this.h1Paused(slot) && !this.budget.paused[slot] &&
-    (this.states[slot] == httpsHttp1 || this.states[slot] == httpsHttp2) && this.sessions[slot].hasPending()
+    (this.states[slot] == httpsHttp1 || this.states[slot] == httpsHttp2) &&
+    (this.sessions[slot].hasPending() || this.sessions[slot].server.closed())
 
 /// Polls once for up to the supplied timeout, or less when there is something to do sooner, and returns the number of readiness events handled, of calls made for bytes that a TLS
 /// session holds, of extra calls made for queued bytes, and of connections served for ready exchanges. A connection can be counted more than once.
@@ -1627,14 +1628,14 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
         } else {
             val slot = this.slotOf(descriptor)
             if (slot >= 0) {
-                if (error) this.closeSlot(slot)
+                if (error || hangup) this.closeSlot(slot)
                 else {
                     // A half-closed peer may still have sent a request: read before giving up on it.
                     if (readable || closed) this.readSlot(slot)
                     if (writable && slot < this.descriptors.size && this.descriptors[slot] >= 0) this.writeSlot(slot)
                     // (a connection waiting for room in the request-byte budget was not read: its hangup is all the server learns, and its request bytes go with it)
                     if (closed && slot < this.descriptors.size && this.descriptors[slot] >= 0 && (!readable || this.budget.paused[slot])) {
-                        if (!hangup && this.owesOutput(slot)) this.finishOutput(slot) else this.closeSlot(slot)
+                        if (this.owesOutput(slot)) this.finishOutput(slot) else this.closeSlot(slot)
                     }
                 }
                 handled = handled + 1

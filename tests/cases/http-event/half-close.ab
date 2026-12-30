@@ -2,6 +2,7 @@
 // it sent and send finished answers whole, then close; the plain server with a router and with a no-escape handler, the HTTPS server without TLS. While the client reads nothing, a pass has nothing to do. A request cut off by the end is
 // not answered, a reset closes at once, and a streaming handler still working on its answer hears onAbort. Prints "http-event half-close ok".
 import "abla/io"
+import "abla/process/arguments"
 import "abla/text"
 import "abla/http"
 import "abla/http/event"
@@ -165,10 +166,44 @@ fun stream(finished: bool): void {
     return
 }
 
+// Limit the socket queue so a paused client reliably leaves unwritten output.
+trusted fun smallSendBuffer(descriptor: int): void {
+    val value = nativeByteBuffer(8)
+    value.store(0, 0)
+    value.store(1, 16)
+    value.store(2, 0)
+    value.store(3, 0)
+    linuxSyscall5(54, descriptor, 1, 7, nativePointerAddress(value.address), 4)
+    value.close()
+    return
+}
+
+fun secureCases(router: HttpRouter): int {
+    val tls = httpsEventServerTls(processArgument(0), processArgument(1), false) ?? return 1
+    val opts = options().copy(responseTimeoutMilliseconds = 2000, gzipMinimumBytes = BIG + 1)
+    val server = httpsEventServer(router, ipv4Loopback(0), tls, HttpsEventServerOptions(opts, false))
+    server.streamRoute("GET", "/up", Worker())
+    smallSendBuffer(server.listener.descriptor)
+    println("listening ${server.listener.localPort()}")
+    var passes = 0
+    var started = 0
+    while (true) {
+        server.step(50)
+        passes += 1
+        if (server.descriptors.size > 0 && started == 0) started = linuxMonotonicMilliseconds()
+        if (started > 0 && server.activeConnections() == 0) {
+            println("done ${linuxMonotonicMilliseconds() - started} $passes ${seen.aborts}")
+            return 0
+        }
+    }
+    0
+}
+
 fun main: int {
     val router = httpRouter()
     router.get("/", answer)
     router.get("/big", answer)
+    if (processArgumentCount() == 2) return secureCases(router)
     for (k in 0 until 3) {
         val plain = if (k == 1) httpEventServerNoEscapeHandler(answerNoEscape, ipv4Loopback(0), options())
             else httpEventServer(router, ipv4Loopback(0), options())
