@@ -83,6 +83,31 @@ log=$output/parse-error.log
 build_fails parse-error-before-main.ab "$log"
 ! grep -q 'E_NO_MAIN' "$log" || fail "parse error: a skipped main reported missing" "$log"
 
+# The source declaration, before private names and overloads get internal names.
+entry_failure() {
+    local name=$1 text=$2 phrase=$3 line=$4 mode
+    printf '// entry\n%s\n' "$text" >"$output/$name.ab"
+    for mode in check fast build; do
+        local args=(build "$name.ab" -o main)
+        if [[ $mode == check ]]; then args=(check "$name.ab"); fi
+        if [[ $mode == fast ]]; then args+=(--fast); fi
+        local log="$output/$name-$mode.log"
+        if (cd "$output" && "$compiler" "${args[@]}" --offline) >"$log" 2>&1; then
+            fail "$mode: accepted $name" "$log"
+        fi
+        grep -Fq 'error[E_NO_MAIN]:' "$log" && grep -Fq -- "$phrase" "$log" &&
+            grep -Fq "  --> $name.ab:$line:" "$log" || fail "$mode: $name" "$log"
+    done
+}
+entry_failure overload $'fun main {}\nfun main(x: int) {}' 'Several functions' 2
+grep -Fq '  --> overload.ab:3:1' "$output/overload-check.log" || fail 'second main' "$output/overload-check.log"
+entry_failure private 'private fun main {}' 'cannot be private' 2
+entry_failure generic 'fun <T> main() {}' 'cannot be generic' 2
+entry_failure ct 'compile fun main {}' 'compile-time function' 2
+entry_failure upper 'fun Main {}' 'lowercase' 2
+entry_failure example_test 'fun example {}' 'ablac test example_test.ab' 1
+entry_failure library 'fun helper {}' '--emit object' 1
+
 log=$output/no-main.log
 build_fails no-main.ab "$log"
 [[ $(grep -c '^error\[' "$log") -eq 1 ]] || fail "no-main: not one error" "$log"

@@ -5893,11 +5893,57 @@ private fun bootstrapFastRuntimeApply(
     }
 }
 
+// Only on a missing entry. Use the spelling before overloads, private names
+// and templates were rewritten or removed from the executable.
+private fun bootstrapMissingEntry(raw: string, path: string): string {
+    val source = Path(path).readText()
+    val parsed = bootstrapParse(source)
+    var first = -1
+    var second = -1
+    var upper = -1
+    var issue = ""
+    var tests = path.endsWith("test.ab")
+    for (d in parsed.declarations) {
+        if (d.kind != "fun" && d.kind != "compile.fun" || d.extensionOwner != "") continue
+        for (annotation in d.annotations) {
+            if (annotation == "test") tests = true
+        }
+        if (d.name == "Main") upper = d.begin
+        if (d.name != "main") continue
+        if (first >= 0) {
+            second = d.begin
+            break
+        }
+        first = d.begin
+        if (d.kind == "compile.fun") {
+            issue = "A compile-time function cannot start the program. Define an ordinary `fun main {}`."
+        } else if (d.isPrivate) {
+            issue = "The entry point cannot be private. Remove `private` from `main`."
+        } else if (d.typeParameters.size > 0) {
+            issue = "The entry point cannot be generic. Call the generic function from a parameterless `fun main {}`."
+        }
+    }
+    if (second >= 0) {
+        issue = "Several functions are named `main`. Keep one parameterless `main` and rename the others."
+    } else if (first < 0 && upper >= 0) {
+        first = upper
+        issue = "The entry point is called `main`, with a lowercase m. Rename `Main` to `main`."
+    }
+    if (issue != "") {
+        val note = if (second < 0) "" else
+            "note: another `main` is declared here\nsource[related]:${path}:${second}:${second + 1}\n"
+        return bootstrapCommandLineDiagnostics("error[E_NO_MAIN]: $issue\nsource[entry]:${path}:${first}:${first + 1}\n$note")
+    }
+    val help = if (tests) "help: add `fun main` to call the tests, then run `ablac test $path`\n"
+        else raw.slice(raw.indexOf("\n") + 1, raw.size)
+    bootstrapCommandLineDiagnostics("error[E_NO_MAIN]: `$path` has no `fun main`.\nsource[entry]:${path}:0:0\n$help")
+}
+
 // A positional directory can reach lowering as empty source. Only change
 // the explanation on a missing-main refusal, never how inputs are loaded.
 private fun bootstrapEntryDiagnostics(raw: string, sourcePath: string): string {
-    if (!bootstrapLegacyDiagnostics && raw.startsWith("error[E_NO_MAIN]:") && !raw.contains("\nerror[") &&
-        Path(sourcePath).info().isDirectory()) {
+    if (!bootstrapLegacyDiagnostics && raw.startsWith("error[E_NO_MAIN]:") && !raw.contains("\nerror[")) {
+        if (!Path(sourcePath).info().isDirectory()) return bootstrapMissingEntry(raw, sourcePath)
         val help = if (Path(sourcePath).child("abla.toml").info().isFile())
             "From that directory, use `ablac build --project .` or `ablac run --project .`."
         else "Pass a source file such as `src/main.ab`, or use `--project` with the directory containing abla.toml."
