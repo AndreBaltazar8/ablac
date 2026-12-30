@@ -2089,6 +2089,23 @@ fun bootstrapLlvmBoxScalar(
     return
 }
 
+// Word `value` of a static u32 table. In the globals' initializer its value ids are the program's. In any other function
+// they are that function's own: the same numbers name other values in the program, so the word is the constant this
+// function lowered for it, or null when it is none.
+fun bootstrapLlvmStaticTableWord(
+    backend: BootstrapLlvmBackend,
+    program: BootstrapIrProgram,
+    storage: BootstrapLlvmFunctionStorage,
+    globals: bool,
+    value: int
+): i64* {
+    if (globals) return bootstrapLlvmStaticU32OperandConstant(backend, program, value, 0, true)
+    if (value < 0 || value >= storage.nativeValues.size || value >= storage.valueTypes.size) return nativeNullPointer()
+    val native = storage.nativeValues[value]
+    if (pointerIsNull(native) || LLVMIsConstant(native) == 0) return nativeNullPointer()
+    bootstrapLlvmConstantIntegerCast(backend, native, storage.valueTypes[value], "i32")
+}
+
 fun bootstrapLlvmSetNativeValue(
     backend: BootstrapLlvmBackend,
     var storage: BootstrapLlvmFunctionStorage,
@@ -10085,14 +10102,14 @@ fun bootstrapLlvmEmitFunction(
             val words: array<i64*> = []
             var operand = 0
             while (operand < instruction.operands.size) {
-                val word = bootstrapLlvmStaticU32OperandConstant(
-                    backend, program, instruction.operands[operand],
-                    0, true
+                val word = bootstrapLlvmStaticTableWord(
+                    backend, program, storage, program.functions[functionId].name == "__bootstrap_globals",
+                    instruction.operands[operand]
                 )
                 if (pointerIsNull(word)) {
-                    val producerIndex = bootstrapLlvmInstructionProducing(
-                        program, instruction.operands[operand]
-                    )
+                    val producerIndex = if (program.functions[functionId].name == "__bootstrap_globals")
+                        bootstrapLlvmInstructionProducing(program, instruction.operands[operand])
+                    else -1
                     if (producerIndex >= 0) {
                         val producer = program.instructions[producerIndex]
                         val sourceIndex = bootstrapLlvmInstructionProducing(
@@ -10107,7 +10124,7 @@ fun bootstrapLlvmEmitFunction(
                             "error[E_LLVM_STATIC_INITIALIZER]: result `${instruction.result}` word `${operand}` cannot materialize `${producer.opcode}` target `${producer.text}`\n"
                         )
                     } else linuxPrintStandardError(
-                        "error[E_LLVM_STATIC_INITIALIZER]: result `${instruction.result}` word `${operand}` has no producing instruction\n"
+                        "error[E_LLVM_STATIC_INITIALIZER]: result `${instruction.result}` word `${operand}` is not a constant\n"
                     )
                     supported = false
                 }
@@ -10146,9 +10163,9 @@ fun bootstrapLlvmEmitFunction(
             val words: array<i64*> = []
             var operand = 0
             while (operand < instruction.operands.size) {
-                val word = bootstrapLlvmStaticU32OperandConstant(
-                    backend, program, instruction.operands[operand],
-                    0, true
+                val word = bootstrapLlvmStaticTableWord(
+                    backend, program, storage, program.functions[functionId].name == "__bootstrap_globals",
+                    instruction.operands[operand]
                 )
                 if (pointerIsNull(word)) supported = false
                 if (!pointerIsNull(word)) words.append(word)

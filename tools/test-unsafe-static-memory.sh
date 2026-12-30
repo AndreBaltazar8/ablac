@@ -133,4 +133,14 @@ if [[ $status -ne 42 ]]; then
     exit 1
 fi
 
+# A word table written inside a function holds its own words in both kinds of build.
+for mode in optimized fast; do
+    options=(); [[ $mode == fast ]] && options=(--fast)
+    "$compiler" build "$project_root/tests/cases/native/static-u32s-in-function.ab" \
+        -o "$output_directory/in-function" ${options[@]+"${options[@]}"}
+    words=$("$output_directory/in-function")
+    [[ $words == $'5 6 4294967295\n7 8 4294967295\n3333 4444' ]] ||
+        { printf 'static memory: a word table in a function holds other words (%s):\n%s\n' "$mode" "$words" >&2; exit 1; }
+done
+
 echo 'unsafe static memory BSS lowering passed'
