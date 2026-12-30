@@ -134,7 +134,7 @@ ABLA_MAX_MEMORY_MB=${ABLA_MAX_MEMORY_MB:-1024} ABLA_MAX_SECONDS=30 \
 subparser_denied_status=$?
 set -e
 [[ $subparser_denied_status -ne 0 ]] || exit 1
-grep -Eq '(LLVM compilation|compile-time evaluation) failed:' \
+grep -Eq '^(LLVM compilation|Build|compile-time evaluation) failed:' \
     "$output_directory/subparser-denied.err"
 # Granted in the source but not authorized (no abla.toml beside the copy): the subparser's read is refused once at the
 # call and again where the standard library's wrapper reads the path, and each refusal has a place.
