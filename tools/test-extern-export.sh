@@ -176,6 +176,43 @@ printf '%s\n' 'extern:"c" fun sqlite3_libversion(): cstring' 'fun main {}' >"$ou
 reject 'extern.cstring-result:sqlite3_libversion'
 grep -qF 'help.ab:1:1' "$out/log"
 grep -qF 'nativeCString' "$out/log"
+# Nor any other type no C call carries, in a result or a parameter, called or not: one error for each declaration, with what to write.
+cat >"$out/help.ab" <<'AB'
+type Handle = int
+enum Level { Low, High }
+class Box(val n: int)
+extern:"c" fun a(): int?
+extern:"c" fun b(x: int, y: string): void
+extern:"c" fun c(): string
+extern:"c" fun d(x: i64*?): void
+extern:"c" fun e(x: array<u8>, y: any): int
+extern:"c" fun f(x: (int) -> int): void
+extern:"c" fun g(x: Box): void
+extern:"c" fun h(): never
+extern:"c" fun i(x: bool?): void
+extern:"c" fun ok(a: i8, b: u16, c: u32, d: u64, e: f32, f: f64, g: bool, h: char, i: Handle, j: Level, k: u8*, l: cstring, m: string*): Handle
+extern:"c" fun ok2(): Level
+extern:"c" fun j(x: int)
+extern:"c" fun k(x: Nope)
+fun main {}
+AB
+reject 'extern.type:a:'
+while IFS='|' read -r line sentence help; do
+    grep -qF "$sentence" "$out/log" && grep -qF "help.ab:$line:1" "$out/log" && grep -qF "$help" "$out/log" ||
+        { cat "$out/log"; echo "extern calls: line $line of the unsupported types"; exit 1; }
+done <<'AB'
+4|C function `a` cannot return `int?`.|Return an `int` status
+5|C function `b` cannot take `string`.|Write `cstring`
+6|C function `c` cannot return `string`.|nativeCString
+7|C function `d` cannot take `int*?`.|a pointer can be null already
+8|C function `e` cannot take `array<u8>`.|a pointer to the elements and their count
+9|C function `f` cannot take `(int) -> int`.|the address of an exported function
+10|C function `g` cannot take `Box`.|handle
+11|C function `h` cannot return `never`.|write `void`
+12|C function `i` cannot take `bool?`.|whether there is one
+15|C function `j` needs a result type.|or `void`
+AB
+[[ $(grep -c '^error\[' "$out/log") == 11 ]] || { cat "$out/log"; echo 'extern calls: a supported type was refused, or a declaration twice'; exit 1; }
 printf '%s\n' 'import "abla/unsafe/memory"' 'trusted fun main { val cell = nativePointerCell() }' >"$out/help.ab"
 reject 'nativePointerCell(nativeNullPointer())'
 grep -qF 'value: i64*' "$out/log"

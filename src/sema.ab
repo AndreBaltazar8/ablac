@@ -12872,6 +12872,60 @@ class BootstrapAnalyzer(
         this.currentSourceIdentity = saved
     }
 
+    /** Refuses an `extern:"c"` declaration with a type no C call can carry, on any target and at compile time: the types that can are
+     *  the backend's bootstrapLlvmNativeType, and a call with another was an internal error. */
+    fun refuseExternType(symbol: string, declaration: BootstrapDeclaration): bool {
+        var refused = ""
+        var help = ""
+        var result = false
+        for (type in declaration.parameterTypes) {
+            if (refused == "" && !this.externCarries(type, false)) refused = type
+        }
+        if (refused == "" && !this.externCarries(declaration.resultType, true)) {
+            refused = declaration.resultType
+            result = true
+        }
+        if (refused == "") return false
+        val type = bootstrapNormalizeType(refused)
+        // (A name nothing declares has its own error: checkDeclarationTypes.)
+        if (type != "inferred" && (type[0] >= 48 && type[0] <= 57 || this.wrongCaseType(type) != "" ||
+            this.firstUnknownTypeName(type) != "")) return false
+        val shown = bootstrapShownCodeType(type)
+        val element = if (bootstrapIsNullableType(type)) bootstrapNullableElementType(type) else ""
+        if (type == "inferred") help = "Write the type it returns, or `void`."
+        else if (type == "never") help = "Leave the result out, or write `void`."
+        else if (type == "string" || element == "string" || element == "cstring") help = if (result)
+            "Declare a pointer result such as `i64*`. Check for null and copy NUL-terminated text with `nativeCString` from `abla/unsafe/memory` while the pointer is valid."
+            else "Write `cstring`, which takes a `string` argument and passes it as NUL-terminated text."
+        else if (element != "" && element.endsWith("*")) help = "Write `${bootstrapShownCodeType(element)}`: a pointer can be null already."
+        else if (element != "") help = if (result) "Return an `int` status, and write the value through a pointer parameter."
+            else "Pass the value and a `bool` that says whether there is one."
+        else if (type.startsWith("array:")) help = "Pass a pointer to the elements and their count."
+        else if (bootstrapIsFunctionType(type)) help = "Pass the address of an exported function as a pointer such as `i64*`."
+        else help = "Use a pointer such as `i64*`, or an `int` handle."
+        val saved = this.currentSourceIdentity
+        this.currentSourceIdentity = declaration.sourceIdentity
+        val sentence = if (type == "inferred") "C function `$symbol` needs a result type."
+            else "C function `$symbol` cannot ${if (result) "return" else "take"} `$shown`."
+        bootstrapPendingTypedHelp = help
+        this.headline(sentence)
+        this.failAtOffset("extern.type:$symbol:$type", declaration.begin)
+        this.currentSourceIdentity = saved
+        true
+    }
+
+    fun externCarries(written: string, result: bool): bool {
+        var type = bootstrapNormalizeType(written)
+        val underlying = this.scalarTypeUnderlying(type)
+        if (underlying != "") type = underlying
+        // (A type missing after `:` has its own error.)
+        if (type == "") return true
+        if (type == "void") return result
+        if (type == "cstring") return !result
+        bootstrapScalarTypeUnderlyingValid(type) && !bootstrapIsWideIntType(type) ||
+            type.size > 1 && type.endsWith("*") && !type.contains(":") && !type.contains("(") && !type.contains("<")
+    }
+
     fun checkExternExports(parsed: BootstrapParseResult): void {
         var externs = 0
         val prototypes: Map<string, BootstrapDeclaration> = Map()
@@ -12892,6 +12946,7 @@ class BootstrapAnalyzer(
                 this.currentSourceIdentity = saved
                 continue
             }
+            if (this.refuseExternType(symbol, declaration)) continue
             val first = prototypes.get(symbol)
             if (first == null) prototypes.set(symbol, declaration)
             else {
