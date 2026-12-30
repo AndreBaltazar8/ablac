@@ -7,7 +7,9 @@ const rootsByTarget = {
     '__ablaRuntimeHostCollectionSweep',
     '__ablaRuntimeHostFreeUnlocked',
     '__ablaRuntimeHostHeapAllocate',
-    '__ablaRuntimeHostHeapFreeLocked',
+    '__ablaRuntimeHostHeapConsolidateMiss',
+    '__ablaRuntimeHostHeapMergeForRoom',
+    '__ablaRuntimeHostHeapPark',
     '__ablaRuntimeHostLazyStep',
   ],
   'array-cache': [
