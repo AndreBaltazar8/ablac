@@ -28,7 +28,7 @@ fun main: int = read(Single(100)) + read(PairPass(80))'
 [[ $(grep -c '^error\[' "$dir/error") == 2 ]]
 grep -F 'method.unknown:T.centz@' "$dir/error"
 grep -F 'method.unknown:T.censt@' "$dir/error"
-grep -E '^LLVM compilation failed: .*2 total error' "$dir/error"
+grep -E '^Build failed: .*2 total error' "$dir/error"
 check 'fun main: int = sumFares([Single(100)])'
 grep -F 'Did you mean `sumFare`?' "$dir/error"
 check 'fun main: int = hiddenFares(100)'

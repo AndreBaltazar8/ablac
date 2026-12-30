@@ -181,7 +181,7 @@ diagnostics_err=$(< "$base.diagnostics.err")
     $diagnostics_err == *$'`+` cannot add an `int` and a `string`.\n  --> entry:1:1\nhelp: `+` joins two strings.'* &&
     $diagnostics_err == *$'Abla has no `===`. Use `==`.\n  --> entry:3:16'* &&
     $(grep -c '^  --> entry:1:5$' <<< "$diagnostics_err") -ge 2 ]] &&
-    ! grep -qE 'abla-repl-source|^source\[|LLVM compilation failed|@[0-9]+$' <<< "$diagnostics_err" ||
+    ! grep -qE 'abla-repl-source|^source\[|LLVM compilation failed|Build failed:|Check failed:|@[0-9]+$' <<< "$diagnostics_err" ||
     { echo 'repl (diagnostics): a diagnostic did not name its place in the entry, or showed the session source file' >&2; cat "$base.diagnostics.out" "$base.diagnostics.err" >&2; exit 1; }
 # Stable codes are for detail lines. A missing source-keyed sentence
 # used to put the raw code (sometimes with a session offset) first.

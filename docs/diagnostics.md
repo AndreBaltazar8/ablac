@@ -36,8 +36,10 @@ detail: function.argument:f@53:i64:string
   shows these as the diagnostic's related locations (analyze `related`).
 - `context[...]` lines add the module or declaration involved.
 - The last line counts the errors per phase:
-  `LLVM compilation failed: 0 parser, 0 extension, 1 semantic, 0 IR, 1 total error(s)`; when every error is a
-  failing `#` site's, `compile-time evaluation failed: 1 error(s)` ([compile-time.md](compile-time.md#diagnostics)).
+  `Build failed: 0 parser, 0 extension, 1 semantic, 0 IR, 1 total error(s)`.
+  For the same error, `ablac check` starts the line with `Check failed`.
+  IR failures and legacy output keep `LLVM compilation failed`. If every error
+  comes from a failing `#` site, the last line reads `compile-time evaluation failed: 1 error(s)` ([compile-time.md](compile-time.md#diagnostics)).
 
 A sentence uses the type as you write it, such as `int?` or `Box<int>`.
 Details and analysis records use canonical spelling. Here `int` is `i64`, a nullable

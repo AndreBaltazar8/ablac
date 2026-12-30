@@ -75,7 +75,7 @@ for case in action-bounds:7:1 transform-bounds:8:2 action-endless:4:1 transform-
     ABLA_COMPILE_EVAL=interp ABLA_EVAL_STEP_LIMIT=100000 timeout 120 "$compiler" --emit-llvm $case.ab > /dev/null 2> "$log" || status=$?
     [[ $status == 1 ]] || fail "$case: the compiler exited $status, not 1" "$log"
     [[ $(grep -c '^error\[' "$log") == 1 ]] || fail "$case: not one error" "$log"
-    grep -q '^LLVM compilation failed: .*, 1 total error(s)$' "$log" || fail "$case: not counted once" "$log"
+    grep -q '^Build failed: .*, 1 total error(s)$' "$log" || fail "$case: not counted once" "$log"
     grep -q "^  = note: in \`generate\`, declared at $case.ab:" "$log" || fail "$case: no function" "$log"
     grep -q "^  = note: in \`[^\`]*\` at $case.ab:$place$" "$log" || fail "$case: no action" "$log"
     if [[ $case == *-endless ]]; then

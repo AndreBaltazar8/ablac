@@ -67,8 +67,9 @@ assert.deepEqual(payloads(human, error), [
     'The left side of `??` is an `int` and cannot be null, so the fallback is never used.',
 ]);
 assert.deepEqual(payloads(human, 'detail: '), payloads(legacy, error));
-for (const prefix of ['source[', '  --> ', 'note: ', 'LLVM compilation failed: '])
+for (const prefix of ['source[', '  --> ', 'note: '])
     assert.deepEqual(payloads(human, prefix), payloads(legacy, prefix));
+assert.deepEqual(payloads(human, 'Build failed: '), payloads(legacy, 'LLVM compilation failed: '));
 assert.match(human, /15 semantic, 0 IR, 15 total error\(s\)\n$/);
 assert.doesNotMatch(legacy, /^detail:/m);
 assert.ok(human.includes([
@@ -81,11 +82,12 @@ assert.ok(human.includes([
 
 const bad = fixture('bad', 'fun main: int = foo()\n');
 const location = 'source[semantic]:' + bad + ':16:17\n  --> ' + bad + ':1:17\n';
-const summary = 'LLVM compilation failed: 0 parser, 0 extension, 1 semantic, 0 IR, 1 total error(s)\n';
+const summary = 'Build failed: 0 parser, 0 extension, 1 semantic, 0 IR, 1 total error(s)\n';
 assert.equal(invoke(1, emit, bad), error + 'No function or class called `foo` is visible here.\n' +
     location + 'help: Check the spelling and imports.\ndetail: call.target:foo\n' + summary);
 assert.equal(invoke(1, old, emit, bad), error + 'call.target:foo\n' + location +
-    'help: no function or class called `foo` is visible here. Check its spelling and imports.\n' + summary);
+    'help: no function or class called `foo` is visible here. Check its spelling and imports.\n' + summary.replace('Build', 'LLVM compilation'));
+assert.ok(invoke(1, 'check', bad).endsWith(summary.replace('Build', 'Check')));
 assert.match(invoke(1, 'test', bad, '--fast'), /^detail: call.target:foo$/m);
 assert.match(invoke(1, old, 'test', bad, '--fast'), /^error\[E_SEMANTIC\]: call.target:foo$/m);
 assert.match(invoke(2, '--diagnostic-format=bad', emit, bad), /usage: .*--diagnostic-format=human\|legacy/);
@@ -236,7 +238,7 @@ for (const [name, source, headline, original] of [
 }
 // A grouped expression has no argument list, even when it ends in ']'.
 const group = fixture('wrong-group', 'fun main: int = (2]\n');
-assert.equal(invoke(1, emit, group), invoke(1, old, emit, group));
+assert.equal(invoke(1, emit, group), invoke(1, old, emit, group).replace('LLVM compilation failed:', 'Build failed:'));
 const target = fixture('unknown-target', 'fun main { let = 3 }\n');
 assert.doesNotMatch(invoke(1, emit, target), /declared type/);
 assert.match(invoke(1, old, emit, target), /declared type/);

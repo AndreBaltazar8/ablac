@@ -22,7 +22,8 @@ compare() {
         exit 1
     fi
     diff -u ../build.out ../check.out
-    diff -u ../build.err ../check.err
+    sed 's/^Check failed: /Build failed: /' ../check.err >../comparable.err
+    diff -u ../build.err ../comparable.err
 }
 printf 'fun main: int = 0\n' > main.ab
 compare ok main.ab
@@ -30,6 +31,8 @@ test ! -s ../check.out
 test ! -s ../check.err
 printf 'fun unused(): int = "wrong"\nfun main: int = 0\n' > bad.ab
 compare error bad.ab
+grep -q "^Check failed: " ../check.err
+grep -q "^Build failed: " ../build.err
 # Compare the legacy renderer too. Granted filesystem operations are immediate.
 legacy=--diagnostic-format=legacy
 for mode in build check; do

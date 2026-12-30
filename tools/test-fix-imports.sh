@@ -16,6 +16,20 @@ work="$project_root/build/fix-imports"
 rm -rf "$work"
 mkdir -p "$work"
 fail() { echo "fix-imports: $1" >&2; [[ -f ${2:-} ]] && cat "$2" >&2; exit 1; }
+# The summary identifies front-end errors even in saved diagnostics. A parser
+# that only counts error headings would return 0 for each of these.
+cat >"$work/summary.ab" <<'AB'
+import "../../src/fix_imports.ab"
+fun main: int {
+    for (prefix in ["LLVM compilation failed", "Build failed", "Check failed"]) {
+        if (bootstrapFixImportsFrontEndErrors("$prefix: 1 parser, 2 extension, 3 semantic, 1 IR, 7 total error(s)\n") != 6) return 1
+        if (bootstrapFixImportsFrontEndErrors("error[E_NO_MAIN]: missing\n$prefix: 0 parser, 0 extension, 0 semantic, 1 IR, 1 total error(s)\n") != 0) return 2
+    }
+    0
+}
+AB
+"$compiler" build "$work/summary.ab" --fast -o "$work/summary" && "$work/summary" || fail "compiler summary"
+
 fresh() { rm -rf "$work/$1"; cp -r "$project_root/tests/cases/fix-imports/$1" "$work/$1"; }
 run() { # name args...: runs fix-imports, output in <name>.log, status in $status
     local name=$1

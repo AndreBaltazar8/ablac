@@ -32,7 +32,7 @@ grep -Fq '14593 more errors like this in this parameter list (missing separator)
 [[ $(grep -c '4862 more errors like this' "$log") == 2 ]]
 grep -Fq '9 more errors like this in this parameter list (missing separator)' "$log"
 [[ $(grep -c '1 more error like this' "$log") == 2 ]]
-grep -Fq 'LLVM compilation failed: 19 parser, 0 extension, 0 semantic, 0 IR, 19 total error(s)' "$log"
+grep -Fq 'Build failed: 19 parser, 0 extension, 0 semantic, 0 IR, 19 total error(s)' "$log"
 echo "parameter recovery: 19 positioned errors across two lists, repetitions summarized"
 
 # A call of a class whose parameter list holds an array asked for each element as a parameter (`1`, `]`): ten calls of a list of 176000 took
