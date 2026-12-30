@@ -14,9 +14,10 @@ const env = { ...process.env, ABLA_CACHE_DIR: resolve(root, 'cache') }
 const code = 'W_DISCARDED_RESULT'
 const site = /^warning\[W_DISCARDED_RESULT\]: /gm
 const write = (file, text) => writeFileSync(resolve(cwd, file), text + '\n')
+// (The service's replies to this file hold the library's whole index five times: 67 MB. Past maxBuffer Node stops it.)
 function invoke(args, input, extra = {}) {
   const { status, stderr, stdout } = spawnSync(compiler, args, {
-    cwd, env: { ...env, ...extra }, encoding: 'utf8', input, maxBuffer: 64 << 20
+    cwd, env: { ...env, ...extra }, encoding: 'utf8', input, maxBuffer: 512 << 20
   })
   assert.equal(status, 0, args.join(' ') + '\n' + stderr.slice(-2000))
   return { stderr, stdout }
