@@ -2309,6 +2309,7 @@ class BootstrapParser(
     // looked up as a type's name later, and a bracket that closes nothing has its own error. `previous` is the type's last
     // token (-1 before the first). True when the rest of the type is not to be judged: it was refused, or it is code.
     fun refuseTypeToken(previous: int, nested: bool): bool {
+        if (this.refuseEmptyTypeArguments(previous)) return true
         val kind = this.tokens[this.position].kind()
         // An unclosed `<` or `(` runs into the code after the type: that error is the bracket's.
         if (nested && (kind == BOOTSTRAP_TOKEN_EQUAL || kind == BOOTSTRAP_TOKEN_SEMICOLON || kind == BOOTSTRAP_TOKEN_LBRACE ||
@@ -2333,6 +2334,13 @@ class BootstrapParser(
         true
     }
 
+    // Refuses the token here when it closes a `<` that has nothing in it: `array<>` names no type.
+    fun refuseEmptyTypeArguments(previous: int): bool {
+        if (previous != BOOTSTRAP_TOKEN_LESS || bootstrapTypeCloseCount(this.tokens[this.position].kind()) == 0) return false
+        this.fail("TYPE", "Expected a type between `<` and `>`.")
+        true
+    }
+
     // `checked`: a type something else always judges, with hints of its own (`type E = Lit | Name`, `val a: array[int] = [1]`): an
     // alias's, an enum's, a variable's. A signature's or a field's may never be used, so it is judged here.
     fun parseType(parameter: bool = false, checked: bool = false): string {
@@ -2345,6 +2353,7 @@ class BootstrapParser(
         // The last token taken, and whether the type was refused (once is enough).
         var previous = -1
         var refused = checked
+        var empty = false
         while (!finished && !this.at(BOOTSTRAP_TOKEN_END)) {
             this.prepareTypeClose(angles)
             if (angles == 0 && parentheses == 0 &&
@@ -2366,6 +2375,7 @@ class BootstrapParser(
             } else {
                 if (!this.at(BOOTSTRAP_TOKEN_NEWLINE)) {
                     if (!refused) refused = this.refuseTypeToken(previous, angles > 0 || parentheses > 0)
+                    else if (checked && !empty) empty = this.refuseEmptyTypeArguments(previous)
                     previous = this.tokens[this.position].kind()
                 }
                 if (this.at(BOOTSTRAP_TOKEN_LESS)) angles = angles + 1
@@ -3925,7 +3935,12 @@ class BootstrapParser(
         val begin = this.tokens[this.position].begin()
         val close = this.typedEmptyEnd()
         var type = ""
+        var previous = -1
+        var empty = false
         while (this.position <= close) {
+            // (`Map<>()` has an error of its own.)
+            if (!empty && type != "Map<") empty = this.refuseEmptyTypeArguments(previous)
+            previous = this.tokens[this.position].kind()
             type = "$type${bootstrapTokenText(this.source, this.tokens[this.position])}"
             this.position = this.position + 1
         }
@@ -4361,7 +4376,11 @@ class BootstrapParser(
                 // the type arguments stay in the callee's spelling
                 // (`first<int>`), which generics.ab resolves.
                 var typeArguments = ""
+                var previous = -1
+                var empty = false
                 while (this.position <= typeArgumentsClose) {
+                    if (!empty) empty = this.refuseEmptyTypeArguments(previous)
+                    previous = this.tokens[this.position].kind()
                     typeArguments =
                         "$typeArguments${bootstrapTokenText(this.source, this.tokens[this.position])}"
                     this.position = this.position + 1

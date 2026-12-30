@@ -97,6 +97,30 @@ done
 [[ $(grep -c '^error\[E_PARSE_TYPE\]' "$log") == 13 && $(grep -c '^error\[' "$log") == 13 ]] ||
     { echo 'unknown type: punctuation did not report one error for each type' >&2; cat "$log" >&2; exit 1; }
 
+# A `<>` with nothing in it names no type, wherever a type is written: a signature, a field, a variable, a call or a lambda.
+cat > "$output_directory/empty-arguments.ab" <<'AB'
+fun a(x: array<>): int = 0
+class B(val x: Map<>)
+fun c(x: array<array<>>): array<> = []
+fun main: int {
+    val d: array<> = [1]
+    val e = array<>()
+    val f = { x: array<> -> 0 }
+    0
+}
+AB
+log="$output_directory/empty-arguments.err"
+if "$compiler" --emit-llvm "$output_directory/empty-arguments.ab" >/dev/null 2>"$log"; then
+    echo 'unknown type: an empty <> was accepted' >&2
+    exit 1
+fi
+for place in 1:16 2:20 3:22 3:33 5:18 6:19 7:24; do
+    grep -qFx "  --> $output_directory/empty-arguments.ab:$place" "$log" ||
+        { echo "unknown type: no error for the empty <> at $place" >&2; cat "$log" >&2; exit 1; }
+done
+[[ $(grep -c '^error\[E_PARSE_TYPE\]: Expected a type between' "$log") == 7 && $(grep -c '^error\[' "$log") == 7 ]] ||
+    { echo 'unknown type: not one error for each empty <>' >&2; cat "$log" >&2; exit 1; }
+
 output="$output_directory/ok-known-types"
 "$compiler" build "$project_root/tests/cases/unknown-type/ok-known-types.ab" -o "$output" >"$output.out" 2>"$output.err" ||
     { echo "unknown type: ok-known-types did not build" >&2; cat "$output.err" >&2; exit 1; }
