@@ -208,7 +208,7 @@ done <<'AB'
 8|C function `e` cannot take `array<u8>`.|a pointer to the elements and their count
 9|C function `f` cannot take `(int) -> int`.|the address of an exported function
 10|C function `g` cannot take `Box`.|handle
-11|C function `h` cannot return `never`.|write `void`
+11|C function `h` cannot return `never`.|Write `void`
 12|C function `i` cannot take `bool?`.|whether there is one
 15|C function `j` needs a result type.|or `void`
 AB
