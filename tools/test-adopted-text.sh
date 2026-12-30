@@ -51,11 +51,11 @@ build build "$out/export-driver"
 "$out/export-driver" || fail 'the export module did not build'
 [[ $(node tests/cases/adopted-text/export.mjs "$out/export.wasm" 2>&1) == '6553600000 true' ]] || fail 'an export called again and again keeps its strings'
 # A loop that goes on across a reload: only then does the function it calls adopt anything, 2.6 GB in all.
+# (The launcher sets a limit of its own, which must fit in this one, here and below.)
 cp tests/cases/adopted-text/live.ab "$out/live.ab"
-result=$( (ulimit -v 2500000; exec timeout 120 "$compiler" run --live "$out/live.ab" -- "$out/live.ab") 2>&1) || true
+result=$( (ulimit -v 2500000; export ABLA_MAX_MEMORY_MB=2400; exec timeout 120 "$compiler" run --live "$out/live.ab" -- "$out/live.ab") 2>&1) || true
 [[ $result == *2621440010 ]] || fail "a loop across a reload: $(tail -c 300 <<< "$result")"
 # The same at compile time, in the compiler's own process (compiled evaluation: the interpreter does not cross the bridge).
-# (The launcher sets a limit of its own, which must fit in this one.)
 (ulimit -v 3000000; export ABLA_MAX_MEMORY_MB=2900; ABLA_COMPILE_EVAL=jit build bridge "$out/bridge") || fail 'compile-time strings do not stay in 3 GB'
 [[ $("$out/bridge") == 4096000000 ]] || fail 'the compile-time loop has the wrong total'
 held() { # expected-line program: runs it with a collection at every safe point
