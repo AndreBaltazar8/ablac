@@ -13,7 +13,7 @@ fail() { echo "descriptor marks: $1" >&2; exit 1; }
 
 expected=$(awk -F'\t' 'NR > 1 { print $1 "\t" $3 }' "$list" | sort)
 # (A fixed count, so that a row taken out of the list without its mark is seen here too.)
-[[ $(wc -l <<< "$expected") == 58 ]] || fail "the list has $(wc -l <<< "$expected") declarations, not 58"
+[[ $(wc -l <<< "$expected") == 59 ]] || fail "the list has $(wc -l <<< "$expected") declarations, not 59"
 # (The compiler prints one help text once per build: a shared one would leave the second error without any.)
 shared=$(awk -F'\t' 'NR > 1 { print $4 }' "$list" | sort | uniq -d)
 [[ -z $shared ]] || fail "two declarations share this help: $shared"
@@ -91,4 +91,4 @@ unmarked=$(awk -F'\t' '$3 == "unmarked" { print $1 "\t" $2 }' <<< "$found" | com
 [[ -z $unmarked ]] || fail "takes or holds a descriptor number, with no mark and no exemption: $(tr '\t\n' ': ' <<< "$unmarked")"
 stale=$(comm -23 <(echo "$exempted") <(awk -F'\t' '{ print $1 "\t" $2 }' <<< "$found" | sort))
 [[ -z $stale ]] || fail "an exemption that no declaration matches: $(tr '\t\n' ': ' <<< "$stale")"
-echo "descriptor marks: 58 declarations are trusted-only, as errors"
+echo "descriptor marks: 59 declarations are trusted-only, as errors"

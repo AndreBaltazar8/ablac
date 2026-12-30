@@ -1,0 +1,30 @@
+// Shared by the compact poller and the HTTP loop. Keep the kernel buffer
+// in this frame so it is gone before a handler runs.
+import "abla/sys/linux"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+// With a nonzero single, the caller provides two aligned words initialized
+// to 0 and -1. Only a sole event replaces those words (flags, descriptor).
+// All other results retain the compact poller's owned string representation.
+@noinline
+@__abla_trusted_only("error: a descriptor number is a capability: use SocketPoller.waitCompact for ready events, without supplying a raw destination")
+trusted fun linuxReadyEvents(descriptor: int, maximumEvents: int, timeoutMilliseconds: int, single: int): string {
+    if (maximumEvents < 1 || maximumEvents > 1024) return ""
+    // Into the stack, then a string of just the records that came: a server asking for 1024 allocated 12 KB every pass.
+    val stack = nativeStackAllocate(12288)
+    var measured = linuxSyscall4(232, descriptor, stack, maximumEvents, timeoutMilliseconds)
+    while (measured == -4) measured = linuxSyscall4(232, descriptor, stack, maximumEvents, timeoutMilliseconds)
+    linuxCheckCount(measured, maximumEvents)
+    if (measured <= 0) return ""
+    if (measured == 1 && single != 0) {
+        ablaUnsafeStoreI64(nativePointerFromAddress(single), ablaUnsafeLoadU32(nativePointerFromAddress(stack)))
+        ablaUnsafeStoreI64(nativePointerFromAddress(single + 8), ablaUnsafeLoadU32(nativePointerFromAddress(stack + 4)))
+        return ""
+    }
+    val bytes = measured * 12
+    val records = nativePointerAddress(ablaUnsafeAllocate(bytes + 1))
+    ablaUnsafeCopyMemory(records, stack, bytes)
+    ablaUnsafeStoreU8(nativePointerFromAddress(records + bytes), 0)
+    adoptNativeString(records, bytes)
+}

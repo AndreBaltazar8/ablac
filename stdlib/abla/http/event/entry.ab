@@ -8,6 +8,7 @@ import "abla/memory"
 import "abla/net"
 import "abla/sys/linux"
 import "abla/sys/linux/process"
+import "abla/sys/linux/net/events" as readyEvents
 import "abla/text"
 import "abla/unsafe/memory"
 import "abla/bytes"
@@ -1476,7 +1477,10 @@ fun HttpEventServer.writeOutput(slot: int): bool {
 }
 
 // Polls for up to `timeoutMilliseconds`, handles ready connections, and expires idle ones. Returns the number of handled readiness events.
-fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int {
+fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int =
+    this.pollStep(timeoutMilliseconds)
+
+private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int): int {
     var handled = 0
     var maximumEvents = this.options.maximumConnections + 1
     if (maximumEvents > 1024) maximumEvents = 1024
@@ -1489,7 +1493,16 @@ fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int {
         val remaining = due - linuxMonotonicMilliseconds()
         if (remaining < wait) wait = if (remaining > 0) remaining else 0
     }
-    val events = this.poller.waitCompact(maximumEvents, wait)
+    // A single event needs no string. Read both words before any callback.
+    // The descriptor is unsigned on the wire, so -1 cannot be an event.
+    val single = nativeStackAllocate(16)
+    ablaUnsafeStoreI64(nativePointerFromAddress(single), 0)
+    ablaUnsafeStoreI64(nativePointerFromAddress(single + 8), -1)
+    val poll = this.poller.descriptor
+    val events = if (poll >= 0 && wait >= 0 && wait <= 600000)
+        readyEvents.linuxReadyEvents(poll, maximumEvents, wait, single) else ""
+    val singleFlags = ablaUnsafeLoadI64(nativePointerFromAddress(single))
+    val singleDescriptor = ablaUnsafeLoadI64(nativePointerFromAddress(single + 8))
     this.passMilliseconds = linuxMonotonicMilliseconds()
     if (this.draining && this.passMilliseconds >= this.drainDeadlineMilliseconds) {
         this.forceStop()
@@ -1500,10 +1513,13 @@ fun HttpEventServer.step(timeoutMilliseconds: int = 1000): int {
     this.deadlines.checked = 0
     if (due > 0 && this.passMilliseconds >= due) this.scanDeadlines()
     var accept = false
-    var index = 0
+    var index = if (singleDescriptor >= 0) -12 else 0
     while (index + 12 <= events.size) {
-        val flags = textReadU32LittleEndian(events, index)
-        val descriptor = textReadU32LittleEndian(events, index + 4)
+        // Both words of an owned record lie in the checked twelve bytes.
+        // Derive the address anew after each handler, never across a call.
+        val record = if (index < 0) 0 else ablaUnsafeStringAddress(events) + index
+        val flags = if (index < 0) singleFlags else ablaUnsafeLoadU32(nativePointerFromAddress(record))
+        val descriptor = if (index < 0) singleDescriptor else ablaUnsafeLoadU32(nativePointerFromAddress(record + 4))
         val readable = (flags & 1) != 0
         val writable = (flags & 4) != 0
         // Linux reports an orderly peer half-close as EPOLLRDHUP (8192),

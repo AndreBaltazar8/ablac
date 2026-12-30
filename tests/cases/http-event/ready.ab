@@ -1,0 +1,53 @@
+// Queue events before polling. A single event and a batch must both use
+// the current slot map, including a descriptor reused after removal.
+import "abla/io"
+import "abla/http"
+import "abla/http/event"
+import "abla/net"
+import "abla/text"
+
+val requestText = "GET / HTTP/1.1\r\nHost: local\r\n\r\n"
+var calls = 0
+
+fun answer(request: HttpRequest): HttpResponse {
+    calls += 1
+    httpText("ready")
+}
+
+fun received(var client: TcpConnection): bool =
+    client.readWithTimeoutResult(4096, 2000).bytes.endsWith("\r\n\r\nready")
+
+fun main: int {
+    val server = httpEventServerHandler(answer, ipv4Loopback(0))
+    val first = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    if (server.step(1000) != 1 || server.activeConnections() != 1) return 1
+    if (server.step(0) != 0 || server.step(-1) != 0) return 2
+    first.write(requestText)
+    if (server.step(1000) != 1 || calls != 1 || !received(first)) return 3
+
+    val second = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    if (server.step(1000) != 1 || server.activeConnections() != 2) return 4
+    first.write(requestText)
+    second.write(requestText)
+    if (server.step(1000) != 2 || calls != 3 || !received(first) || !received(second)) return 5
+
+    // No readable/writable interest. RDHUP alone must still close the slot.
+    if (!server.poller.modifyDescriptor(server.descriptors[1], false, false)) return 6
+    second.close()
+    if (server.step(2000) != 1 || server.activeConnections() != 1 || calls != 3) return 7
+
+    val old = server.descriptors[0]
+    val replacement = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    first.write(requestText)
+    server.closeSlot(0)
+    if (server.findDescriptor(old) != -1) return 8
+    if (server.step(1000) != 1 || server.activeConnections() != 1 || calls != 3) return 9
+    if (server.descriptors[0] != old || server.findDescriptor(old) != 0) return 10
+    replacement.write(requestText)
+    if (server.step(1000) != 1 || calls != 4 || !received(replacement)) return 11
+    first.close()
+    replacement.close()
+    server.forceStop()
+    println("http-event ready ok")
+    0
+}
