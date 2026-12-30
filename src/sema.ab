@@ -14194,6 +14194,14 @@ class BootstrapAnalyzer(
     fun reportTypeCase(word: string, start: int, finish: int) {
         val fixed = bootstrapTypeCaseSpelling(word)
         val help = if (word == "channel") "Did you mean `Channel` from `abla/channel`?" else "Did you mean `$fixed`?"
+        val at = this.placeWrittenType(word, start, finish)
+        this.headline("No type called `$word` is visible here.", bootstrapSemanticHelp("type.unknown:$word"), help)
+        this.failAtOffset("type.unknown:$word", at)
+    }
+
+    /** Where the source between `start` and `finish` writes `word` after a `:`, which the next error is then placed at: `start` when it
+     *  does not (a name rewritten since). */
+    fun placeWrittenType(word: string, start: int, finish: int): int {
         val file = bootstrapGenericSourceFile(this.currentSourceIdentity)
         val source = this.moduleImports.sources.get(file) ?? ""
         val rewrite = bootstrapSourceRewriteOf(file)
@@ -14212,8 +14220,7 @@ class BootstrapAnalyzer(
                 }
             }
         }
-        this.headline("No type called `$word` is visible here.", bootstrapSemanticHelp("type.unknown:$word"), help)
-        this.failAtOffset("type.unknown:$word", at)
+        at
     }
 
     /** The first word of the type string `type` that names no type: not a class, interface or alias, not one of the language's own
@@ -14378,7 +14385,21 @@ class BootstrapAnalyzer(
         }
     }
 
-    fun checkTypeName(type: string, owner: BootstrapDeclaration, var reported: BootstrapStringSet, var seen: BootstrapStringSet): void {
+    fun checkTypeName(type: string, owner: BootstrapDeclaration, var reported: BootstrapStringSet, var seen: BootstrapStringSet): void =
+        this.checkTypeNameAt(type, owner.begin, owner.end, false, reported, seen)
+
+    /** A type written for a lambda's parameter that nothing declares, as a signature's is (checkSignatureTypes): once for each name, at
+     *  the type, called or not. */
+    fun checkLambdaParameterType(type: string, parameter: BootstrapExpression): void {
+        if (this.currentSourceIdentity.indexOf("/stdlib/abla/") >= 0 || this.currentGeneratedNamespace != "") return
+        var reported = this.reportedSignatureTypes ?? bootstrapStringSet()
+        val before = reported.keys.size
+        this.checkTypeNameAt(type, parameter.begin, parameter.end, true, reported, bootstrapStringSet())
+        if (reported.keys.size > before) this.reportedSignatureTypes = reported
+    }
+
+    // `written`: the error is at the name itself, not at `begin`.
+    fun checkTypeNameAt(type: string, begin: int, end: int, written: bool, var reported: BootstrapStringSet, var seen: BootstrapStringSet): void {
         if (type == "" || type == "inferred") return
         // (The commonest, before any lookup.)
         if (type.size <= 6 && (type == "string" || type == "int" || type == "bool" || type == "void" || type == "i64" || type == "float" ||
@@ -14389,7 +14410,7 @@ class BootstrapAnalyzer(
         // (`fun f(): 12`: a number where the type goes. Inside a type it can be a count.)
         if (type[0] >= 48 && type[0] <= 57) {
             this.headline("Expected a type name here, but found `$type`.")
-            this.failAtOffset("type.unknown:$type", owner.begin)
+            this.failAtOffset("type.unknown:$type", begin)
             return
         }
         val normalized = bootstrapNormalizeType(type)
@@ -14397,7 +14418,7 @@ class BootstrapAnalyzer(
         if (normalized.indexOf(" ") >= 0) return
         val mistaken = this.wrongCaseType(normalized)
         if (mistaken != "") {
-            if (!reported.contains(mistaken)) this.reportTypeCase(mistaken, owner.begin, owner.end)
+            if (!reported.contains(mistaken)) this.reportTypeCase(mistaken, begin, end)
             reported.add(mistaken)
             return
         }
@@ -14412,8 +14433,9 @@ class BootstrapAnalyzer(
             "boolean" -> "Use `bool` for true or false."
             else -> "Check the spelling or import the module that declares this type."
         }
+        val at = if (written) this.placeWrittenType(name, begin, end) else begin
         this.headline("No type called `$name` is visible here.", bootstrapSemanticHelp("type.unknown:$name"), help)
-        this.failAtOffset("type.unknown:$name", owner.begin)
+        this.failAtOffset("type.unknown:$name", at)
     }
 
     /** The standard-library module (`abla/process/environment`) that declares the function or method `name` names
@@ -22507,6 +22529,7 @@ fun bootstrapInferLambda(
             parameterType = bootstrapNormalizeType(
                 found.children[0].text
             )
+            if (parameterType != "unknown") analyzer.checkLambdaParameterType(parameterType, found)
             // `{ var c: Counter -> … }`: lent for the call and changed in place, as a function's `var` parameter is.
             val mutable = bootstrapLambdaParameterIsVar(found)
             if (mutable && parameterType != "unknown" && !analyzer.typeIsBorrowTracked(parameterType)) {

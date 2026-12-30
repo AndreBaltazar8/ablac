@@ -2546,6 +2546,34 @@ class BootstrapParser(
         type
     }
 
+    // A lambda's parameter types are read before its `->` says they are types: judged after it, each from its first token, as a
+    // function's parameter's are (parseType). `types` holds the first token and the one after the last of each written type.
+    fun refuseLambdaTypes(types: array<int>): void {
+        val after = this.position
+        var at = 0
+        while (at + 1 < types.size) {
+            var previous = -1
+            var nesting = 0
+            var refused = false
+            this.position = types[at]
+            // (`{ a: -> 0 }`: the `->` is where the type goes.)
+            if (types[at] == types[at + 1]) refused = this.refuseTypeToken(-1, false)
+            while (!refused && this.position < types[at + 1]) {
+                val kind = this.tokens[this.position].kind()
+                if (kind != BOOTSTRAP_TOKEN_NEWLINE) {
+                    refused = this.refuseTypeToken(previous, nesting > 0)
+                    if (kind == BOOTSTRAP_TOKEN_LESS || kind == BOOTSTRAP_TOKEN_LPAREN) nesting = nesting + 1
+                    else if (kind == BOOTSTRAP_TOKEN_RPAREN) nesting = nesting - 1
+                    else nesting = nesting - bootstrapTypeCloseCount(kind)
+                    previous = kind
+                }
+                this.position = this.position + 1
+            }
+            at = at + 2
+        }
+        this.position = after
+    }
+
     /** Whether a `var` here starts a lambda's parameter (`{ var c -> …`, `{ var c: Counter, d -> …`) rather than a local: a name
      *  follows, and an `->` comes before the line, the statement or a block ends. A parameter of a function type is written
      *  without `var` here (its `->` would read as the local's type). */
@@ -2582,6 +2610,7 @@ class BootstrapParser(
         val children: array<BootstrapExpression> = []
         val parameterStart = this.position
         val parameters: array<BootstrapExpression> = []
+        val writtenTypes: array<int> = []
         var hasArrow = false
 
         if (this.consume(BOOTSTRAP_TOKEN_ARROW)) {
@@ -2595,7 +2624,11 @@ class BootstrapParser(
                 val name = this.tokens[this.position]
                 this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
                 var type = "unknown"
-                if (this.consume(BOOTSTRAP_TOKEN_COLON)) type = this.parseLambdaType()
+                if (this.consume(BOOTSTRAP_TOKEN_COLON)) {
+                    writtenTypes.append(this.position)
+                    type = this.parseLambdaType()
+                    writtenTypes.append(this.position)
+                }
                 val parameterChildren = [BootstrapExpression(
                     "type",
                     type,
@@ -2618,8 +2651,11 @@ class BootstrapParser(
                     parsingParameters = parsingParameters
                 } else parsingParameters = false
             }
-            if (this.consume(BOOTSTRAP_TOKEN_ARROW)) hasArrow = true
-            else {
+            if (this.at(BOOTSTRAP_TOKEN_ARROW)) {
+                if (writtenTypes.size > 0) this.refuseLambdaTypes(writtenTypes)
+                this.position = this.position + 1
+                hasArrow = true
+            } else {
                 this.position = parameterStart
                 this.kindPosition = -1
                 hasArrow = hasArrow

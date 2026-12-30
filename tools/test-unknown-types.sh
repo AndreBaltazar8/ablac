@@ -103,4 +103,63 @@ output="$output_directory/ok-known-types"
 [[ $("$output") == "4" ]] || { echo "unknown type: ok-known-types printed something else" >&2; exit 1; }
 "$compiler" build "$project_root/tests/cases/unknown-type/ok-spelled-types.ab" -o "$output_directory/ok-spelled-types" >"$output_directory/spelled.out" 2>"$output_directory/spelled.err" ||
     { echo "unknown type: ok-spelled-types did not build" >&2; cat "$output_directory/spelled.err" >&2; exit 1; }
+# A lambda's parameter types are judged as a function's are, called or not: a name nothing declares once, punctuation at its place.
+cat > "$output_directory/lambdas.ab" <<'ABLA'
+fun main: int {
+    val a = { x: strng -> 0 }
+    val b = { x: strng, y: int -> y }
+    val c = { x: array<Nope> -> 0 }
+    val d = { x: String -> 0 }
+    0
+}
+ABLA
+if "$compiler" --emit-llvm "$output_directory/lambdas.ab" > /dev/null 2> "$output_directory/lambdas.err"; then
+    echo "unknown type: undeclared lambda parameter types built" >&2; exit 1
+fi
+for place in 2:18 4:24 5:18; do
+    grep -Fq "lambdas.ab:$place" "$output_directory/lambdas.err" || { echo "unknown type: no lambda error at $place" >&2; cat "$output_directory/lambdas.err" >&2; exit 1; }
+done
+[[ $(grep -c '^error\[' "$output_directory/lambdas.err") == 3 ]] || { echo "unknown type: not one error a lambda type" >&2; cat "$output_directory/lambdas.err" >&2; exit 1; }
+printf '%s\n' 'fun main: int {' '    val a = { x: + -> 0 }' '    val b = { x: -> 0 }' '    val c = { x: int, yy: array<int>, z: int[] -> 0 }' '    0' '}' > "$output_directory/lambda-marks.ab"
+if "$compiler" --emit-llvm "$output_directory/lambda-marks.ab" > /dev/null 2> "$output_directory/lambda-marks.err"; then
+    echo "unknown type: punctuation as a lambda parameter's type built" >&2; exit 1
+fi
+for place in 2:18 3:18 4:45; do
+    grep -A2 'E_PARSE_TYPE' "$output_directory/lambda-marks.err" | grep -Fq "lambda-marks.ab:$place" ||
+        { echo "unknown type: no lambda error at $place" >&2; cat "$output_directory/lambda-marks.err" >&2; exit 1; }
+done
+cat > "$output_directory/lambda-types.ab" <<'ABLA'
+class Counter(var n: int)
+class Pair<A, B>(val a: A, val b: B)
+interface Shape { fun area(): int }
+type Id = int
+val idle = { x: Id -> 0 }
+fun <T, R> apply(value: T, f: (T) -> R): R = f(value)
+fun <T> twice(value: T, f: (T) -> T): T {
+    val g = { x: T -> f(f(x)) }
+    g(value)
+}
+fun <A, B> firsts(items: array<Pair<A, B>>): int {
+    val h = { p: Pair<A, B> -> 1 }
+    h(items[0])
+}
+class Box<T>(val value: T) {
+    fun same(): T { val k = { x: T -> x }; k(this.value) }
+}
+fun main: int {
+    val a = { x: int? -> x ?? 1 }
+    val b = { m: Map<string, array<int>>, n: f64 -> m.size }
+    val c = { var c: Counter -> c.n = 5 }
+    val d = { f: ((int) -> int), x: int -> f(x) }
+    val e = { p: Pair<int, string> -> p.a }
+    val s = { q: Shape? -> 0 }
+    var held = Counter(0)
+    c(held)
+    val m: Map<string, array<int>> = Map()
+    a(null) + b(m, 1.0) + d({ y: int -> y + 1 }, 2) + e(Pair(3, "x")) + s(null) +
+        twice(4, { x: int -> x * 2 }) + firsts([Pair(1, true)]) + apply("abc", { t: string -> t.size }) + Box(9).same()
+}
+ABLA
+"$compiler" --emit-llvm "$output_directory/lambda-types.ab" > /dev/null 2> "$output_directory/lambda-types.err" || {
+    echo "unknown type: declared lambda parameter types refused" >&2; cat "$output_directory/lambda-types.err" >&2; exit 1; }
 echo "unknown type: ${#fixtures[@]} refused signatures rejected once each, the known types build"
