@@ -1361,12 +1361,14 @@ fun bootstrapPlainStringByteSpans(source: string, origin: BootstrapExpression): 
 // the largest frames); the limit is under all of them with room, and no program nests anything near it (test-nested-block-types builds 800 blocks).
 var bootstrapParserNesting = 0
 // The limit is a variable because the stack the parser runs on differs: the browser compiler (src/browser_main.ab, a wasm module with a 1 MiB stack) traps at about 160 nested
-// blocks or 180 nested parentheses and sets it to 100; everywhere else the process's main thread has 8 MiB.
+// blocks or 180 nested parentheses and lowers it; a native compiler asks for 128 MiB, and lowers it when it is left with less (bootstrapParserFitStack).
 var bootstrapParserNestingLimit = 2400
 var bootstrapParserChain = 0
 val BOOTSTRAP_PARSER_CHAIN_LIMIT = 2500
+var bootstrapParserChainLimit = BOOTSTRAP_PARSER_CHAIN_LIMIT
 // The error past it: else-if and `??` links count together.
-val BOOTSTRAP_PARSER_CHAIN_MESSAGE = "an else-if or `??` chain of more than $BOOTSTRAP_PARSER_CHAIN_LIMIT links (the two count together)"
+fun bootstrapParserChainMessage(): string =
+    "an else-if or `??` chain of more than $bootstrapParserChainLimit links (the two count together${bootstrapParserStackNote(bootstrapParserChainLimit, BOOTSTRAP_PARSER_CHAIN_LIMIT)})"
 // How many binary operators (and `as?` and `??`) one expression may have, outside the parentheses, arguments and blocks in it (each of
 // which is an expression of its own): the parser reads a chain of them in a loop, but its tree is as deep as the chain is long, and the
 // passes after the parser walk it recursively. The compiler overflows its stack at 50000 to 100000 (`+` in a `#` function; 200000 `+`
@@ -1374,6 +1376,31 @@ val BOOTSTRAP_PARSER_CHAIN_MESSAGE = "an else-if or `??` chain of more than $BOO
 // 10000 `<<` 1.2 s. The browser compiler (src/browser_main.ab) traps at 700 to 800 and sets 450.
 var bootstrapParserOperatorChainLimit = 10000
 var bootstrapParserOperators = 0
+
+// Whether the limits above were lowered for the stack the compiler runs on (bootstrapParserFitStack).
+var bootstrapParserStackLowered = false
+
+private fun bootstrapParserAtLeast(least: int, value: int): int = if (value < least) least else value
+
+/** Lowers the parser's limits to what a stack of `bytes` holds: the compiler asks for 128 MiB, and a hard limit (a container, a
+ *  supervisor) can leave it less. The costs are an optimized compiler's on x86-64, each with a margin: a level of the worst shape,
+ *  `f { f { ... } }`, takes 13.3 KiB, a `??` 5.4 KiB and an operator 2.5 KiB, and 1 MiB is kept for the rest. The full limits
+ *  apply from 38.5 MiB. A --fast compiler takes about ten times as much a level and can still overflow, and so can a file that
+ *  comes near two of the limits at one place on a small stack. */
+fun bootstrapParserFitStack(bytes: int): void {
+    val room = if (bytes > 1024 * 1024) bytes - 1024 * 1024 else 0
+    val nesting = bootstrapParserAtLeast(32, room / (16 * 1024))
+    val chain = bootstrapParserAtLeast(64, room / (8 * 1024))
+    val operators = bootstrapParserAtLeast(128, room / (3 * 1024))
+    if (nesting < bootstrapParserNestingLimit) bootstrapParserNestingLimit = nesting
+    if (chain < bootstrapParserChainLimit) bootstrapParserChainLimit = chain
+    if (operators < bootstrapParserOperatorChainLimit) bootstrapParserOperatorChainLimit = operators
+    bootstrapParserStackLowered = true
+}
+
+/** What a limit's error adds when the stack is why it is below `usual`. */
+fun bootstrapParserStackNote(limit: int, usual: int): string =
+    if (bootstrapParserStackLowered && limit < usual) "; the stack limit, `ulimit -s`, lowers it from $usual" else ""
 
 private fun bootstrapSubparserTagNameStart(byte: int): bool =
     (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || byte == 95 || byte == 58 || byte >= 128
@@ -3308,7 +3335,7 @@ class BootstrapParser(
             val hasElse = this.consume(BOOTSTRAP_TOKEN_ELSE)
             if (hasElse) this.skipSeparators()
             else this.position = beforeElseSeparators
-            if (hasElse && this.at(BOOTSTRAP_TOKEN_IF) && bootstrapParserChain < BOOTSTRAP_PARSER_CHAIN_LIMIT) {
+            if (hasElse && this.at(BOOTSTRAP_TOKEN_IF) && bootstrapParserChain < bootstrapParserChainLimit) {
                 links.append(BootstrapIfLink(start.begin(), condition, thenBranch, bootstrapParserOperators))
                 bootstrapParserChain = bootstrapParserChain + 1
                 // Each else-if used to enter a new expression, without
@@ -3318,7 +3345,7 @@ class BootstrapParser(
             }
 
             val elseBranch = if (hasElse && this.at(BOOTSTRAP_TOKEN_IF)) {
-                this.fail("NESTING", BOOTSTRAP_PARSER_CHAIN_MESSAGE, "use `when`")
+                this.fail("NESTING", bootstrapParserChainMessage(), "use `when`")
                 this.position = this.tokens.size - 1
                 BootstrapExpression("missing", "", thenBranch.end, thenBranch.end, [])
             } else if (hasElse) this.parseControlBody()
@@ -4751,8 +4778,8 @@ class BootstrapParser(
         // same counter, so `??` links in an else-if chain's branches (or the reverse) add up as their lowering does. Only the right
         // side counts (`(a ?? b) ?? c` does not nest), and through parentheses and arguments too (`a ?? (b ?? (...))` does).
         bootstrapParserChain = bootstrapParserChain + 1
-        if (bootstrapParserChain > BOOTSTRAP_PARSER_CHAIN_LIMIT) {
-            this.fail("NESTING", BOOTSTRAP_PARSER_CHAIN_MESSAGE, "split it with named values")
+        if (bootstrapParserChain > bootstrapParserChainLimit) {
+            this.fail("NESTING", bootstrapParserChainMessage(), "split it with named values")
             this.position = this.tokens.size - 1
             bootstrapParserChain = bootstrapParserChain - 1
             return left
@@ -4933,7 +4960,7 @@ class BootstrapParser(
     fun operatorChainTooLong(): bool {
         bootstrapParserOperators = bootstrapParserOperators + 1
         if (bootstrapParserOperators <= bootstrapParserOperatorChainLimit) return false
-        this.fail("NESTING", "an expression of more than $bootstrapParserOperatorChainLimit operators in a row",
+        this.fail("NESTING", "an expression of more than $bootstrapParserOperatorChainLimit operators in a row${bootstrapParserStackNote(bootstrapParserOperatorChainLimit, 10000)}",
             "split it into named values")
         this.position = this.tokens.size - 1
         true
@@ -4941,7 +4968,7 @@ class BootstrapParser(
 
     fun nestingTooDeep(): BootstrapExpression {
         val token = this.tokens[this.position]
-        this.fail("NESTING", "expressions and blocks are nested too deeply (more than ${bootstrapParserNestingLimit} levels, counting each expression and each block: about ${bootstrapParserNestingLimit / 2} nested blocks)", "split the code into functions")
+        this.fail("NESTING", "expressions and blocks are nested too deeply (more than ${bootstrapParserNestingLimit} levels, counting each expression and each block: about ${bootstrapParserNestingLimit / 2} nested blocks${bootstrapParserStackNote(bootstrapParserNestingLimit, 2400)})", "split the code into functions")
         this.position = this.tokens.size - 1
         BootstrapExpression("invalid", "", token.begin(), token.end(), [])
     }
