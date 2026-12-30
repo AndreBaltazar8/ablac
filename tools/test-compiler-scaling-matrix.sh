@@ -151,10 +151,11 @@ measure() {
 # run 45898824396: regions codegen 727 -> 4063 ms, 727 again on a rerun; master run 46017227075: 936 -> 3341 ms even as
 # the minimum of three). CPU time moves much less, and each size is still measured three times with each phase keeping
 # its minimum: interference only adds time, and a phase that really grows faster than linearly does so in every repeat.
+# The CPU rows of the whole compiler take the minimum too: one busy run put locals 2000 at 3.2 times locals 1000, 1.8 when quiet.
 measure_min() {
-    local shape=$1 size=$2 repeat value values=()
+    local shape=$1 size=$2 metric=${3:-jit} repeat value values=()
     for repeat in 1 2 3; do
-        value=$(measure "$shape" "$size" jit) || return
+        value=$(measure "$shape" "$size" "$metric") || return
         values+=("$value")
     done
     printf '%s\n' "${values[@]}" | awk '{
@@ -207,17 +208,17 @@ if ((perf_available)); then
     unit=instructions
     slack=0
 fi
-small=$(measure wide-class 512 "$metric")
-large=$(measure wide-class 1024 "$metric")
+small=$(measure_min wide-class 512 "$metric")
+large=$(measure_min wide-class 1024 "$metric")
 check_growth "wide class 512/1024 $unit" "$small" "$large" 3 "$slack"
 
 # CPU time includes the release code generation that regressed in #1197.
-small=$(measure locals 1000 cpu)
-large=$(measure locals 2000 cpu)
+small=$(measure_min locals 1000 cpu)
+large=$(measure_min locals 2000 cpu)
 check_growth 'locals 1000/2000 release CPU cs' "$small" "$large" 3 8
 
-small=$(measure nested 96 "$metric")
-large=$(measure nested 288 "$metric")
+small=$(measure_min nested 96 "$metric")
+large=$(measure_min nested 288 "$metric")
 check_growth "nested blocks 96/288 $unit" "$small" "$large" 5 "$slack"
 
 generate when 256 1 > "$output/duplicate.ab"
