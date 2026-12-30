@@ -504,6 +504,42 @@ fun main {
 // invalid JSON
 ```
 
+### Reading a large local state file
+
+A failed read or parse does not mean the list is empty. Stop before editing or
+saving. For a trusted local file, set bounds that fit the data. Here the file
+can contain up to 16 MiB and duplicate keys still fail.
+
+```abla run driver=json-state
+import "abla/fs"
+import "abla/io"
+import "abla/json"
+
+fun main: int {
+    val file = Path("state.json").readTextResult()
+    if (!file.succeeded) {
+        eprintln("state.json: ${file.errorMessage()}")
+        return 1
+    }
+    val limits = JsonLimits(16777216, 64, 500000, 4194304, 10000, true)
+    val parsed = jsonParse(file.text, limits)
+    if (!parsed.succeeded) {
+        eprintln("state.json: ${parsed.error.message}")
+        return 1
+    }
+    if (!parsed.value.isArray()) {
+        eprintln("state.json: expected a list")
+        return 1
+    }
+    println("Items: ${parsed.value.size()}")
+    0
+}
+```
+
+This example only reads. If you add a save, put it after all the checks,
+including checks on the items themselves. Keep the original until the new
+file has been written successfully.
+
 Each call's limits are its own: a caller parsing a large trusted document
 raises bytes, nodes, strings and members as far as it needs. Limits must be
 positive, and the depth at most 256, since parsing recurses per level; invalid

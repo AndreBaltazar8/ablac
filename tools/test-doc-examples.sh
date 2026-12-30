@@ -15,7 +15,7 @@
 #                      block has `// output:`, unchecked otherwise, but a crash
 #                      always fails)
 #   ```abla run driver=web-service build api.ab beside the integration test
-#   ```abla run driver=sales, count or https-total  check success and error exits
+#   ```abla run driver=sales, count, json-state or https-total  check success and error exits
 #   ```abla run driver=sqlite     link the SQLite example with the shell's library
 #   ```abla run driver=tcp-lines   run the turn-based server with two loopback clients
 #   ```abla run driver=http-workers  check two Linux workers sharing a port
@@ -141,7 +141,7 @@ check_program() { # $1 = mode, $2 = source, $3 = location, $4 = directory
             return
         fi
     fi
-    if [[ $mode == sales || $mode == count || $mode == https-total ]]; then
+    if [[ $mode == json-state || $mode == sales || $mode == count || $mode == https-total ]]; then
         if ! node "$project_root/tools/test-doc-inputs.mjs" "$mode" "$binary" >"$dir/inputs.log" 2>&1; then
             verdict_fail "$dir" "$mode example failed" "$dir/inputs.log"
             return
@@ -305,7 +305,7 @@ for doc in "$@"; do
             *) fail "$location" "unknown example mode '$mode'"; continue ;;
         esac
         case $info in
-            "abla run driver=sales"|"abla run driver=count"|"abla run driver=https-total") mode=${info#*=} ;;
+            "abla run driver=json-state"|"abla run driver=sales"|"abla run driver=count"|"abla run driver=https-total") mode=${info#*=} ;;
         esac
         if [[ $info == "abla run driver=sqlite" ]]; then mode=sqlite; fi
         if [[ $info == "abla run driver=private-dir" ]]; then mode=private-dir; fi

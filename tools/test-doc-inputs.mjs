@@ -23,7 +23,21 @@ function check(args, status, out, err, env = {}) {
     });
 }
 
-if (mode === "count") {
+if (mode === "json-state") {
+    const file = resolve(cwd, "state.json");
+    await check([], 1, /^$/, /^state\.json: .+\n$/);
+    async function readOnly(input, status, out, err) {
+        writeFileSync(file, input);
+        await check([], status, out, err);
+        assert.equal(readFileSync(file, "utf8"), input, "the state file must remain intact");
+    }
+    await readOnly('["' + "a".repeat(1048576) + '"]', 0, /^Items: 1\n$/, /^$/);
+    await readOnly('[' + ' '.repeat(16777216) + ']', 1, /^$/, /^state\.json: JSON input is 16777218 bytes\. The limit is 16777216\. .*maximumBytes\.\n$/);
+    await readOnly('[', 1, /^$/, /^state\.json: .+\n$/);
+    await readOnly('[{"x":0,"x":1}]', 1, /^$/, /^state\.json: .+\n$/);
+    await readOnly('{}', 1, /^$/, /^state\.json: expected a list\n$/);
+    await readOnly('[]', 0, /^Items: 0\n$/, /^$/);
+} else if (mode === "count") {
     await check(["-q", "report.txt"], 0, /^report\.txt\n$/, /^$/);
     await check(["--", "-Ada"], 0, /^counting -Ada\n$/, /^$/);
     await check(["--help"], 0, /^usage: count .*\n[\s\S]*--quiet/, /^$/);
