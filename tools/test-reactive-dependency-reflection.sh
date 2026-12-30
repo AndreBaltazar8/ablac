@@ -80,7 +80,7 @@ compile fun early(cursor: ParserCursor): SyntaxExpression {
 fun main: int = $early(1)
 AB
 if "$compiler" --emit-llvm "$output_directory/argument.ab" >/dev/null 2>"$output_directory/argument.err"; then exit 1; fi
-grep -A2 'E_REACTIVE_DEPENDENCY_UNAVAILABLE' "$output_directory/argument.err" | grep -Fqx "  --> $output_directory/argument.ab:5:5" || {
+grep -A2 'E_REACTIVE_DEPENDENCY_UNAVAILABLE' "$output_directory/argument.err" | grep -Fx "  --> $output_directory/argument.ab:5:5" > /dev/null || {
     echo 'reactive dependency reflection: a query with a failed argument has no place' >&2
     cat "$output_directory/argument.err" >&2
     exit 1

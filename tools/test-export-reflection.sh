@@ -52,7 +52,7 @@ for call in 'val e = #' '#'; do
         echo 'export reflection: an export of an undeclared function was accepted' >&2
         exit 1
     fi
-    grep -A2 'E_EXPORT_SIGNATURE_UNSUPPORTED' "$out/missing.log" | grep -Fq "  --> $out/missing.ab:2:" || {
+    grep -A2 'E_EXPORT_SIGNATURE_UNSUPPORTED' "$out/missing.log" | grep -F "  --> $out/missing.ab:2:" > /dev/null || {
         echo "export reflection: ${call}exportFunction has no place" >&2
         cat "$out/missing.log" >&2
         exit 1

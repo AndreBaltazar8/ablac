@@ -149,7 +149,7 @@ if "$compiler" --emit-llvm "$output_directory/lambda-marks.ab" > /dev/null 2> "$
     echo "unknown type: punctuation as a lambda parameter's type built" >&2; exit 1
 fi
 for place in 2:18 3:18 4:45; do
-    grep -A2 'E_PARSE_TYPE' "$output_directory/lambda-marks.err" | grep -Fq "lambda-marks.ab:$place" ||
+    grep -A2 'E_PARSE_TYPE' "$output_directory/lambda-marks.err" | grep -F "lambda-marks.ab:$place" > /dev/null ||
         { echo "unknown type: no lambda error at $place" >&2; cat "$output_directory/lambda-marks.err" >&2; exit 1; }
 done
 cat > "$output_directory/lambda-types.ab" <<'ABLA'

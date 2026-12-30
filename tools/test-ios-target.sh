@@ -53,7 +53,7 @@ if "$compiler" --emit-llvm "$directory/places.ab" >/dev/null 2>"$directory/place
     exit 1
 fi
 for place in E_BUILD_TARGET_DEFINITION:2:15 E_BUILD_TARGET_SDK:3:12 E_BUILD_TARGET_LINK_INPUT:4:14; do
-    grep -F -A2 "error[${place%%:*}]" "$directory/places.log" | grep -Fqx "  --> $directory/places.ab:${place#*:}" ||
+    grep -F -A2 "error[${place%%:*}]" "$directory/places.log" | grep -Fx "  --> $directory/places.ab:${place#*:}" > /dev/null ||
         { echo "iOS target: ${place%%:*} is not placed at ${place#*:}" >&2; cat "$directory/places.log" >&2; exit 1; }
 done
 # The same call as a top-level action, which is evaluated elsewhere.
@@ -62,7 +62,7 @@ if "$compiler" --emit-llvm "$directory/action.ab" >/dev/null 2>"$directory/actio
     echo 'iOS target: accepted action' >&2
     exit 1
 fi
-grep -F -A2 'error[E_BUILD_TARGET_DEFINITION]' "$directory/action.log" | grep -Fqx "  --> $directory/action.ab:2:2" ||
+grep -F -A2 'error[E_BUILD_TARGET_DEFINITION]' "$directory/action.log" | grep -Fx "  --> $directory/action.ab:2:2" > /dev/null ||
     { echo 'iOS target: the action has no place' >&2; cat "$directory/action.log" >&2; exit 1; }
 # Two refusals come only once the build's targets are put together, after the call returned.
 for case in 'unsupported object format|"t", "arm64-apple-ios17.0", "macho", "gnu"' "duplicate target|\"x86_64-linux\", \"x86_64-unknown-linux-gnu\", \"elf\", \"none\""; do
@@ -71,7 +71,7 @@ for case in 'unsupported object format|"t", "arm64-apple-ios17.0", "macho", "gnu
         echo "iOS target: accepted ${case%%|*}" >&2
         exit 1
     fi
-    grep -F -A2 "${case%%|*}" "$directory/late.log" | grep -Fqx "  --> $directory/late.ab:2:2" ||
+    grep -F -A2 "${case%%|*}" "$directory/late.log" | grep -Fx "  --> $directory/late.ab:2:2" > /dev/null ||
         { echo "iOS target: ${case%%|*} has no place" >&2; cat "$directory/late.log" >&2; exit 1; }
 done
 echo 'iOS target: SDK-free device/simulator objects and SDK refusals passed'

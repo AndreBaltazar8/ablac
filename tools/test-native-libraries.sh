@@ -113,7 +113,7 @@ AB
         rc=0
         "$compiler" run "$mode" --project app >out 2>err || rc=$?
         [[ $rc == 2 && ! -s out && $(wc -l <err) == 1 ]]
-        grep -F -- "$mode" err | grep -q nativeLibraries
+        grep -F -- "$mode" err | grep nativeLibraries > /dev/null
     done
     # serve already links each generation. Check the actual program output.
     python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$compiler" serve --project app >out 2>err &
@@ -136,7 +136,7 @@ AB
         echo 'linked a nonexistent library' >&2
         exit 1
     fi
-    grep -F 'abla_missing_probe' err | grep -Fq "$PWD" || { cat err >&2; exit 1; }
+    grep -F 'abla_missing_probe' err | grep -F "$PWD" > /dev/null || { cat err >&2; exit 1; }
 )
 
 # The Windows cross-link has no user import libraries. The same manifest
