@@ -1947,13 +1947,13 @@ trusted fun bootstrapHeldElfFunctionSections(module: i64*): void {
 }
 
 // Writes the native object of the held development module: generic CPU, PIC,
-// the fast passes and FastISel. A fresh context drops
-// frontend LLVM allocation history. An executable may use codegen units; the
+// the fast passes and FastISel. An executable may use codegen units. The
 // caller loads their archive whole, with the host format's linker arguments.
 trusted fun bootstrapEmitHeldNativeObject(
     objectPath: string,
     unitsAllowed: bool,
-    places: BootstrapCodegenUnitPlaces
+    places: BootstrapCodegenUnitPlaces,
+    direct: bool
 ): int {
     val nullPointer = nativeNullPointer()
     var status = if (pointerIsNull(bootstrapLlvmHeldModule)) 165 else 0
@@ -2001,10 +2001,10 @@ trusted fun bootstrapEmitHeldNativeObject(
             nativeCString(triple), objectPath, places, counts
         )
     }
-    // Unit workers create fresh contexts themselves. Only a single-object
-    // code generator needs to drop the frontend's LLVM allocation history here,
-    // as bootstrapEmitHeldWasmObject does after choosing its units.
-    if (status == 0 && !units) status = bootstrapRebuildHeldModule()
+    // Unit workers have their own contexts. For a single object, serve can
+    // use the verified module directly and dispose it after emission. Keep
+    // the allocation reset for other builds, including debug information.
+    if (status == 0 && !units && !direct) status = bootstrapRebuildHeldModule()
     val emitted = bootstrapLlvmHeldModule
     if (status == 0 && !units && LLVMTargetMachineEmitToFile(
         machine, emitted, objectPath, 1, message.address
@@ -6908,7 +6908,12 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                         bootstrapEmitHeldBalancedObject(emittedObjectPath)
                         else if (inProcessCodegen)
                         bootstrapEmitHeldWasmObject(target.llvmTriple, emittedObjectPath, places)
-                        else bootstrapEmitHeldNativeObject(emittedObjectPath, nativeUnits, places)
+                        else bootstrapEmitHeldNativeObject(
+                            emittedObjectPath, nativeUnits, places,
+                            moduleState.watchPrepares && target.objectFormat == "elf" &&
+                            !bootstrapLlvmDebugInfo && !bootstrapLlvmBacktrace &&
+                            !bootstrapLlvmCoverageRequested && !bootstrapLlvmValgrind
+                        )
                 } else if (bitcodeHandoff) {
                     // (The tools cannot count the panic writer's uses: without it.)
                     val bareBitcodePath = "$bitcodePath.nopanic.bc"
