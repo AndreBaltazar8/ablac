@@ -35,7 +35,8 @@ import "sema.ab"
 // v10 passes locations through the program-private indexing bridges.
 // v11 includes string slices in the live object's site order.
 // v12 carries caller locations for array slices.
-val JIT_RUN_RECORD_HEADER = "abla-run-object-v12"
+// v13 ends with a checksum of the entire record, including warnings and compile-time inputs.
+val JIT_RUN_RECORD_HEADER = "abla-run-object-v13"
 
 var jitCompilerIdentity: string = ""
 
@@ -112,7 +113,7 @@ class JitRunObject(val path: string, val bytes: string, val warnings: string, va
 fun jitRunCachedObject(key: JitRunKey, live: bool): JitRunObject? {
     var object: JitRunObject? = null
     if (key.valid) {
-        val record = Path("${key.stem}.record").readText()
+        val record = jitReadRecord(Path("${key.stem}.record"))
         val lines = JitRecordReader(record, 0, true)
         lines.ok = lines.line() == JIT_RUN_RECORD_HEADER
         val candidate = lines.line()
@@ -172,7 +173,7 @@ fun jitRunCachedObject(key: JitRunKey, live: bool): JitRunObject? {
 fun jitRunRecordedPaths(key: JitRunKey): array<string> {
     val paths: array<string> = []
     if (!key.valid) return paths
-    val record = Path("${key.stem}.record").readText()
+    val record = jitReadRecord(Path("${key.stem}.record"))
     val lines = JitRecordReader(record, 0, true)
     lines.ok = lines.line() == JIT_RUN_RECORD_HEADER
     lines.line()
@@ -249,8 +250,8 @@ fun jitRunObjectPath(key: JitRunKey, paths: array<string>): string {
 fun jitRunPublish(key: JitRunKey, record: string, objectPath: string): bool {
     if (record == "") return false
     val path = Path("${key.stem}.record")
-    val previous = path.readText()
-    val published = path.writeTextAtomic(record)
+    val previous = jitReadRecord(path)
+    val published = path.writeTextAtomic("$record${ctContentHash(record)}\n")
     jitCacheTrace(if (published) "stored $objectPath" else "not stored")
     if (published && previous != "") {
         val reader = JitRecordReader(previous, 0, true)
@@ -259,4 +260,14 @@ fun jitRunPublish(key: JitRunKey, record: string, objectPath: string): bool {
         if (reader.ok && old != "" && old != objectPath) Path(old).remove()
     }
     published
+}
+
+// Validate before interpreting any field, including the path removed on replacement.
+// ctContentHash covers the length too and always returns 16 hexadecimal digits.
+private fun jitReadRecord(path: Path): string {
+    val bytes = path.readText()
+    val end = bytes.size - 17
+    if (end <= 0 || bytes[bytes.size - 1] != 10) return ""
+    val record = bytes.slice(0, end)
+    if (ctContentHash(record) == bytes.slice(end, end + 16)) record else ""
 }

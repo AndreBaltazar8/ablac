@@ -3,7 +3,7 @@
 # compiled code names the layout's version, so no entry an older compiler left
 # (keyed by the older version) is reused, even by a compiler whose image hash
 # matched. The native build's entries name v19 (and its partitions v5); the
-# `ablac run` record names abla-run-object-v12, and a record with the older
+# `ablac run` record names abla-run-object-v13, and a record with the older
 # header is a miss.
 set -euo pipefail
 
@@ -34,9 +34,9 @@ run > /dev/null
 [[ $(run) == hit ]] || fail "a second run missed its own record"
 record=$(ls "$work/cache"/run-*.record 2>/dev/null | head -1)
 [[ -n $record ]] || fail "the run left no record"
-[[ $(head -1 "$record") == abla-run-object-v12 ]] || fail "the record's header is $(head -1 "$record")"
+[[ $(head -1 "$record") == abla-run-object-v13 ]] || fail "the record's header is $(head -1 "$record")"
 # The record an older compiler would have written: the same, under the older header.
-{ echo abla-run-object-v11; tail -n +2 "$record"; } > "$record.older"
+{ echo abla-run-object-v12; tail -n +2 "$record"; } > "$record.older"
 mv "$record.older" "$record"
 [[ $(run) == miss ]] || fail "a record with the older header was reused"
 
@@ -165,4 +165,4 @@ AB
     check_edit 's/int = 3$/int = 6/' 19
     check_edit '' 16
 )
-echo "cache layout version: native v19 and run v12, corruption, concurrent writes and changed imports passed"
+echo "cache layout version: native v19 and run v13, corruption, concurrent writes and changed imports passed"

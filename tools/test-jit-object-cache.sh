@@ -79,4 +79,59 @@ printf 'incomplete object\n' >"${objects[0]}"
 expect '42 second eight k|[jit-cache] miss [jit-cache] stored ' "$(run k)"
 expect '42 second eight l|[jit-cache] hit ' "$(run l)"
 
+# A lost block can leave the file length and the start and end intact. Test
+# real journal and warning bytes, including text the runner would replay.
+mkdir damaged
+cd damaged
+printf 'compileCapabilities = ["filesystem.read"]\n' >abla.toml
+node --input-type=module - "$compiler" <<'JS'
+import assert from 'node:assert/strict'
+import {spawnSync} from 'node:child_process'
+import {writeFileSync, readFileSync, readdirSync} from 'node:fs'
+
+const names = Array.from({length: 56}, (_, i) => 'input' + i + '_'.repeat(160))
+let program = 'import "abla/compiler"\nimport "abla/fs"\nimport "abla/io"\n'
+for (const name of names) writeFileSync(name, "a")
+program += '#compilerGrant("filesystem.read")\ncompile fun measure(): int {\n    var n = 0\n'
+for (const name of names) program += '    n += path("' + name + '").readText().size\n'
+program += '    n\n}\nval answer = #measure()\nfun main { println("$answer") }\n'
+for (let i = 0; i < 64; ++i) program += "fun example" + i + " {\n    val b = [1, 2]\n    for (x in b) b.clear()\n}\n"
+writeFileSync('main.ab', program)
+function check(decision) {
+  const {status, stdout, stderr} = spawnSync(process.argv[2], ['run', '--fast', 'main.ab'],
+      {env: {...process.env, ABLA_JIT_CACHE_TRACE: '1'}, encoding: 'utf8'})
+  assert.equal(status, 0, stderr.slice(0, 500))
+  assert.equal(stdout, names.length + '\n')
+  assert.ok(stderr.includes('[jit-cache] ' + decision + ' '), stderr.slice(0, 500))
+  return stderr.replace(/^\[jit-cache\].*\n/gm, '')
+}
+const warnings = check('miss')
+assert.ok(warnings.includes('W_LOOP_SHRINKS_ARRAY'))
+assert.equal(check('hit'), warnings)
+const root = 'build/.abla-cache/'
+const records = readdirSync(root).filter(x => /^run-.*\.record$/.test(x))
+assert.equal(records.length, 1)
+const record = root + records[0]
+const object = readFileSync(record, 'utf8').split('\n')[1]
+function damage(path, edit) {
+  writeFileSync(path, edit(readFileSync(path)))
+  assert.equal(check('miss'), warnings)
+  assert.equal(check('hit'), warnings)
+}
+for (const file of [object, record]) {
+  damage(file, bytes => bytes.subarray(0, -1))
+  damage(file, () => Buffer.alloc(0))
+  damage(file, bytes => bytes.fill(0))
+}
+for (const field of ['warning[W_LOOP_SHRINKS_ARRAY]', 'abla-inputs-v1\n']) {
+  damage(record, bytes => {
+    const start = bytes.indexOf(field)
+    assert.ok(start >= 0)
+    const limit = field.startsWith('warning') ? bytes.indexOf('abla-inputs-v1\n') : bytes.length - 17
+    const block = Math.ceil((start + field.length) / 4096) * 4096
+    assert.ok(block + 4096 < limit)
+    return bytes.fill(0, block, block + 4096)
+  })
+}
+JS
 printf '%s\n' 'JIT object cache: hit on rerun, miss on a changed module'
