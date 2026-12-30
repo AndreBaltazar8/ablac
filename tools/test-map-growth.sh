@@ -17,6 +17,10 @@ for mode in --fast ""; do
     status=$?
     set -e
     [[ $status -eq 42 ]] || { echo "map growth: status $status (mode '$mode')" >&2; exit 1; }
+    # shellcheck disable=SC2086
+    "$compiler" build "$project_root/tests/cases/map-growth/remove.ab" -o "$out/remove" $mode --no-cache
+    "$out/remove"
+    ABLA_GC_STRESS=1 "$out/remove"
 done
 set +e
 ABLA_GC_STRESS=1 ABLA_GC_GROWTH=2097152 "$out/program" > "$out/stress.log" 2>&1

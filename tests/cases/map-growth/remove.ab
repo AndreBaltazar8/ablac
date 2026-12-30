@@ -1,0 +1,79 @@
+import "abla/map"
+import "abla/memory"
+import "abla/process/exit"
+import "abla/runtime/self"
+import "abla/runtime/scalar"
+
+// A null key marks the hole. Check the underlying words too, since looking
+// only at keys and values would also pass if the first remove boxed them.
+trusted fun checkHole(map: any, tag: int) {
+    val values = __ablaRuntimeMapPart(map, 1)
+    val hole = __ablaRuntimeArrayGet(values, 0)
+    if (__ablaRuntimeTag(hole) != tag) panic("boxed on removal")
+    if (tag == 3) {
+        if (__ablaRuntimeAsBool(hole)) panic("uncleared bool")
+    } else if (__ablaRuntimeAsI64(hole) != 0) panic("uncleared word")
+}
+
+trusted fun checkNumbers() {
+    val numbers: Map<string, int> = Map()
+    numbers.set("first", 71)
+    numbers.set("second", 92)
+    val snapshot = numbers.entries()
+    val alias = numbers
+    if (__ablaRuntimeAsI64(__ablaRuntimeMapTake(numbers, "first")) != 71) panic("take")
+    checkHole(numbers, 2)
+    if (alias.has("first") || numbers.remove("first")) panic("deleted key")
+    numbers.set("first", 14)
+    val live = numbers.entries()
+    if (live.size != 2 || live[0].key != "second" || live[1].value != 14) panic("reinsertion")
+    for (entry in numbers.entries()) {
+        if (!numbers.remove(entry.key)) panic("remove during iteration")
+    }
+    if (numbers.size != 0 || numbers.values().size != 0 || snapshot[0].value != 71) panic("snapshot")
+
+    val flags: Map<string, bool> = Map()
+    flags.set("a", true)
+    flags.set("b", false)
+    flags.remove("a")
+    checkHole(flags, 3)
+    if (flags.values().size != 1 || flags.values()[0]) panic("live false")
+
+    val floats: Map<string, f64> = Map()
+    floats.set("a", 9.5)
+    floats.set("b", -0.5)
+    floats.remove("a")
+    checkHole(floats, 2)
+    if (floats.values().size != 1 || floats.values()[0] != -0.5) panic("float")
+
+    val mixed: Map<string, int?> = Map()
+    mixed.set("a", 8)
+    mixed.set("b", 9)
+    mixed.remove("a")
+    checkHole(mixed, 2)
+    mixed.set("c", null)
+    val values = mixed.values()
+    if (values.size != 2 || values[0] != 9 || values[1] != null || !mixed.has("c")) panic("box after remove")
+}
+
+class Payload(val data: array<int>)
+
+// End the frame holding the argument before checking what the map retains.
+@noinline
+fun insertLarge(var map: Map<string, Payload>) {
+    map.set("large", Payload(filledArray(131072, 42)))
+}
+
+fun main {
+    checkNumbers()
+    val map: Map<string, Payload> = Map()
+    map.set("keep", Payload([7]))
+    insertLarge(map)
+    memoryCollect()
+    val before = memoryLiveBytes()
+    if (!map.remove("large")) panic("missing payload")
+    memoryCollect()
+    memoryCollect()
+    if (before - memoryLiveBytes() < 524288) panic("removed payload retained")
+    if (map.values()[0].data[0] != 7) panic("live payload")
+}
