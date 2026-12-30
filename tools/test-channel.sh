@@ -26,9 +26,9 @@ if [[ $(uname -s) == Linux ]] && command -v taskset >/dev/null; then
     affinity=(taskset -c "$cpus")
 fi
 for run in 1 2 3; do
-    ABLA_MAX_SECONDS=10 "$root/tools/run-limited.sh" "${affinity[@]}" "$work/backoff"
+    ABLA_MAX_SECONDS=10 "$root/tools/run-limited.sh" ${affinity[@]+"${affinity[@]}"} "$work/backoff"
 done
-ABLA_GC_STRESS=1 ABLA_MAX_SECONDS=20 "$root/tools/run-limited.sh" "${affinity[@]}" "$work/backoff"
+ABLA_GC_STRESS=1 ABLA_MAX_SECONDS=20 "$root/tools/run-limited.sh" ${affinity[@]+"${affinity[@]}"} "$work/backoff"
 if [[ $(uname -m) == x86_64 ]]; then
     "$compiler" --emit-llvm "$root/tests/cases/channel/backoff.ab" >"$work/backoff.ll"
     grep -Fq 'call void @llvm.x86.sse2.pause()' "$work/backoff.ll" || fail 'missing spin hint'
