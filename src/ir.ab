@@ -10742,6 +10742,14 @@ fun bootstrapIrExtensionFieldNames(declarations: array<BootstrapDeclaration>): a
     names
 }
 
+// Older standard libraries have only the eight-way join.
+private fun bootstrapHasLongJoin(lowerer: BootstrapLowerer): bool {
+    val index = lowerer.functionDeclarations.find("__ablaRuntimeStringConcat32")
+    val eight = lowerer.functionDeclarations.find("__ablaRuntimeStringConcat8")
+    index >= 0 && eight >= 0 &&
+        lowerer.declarations[index].sourceIdentity == lowerer.declarations[eight].sourceIdentity
+}
+
 @noinline
 fun bootstrapLowerStringTemplate(
     var lowerer: BootstrapLowerer,
@@ -10812,6 +10820,14 @@ fun bootstrapLowerStringTemplate(
     } else if (texts.size <= 4) {
         if (texts.size == 3) texts.append(result)
         result = lowerer.emitMany("call", texts, "__ablaRuntimeStringConcat4")
+    } else if (texts.size > 17 && texts.size <= 32 && texts.size != 25 &&
+        bootstrapIrNativeTemplates && bootstrapHasLongJoin(lowerer)) {
+        // Only when the old join needs at least four calls. Leave a final
+        // singleton (25 parts) alone, since it passes through unjoined.
+        // Reuse the empty literal for padding. All operands have already
+        // been evaluated and are rooted as for any other allocating call.
+        while (texts.size < 32) texts.append(result)
+        result = lowerer.emitMany("call", texts, "__ablaRuntimeStringConcat32")
     } else {
         // More parts are joined eight at a time (__ablaRuntimeStringConcat8), then those
         // results the same way: joining each group to the text so far copied that text again
@@ -12386,7 +12402,7 @@ fun bootstrapLowerInlineAssembly(
 
 // Only the native driver opts in. A compile-time lowering nested inside it
 // must see the ordinary template and the original I/O provider.
-var bootstrapIrPrintInteger = false
+var bootstrapIrNativeTemplates = false
 
 private fun bootstrapIntegerWriter(var lowerer: BootstrapLowerer, call: BootstrapExpression,
     template: BootstrapExpression, at: int): string {
@@ -12461,7 +12477,7 @@ fun bootstrapLowerCall(
     while (argument < expression.children.size) {
         val child = expression.children[argument]
         if (child.kind == "string.template" && child.children.size >= 1 && child.children.size <= 3 &&
-            expression.children.size == 1 && !localCallable && bootstrapIrPrintInteger) {
+            expression.children.size == 1 && !localCallable && bootstrapIrNativeTemplates) {
             val at = if (child.children.size > 1 && child.children[0].kind == "string") 1 else 0
             val writer = bootstrapIntegerWriter(lowerer, expression, child, at)
             if (writer != "") {
@@ -14710,9 +14726,9 @@ fun bootstrapLowerParsedCached(
     pruneUnused: bool = false,
     printInteger: bool = false
 ): BootstrapIrProgram {
-    val outerPrint = bootstrapIrPrintInteger
-    bootstrapIrPrintInteger = printInteger
-    defer { bootstrapIrPrintInteger = outerPrint }
+    val outerPrint = bootstrapIrNativeTemplates
+    bootstrapIrNativeTemplates = printInteger
+    defer { bootstrapIrNativeTemplates = outerPrint }
     val parsed = bootstrapIrPrepareBodies(analyzedParse, analyzed)
     val outerTestCallSites = bootstrapIrTestCallSites
     bootstrapIrTestCallSites = bootstrapProgramHasTestAssertions(parsed.declarations)
