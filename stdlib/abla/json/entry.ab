@@ -4664,7 +4664,7 @@ fun JsonEncoder.encodedKey(key: JsonEncoded): void {
 }
 
 // A comma and the following short key can share one stage update. On
-// any miss leave both writes to appendText, including growth and sealing.
+// a miss leave growth and sealing to the slow path.
 private trusted fun jsonTryStageMember(var output: ByteBuffer, key: string, comma: bool): bool {
     val size = key.size
     val offset = output.staged
@@ -4697,7 +4697,24 @@ fun JsonEncoder.encodedObjectKey(key: JsonEncoded): void {
     this.expectingValueBits = this.expectingValueBits | mask
     if (ablaAtCompileTime()) return jsonAppendMember(this.output, key.text, comma)
     if (jsonTryStageMember(this.output, key.text, comma)) return
-    jsonAppendMember(this.output, key.text, comma)
+    jsonGrowMember(this.output, key.text, comma)
+}
+
+// Combine the writes only if the comma fits but the short key does not.
+// Growing a nonempty stage within this bound cannot seal the existing bytes.
+private trusted fun jsonGrowMember(var output: ByteBuffer, key: string, comma: bool): void {
+    val offset = output.staged
+    val size = key.size
+    if (!comma || size < 1 || size >= BYTE_BUFFER_LARGE || offset <= 0 ||
+        offset >= output.stage.size || offset > BYTE_BUFFER_LARGE - size - 1)
+        return jsonAppendMember(output, key, comma)
+    val length = size + 1
+    val destination = output.stageReserve(length)
+    val source = ablaUnsafeStringAddress(key)
+    ablaUnsafeStoreU8(nativePointerFromAddress(destination), 44)
+    ablaUnsafeCopyMemory(destination + 1, source, size)
+    output.staged = offset + length
+    output.byteCount += length
 }
 
 private fun jsonAppendMember(var output: ByteBuffer, key: string, comma: bool): void {
