@@ -1315,6 +1315,31 @@ tick (2.40 s against 2.39 s user time over 12 interleaved runs each, with 11%
 fewer frame stores and 1% less code) were unchanged within noise. The compiler
 rebuilt by itself writes byte-identical module text.
 
+## Exact liveness for locals and parameters (2026-12-30)
+
+The interval of a local used in a loop covers the whole loop, so a quarter of
+the compiler's frame slots held values no collection could find still needed,
+and every boxed parameter was a root. Both now follow the control flow: from
+each read, the compiler walks the blocks back to the writes that reach it, and
+the variable is a root only when a collection lies on the way. A function's
+entry safe point and a lazy frame's count as collections. The walk stops at the
+first one it meets, and its steps are limited to a multiple of the function's
+size; what is undecided by then stays a root. So does a variable that a borrow,
+a resource view or any instruction other than a plain load or store names.
+
+Code that can use a raw address keeps the older rule: a `trusted` function, a
+function with a `trusted` block, and the lambdas of both can read through an
+address after the last use of the variable it came from, which no liveness
+shows. An unoptimized build with debug information keeps it too, so that a
+debugger can show a variable after its last use.
+
+Against the compiler it was branched from: LLVM's work on the compiler's own
+module fell 1.8% (instructions of `opt` and `llc`), its code 3.8% and its front
+end's instructions 1.7%. The event server's JSON and plaintext requests took
+3.8% ± 1.2 fewer cycles over eight code layouts. The analysis itself is 0.7% of
+the front end. `tools/test-exact-roots.sh` runs each case with a collection at
+every safe point.
+
 ## Typed instance layout (2026-10-27)
 
 A class instance held each declared field as a 32-byte slot (the field's

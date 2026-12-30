@@ -354,6 +354,8 @@ var bootstrapLowerEveryBodyOf: string = ""
 // Caller attribution is needed only in a program that links abla/test.
 var bootstrapIrTestCallSites: bool = false
 var bootstrapIrSourceLabel: string = ""
+// BootstrapIrFunction.keepsRoots of the body being lowered; a global initializer's lambdas keep theirs.
+var bootstrapIrKeepsRoots: bool = true
 // The lowered name of the function (or global) whose body is being lowered,
 // and its span: its lambdas are named after it and their span within it, so
 // lambdas at the same span in two files, or in two instances of one generic,
@@ -737,7 +739,11 @@ class BootstrapIrFunction(
     // `@runtimeImplementation`: part of the runtime (see bootstrapLlvmRuntimeFunction): no safe points, no native brackets.
     val runtimeImplementation: bool = false,
     val plainBody: bool = false,
-    val snapshotCaptures: int = 0
+    val snapshotCaptures: int = 0,
+    // Whether its parameters and locals stay rooted as long as the function may name them, not only while it still reads them: code that may
+    // use a raw address (a `trusted` function, one with a `trusted` block, and their lambdas) can read what a variable holds after its last
+    // use, which no liveness shows. True unless the lowering knows better.
+    val keepsRoots: bool = true
 )
 
 class BootstrapIrFunctionSnapshot(
@@ -902,7 +908,8 @@ fun bootstrapCloneIrFunction(
         function.verificationErrors,
         function.label,
         function.position,
-        function.runtimeImplementation, function.plainBody, function.snapshotCaptures
+        function.runtimeImplementation, function.plainBody, function.snapshotCaptures,
+        keepsRoots = function.keepsRoots
     )
 }
 
@@ -3278,7 +3285,8 @@ fun bootstrapFinalizeIrFunction(
     position: int = -1,
     targetFeatures: string = "",
     runtimeImplementation: bool = false,
-    snapshotCaptures: int = 0
+    snapshotCaptures: int = 0,
+    keepsRoots: bool = true
 ): BootstrapIrFunction {
     var canonical: array<BootstrapInstruction> = []
     var terminated = false
@@ -3445,7 +3453,8 @@ fun bootstrapFinalizeIrFunction(
         errors,
         label,
         position,
-        runtimeImplementation, false, snapshotCaptures
+        runtimeImplementation, false, snapshotCaptures,
+        keepsRoots = keepsRoots
     )
 }
 
@@ -9202,6 +9211,7 @@ class BootstrapLowerer(
         // A trusted block is its body: the marker is for the checker.
         if ((kindHead == 116 && kind == "trusted")) {
             this.usedTrust = true
+            bootstrapIrKeepsRoots = true
             result = this.lowerExpression(expression.children[0])
         }
         // A transaction runs its body, a closure the runtime calls (again
@@ -9559,6 +9569,7 @@ class BootstrapLowerer(
         val savedSourceIdentity = bootstrapIrSourceIdentity
         val savedSourcePosition = bootstrapIrSourcePosition
         val savedSourceLabel = bootstrapIrSourceLabel
+        val savedKeepsRoots = bootstrapIrKeepsRoots
         val savedLambdaOwner = bootstrapIrLambdaOwner
         val savedLambdaOwnerBegin = bootstrapIrLambdaOwnerBegin
         val savedLambdaOwnerEnd = bootstrapIrLambdaOwnerEnd
@@ -9581,6 +9592,7 @@ class BootstrapLowerer(
             else declaration.name
         bootstrapIrSourcePosition = functionPosition
         bootstrapIrSourceLabel = functionLabel
+        bootstrapIrKeepsRoots = declaration.isTrusted
         val functionParameters: array<string> = []
         val functionParameterTypes: array<string> = []
         val functionOwnedParameters: array<string> = []
@@ -9744,12 +9756,14 @@ class BootstrapLowerer(
             functionLabel,
             functionPosition,
             bootstrapDeclarationStringAnnotation(declaration, "target"),
-            bootstrapDeclarationHasAnnotation(declaration, "runtimeImplementation")
+            bootstrapDeclarationHasAnnotation(declaration, "runtimeImplementation"),
+            keepsRoots = bootstrapIrKeepsRoots
         )
         bootstrapIrSourceFile = savedSourceFile
         bootstrapIrSourceIdentity = savedSourceIdentity
         bootstrapIrSourcePosition = savedSourcePosition
         bootstrapIrSourceLabel = savedSourceLabel
+        bootstrapIrKeepsRoots = savedKeepsRoots
         bootstrapIrLambdaOwner = savedLambdaOwner
         bootstrapIrLambdaOwnerBegin = savedLambdaOwnerBegin
         bootstrapIrLambdaOwnerEnd = savedLambdaOwnerEnd
@@ -9775,7 +9789,8 @@ class BootstrapLowerer(
             ),
             loweredFunction.label,
             loweredFunction.position,
-            loweredFunction.runtimeImplementation, !declaration.isTrusted && !functionLowerer.usedTrust
+            loweredFunction.runtimeImplementation, !declaration.isTrusted && !functionLowerer.usedTrust,
+            keepsRoots = loweredFunction.keepsRoots
         )
         if (reportedFunction.verificationErrors > 0) {
             bootstrapIrTraceMemory(
@@ -9818,6 +9833,7 @@ class BootstrapLowerer(
         val savedSourceIdentity = bootstrapIrSourceIdentity
         val savedSourcePosition = bootstrapIrSourcePosition
         val savedSourceLabel = bootstrapIrSourceLabel
+        val savedKeepsRoots = bootstrapIrKeepsRoots
         val savedLambdaOwner = bootstrapIrLambdaOwner
         val savedLambdaOwnerBegin = bootstrapIrLambdaOwnerBegin
         val savedLambdaOwnerEnd = bootstrapIrLambdaOwnerEnd
@@ -9838,6 +9854,7 @@ class BootstrapLowerer(
         val methodLabel = "${owner.name}.${method.name}"
         bootstrapIrSourcePosition = methodPosition
         bootstrapIrSourceLabel = methodLabel
+        bootstrapIrKeepsRoots = method.isTrusted
         val methodParameters: array<string> = ["this"]
         val methodParameterTypes: array<string> = [owner.name]
         val methodOwnedParameters: array<string> = []
@@ -9982,12 +9999,14 @@ class BootstrapLowerer(
             "",
             methodLabel,
             methodPosition,
-            bootstrapDeclarationStringAnnotation(method, "target")
+            bootstrapDeclarationStringAnnotation(method, "target"),
+            keepsRoots = bootstrapIrKeepsRoots
         )
         bootstrapIrSourceFile = savedSourceFile
         bootstrapIrSourceIdentity = savedSourceIdentity
         bootstrapIrSourcePosition = savedSourcePosition
         bootstrapIrSourceLabel = savedSourceLabel
+        bootstrapIrKeepsRoots = savedKeepsRoots
         bootstrapIrLambdaOwner = savedLambdaOwner
         bootstrapIrLambdaOwnerBegin = savedLambdaOwnerBegin
         bootstrapIrLambdaOwnerEnd = savedLambdaOwnerEnd
@@ -10013,7 +10032,8 @@ class BootstrapLowerer(
             ),
             loweredMethod.label,
             loweredMethod.position,
-            loweredMethod.runtimeImplementation, !method.isTrusted && !methodLowerer.usedTrust
+            loweredMethod.runtimeImplementation, !method.isTrusted && !methodLowerer.usedTrust,
+            keepsRoots = loweredMethod.keepsRoots
         )
         if (reportedMethod.verificationErrors > 0) {
             bootstrapIrTraceMemory(
@@ -10721,7 +10741,8 @@ class BootstrapLowerer(
                 function.verificationErrors,
                 function.label,
                 function.position,
-                function.runtimeImplementation, function.plainBody, function.snapshotCaptures
+                function.runtimeImplementation, function.plainBody, function.snapshotCaptures,
+                keepsRoots = function.keepsRoots
             ))
             runtimeFunction = runtimeFunction + 1
         }
@@ -11494,6 +11515,10 @@ fun bootstrapLowerLambdaFunction(
         lambdaLowerer.erasedReturnType = "any"
     val enclosingGlobalInitializer = bootstrapIrGlobalInitializer
     bootstrapIrGlobalInitializer = false
+    // A lambda of trusted code is trusted; a `trusted` block in the lambda says nothing of the code around it. (A lifted compile-time
+    // value's lambda, whose owner is elsewhere, keeps its roots.)
+    val enclosingKeepsRoots = bootstrapIrKeepsRoots
+    if (symbolPrefix != "") bootstrapIrKeepsRoots = true
     val bodyMark = lambdaLowerer.locals.size
     val lambdaResult = lambdaLowerer.lowerExpression(body, true,
         bootstrapIrIsErasedType(lambdaLowerer.erasedReturnType))
@@ -11567,8 +11592,10 @@ fun bootstrapLowerLambdaFunction(
         bootstrapIrSourcePositionOf(
             bootstrapIrSourceFile, expression.begin
         ),
-        snapshotCaptures = snapshotCaptures
+        snapshotCaptures = snapshotCaptures,
+        keepsRoots = bootstrapIrKeepsRoots
     )
+    bootstrapIrKeepsRoots = enclosingKeepsRoots
     lowerer.errors = lowerer.errors + lambdaFunction.verificationErrors
     lowerer.functions.append(lambdaFunction)
     if (expression.kind == "lambda.move" ||

@@ -591,7 +591,7 @@ fun bootstrapLlvmInstructionMayCollect(
         instruction.opcode == "call.indirect.once") result = true
     // A C call may call back into Abla code (a function pointer from nativeFunctionAddress, an exported function): the callee may allocate and
     // collect while this function holds values in temporaries across the call, so they are rooted like any value live across a call of a
-    // function that collects. (Locals are rooted in the function's frame anyway; LLVM's own C API does not call back.)
+    // function that collects, and so are the variables read after it. (LLVM's own C API does not call back.)
     if (instruction.opcode == "extern.c" && !bootstrapLlvmIsLlvmCall(instruction)) result = true
     // A blocking native call is bracketed so the thread counts as stopped (bootstrapLlvmNativeBracket, the same
     // predicate): another thread may collect meanwhile, so what is live across it is rooted. The syscall intrinsic is
@@ -1474,8 +1474,9 @@ fun bootstrapLlvmValueIntervals(function: BootstrapIrFunction): BootstrapLlvmVal
 }
 
 /** Whether the instruction runs code of its operand (the task or thread it awaits, the generator it steps, closes or drops), which may collect
- *  while the operand, if it is a temporary whose last use this is, is held by nothing else (a call's arguments are the callee's own roots,
- *  unless it is a runtime function: bootstrapLlvmWaitsInRuntime). */
+ *  while the operand, if it is a temporary whose last use this is, is held by nothing else. (A call's arguments are the callee's to keep: it
+ *  roots each one a collection can find it still needs, or what it moves into a closure, task or another call keeps it. One it never reads
+ *  again is needed by nobody, since this was the caller's last use too. A runtime function has no roots: bootstrapLlvmWaitsInRuntime.) */
 fun bootstrapLlvmRunsOperand(instruction: BootstrapInstruction): bool =
     instruction.opcode == "await" || instruction.opcode == "generator.next" || instruction.opcode == "generator.close" ||
     instruction.opcode == "generator.drop" || instruction.opcode == "task.drop" || instruction.opcode == "thread.drop"
@@ -1605,26 +1606,28 @@ fun bootstrapLlvmLocalUse(
 // safe point there; when its block ends the function, only for the locals the
 // block reads before writing them (the rest are dead there). Indexed by
 // instruction, as the function's locals are: `[i]` for the local declared at i.
+// With `exact` it also fills `uses` for bootstrapLlvmExactRoots, which refines
+// the plan, and every pressure site counts as a collection.
 fun bootstrapLlvmLocalRootPlan(
     function: BootstrapIrFunction,
     functionIndex: BootstrapLlvmNameIndex,
     mayCollect: array<bool>,
     pressureSites: array<bool>,
     loopSafePoints: array<bool>,
-    localIndex: BootstrapLlvmNameIndex
+    localIndex: BootstrapLlvmNameIndex,
+    exact: bool,
+    var uses: BootstrapLlvmRootUses
 ): array<bool> {
     val count = function.instructions.size
     // Per local, keyed by the declaration its name finds (as storage does).
     var first: array<int> = filledArray(count, -1)
     var last: array<int> = filledArray(count, -1)
-    var pinned: array<bool> = filledArray(count, false)
     var seenIn: array<int> = filledArray(count, -1)
     val terminal: array<bool> = filledArray(count, false)
-    val collectorPrefix: array<int> = []
-    collectorPrefix.append(0)
+    uses.collectors.append(0)
     var index = 0
     while (index < count) {
-        terminal[index] = (index < pressureSites.size && pressureSites[index] &&
+        terminal[index] = (!exact && index < pressureSites.size && pressureSites[index] &&
             bootstrapLlvmTerminalBlock(function, index))
         index = index + 1
     }
@@ -1637,19 +1640,25 @@ fun bootstrapLlvmLocalRootPlan(
             val local = localIndex.find(instruction.text)
             if (local >= 0 && local < count) {
                 bootstrapLlvmLocalUse(
-                    first, last, pinned, seenIn, local, index, false,
+                    first, last, uses.pinned, seenIn, local, index, false,
                     bootstrapIrWritesLocal(instruction.opcode), siteBlock
                 )
-            }
+                if (exact) uses.named[index] = local
+            } else if (exact) uses.named[index] = -2 - bootstrapLlvmParameterId(function, instruction.text)
         } else if (instruction.text != "") {
             // Any other opcode pins every local its text names, whole or as a part
             // of a compound text (a borrow's "storage|source"); a place marker
             // only uses them.
             val pins = !bootstrapLlvmPlaceMarker(instruction.opcode)
+            if (exact && pins && function.parameters.size > 0) {
+                val parameter = bootstrapLlvmParameterId(function, instruction.text)
+                if (instruction.opcode == "parameter.load") uses.named[index] = -2 - parameter
+                else if (parameter >= 0) uses.pinnedParameters[parameter] = true
+            }
             val whole = localIndex.find(instruction.text)
             if (whole >= 0 && whole < count) {
                 bootstrapLlvmLocalUse(
-                    first, last, pinned, seenIn, whole, index, pins, false, siteBlock
+                    first, last, uses.pinned, seenIn, whole, index, pins, false, siteBlock
                 )
             }
             var compound = false
@@ -1667,9 +1676,13 @@ fun bootstrapLlvmLocalRootPlan(
                         val local = localIndex.find(instruction.text.slice(start, at))
                         if (local >= 0 && local < count) {
                             bootstrapLlvmLocalUse(
-                                first, last, pinned, seenIn, local, index, pins, false,
+                                first, last, uses.pinned, seenIn, local, index, pins, false,
                                 siteBlock
                             )
+                        }
+                        if (exact && pins) {
+                            val parameter = bootstrapLlvmParameterId(function, instruction.text.slice(start, at))
+                            if (parameter >= 0) uses.pinnedParameters[parameter] = true
                         }
                     }
                     start = at + 1
@@ -1677,13 +1690,13 @@ fun bootstrapLlvmLocalRootPlan(
                 at = at + 1
             }
         }
-        var collectors = collectorPrefix[index]
+        var collectors = uses.collectors[index]
         if (bootstrapLlvmInstructionMayCollect(instruction, functionIndex, mayCollect) ||
             bootstrapLlvmLoopSafePoint(loopSafePoints, index) ||
             index < pressureSites.size && pressureSites[index] && !terminal[index]) {
             collectors = collectors + 1
         }
-        collectorPrefix.append(collectors)
+        uses.collectors.append(collectors)
         index = index + 1
     }
     // The locals used at all (each declaration its name finds).
@@ -1721,8 +1734,8 @@ fun bootstrapLlvmLocalRootPlan(
         if (bootstrapIrDeclaresLocal(instruction.opcode)) {
             val local = localIndex.find(instruction.text)
             root = !(local >= 0 && local < count && first[local] >= 0) ||
-                pinned[local] ||
-                collectorPrefix[last[local] + 1] > collectorPrefix[first[local]]
+                uses.pinned[local] ||
+                uses.collectors[last[local] + 1] > uses.collectors[first[local]]
         }
         rooted.append(root)
         index = index + 1
@@ -1759,15 +1772,13 @@ fun bootstrapLlvmLazyRootSites(
     sites
 }
 
-// Whether a lazily pushed frame is pushed, where it matters: per instruction,
-// at each block's start (before that block's push, when it is a site) and at
-// each return; `[count]` at the function's end, where the emitter adds the
-// return of a block that falls off it. 0: no path there pushed it, 2: every
-// path did (a block no path reaches reads 2), 1: some did. Blocks start at 0
-// and at each label, jumps and branches are the only edges between them, and
-// a block's first return, unreachable, jump or branch ends it. A forward
-// must/may dataflow over that graph, to its fixpoint.
-fun bootstrapLlvmPushedStates(function: BootstrapIrFunction, sites: array<bool>): array<int> {
+// A function's blocks: one starts at instruction 0 and at each label, and ends at its first return, unreachable, jump or branch (`exits`, -1
+// when it falls into the next one or off the function's end). Jumps, branches and falling through are the only edges between them: a `defer`,
+// an early return, a generator's resume (a jump on its saved state) and a `when` are lowered to them, and a panic never comes back to the
+// frame it left. `first` and `second`: the successors, -2 for the function's end, -1 for none. `complete`: every edge's label is there.
+class BootstrapLlvmBlockGraph(val starts: array<int>, val first: array<int>, val second: array<int>, val exits: array<int>, val complete: bool)
+
+fun bootstrapLlvmBlockGraph(function: BootstrapIrFunction): BootstrapLlvmBlockGraph {
     val count = function.instructions.size
     var maximumLabel = -1
     for (instruction in function.instructions) {
@@ -1795,6 +1806,7 @@ fun bootstrapLlvmPushedStates(function: BootstrapIrFunction, sites: array<bool>)
     val first: array<int> = []
     val second: array<int> = []
     val exits: array<int> = []
+    var complete = true
     var block = 0
     while (block < blocks) {
         val end = if (block + 1 < blocks) starts[block + 1] else count
@@ -1813,6 +1825,7 @@ fun bootstrapLlvmPushedStates(function: BootstrapIrFunction, sites: array<bool>)
                 if (instruction.opcode == "branch" && instruction.alternate >= 0 &&
                     instruction.alternate <= maximumLabel) alternate =
                     blockAt[instruction.alternate]
+                if (successor < 0 || instruction.opcode == "branch" && alternate < 0) complete = false
                 exit = index
             }
             index = index + 1
@@ -1822,6 +1835,195 @@ fun bootstrapLlvmPushedStates(function: BootstrapIrFunction, sites: array<bool>)
         exits.append(exit)
         block = block + 1
     }
+    BootstrapLlvmBlockGraph(starts, first, second, exits, complete)
+}
+
+// What bootstrapLlvmLocalRootPlan finds out about the variables on its way: the locals (by declaring instruction) and parameters some
+// instruction pins; per instruction, the local it only loads or stores, a parameter as -2 - its index, or -1; and the collections before it.
+class BootstrapLlvmRootUses(
+    val pinned: array<bool>,
+    val pinnedParameters: array<bool>,
+    val named: array<int>,
+    val collectors: array<int>
+)
+
+// Which variables a collection can find still needed: those some path reads, before it writes them, after an instruction that collects.
+// Refines `locals` (bootstrapLlvmLocalRootPlan's, by declaring instruction), whose intervals cover whole loops, and says it of each
+// parameter in `parameters` (all true before). Only plain loads and stores may name the variable: any other instruction that names it, whole
+// or as a part of its text, pinned it, except a place marker, which makes no code. (The emitter finds a variable's slot only by an instruction's `text`, so nothing else can read or keep
+// one.) `entry`: a collection may run as the function starts, too.
+//
+// From each read it walks the block graph back to the writes that reach it, and stops at the first collection on the way: the variable
+// is a root. The steps of one function are limited to a multiple of its size; what is not decided by then stays a root, as does everything
+// in a function with a jump that leads nowhere.
+//
+// Not for code that may use a raw address (BootstrapIrFunction.keepsRoots): it can read through one after the variable's last use.
+fun bootstrapLlvmExactRoots(
+    function: BootstrapIrFunction,
+    localIndex: BootstrapLlvmNameIndex,
+    uses: BootstrapLlvmRootUses,
+    entry: bool,
+    var locals: array<bool>,
+    var parameters: array<bool>
+): void {
+    val count = function.instructions.size
+    // Each undecided variable's loads and stores, first to last: `head` by local or, from `count`, by parameter.
+    val head: array<int> = filledArray(count + parameters.size, -1)
+    val next: array<int> = filledArray(count, -1)
+    var undecided = false
+    var index = count
+    while (index > 0) {
+        index -= 1
+        val named = uses.named[index]
+        if (named == -1) continue
+        if (if (named >= 0) !locals[named] || uses.pinned[named] else uses.pinnedParameters[-2 - named]) continue
+        val variable = if (named >= 0) named else count - 2 - named
+        next[index] = head[variable]
+        head[variable] = index
+        undecided = true
+    }
+    if (!undecided) {
+        for (parameter in 0 until parameters.size) if (!uses.pinnedParameters[parameter]) parameters[parameter] = false
+        return
+    }
+    val graph = bootstrapLlvmBlockGraph(function)
+    if (!graph.complete) return
+    val blocks = graph.starts.size
+    val blockOf: array<int> = filledArray(count, 0)
+    for (block in 1 until blocks) blockOf[graph.starts[block]] = 1
+    for (at in 1 until count) blockOf[at] = blockOf[at] + blockOf[at - 1]
+    // The edges into each block, as a list: block * 2 + (0 for its first successor, 1 for its second).
+    val into: array<int> = filledArray(blocks, -1)
+    val nextInto: array<int> = filledArray(blocks * 2, -1)
+    for (block in 0 until blocks) {
+        val first = graph.first[block]
+        if (first >= 0) {
+            nextInto[block * 2] = into[first]
+            into[first] = block * 2
+        }
+        val second = graph.second[block]
+        if (second >= 0) {
+            nextInto[block * 2 + 1] = into[second]
+            into[second] = block * 2 + 1
+        }
+    }
+    val search = BootstrapLlvmRootSearch(
+        function, graph, uses.collectors, blockOf, into, nextInto, entry,
+        filledArray(blocks, -1), filledArray(blocks, -1), filledArray(blocks, -1), [], count * 8 + 256
+    )
+    for (local in 0 until count) if (head[local] >= 0) locals[local] = search.needed(local, head[local], next)
+    for (parameter in 0 until parameters.size) {
+        if (!uses.pinnedParameters[parameter]) {
+            parameters[parameter] = head[count + parameter] >= 0 && search.needed(count + parameter, head[count + parameter], next)
+        }
+    }
+    // Each declaration takes its name's verdict.
+    for (at in 0 until count) {
+        if (locals[at] && uses.named[at] >= 0 && uses.named[at] != at && bootstrapIrDeclaresLocal(function.instructions[at].opcode)) {
+            locals[at] = locals[uses.named[at]]
+        }
+    }
+}
+
+private class BootstrapLlvmRootSearch(
+    val function: BootstrapIrFunction,
+    val graph: BootstrapLlvmBlockGraph,
+    // How many collections run before each instruction.
+    val collectors: array<int>,
+    val blockOf: array<int>,
+    val into: array<int>,
+    val nextInto: array<int>,
+    val entry: bool,
+    // By block: the variable last searched for that writes it there, and its last write; the one whose search has been at its end.
+    val writer: array<int>,
+    val lastWrite: array<int>,
+    val visited: array<int>,
+    val work: array<int>,
+    var steps: int
+) {
+    /** Whether a collection runs from instruction `from` up to, not including, `to`. */
+    fun collects(from: int, to: int): bool = to > from && this.collectors[to] > this.collectors[from]
+
+    /** Whether some collection finds `variable` needed; `uses` and what follows it in `next` are its loads and stores in order. */
+    fun needed(variable: int, uses: int, next: array<int>): bool {
+        var at = uses
+        while (at >= 0) {
+            if (bootstrapIrWritesLocal(this.function.instructions[at].opcode)) {
+                this.writer[this.blockOf[at]] = variable
+                this.lastWrite[this.blockOf[at]] = at
+            }
+            at = next[at]
+        }
+        at = uses
+        var written = -1
+        var decided = -1
+        while (at >= 0) {
+            val block = this.blockOf[at]
+            this.steps -= 1
+            if (bootstrapIrWritesLocal(this.function.instructions[at].opcode)) written = at
+            else {
+                val inBlock = written >= 0 && this.blockOf[written] == block
+                if (this.collects(if (inBlock) written + 1 else this.graph.starts[block], at)) return true
+                // The block's first read looks for the rest of its writes; the others would find the same.
+                if (!inBlock && decided != block) {
+                    if (this.reaches(variable, block)) return true
+                    decided = block
+                }
+            }
+            at = next[at]
+        }
+        this.steps < 0
+    }
+
+    /** Whether a collection finds `variable`, which `block` reads as it starts, on a path from a write of it. */
+    fun reaches(variable: int, block: int): bool {
+        this.work.append(block)
+        while (this.work.size > 0) {
+            val reader = this.work[this.work.size - 1]
+            this.work.truncate(this.work.size - 1)
+            if (this.steps < 0 || reader == 0 && this.entry) {
+                this.work.truncate(0)
+                return true
+            }
+            var edge = this.into[reader]
+            while (edge >= 0) {
+                val before = edge / 2
+                edge = this.nextInto[edge]
+                this.steps -= 1
+                if (this.visited[before] == variable) continue
+                this.visited[before] = variable
+                val writes = this.writer[before] == variable
+                val end = if (this.graph.exits[before] >= 0) this.graph.exits[before] + 1
+                    else if (before + 1 < this.graph.starts.size) this.graph.starts[before + 1] else this.function.instructions.size
+                if (this.collects(if (writes) this.lastWrite[before] + 1 else this.graph.starts[before], end)) {
+                    this.work.truncate(0)
+                    return true
+                }
+                if (!writes) this.work.append(before)
+            }
+        }
+        false
+    }
+}
+
+// Whether a lazily pushed frame is pushed, where it matters: per instruction,
+// at each block's start (before that block's push, when it is a site) and at
+// each return; `[count]` at the function's end, where the emitter adds the
+// return of a block that falls off it. 0: no path there pushed it, 2: every
+// path did (a block no path reaches reads 2), 1: some did. Blocks start at 0
+// and at each label, jumps and branches are the only edges between them, and
+// a block's first return, unreachable, jump or branch ends it. A forward
+// must/may dataflow over that graph, to its fixpoint.
+fun bootstrapLlvmPushedStates(function: BootstrapIrFunction, sites: array<bool>): array<int> {
+    val count = function.instructions.size
+    val graph = bootstrapLlvmBlockGraph(function)
+    val starts = graph.starts
+    val first = graph.first
+    val second = graph.second
+    val exits = graph.exits
+    val blocks = starts.size
+    var index = 0
+    var block = 0
     // must[b]/may[b]: pushed on every/some path into b.
     val must: array<bool> = filledArray(blocks, true)
     if (blocks > 0) must[0] = false
@@ -1889,7 +2091,9 @@ fun bootstrapLlvmPushedState(must: bool, may: bool): int =
 // entry: a collection there must find every boxed value the rest of the
 // function reads rooted, and the root plan roots only what lives across a
 // collecting instruction. `boxed[v]`: whether value v has a value slot (a
-// scalar's never holds a reference).
+// scalar's never holds a reference). A reference without a slot cannot be live
+// at a site, which starts a block: an elided load is read by the very next
+// instruction, and a word snapshot in the block that loads it.
 fun bootstrapLlvmLazyPressureSafe(
     function: BootstrapIrFunction,
     sites: array<bool>,

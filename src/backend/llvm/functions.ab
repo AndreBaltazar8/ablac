@@ -406,6 +406,8 @@ class BootstrapLlvmFunctionStorage(
     val rootValues: array<bool>,
     // Which locals (by declaring instruction) the frame holds.
     val rootLocals: array<bool>,
+    // Which parameters it holds, of those with a slot.
+    val rootParameters: array<bool>,
     val denseWords: array<int>,
     val localIndex: BootstrapLlvmNameIndex,
     val labels: array<int>,
@@ -1207,6 +1209,7 @@ fun bootstrapLlvmCreateFunctionStorage(
     collecting: bool,
     rootValues: array<bool>,
     rootLocals: array<bool>,
+    rootParameters: array<bool>,
     localIndex: BootstrapLlvmNameIndex,
     scalarPlan: BootstrapLlvmScalarPlan,
     tables: BootstrapLlvmConstantTables,
@@ -1495,7 +1498,7 @@ fun bootstrapLlvmCreateFunctionStorage(
     if (collecting) {
         index = 0
         while (index < parameters.size) {
-            if (!pointerIsNull(parameters[index])) rootCount = rootCount + 1
+            if (rootParameters[index] && !pointerIsNull(parameters[index])) rootCount = rootCount + 1
             index = index + 1
         }
         if (rootBlockCount > 0) rootCount = rootCount + 1
@@ -1544,7 +1547,7 @@ fun bootstrapLlvmCreateFunctionStorage(
         values, nativeValues, scalarPlan.valueTypes,
         locals, nativeLocals, scalarPlan.localTypes,
         parameters, scratch, scratchTypes, auxiliary, copies, copyCounts,
-        rootValues, rootLocals,
+        rootValues, rootLocals, rootParameters,
         denseWords, localIndex,
         labels, blocks, blockIndices, gcFrame, gcRoots, gcRootsType, rootCount, rootBlock, rootBlockCount
     )
@@ -1808,7 +1811,7 @@ fun bootstrapLlvmPushRoots(
         }
         index = 0
         while (index < storage.parameters.size) {
-            if (!pointerIsNull(storage.parameters[index])) {
+            if (storage.rootParameters[index] && !pointerIsNull(storage.parameters[index])) {
                 val destination = bootstrapLlvmArrayElement(
                     backend, storage.gcRootsType, storage.gcRoots,
                     root, "gc.root"
@@ -9422,9 +9425,17 @@ fun bootstrapLlvmEmitFunction(
     // All three consumers resolve the same immutable instruction names.
     val localIndex = bootstrapLlvmLocalIndex(function)
     var rootLocals: array<bool> = []
-    if (collecting) rootLocals = bootstrapLlvmLocalRootPlan(
-        function, functionIndex, mayCollect, pressureSites, loopSafePoints, localIndex
-    )
+    var rootParameters: array<bool> = filledArray(function.parameters.size, true)
+    if (collecting) {
+        // (A debugger shows a variable after its last use as well: with variables described, their roots stay.)
+        val exact = !function.keepsRoots && !debug.variables
+        val uses = BootstrapLlvmRootUses(filledArray(function.instructions.size, false), filledArray(function.parameters.size, false),
+            filledArray(if (exact) function.instructions.size else 0, -1), [])
+        rootLocals = bootstrapLlvmLocalRootPlan(
+            function, functionIndex, mayCollect, pressureSites, loopSafePoints, localIndex, exact, uses
+        )
+        if (exact) bootstrapLlvmExactRoots(function, localIndex, uses, pressure || wasmEntryPoll, rootLocals, rootParameters)
+    }
     val scalarPlan = bootstrapLlvmBuildScalarPlan(
         program, function, functionIndex, nativeIndex, localIndex
     )
@@ -9454,7 +9465,7 @@ fun bootstrapLlvmEmitFunction(
         bootstrapLlvmPackedFloatReads(program, function, scalarPlan.valueTypes.size) else []
     var storage = bootstrapLlvmCreateFunctionStorage(
         backend, function, llvmFunction, collecting, rootValues,
-        rootLocals, localIndex, scalarPlan, tables, packedFloatReads, program, nativeIndex
+        rootLocals, rootParameters, localIndex, scalarPlan, tables, packedFloatReads, program, nativeIndex
     )
     // The slot is local to this invocation. Every ordinary exit publishes
     // the final scalar, and a closed executable has no recoverable panic.
