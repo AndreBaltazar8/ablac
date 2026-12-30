@@ -6870,8 +6870,55 @@ class BootstrapRawNames(
     val files: int,
     val declarations: array<BootstrapDeclaration>,
     val context: BootstrapEvalContext,
-    val boundaries: Map<string, string>
+    val boundaries: Map<string, string>,
+    val prepared: bool,
+    // The provider files known to need no preparation for an aliased import (bootstrapRawBoundaryUsesAlias).
+    val unaliased: Map<string, bool> = Map()
 )
+
+fun bootstrapRawMentions(expression: BootstrapExpression, alias: string): bool {
+    if (expression.text == alias || expression.text.contains("$alias.")) return true
+    for (child in expression.children) if (bootstrapRawMentions(child, alias)) return true
+    false
+}
+
+fun bootstrapRawDeclarationMentions(declaration: BootstrapDeclaration, alias: string): bool {
+    // (An ordinary function's body is not kept, so no boundary can run it.)
+    if (declaration.kind == "fun") return false
+    if (bootstrapRawMentions(declaration.expression, alias) || declaration.resultType.contains("$alias.")) return true
+    for (type in declaration.parameterTypes) if (type.contains("$alias.")) return true
+    for (value in declaration.parameterDefaults) if (bootstrapRawMentions(value, alias)) return true
+    for (method in declaration.methods) if (bootstrapRawDeclarationMentions(method, alias)) return true
+    false
+}
+
+/** Whether a boundary of the provider file `path` could use an aliased import: one of the file, or of a file it reaches through its imports
+ *  (`edges`), that something evaluated there mentions. */
+fun bootstrapRawBoundaryUsesAlias(files: array<BootstrapModuleSnapshot>, edges: array<BootstrapModuleAlias>, path: string): bool {
+    val reached = bootstrapStringSet()
+    reached.add(path)
+    val edgesOf: Map<string, array<int>> = Map()
+    for (index in 0 until edges.size) {
+        val own = edgesOf.get(edges[index].importer)
+        if (own == null) edgesOf.set(edges[index].importer, [index])
+        else own.append(index)
+    }
+    var next = 0
+    while (next < reached.keys.size) {
+        val importer = reached.keys[next]
+        for (index in edgesOf.get(importer) ?? []) {
+            reached.add(edges[index].target)
+            val alias = edges[index].alias
+            if (alias == "") continue
+            for (file in files) {
+                if (file.path != importer) continue
+                for (declaration in file.discovery.declarations) if (bootstrapRawDeclarationMentions(declaration, alias)) return true
+            }
+        }
+        next += 1
+    }
+    false
+}
 
 /** Whether two of `files` declare one name, other than one foreign function (abla/text and abla/json each have the same private extern). */
 fun bootstrapRawNamesClash(files: array<BootstrapModuleSnapshot>): bool {
@@ -6897,14 +6944,14 @@ fun bootstrapRawNamesClash(files: array<BootstrapModuleSnapshot>): bool {
     false
 }
 
-/** The declarations of `files` as one list. Where two files declare one name, each is first prepared as the graph prepares its modules, so a
+/** The declarations of `files` as one list. Where two files declare one name, or a boundary could use an import's alias (`aliased`), each is first prepared as the graph prepares its modules, so a
  *  private name is its file's alone and a public one is the declaration that file would mean. `edges` are their imports. */
-fun bootstrapRawNamesOf(files: array<BootstrapModuleSnapshot>, edges: array<BootstrapModuleAlias>, var state: BootstrapModuleState): BootstrapRawNames {
+fun bootstrapRawNamesOf(files: array<BootstrapModuleSnapshot>, edges: array<BootstrapModuleAlias>, var state: BootstrapModuleState, aliased: bool): BootstrapRawNames {
     val declarations: array<BootstrapDeclaration> = []
     val boundaries: Map<string, string> = Map()
-    if (!bootstrapRawNamesClash(files)) {
+    if (!aliased && !bootstrapRawNamesClash(files)) {
         for (file in files) for (declaration in file.discovery.declarations) declarations.append(declaration)
-        return BootstrapRawNames(files.size, declarations, bootstrapEvalContext(declarations), boundaries)
+        return BootstrapRawNames(files.size, declarations, bootstrapEvalContext(declarations), boundaries, false)
     }
     val aliases: array<BootstrapModuleAlias> = []
     for (edge in edges) {
@@ -6936,7 +6983,7 @@ fun bootstrapRawNamesOf(files: array<BootstrapModuleSnapshot>, edges: array<Boot
             }
         }
     }
-    BootstrapRawNames(files.size, declarations, bootstrapEvalContext(declarations), boundaries)
+    BootstrapRawNames(files.size, declarations, bootstrapEvalContext(declarations), boundaries, true)
 }
 
 fun bootstrapRawFile(
@@ -6958,7 +7005,8 @@ class BootstrapRawImportScope(
     val names: array<BootstrapRawNames> = [],
     val frames: array<BootstrapRawImportFrame> = [],
     val pendingDeclarations: array<BootstrapRawPreviewSource> = [],
-    var collectingDeclarations: bool = false
+    var collectingDeclarations: bool = false,
+    var aliasedImports: bool = false
 ) {
     // Token-form sites need no evaluator context. Keep sources in import
     // order until a raw registration needs the declarations they define.
@@ -6976,6 +7024,7 @@ class BootstrapRawImportScope(
 
     fun addImport(path: string, edge: BootstrapImportEdge): string {
         val target = bootstrapResolveImport(path, edge.source)
+        if (edge.alias != "") this.aliasedImports = true
         this.edges.append(BootstrapModuleAlias(path, target, edge.alias, false, edge.begin, edge.end, edge.exported, edge.source))
         target
     }
@@ -7061,7 +7110,13 @@ class BootstrapRawImportScope(
         val known = if (frame >= 0) this.frames[frame].names else this.names
         if (known.size == 0 || known[0].files != files.size || known[0].context.graph != bootstrapEvalGraphSerial) {
             known.truncate(0)
-            known.append(bootstrapRawNamesOf(files, this.edges, this.state))
+            known.append(bootstrapRawNamesOf(files, this.edges, this.state, false))
+        }
+        if (this.aliasedImports && !known[0].prepared && !known[0].unaliased.has(registered.path)) {
+            if (bootstrapRawBoundaryUsesAlias(files, this.edges, registered.path)) {
+                known.truncate(0)
+                known.append(bootstrapRawNamesOf(files, this.edges, this.state, true))
+            } else known[0].unaliased.set(registered.path, true)
         }
         val registration = registered.registration
         val boundary = known[0].boundaries.get("${registered.path}\n${registration.name}") ?? registration.rawBoundary

@@ -15,14 +15,16 @@ mkdir -p "$out"
 "$out/valid"
 
 for case in local preview-local transitive/main tag-next-line cycle/main \
-    names/long-first names/short-first names/local names/helper names/sql; do
+    names/long-first names/short-first names/local names/helper names/sql \
+    names/alias-direct-main names/alias-through-main names/alias-named-main names/alias-user-main; do
     output="$out/${case//\//-}"
     "$compiler" build "$cases/$case.ab" --fast -o "$output"
     "$output"
 done
 
 # A boundary's lookups go through an index of the declarations: it must have the ones of files collected after the provider registered.
-for case in valid local preview-local transitive/main cycle/main names/long-first names/short-first names/local names/helper names/sql; do
+for case in valid local preview-local transitive/main cycle/main names/long-first names/short-first names/local names/helper names/sql \
+    names/alias-direct-main names/alias-through-main names/alias-named-main names/alias-user-main; do
     log="$out/index-${case//\//-}.log"
     ABLA_EVAL_INDEX_CHECK=1 "$compiler" build "$cases/$case.ab" --fast --no-cache -o "$out/indexed" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
     if grep -F 'eval.index-check' "$log" >&2; then
@@ -30,6 +32,11 @@ for case in valid local preview-local transitive/main cycle/main names/long-firs
         exit 1
     fi
 done
+
+# (Preparing a provider's files for an alias costs a few percent of a small program's build, so only those that need it are.)
+"$compiler" build "$cases/uses-alias.ab" --fast -o "$out/uses-alias" >"$out/uses-alias.log" 2>&1 || { cat "$out/uses-alias.log" >&2; exit 1; }
+"$out/uses-alias" >"$out/uses-alias.txt" || { cat "$out/uses-alias.txt" >&2; exit 1; }
+[[ $(grep -c '^ok: ' "$out/uses-alias.txt") == 5 ]]
 
 check_failure() {
     local case=$1 expected=$2 log="$out/$1.log"
