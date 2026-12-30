@@ -10337,15 +10337,23 @@ class BootstrapLowerer(
         // Where each global's initialization ends in the initializer, where it may be cut.
         val globalEnds: array<int> = []
         var pendingDeclaration = 0
-        while (pendingDeclaration < pendingDeclarations.size) {
-            index = pendingDeclarations[pendingDeclaration]
-            pendingDeclaration = pendingDeclaration + 1
+        // What goes before the queue, last first: a value that had to wait, above it the values it waits for.
+        val waitingDeclarations: array<int> = []
+        while (waitingDeclarations.size > 0 || pendingDeclaration < pendingDeclarations.size) {
+            if (waitingDeclarations.size > 0) {
+                index = waitingDeclarations[waitingDeclarations.size - 1]
+                waitingDeclarations.truncate(waitingDeclarations.size - 1)
+            } else {
+                index = pendingDeclarations[pendingDeclaration]
+                pendingDeclaration = pendingDeclaration + 1
+            }
             if (loweredDeclarations[index]) continue
             // Global initializers run in the order they are lowered. A value first
             // demanded while lowering (not source-reachable up front) can read
-            // module values that are not lowered yet: lower those first, then come
-            // back to it, so each initializer sees its inputs stored. (Bounded, so a
-            // cycle between initializers still terminates.)
+            // module values that are not lowered yet: lower those next (earliest
+            // declared first), then it, so each initializer sees its inputs stored and
+            // the values declared after it still follow it. (Bounded, so a cycle
+            // between initializers still terminates.)
             val candidateKind = parsed.declarations[index].kind
             if ((candidateKind == "val" || candidateKind == "var") &&
                 deferredDeclarations[index] < 16) {
@@ -10368,19 +10376,26 @@ class BootstrapLowerer(
                         dependency = dependency + 1
                     }
                 }
-                var unlowered = 0
+                val waiting = waitingDeclarations.size
+                waitingDeclarations.append(index)
                 for (read in reads) {
                     if (read != index && !loweredDeclarations[read]) {
                         if (!sourceReachable[read]) sourceReachable[read] = true
-                        pendingDeclarations.append(read)
-                        unlowered = unlowered + 1
+                        // Kept latest declared first above the value that waits.
+                        waitingDeclarations.append(read)
+                        var slot = waitingDeclarations.size - 1
+                        while (slot > waiting + 1 && waitingDeclarations[slot - 1] < read) {
+                            waitingDeclarations[slot] = waitingDeclarations[slot - 1]
+                            slot = slot - 1
+                        }
+                        waitingDeclarations[slot] = read
                     }
                 }
-                if (unlowered > 0) {
+                if (waitingDeclarations.size > waiting + 1) {
                     deferredDeclarations[index] = deferredDeclarations[index] + 1
-                    pendingDeclarations.append(index)
                     continue
                 }
+                waitingDeclarations.truncate(waiting)
             }
             loweredDeclarations[index] = true
             val declaration = parsed.declarations[index]

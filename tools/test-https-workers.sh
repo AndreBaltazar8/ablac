@@ -76,8 +76,9 @@ for mode in interp jit auto; do
     builds+=("$!:$mode")
 done
 # The interpreter runs a thread's body on its own thread, so only native evaluation has another thread to stop.
+# (Whether that thread still runs when the build stops decides which of two errors reports it.)
 ( ! ABLA_COMPILE_EVAL=jit "$compiler" build tests/cases/https-workers/random-build/thread.ab -o "$out/build-thread" --no-cache > "$out/build-thread.log" 2>&1 &&
-    grep -q 'panicked: a random source set with cryptoSetRandom can only be used by the thread that set it' "$out/build-thread.log" || { cat "$out/build-thread.log" >&2; exit 1; } ) &
+    grep -qE '(panicked|error\[E_CT_PANIC\]): a random source set with cryptoSetRandom can only be used by the thread that set it' "$out/build-thread.log" || { cat "$out/build-thread.log" >&2; exit 1; } ) &
 builds+=("$!:jit, from another thread")
 for build in "${builds[@]}"; do wait "${build%%:*}" || fail "a random source at compile time (${build#*:})"; done
 echo "https workers: a random source at compile time stays with its thread"
