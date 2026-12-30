@@ -19,6 +19,7 @@ import "backend/llvm/analysis.ab"
 import "module.ab"
 import "manifest_grammar.ab"
 import "ct_native.ab"
+import "ct_eval.ab"
 import "lexer.ab"
 import "sourcemap.ab"
 import "abla/sys/linux/fs"
@@ -5140,7 +5141,7 @@ private fun bootstrapCodegenMaterializeHit(entry: string, part: string): bool {
 }
 
 
-// One synced commit marker for all eight fields. Lengths count bytes: paths,
+// One synced commit marker for all fields. Lengths count bytes: paths,
 // ABI text and warnings can contain newlines. Use the runtime cache's checksum
 // for accidental damage, never as a substitute for rechecking build inputs.
 private fun bootstrapEncodeNativeMetadata(fields: array<string>): string {
@@ -5153,14 +5154,14 @@ private fun bootstrapEncodeNativeMetadata(fields: array<string>): string {
     "${bootstrapFastRuntimeDigest(payload)}\n$payload"
 }
 
-private fun bootstrapNativeMetadata(record: string, source: string): array<string> {
+private fun bootstrapCacheFields(record: string, count: int): array<string> {
     val end = record.indexOf("\n")
     if (end <= 0 || end > 42) return []
     val payload = record.slice(end + 1, record.size)
     if (bootstrapFastRuntimeDigest(payload) != record.slice(0, end)) return []
     val fields: array<string> = []
     var cursor = 0
-    while (fields.size < 8) {
+    while (fields.size < count) {
         val newline = payload.indexOf("\n", cursor)
         if (newline <= cursor) return []
         val length = payload.slice(cursor, newline).parseDigits() ?? -1
@@ -5169,7 +5170,12 @@ private fun bootstrapNativeMetadata(record: string, source: string): array<strin
         fields.append(payload.slice(cursor, cursor + length))
         cursor += length
     }
-    if (cursor != payload.size || fields[0] != source ||
+    if (cursor == payload.size) fields else []
+}
+
+private fun bootstrapNativeMetadata(record: string, source: string): array<string> {
+    val fields = bootstrapCacheFields(record, 8)
+    if (fields.size != 8 || fields[0] != source ||
         (fields[1] != "0" && fields[1] != "1") || (fields[2] != "0" && fields[2] != "1") ||
         !bootstrapValidateCompileInputs(fields[4])) return []
     fields
@@ -6508,6 +6514,22 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // changing the emitted bytes. Check the actual object before dropping
     // frontend state, so a failed read follows the original cold path.
     if (cached && wholeProgramHeld && metadata[1] == "0" && !ltoReused) cached = false
+    // A check may consume a built artifact, never the reverse. Only a silent
+    // success can be represented by these two fields. Use the same graph key
+    // and revalidate the same journal of compile-time reads as for a build.
+    val keepCheck = checkOnly && cacheEnabled && compileInputsCacheable &&
+        !bootstrapManifestWarned && bootstrapFlatImportsWarned.size == 0 &&
+        !bootstrapCtTimes() && !bootstrapCtTrace()
+    val checkPath = "$cacheStem.checked"
+    var checked = false
+    if (keepCheck && !cached && Path(checkPath).info().isFile()) {
+        val fields = bootstrapCacheFields(Path(checkPath).readText(), 2)
+        checked = fields.size == 2 && fields[0] == sourceIdentity && bootstrapValidateCompileInputs(fields[1])
+        if (checked) {
+            bootstrapLexMemoEnd()
+            status = 0
+        }
+    }
     if (cached) {
         if (heldObjectOnly && metadata[1] == "0") staleLlvm = true
         // (A hit parses nothing: the tokens its graph's loading kept go now.)
@@ -6520,7 +6542,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         if (metadata[6] != "") linuxPrintStandardError(bootstrapCommandLineDiagnostics(metadata[6]))
         status = 0
     }
-    if (!cached) {
+    if (!cached && !checked) {
         // The runtime key identifies the transformed source. A program
         // object cache hit needs neither its parser nor its discovery view.
         val fastRuntimeSource = if (fastRuntime.objectPath != "") Path(fastRuntime.sourcePath).readText() else ""
@@ -6755,6 +6777,15 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 failureKind = "reported"
             } else if (checkOnly) {
                 status = 0
+                if (keepCheck && unusedWarnings == "" && compilation.diagnostics == "" &&
+                    bootstrapNonReproducibleKeys.size == 0 && linuxEnvironment("ABLA_COMPILER_MEMORY_TRACE").value == "" &&
+                    !bootstrapCtObservable && bootstrapCompileOutputCount == 0 &&
+                    bootstrapCompileProgramRequestCount == 0 && bootstrapArtifactRootRequestCount == 0 &&
+                    bootstrapDefinedTargetCount == 0 && bootstrapApplePackageCount == 0 &&
+                    bootstrapFlatImportsWarned.size == 0 && Path(cacheDirectory).createDirectories()) {
+                    val inputs = bootstrapSerializeCompileInputs(compilation.compileInputPaths, compilation.compileInputContents)
+                    val _ignored = Path(checkPath).writeTextAtomic(bootstrapEncodeNativeMetadata([sourceIdentity, inputs]))
+                }
             } else {
                 // A held module that the tools build after all goes on as its text.
                 var heldText = ""

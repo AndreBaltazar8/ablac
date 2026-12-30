@@ -88,6 +88,7 @@ find . -print | sort >../before
 "$compiler" check --offline --cache-dir "$work/shared" 2>../cold
 grep -q W_UNUSED_IMPORT ../cold
 test -z "$(find ../shared -name 'native-*.source' -print -quit)"
+test -z "$(find ../shared -name '*.checked' -print -quit)"
 "$compiler" build --offline --project . -o "$work/app" --cache-dir "$work/shared" 2>../built
 test -x ../app
 cmp ../cold ../built
@@ -98,4 +99,62 @@ grep -q W_UNUSED_IMPORT ../hit
 cmp ../cold ../warm
 find . -print | sort >../after
 diff -u ../before ../after
+# A silent check can answer only another check. Change just one imported byte
+# while keeping the file length and all callers the same.
+(
+    mkdir "$work/records"
+    cd "$work/records"
+    export ABLA_CACHE_DIR="$work/silent"
+    printf 'import "dep.ab"\nfun main: int = value()\n' > main.ab
+    printf 'fun value(): int = 1\n' > dep.ab
+    "$compiler" check --offline main.ab >out 2>err
+    test ! -s out && test ! -s err
+    record=$(find "$ABLA_CACHE_DIR" -name '*.checked' -print -quit)
+    test -n "$record"
+    ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" check --offline main.ab 2>hit
+    if grep -q 'frontend.parse.begin' hit; then echo 'silent check missed' >&2; exit 1; fi
+    printf 'fun value(): int = x\n' > dep.ab
+    if "$compiler" check --offline main.ab 2>err; then echo 'stale check after import change' >&2; exit 1; fi
+    grep -q 'dep.ab' err
+    printf 'fun value(): int = 1\n' > dep.ab
+    cp "$record" original
+    for damage in truncated corrupt; do
+        if [[ $damage == truncated ]]; then head -c 10 original >"$record"
+        else cp original "$record"; printf '?' | dd of="$record" bs=1 seek=1 conv=notrunc status=none; fi
+        ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" check --offline main.ab 2>miss
+        grep -q 'frontend.parse.begin' miss
+        cp original "$record"
+    done
+    ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" build --offline main.ab -o app 2>build.log
+    grep -q 'frontend.parse.begin' build.log
+    test -x app
+    # Compile-time output has no grant. In either tier it must occur each time.
+    cat > print.ab <<'AB'
+import "abla/io"
+fun say(): int {
+    println("during check")
+    1
+}
+fun main: int = #say()
+AB
+    for tier in interp jit; do
+        for pass in 1 2; do
+            ABLA_COMPILE_EVAL=$tier "$compiler" check --offline print.ab --cache-dir "$work/output" >out
+            grep -qx 'during check' out
+        done
+    done
+    test -z "$(find "$work/output" -name '*.checked' -print -quit)"
+    cp "$root/tests/cases/compile-time-files/"{abla.toml,read-input.ab,publish.ab} .
+    mkdir -p build/compile-time-files
+    printf 'abc' > build/compile-time-files/input.txt
+    export ABLA_CACHE_DIR="$work/reads"
+    "$compiler" check --offline read-input.ab
+    ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" check --offline read-input.ab 2>hit
+    if grep -q 'frontend.parse.begin' hit; then echo 'unchanged read missed' >&2; exit 1; fi
+    printf 'xyz' > build/compile-time-files/input.txt
+    ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" check --offline read-input.ab 2>miss
+    grep -q 'frontend.parse.begin' miss
+    "$compiler" check --offline publish.ab --cache-dir "$work/writes"
+    test -z "$(find "$work/writes" -name '*.checked' -print -quit)"
+)
 echo 'check agrees with build through lowering, replays warnings and leaves no output'
