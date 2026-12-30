@@ -36,6 +36,27 @@ the program:
 Smoothing the estimate (the quarter-step average, or a max or median of recent samples) cannot fix
 this. Above the cap the estimate is not used at all, and the jump comes from the `working` term itself.
 
+## Why the 8 MiB floor stays
+
+The floor gives small heaps room to allocate between scans. Commit `e311528d3` set both the
+initial budget and the minimum growth to 8 MiB when it added native allocation pressure.
+Temporary buffers count even when freed before the next safe point. The commit records no
+comparison of 8 versus 4 MiB. Commit `fc3592857` added smoothing for cyclic workloads.
+
+On `8174fe915`, replacing temporary socket buffers with stack storage for HTTP or a reusable
+session buffer for HTTPS removed most of that charge. More requests then ran between collections
+and more loads missed the last-level cache. A fixed 1 MiB step cut GET cycles by 29–35% on an
+efficiency core **relative to those slower buffer variants**. It also made depth-18 binary trees
+over 20 times as expensive as adaptive pacing.
+
+We tried minimum growth of 1, 2 and 4 MiB with 2×, 3× and 4× the smoothed surviving footprint,
+keeping the initial budget and large-heap rule. Against the shipping buffers and policy, the
+1 MiB, 2× trial with the buffer changes cost 10.1% more user cycles for plain GET and 3.5% more
+for a 100 KiB HTTP upload on a performance core. On an efficiency core, plain GET was flat
+and that upload cost 8.1% more. HTTPS JSON saved about 5% on both cores, while HTTPS GET
+was within noise (32 keep-alive connections, eight code layouts, three pairs each). Compare
+future changes against the shipping combination and measure allocation volume and cache misses.
+
 ## Before retuning
 
 A change to the factor, the floor, the cap, or what counts as pressure moves which collection sees which
