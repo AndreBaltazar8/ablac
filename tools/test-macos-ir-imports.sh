@@ -36,7 +36,7 @@ chmod +x "$out/bin/opt"
 status=0
 ABLA_CODEGEN_INPROCESS=0 PATH="$out/bin:$PATH" "$compiler" build src/orc_main.ab \
     --target "$target" --no-cache -o "$out/compiler" >"$out/build.log" 2>&1 || status=$?
-[[ $status == 80 ]] && grep -Fxq 'macOS import check reached opt' "$out/build.log" &&
+[[ $status == 1 ]] && grep -Fxq 'macOS import check reached opt' "$out/build.log" &&
     grep -Fq "target triple = \"${target%-macos}-apple-macosx" "$out/compiler.ll" ||
     fail "expected the compiler's $target IR before opt (exit $status)"
 
@@ -78,7 +78,7 @@ for name in files float-remainder hello strings-arrays tasks threads dylib-plain
     status=0
     "$compiler" build "$source" --fast --target "$target" --no-cache "${flags[@]}" \
         -o "$out/$name" >"$out/build.log" 2>&1 || status=$?
-    [[ $status == 159 && -s $out/$name.o ]] && grep -Fq 'error[E_MACOS_SDK]' "$out/build.log" ||
+    [[ $status == 1 && -s $out/$name.o ]] && grep -Fq 'error[E_MACOS_SDK]' "$out/build.log" ||
         fail "$name: expected a Mach-O object and a missing SDK (exit $status)"
     llvm-nm -uj "$out/$name.o" | record "$name.fast"
 done

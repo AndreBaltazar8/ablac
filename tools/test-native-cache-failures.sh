@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS # The cache assertions require the optimized held-LTO path.
 [[ $(uname -s) == Linux ]] || { echo 'native cache failures: Linux held-LTO case skipped'; exit 0; }
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -33,15 +34,17 @@ cmp "$work/requested.ll" "$work/disabled.ll"
 # Neither it nor a later tool failure may leave the entry's commit marker.
 cat > "$work/shims/clang" <<'CLANG'
 #!/usr/bin/env bash
-exit 127
+exit "$FAIL_STATUS"
 CLANG
 chmod +x "$work/shims/clang"
-status=0
-PATH="$work/shims:$PATH" ABLA_LINK_DIRECT=0 ABLA_CACHE_DIR="$work/failed-cache" \
-    "$compiler" build "$program" -o "$work/failed" > "$work/failed.log" 2>&1 || status=$?
-[[ $status == 127 ]] || fail "injected linker failure returned $status"
-! find "$work/failed-cache" -name '*.source' -print -quit | grep . >/dev/null ||
-    fail 'failed build left a committed native cache record'
+for injected in 127 2; do
+    status=0
+    FAIL_STATUS=$injected PATH="$work/shims:$PATH" ABLA_LINK_DIRECT=0 ABLA_CACHE_DIR="$work/failed-cache" \
+        "$compiler" build "$program" -o "$work/failed" > "$work/failed.log" 2>&1 || status=$?
+    [[ $status == 1 ]] && grep -Fq "status $injected" "$work/failed.log" || fail "injected linker failure $injected returned $status"
+    ! find "$work/failed-cache" -name '*.source' -print -quit | grep . >/dev/null ||
+        fail 'failed build left a committed native cache record'
+done
 
 ABLA_CACHE_DIR="$work/good-cache" "$compiler" build "$program" -o "$work/cold"
 ABLA_CACHE_DIR="$work/good-cache" ABLA_COMPILER_MEMORY_TRACE=1 \

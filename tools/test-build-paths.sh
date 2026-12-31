@@ -190,7 +190,9 @@ export TMPDIR="$PWD/build"
 blocked() {
     local status=0
     "$compiler" "$@" >log 2>&1 || status=$?
-    [[ $status == 153 ]] || fail "$* exited $status" log
+    local expected=1
+    if [[ $1 == --emit-llvm ]]; then expected=153; fi
+    [[ $status == "$expected" ]] || fail "$* exited $status" log
     [[ $(wc -l <log) == 1 ]] && grep -F 'error[E_BUILD_IO]' log | grep -F 'not a directory' >/dev/null ||
         fail "$* missing staging path and reason" log
 }

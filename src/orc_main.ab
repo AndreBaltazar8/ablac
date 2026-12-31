@@ -343,7 +343,7 @@ trusted fun bootstrapRunInProcess(
     repl: bool = false,
     allowSplit: bool = true
 ): int {
-    val commandScratch = prepareScratch("", detach = true) ?? return 153
+    val commandScratch = prepareScratch("", detach = true) ?? return 1
     defer { commandScratch.finish() }
     // A live run (`--live`, live.ab) is another object (its calls go through the table), and a reload
     // needs the compiler's record of the program as built: a cached one keeps it beside the object.
@@ -455,6 +455,7 @@ trusted fun bootstrapRunInProcess(
             entry = lookup.address
         }
     }
+    if (status == 0 && entry == 0) status = 125
     if (status == 0 && live) bootstrapLiveTraceTable(session)
     if (status == 0) {
         val frame = ctBridgeRunFrameBegin(sourcePath)
@@ -472,11 +473,10 @@ trusted fun bootstrapRunInProcess(
         // program: unloading here would take the code from under it.
         return status
     }
-    val removeStatus = generation.remove()
-    if (status == 0 && removeStatus != 0) status = removeStatus
-    val closeStatus = session.close()
-    if (status == 0 && closeStatus != 0) status = closeStatus
-    status
+    val _removed = generation.remove()
+    val _closed = session.close()
+    // No program ran. Never expose a JIT status as a program result.
+    1
 }
 
 // The executable `ablac run` keeps for an entry: build/.abla-run/ and the
@@ -538,13 +538,14 @@ fun bootstrapRunBuilt(
     }
     if (status != 0) {
         Path(staged).remove()
-        return status
+        return 1
     }
     val argv: array<string> = [sourcePath]
     for (argument in arguments) argv.append(argument)
-    status = linuxExecute(output, argv)
+    // A successful exec replaces this process. Only an exec failure returns here.
+    val _failed = linuxExecute(output, argv)
     linuxPrintStandardError("error: cannot execute $output\n")
-    status
+    1
 }
 
 // `--o1`: the whole build (and the programs its build definition registers)
@@ -2540,8 +2541,7 @@ fun main: int {
             valid = false
         } else if (preparationFailed && !rawConflict) {
             // Preserve target diagnostics and usage for malformed options.
-            // A project or dependency failure alone already explained exit 2.
-            return 2
+            return if (Path(projectRoot).info().isFile()) 2 else 1
         }
         if (valid && bootstrapLlvmCoverageRequested && !bootstrapLlvmCoverageTarget(target.llvmTriple,
             target.objectFormat, target.libcFree, artifact)) {
@@ -2565,6 +2565,9 @@ fun main: int {
                 artifact,
                 checkOnly = checking
             )
+            // Only command-line misuse gets the usage and exit 2. A child
+            // tool may itself exit 2 (or any other nonzero status).
+            if (status != 0 && !(status == 2 && bootstrapOrcValgrind() && !bootstrapOrcValgrindTarget(target))) return 1
         }
     }
     if (argumentCount >= 1 && argument0 == "test") {
@@ -2677,9 +2680,7 @@ fun main: int {
             runProject = runOptions[1]
             if (!runValid) linuxPrintStandardError("${project.diagnostic}\n")
         }
-        // A diagnosed project or package failure keeps exit 2 without
-        // falling through to the usage printer for malformed arguments.
-        if (!runValid) return 2
+        if (!runValid) return if (Path(runProject).info().isFile()) 2 else 1
         if (runOptions.size > 2 || runSource == "") runValid = false
         if (runValid && !bootstrapSourceFound(runSource)) {
             // Either spelling can also name a real source file.
@@ -2692,20 +2693,20 @@ fun main: int {
             status = 1
         }
         if (runValid && runProject == "" && runSource != "" && !bootstrapOrcInstallLockedFor(runSource, runOffline)) {
-            return 2
+            return 1
         }
         if (runValid && runProject != "") {
             val imported = bootstrapDiscoverImportProviders(runSource)
             if (imported.errors != 0) {
                 linuxPrintStandardError(bootstrapDiagnosticPositions(imported.diagnostic))
-                return 2
+                return 1
             }
             val prepared = bootstrapPackagePrepareWithDependencies(
                 runProject, imported, runOffline, allowPrepared = true
             )
             if (prepared.status != 0) {
                 linuxPrintStandardError(prepared.diagnostic)
-                return 2
+                return 1
             }
         }
         // A manifest -l dependency is resolved by the host linker, not by

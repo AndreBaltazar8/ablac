@@ -19,7 +19,7 @@ invoke() {
     shift 4
     (cd "$cwd" && ABLA_CACHE_DIR="$work/cache/$label" "$compiler" "$@" > "$work/$label.out" 2> "$work/$label.log") || status=$?
     if [[ $missing_sdk == 1 ]]; then
-        [[ $status -eq 159 ]] && grep -qF 'error[E_MACOS_SDK]' "$work/$label.log" \
+        [[ $status -eq 1 ]] && grep -qF 'error[E_MACOS_SDK]' "$work/$label.log" \
             || { cat "$work/$label.log" >&2; fail "$label: expected the missing-SDK refusal, got $status"; }
     else
         [[ $status -eq 0 ]] || { cat "$work/$label.log" >&2; fail "$label returned $status"; }

@@ -171,7 +171,7 @@ if [[ $(uname -s) == Darwin ]]; then
             >"$directory/linux-$emit.out" 2>"$directory/linux-$emit.err"
         linux_status=$?
         set -e
-        [[ $linux_status -eq 160 ]] || exit 1
+        [[ $linux_status -eq 1 ]] || exit 1
         grep -q "error\[E_TARGET_HOST_LINK\]: .* for target 'x86_64-linux' links against a Linux C library" \
             "$directory/linux-$emit.err"
         ! grep -q "E_NATIVE_TOOLCHAIN" "$directory/linux-$emit.err" || exit 1

@@ -249,7 +249,7 @@ for mode in run cached fast build; do
     fi
     status=0
     "$compiler" "${args[@]}" >"$output_directory/out" 2>"$err" || status=$?
-    if [[ $status == 0 || ( $status -ge 128 && $status -lt 160 ) ||
+    if [[ $status != 1 ||
         -s $output_directory/out || -e $output_directory/invalid-asm || -e $output_directory/invalid-asm.abi.json ]] ||
         ! grep -Fq 'no_such_operation' "$err"; then
         echo "invalid assembly ($mode): status $status" >&2
