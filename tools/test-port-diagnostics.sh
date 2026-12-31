@@ -403,9 +403,8 @@ fun main {
     val q = Mutex(Jobs([1]))
     val x = q.with { var j -> j.pending.removeLastOrNull() }
 }' >main.ab
-reject --emit-llvm main.ab
-expect 'optional value (`int?`)'
-expect '1 total error'
+# What a callback takes out of the Mutex may leave it, an optional value too.
+"$compiler" --emit-llvm main.ab >/dev/null
 for body in 'val n = parse()?
     Ok<int>(n)' 'Ok<int>(parse()?)'; do
     echo "import \"abla/result\"

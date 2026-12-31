@@ -88,7 +88,7 @@ if [[ $(uname -m) == x86_64 ]]; then
 fi
 
 # A preloaded library reaches only a compiler that takes the C library from the system.
-if [[ $(uname -m) == x86_64 ]] && LC_ALL=C ldd "${ABLA_BORDER_BINARY:-$compiler}" 2>/dev/null | grep -q 'libLLVM'; then
+if [[ $(uname -m) == x86_64 ]] && LC_ALL=C ldd "${ABLA_BORDER_BINARY:-$compiler}" 2>/dev/null | grep 'libLLVM' >/dev/null; then
     clang -O2 -shared -fPIC $case_dir/watch.c -o "$out/libwatch.so"
     clang -O2 -shared -fPIC -DMIXED $case_dir/watch.c -o "$out/libmixed.so"
     both watched LD_PRELOAD="$out/libwatch.so" ABLA_BORDER_LOG="$out/jumps"
