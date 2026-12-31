@@ -221,6 +221,39 @@ Lists and objects inside a Mutex have [one name](ownership.md#one-name-for-what-
 the compiler refuses a program that keeps another one outside, where it could
 be changed without the lock.
 
+A callback can return a value that is new or that it took out, so a worker
+gets its next job in one call and runs it after the lock is released:
+
+```abla
+import "abla/io"
+
+class Job(var cost: int)
+resource class Queue(val jobs: array<Job>)
+
+fun work(queue: Mutex<Queue>): int {
+    var total = 0
+    while (true) {
+        val job = queue.with { var q -> if (q.jobs.size == 0) null else q.jobs.takeAt(0) }
+        if (job == null) return total
+        total += job.cost
+    }
+    total
+}
+
+fun main {
+    val queue = Mutex(Queue([Job(3), Job(4), Job(5)]))
+    val other = queue.clone()
+    val worker = thread { work(other) }
+    val mine = work(queue)
+    println(mine + await worker)
+}
+// output:
+// 12
+```
+
+`q.jobs[0]` in place of `takeAt(0)` is refused: the job would still be in the
+queue.
+
 ## Two workers, ordered results
 
 Save these two files in the same directory as the program,

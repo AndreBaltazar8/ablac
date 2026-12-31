@@ -41,21 +41,43 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
     index=$((index + 1))
 done
 
-cat > "$output_directory/filename.ab" <<'ABLA'
-resource class Jobs(val names: array<string>)
-fun take(var jobs: Jobs): string = jobs.names[0]
+cat > "$output_directory/view.ab" <<'ABLA'
+class Job(var id: int)
+resource class Jobs(val all: array<Job>)
+fun first(var jobs: Jobs): Job = jobs.all[0]
 fun main {
-    val jobs = Mutex(Jobs(["one"]))
-    val name = jobs.with(take)
+    val jobs = Mutex(Jobs([Job(1)]))
+    val job = jobs.with(first)
 }
 ABLA
-if "$compiler" build "$output_directory/filename.ab" -o "$output_directory/filename" > "$output_directory/filename.log" 2>&1; then
-    echo "mutex: a callback returning a filename was accepted" >&2
+if "$compiler" build "$output_directory/view.ab" -o "$output_directory/view" > "$output_directory/view.log" 2>&1; then
+    echo "mutex: a callback returning a view of the value was accepted" >&2
     exit 1
 fi
-grep -Fq 'detail: mutex.with.result:string' "$output_directory/filename.log"
-grep -Fq 'Return a scalar such as a job index and do I/O after `with` releases the lock' "$output_directory/filename.log"
+grep -Fq 'detail: mutex.with.result:borrow:Job' "$output_directory/view.log"
+grep -Fq 'Return a new value or a copy, or take the value out with `takeAt` or `take`' "$output_directory/view.log"
 
+
+# Nor can it return what someone outside the lock still holds, or an element a loop is at: only what comes from the value is followed.
+index=0
+for body in 'j' 'for (each in q.all) if (each.id == 1) return each; Job(0)'; do
+    index=$((index + 1))
+    cat > "$output_directory/outside-$index.ab" <<ABLA
+class Job(var id: int)
+resource class Jobs(val all: array<Job>)
+fun go(jobs: Mutex<Jobs>, j: Job): void {
+    val got = jobs.with { var q -> $body }
+    got.id = 2
+}
+fun main { go(Mutex(Jobs([Job(1)])), Job(2)) }
+ABLA
+    if "$compiler" check "$output_directory/outside-$index.ab" > "$output_directory/outside-$index.log" 2>&1; then
+        echo "mutex: a callback returning a value held elsewhere was accepted: $body" >&2
+        exit 1
+    fi
+    grep -Fq 'This `Mutex.with` callback returns a value that someone else still holds.' "$output_directory/outside-$index.log"
+    grep -Fq 'help: Return a new value or a copy, or take it out of the `Mutex` with' "$output_directory/outside-$index.log"
+done
 
 # A method a handle does not have names the ones it has.
 cat > "$output_directory/members.ab" <<'AB'

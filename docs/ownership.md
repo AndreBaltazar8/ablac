@@ -1143,26 +1143,39 @@ fun main {
   `move(jobs)`. A function that gets a list as a parameter stores a copy: its
   caller still has the list.
 - **Taking one out:** copy it, take it out of a list or map with `takeAt` or
-  `take`, or store a new value in the same field in the same callback, as here:
+  `take`, or store a new value in the same field in the same callback. The
+  callback can return what it took out, or a new value:
 
 ```abla
 import "abla/io"
 
 class Job(var id: int)
 resource class Queue(var jobs: array<Job>)
-class Batch(var jobs: array<Job>)
+
+fun next(queue: Mutex<Queue>): Job? =
+    queue.with { var q -> if (q.jobs.size == 0) null else q.jobs.takeAt(0) }
 
 fun main {
-    val first = [Job(1), Job(2)]
+    val first = [Job(1), Job(2), Job(3)]
     val queue = Mutex(Queue(move(first)))
-    val batch = Batch([])
-    queue.with { var q -> batch.jobs = q.jobs; q.jobs = []; 0 }
-    batch.jobs[0].id = 10
-    println("took ${batch.jobs.size}, left ${queue.with { var q -> q.jobs.size }}")
+    val job = next(queue)
+    if (job != null) println("job ${job.id}")
+    val rest = queue.with { var q ->
+        val all = q.jobs
+        q.jobs = []
+        all
+    }
+    rest[0].id = 10
+    println("took ${rest.size}, left ${queue.with { var q -> q.jobs.size }}")
 }
 // output:
+// job 1
 // took 2, left 0
 ```
+
+Returning something the `Mutex` still holds, such as `q.jobs[0]`, or a new
+object that points at it, is `ownership.shared-escape`. A resource can be
+returned too when it is new or taken out: the caller owns it.
 
 The new value must be stored on every path to the end of the callback: also
 before an early `return`, a `break` or a `?? return`. Until then the old
@@ -1302,7 +1315,7 @@ to `consume`, and the value is `ticket`.
 | `move.local-or-place` | `move(...)` of something that isn't a local or a field/element path | move a local |
 | `resource.drop-duplicate`, `resource.drop-signature` | A bad `drop` declaration | one `fun drop(): void` |
 | `shared.element-affine`, `mutex.element-affine`, `cell.element-copy` | A wrapper with a payload it doesn't accept | see [sharing](#sharing-cell-shared-weak-mutex) |
-| `mutex.with.result` | The callback returns a value that could retain a reference | Return a scalar such as an index, then do I/O outside the lock. |
+| `mutex.with.result` | The callback returns a view of what the `Mutex` holds | Return a new value or a copy, or [take it out](#one-name-for-what-a-mutex-or-shared-owns) |
 | `ownership.shared-alias` | A value that can be changed goes into a `Mutex` or `Shared` and keeps a name outside | `move(xs)`, create it there, or [store a copy](#one-name-for-what-a-mutex-or-shared-owns) |
 | `ownership.shared-escape` | A `with` callback leaves a value both in the `Mutex` and outside | copy it, `takeAt`/`take` it, or put a new value in its place |
 | `ownership.shared-callback` | `with` runs a function that is only known at run time | pass a lambda, or name the function |

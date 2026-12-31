@@ -148,8 +148,10 @@ check('mutex.arity', `fun main { val x = Mutex() }`)
 check('mutex.clone.arity', `resource class B
 fun main { val x = Mutex(B()).clone(0) }`)
 
-check('mutex.with.result', `resource class B
-fun main { val x = Mutex(B()).with { var b -> b } }`)
+check('mutex.with.result', `class Job(var id: int)
+resource class B(val job: Job)
+fun job(var b: B): Job = b.job
+fun main { val x = Mutex(B(Job(1))).with(job) }`)
 
 check('shared.arity', `fun main { val x = Shared() }`)
 
