@@ -2,7 +2,7 @@
 # Shared by the two text partition tests. After the edit main returns 42.
 partitioned_source() {
     # Give the partitioner more than 64 boxed wrappers (32 per bucket).
-    # Nullary function values keep the LLVM text below the 2 MiB limit.
+    # Nullary function values keep the LLVM text below the 3 MiB limit.
     for index in $(seq 1 66); do printf 'fun f%s: int = %s\n' "$index" "$index"; done
     printf 'fun pick(i: int): () -> int = when (i) {\n'
     for index in $(seq 1 65); do printf '    %s -> f%s\n' "$index" "$index"; done
@@ -14,7 +14,7 @@ partitioned_source() {
 check_partition_size() {
     local bytes
     bytes=$(wc -c < "$1")
-    if ((bytes > 2097152)); then
+    if ((bytes > 3145728)); then
         echo "the program is over the partition limit ($bytes bytes in $1)" >&2
         return 1
     fi

@@ -7,7 +7,7 @@ set -euo pipefail
 # (These checks read the default cache, build/.abla-cache under the working directory.)
 unset ABLA_CACHE_DIR
 # This exercises the text partition fallback; held native builds cache units.
-# Debug locations alone push this fixture past the 2 MiB cutoff.
+# Debug locations alone push this fixture toward the 3 MiB cutoff.
 export ABLA_KEEP_LLVM_TEXT=1 ABLA_DEBUG=0
 
 compiler=${1:-build/ablac.bin}
