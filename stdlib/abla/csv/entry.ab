@@ -5,18 +5,17 @@ import "abla/text"
 /** Encode one CSV record without a line ending. An empty array gives no record. Pass [""] for one empty field.
  *  Quotes fields with commas, double quotes, CR or LF and preserves an initial UTF-8 BOM as data. */
 fun csvRecord(fields: array<string>): string {
-    val encoded = filledArray(fields.size, "")
+    var encoded: array<string>? = null
     for (i in 0 until fields.size) {
         val field = fields[i]
-        val special = (fields.size == 1 && field == "") ||
+        var quote = (fields.size == 1 && field == "") ||
             (i == 0 && field.startsWith("\xef\xbb\xbf"))
         // Inspect a short field once. Overlap adjacent slices at a quote
         // to write it twice, avoiding a replacement buffer for up to two.
+        var first = -1
+        var second = -1
+        var many = false
         if (field.size <= 64) {
-            var quote = special
-            var first = -1
-            var second = -1
-            var many = false
             for (j in 0 until field.size) {
                 val b = field[j]
                 if (b == 34) {
@@ -28,19 +27,25 @@ fun csvRecord(fields: array<string>): string {
                     }
                 } else if (b == 44 || b == 13 || b == 10) quote = true
             }
-            if (!many) {
-                if (first < 0) encoded[i] = if (quote) "\"$field\"" else field
-                else if (second < 0) encoded[i] = "\"${field.slice(0, first + 1)}${field.slice(first)}\""
-                else encoded[i] = "\"${field.slice(0, first + 1)}${field.slice(first, second + 1)}${field.slice(second)}\""
-                continue
-            }
+        } else if (quote || field.contains(",") || field.contains("\"") || field.contains("\r") || field.contains("\n")) {
+            many = true
         }
-        if (special || field.contains(",") || field.contains("\"") || field.contains("\r") || field.contains("\n")) {
+        // Plain records can join the original fields. Copy the unchanged
+        // prefix only when we first need a different spelling.
+        if (encoded == null) {
+            if (!quote && first < 0 && !many) continue
+            val copy = filledArray(fields.size, "")
+            for (j in 0 until i) copy[j] = fields[j]
+            encoded = copy
+        }
+        if (many) {
             val escaped = field.replace("\"", "\"\"")
             encoded[i] = "\"$escaped\""
-        } else encoded[i] = field
+        } else if (first < 0) encoded[i] = if (quote) "\"$field\"" else field
+        else if (second < 0) encoded[i] = "\"${field.slice(0, first + 1)}${field.slice(first)}\""
+        else encoded[i] = "\"${field.slice(0, first + 1)}${field.slice(first, second + 1)}${field.slice(second)}\""
     }
-    encoded.join(",")
+    (encoded ?? fields).join(",")
 }
 
 /** A CSV header (null unless requested) and the data records in input order. */
