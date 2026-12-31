@@ -49,6 +49,9 @@ check_rejected invalid-propagate-fake 'result.propagate-subject:Fake' one
 check_rejected invalid-propagate-lambda 'a lambda doesn'\''t count' one
 check_rejected invalid-propagate-lambda 'Inside a lambda, handle the `Result` with `when`'
 check_rejected invalid-ok-void-missing 'write `ok()` (abla/result)'
+check_rejected invalid-ok-empty 'write `ok()` (abla/result)'
+check_rejected invalid-ok-user 'supply a value of type'
+if grep -Fq "abla/result" "$output_directory/invalid-ok-user.err"; then exit 1; fi
 
 # A step with no value (Result<void>, ok()), isOk/isErr/failureOrNull, withDetail on the way up (tests/cases/modules/result-unit.ab).
 output="$output_directory/result-unit"
