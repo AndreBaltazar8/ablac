@@ -23,3 +23,7 @@ for (const [site, expr] of Object.entries({
 rejected('failed', result + 'fun didFail(r: Result<void>): bool = !r', ['Test for failure with `is Err`']);
 rejected('own', 'class Result<T>(val data: T)\nfun read(r: Result<int>): bool = r == null',
     ['comparison.type:'], ['is Ok', 'is Err']);
+
+for (const [site, expr] of Object.entries({ lower: 'x < 0', upper: '10 >= x' }))
+    rejected(site, 'fun invalid(x: int?): bool = ' + expr, ['Check for `null` before comparing']);
+rejected('different', 'fun invalid(x: int?): bool = x < "bad"', ['comparison.type:'], ['Check for `null`']);
