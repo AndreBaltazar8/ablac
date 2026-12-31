@@ -1,0 +1,369 @@
+// A C function called through its address calls back into Abla code that collects, while the caller holds a value of each kind
+// across the call. Libraries whose functions are looked up at run time (Vulkan, CUDA, OpenGL, Objective-C) are called this way.
+// What the caller holds must have been rooted, as across a C call by name. The callback collects by itself and then allocates over
+// what was freed, so a plain run loses the value too; ABLA_GC_STRESS=1 and ABLA_GC_POISON=1 make it certain.
+import "abla/io"
+import "abla/memory"
+import "abla/text"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native"
+
+trusted noescape extern:"intrinsic" fun ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(
+    address: int, key: i64*, base: i64*, count: int, size: int, compare: int): int
+
+class Held(val name: string, val values: array<int>)
+class Pair(val left: string, val right: Held)
+interface Named { fun label(): string }
+class Badge(val text: string): Named { fun label(): string = this.text }
+
+var calls = 0
+var damaged = 0
+var garbage: array<string> = []
+
+fun collectAndReuse(): void {
+    memoryCollect()
+    garbage = []
+    for (index in 0 until 100) garbage.append("#".repeat(60 + index * 3))
+    calls = calls + 1
+}
+
+/** The comparison bsearch asks for. */
+fun compare(left: int, right: int): i32 {
+    collectAndReuse()
+    i32(left - left + right - right)
+}
+
+/** One whose key is a text: its bytes must still be there after the collection. */
+trusted fun compareText(left: int, right: int): i32 {
+    collectAndReuse()
+    for (index in 0 until 120) {
+        if (int(ablaUnsafeLoadU8(nativePointerFromAddress(left + index))) != 97 + index %
+            3) { damaged = damaged + 1; return i32(right - right) }
+    }
+    i32(0)
+}
+
+// C's bsearch, which nothing below calls by its name.
+trusted fun searchAddress(): int = nativeLinkerSymbolAddress("bsearch")
+
+fun text(seed: int): string = "held-$seed-${"abc".repeat(40)}"
+fun numbers(seed: int): array<int> {
+    val result: array<int> = []
+    for (index in 0 until 40) result.append(seed + index)
+    result
+}
+fun maybe(seed: int): Held? = if (seed < 0) null else Held(text(seed), numbers(seed))
+fun table(seed: int): Map<string, string> {
+    val result: Map<string, string> = Map()
+    for (index in 0 until 10) result.set("k$index", text(seed + index))
+    result
+}
+fun speaker(seed: int): () -> string {
+    val own = text(seed)
+    val function: () -> string = { own + "!" }
+    function
+}
+fun sameNumbers(value: array<int>, seed: int): bool {
+    if (value.size != 40) return false
+    for (index in 0 until 40) if (value[index] != seed + index) return false
+    true
+}
+fun sameHeld(value: Held, seed: int): bool = value.name == text(seed) && sameNumbers(value.values,
+    seed)
+fun sameTable(value: Map<string, string>, seed: int): bool {
+    for (index in 0 until 10) if ((value.get("k$index") ?? "") != text(seed + index)) return false
+    true
+}
+
+@noinline trusted fun helper(at: i64*, search: int): int =
+    ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+
+// For each kind, the value is a local, a temporary of the expression that makes the call, a parameter read after the call, held by
+// the caller of a function that makes the call, and held across a call of a function value that ends in C.
+
+@noinline fun makeText(n: int): string = text(n)
+@noinline fun sameText(value: string, n: int, found: int): bool = found != 0 && value == text(n)
+@noinline trusted fun localText(at: i64*, search: int, n: int): bool {
+    val value = makeText(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameText(value, n, found)
+}
+@noinline trusted fun temporaryText(at: i64*, search: int, n: int): bool =
+    sameText(makeText(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1,
+        8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterText(value: string, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameText(value, n, found)
+}
+@noinline trusted fun outerText(at: i64*, search: int, n: int): bool = sameText(makeText(n), n,
+    helper(at, search))
+@noinline fun indirectText(n: int, function: () -> int): bool = sameText(makeText(n), n, function())
+
+@noinline fun makeSlice(n: int): string = text(n).slice(3, 100)
+@noinline fun sameSlice(value: string, n: int,
+    found: int): bool = found != 0 && value == text(n).slice(3, 100)
+@noinline trusted fun localSlice(at: i64*, search: int, n: int): bool {
+    val value = makeSlice(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameSlice(value, n, found)
+}
+@noinline trusted fun temporarySlice(at: i64*, search: int, n: int): bool =
+    sameSlice(makeSlice(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at,
+        1, 8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterSlice(value: string, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameSlice(value, n, found)
+}
+@noinline trusted fun outerSlice(at: i64*, search: int, n: int): bool = sameSlice(makeSlice(n), n,
+    helper(at, search))
+@noinline fun indirectSlice(n: int, function: () -> int): bool = sameSlice(makeSlice(n), n,
+    function())
+
+@noinline fun makeArray(n: int): array<int> = numbers(n)
+@noinline fun sameArray(value: array<int>, n: int,
+    found: int): bool = found != 0 && sameNumbers(value, n)
+@noinline trusted fun localArray(at: i64*, search: int, n: int): bool {
+    val value = makeArray(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameArray(value, n, found)
+}
+@noinline trusted fun temporaryArray(at: i64*, search: int, n: int): bool =
+    sameArray(makeArray(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at,
+        1, 8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterArray(value: array<int>, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameArray(value, n, found)
+}
+@noinline trusted fun outerArray(at: i64*, search: int, n: int): bool = sameArray(makeArray(n), n,
+    helper(at, search))
+@noinline fun indirectArray(n: int, function: () -> int): bool = sameArray(makeArray(n), n,
+    function())
+
+@noinline fun makeTexts(n: int): array<string> = [text(n), text(n + 1)]
+@noinline fun sameTexts(value: array<string>, n: int,
+    found: int): bool = found != 0 && value.size == 2 && value[0] == text(n) && value[1] == text(n +
+        1)
+@noinline trusted fun localTexts(at: i64*, search: int, n: int): bool {
+    val value = makeTexts(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameTexts(value, n, found)
+}
+@noinline trusted fun temporaryTexts(at: i64*, search: int, n: int): bool =
+    sameTexts(makeTexts(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at,
+        1, 8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterTexts(value: array<string>, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameTexts(value, n, found)
+}
+@noinline trusted fun outerTexts(at: i64*, search: int, n: int): bool = sameTexts(makeTexts(n), n,
+    helper(at, search))
+@noinline fun indirectTexts(n: int, function: () -> int): bool = sameTexts(makeTexts(n), n,
+    function())
+
+@noinline fun makeMap(n: int): Map<string, string> = table(n)
+@noinline fun sameMap(value: Map<string, string>, n: int,
+    found: int): bool = found != 0 && sameTable(value, n)
+@noinline trusted fun localMap(at: i64*, search: int, n: int): bool {
+    val value = makeMap(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameMap(value, n, found)
+}
+@noinline trusted fun temporaryMap(at: i64*, search: int, n: int): bool =
+    sameMap(makeMap(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare)))
+@noinline trusted fun parameterMap(value: Map<string, string>, at: i64*, search: int,
+    n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameMap(value, n, found)
+}
+@noinline trusted fun outerMap(at: i64*, search: int, n: int): bool = sameMap(makeMap(n), n,
+    helper(at, search))
+@noinline fun indirectMap(n: int, function: () -> int): bool = sameMap(makeMap(n), n, function())
+
+@noinline fun makeClosure(n: int): () -> string = speaker(n)
+@noinline fun sameClosure(value: () -> string, n: int,
+    found: int): bool = found != 0 && value() == text(n) + "!"
+@noinline trusted fun localClosure(at: i64*, search: int, n: int): bool {
+    val value = makeClosure(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameClosure(value, n, found)
+}
+@noinline trusted fun temporaryClosure(at: i64*, search: int, n: int): bool =
+    sameClosure(makeClosure(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at,
+        at, 1, 8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterClosure(value: () -> string, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameClosure(value, n, found)
+}
+@noinline trusted fun outerClosure(at: i64*, search: int,
+    n: int): bool = sameClosure(makeClosure(n), n, helper(at, search))
+@noinline fun indirectClosure(n: int, function: () -> int): bool = sameClosure(makeClosure(n), n,
+    function())
+
+@noinline fun makeInterface(n: int): Named = Badge(text(n))
+@noinline fun sameInterface(value: Named, n: int,
+    found: int): bool = found != 0 && value.label() == text(n)
+@noinline trusted fun localInterface(at: i64*, search: int, n: int): bool {
+    val value = makeInterface(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameInterface(value, n, found)
+}
+@noinline trusted fun temporaryInterface(at: i64*, search: int, n: int): bool =
+    sameInterface(makeInterface(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search,
+        at, at, 1, 8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterInterface(value: Named, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameInterface(value, n, found)
+}
+@noinline trusted fun outerInterface(at: i64*, search: int,
+    n: int): bool = sameInterface(makeInterface(n), n, helper(at, search))
+@noinline fun indirectInterface(n: int, function: () -> int): bool = sameInterface(makeInterface(n),
+    n, function())
+
+@noinline fun makeNullable(n: int): Held? = maybe(n)
+@noinline fun sameNullable(value: Held?, n: int,
+    found: int): bool = found != 0 && value != null && sameHeld(value, n)
+@noinline trusted fun localNullable(at: i64*, search: int, n: int): bool {
+    val value = makeNullable(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameNullable(value, n, found)
+}
+@noinline trusted fun temporaryNullable(at: i64*, search: int, n: int): bool =
+    sameNullable(makeNullable(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at,
+        at, 1, 8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterNullable(value: Held?, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameNullable(value, n, found)
+}
+@noinline trusted fun outerNullable(at: i64*, search: int,
+    n: int): bool = sameNullable(makeNullable(n), n, helper(at, search))
+@noinline fun indirectNullable(n: int, function: () -> int): bool = sameNullable(makeNullable(n), n,
+    function())
+
+@noinline fun makeObject(n: int): Pair = Pair(text(n), Held(text(n + 1), numbers(n + 1)))
+@noinline fun sameObject(value: Pair, n: int,
+    found: int): bool = found != 0 && value.left == text(n) && sameHeld(value.right, n + 1)
+@noinline trusted fun localObject(at: i64*, search: int, n: int): bool {
+    val value = makeObject(n)
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameObject(value, n, found)
+}
+@noinline trusted fun temporaryObject(at: i64*, search: int, n: int): bool =
+    sameObject(makeObject(n), n, ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at,
+        1, 8, nativeFunctionAddress(compare)))
+@noinline trusted fun parameterObject(value: Pair, at: i64*, search: int, n: int): bool {
+    val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+        nativeFunctionAddress(compare))
+    sameObject(value, n, found)
+}
+@noinline trusted fun outerObject(at: i64*, search: int, n: int): bool = sameObject(makeObject(n),
+    n, helper(at, search))
+@noinline fun indirectObject(n: int, function: () -> int): bool = sameObject(makeObject(n), n,
+    function())
+
+/** Values of a region, and one from outside it, across a call made inside the region. */
+@noinline trusted fun inRegion(at: i64*, search: int, n: int): bool {
+    val outside = text(n + 1)
+    val good = region {
+        val inside = text(n)
+        val list = numbers(n)
+        val found = ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search, at, at, 1, 8,
+            nativeFunctionAddress(compare))
+        if (sameText(inside, n, found) && sameNumbers(list, n) && outside == text(n + 1)) 1 else 0
+    }
+    good == 1
+}
+
+/** The argument itself: a text only the call's address names, as bytes and as a C string. */
+@noinline trusted fun keyText(at: i64*, search: int): bool {
+    ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search,
+        nativePointerFromAddress(nativeStringDataAddress("abc".repeat(40))),
+        at, 1, 8, nativeFunctionAddress(compareText)) != 0
+}
+@noinline trusted fun keyCString(at: i64*, search: int): bool {
+    ablaUnsafeCallExact_I64_Pointer_Pointer_I64_I64_I64(search,
+        nativePointerFromAddress(nativeCStringAddress("abc".repeat(40))),
+        at, 1, 8, nativeFunctionAddress(compareText)) != 0
+}
+
+trusted fun main: int {
+    val buffer = nativeByteBuffer(8)
+    val at = buffer.address
+    val search = searchAddress()
+    val function: () -> int = { helper(at, search) }
+    val lost: array<string> = []
+    for (n in 0 until 3) {
+        if (!localText(at, search, n)) lost.append("local Text")
+        if (!temporaryText(at, search, n)) lost.append("temporary Text")
+        if (!parameterText(makeText(n), at, search, n)) lost.append("parameter Text")
+        if (!outerText(at, search, n)) lost.append("outer Text")
+        if (!indirectText(n, function)) lost.append("indirect Text")
+        if (!localSlice(at, search, n)) lost.append("local Slice")
+        if (!temporarySlice(at, search, n)) lost.append("temporary Slice")
+        if (!parameterSlice(makeSlice(n), at, search, n)) lost.append("parameter Slice")
+        if (!outerSlice(at, search, n)) lost.append("outer Slice")
+        if (!indirectSlice(n, function)) lost.append("indirect Slice")
+        if (!localArray(at, search, n)) lost.append("local Array")
+        if (!temporaryArray(at, search, n)) lost.append("temporary Array")
+        if (!parameterArray(makeArray(n), at, search, n)) lost.append("parameter Array")
+        if (!outerArray(at, search, n)) lost.append("outer Array")
+        if (!indirectArray(n, function)) lost.append("indirect Array")
+        if (!localTexts(at, search, n)) lost.append("local Texts")
+        if (!temporaryTexts(at, search, n)) lost.append("temporary Texts")
+        if (!parameterTexts(makeTexts(n), at, search, n)) lost.append("parameter Texts")
+        if (!outerTexts(at, search, n)) lost.append("outer Texts")
+        if (!indirectTexts(n, function)) lost.append("indirect Texts")
+        if (!localMap(at, search, n)) lost.append("local Map")
+        if (!temporaryMap(at, search, n)) lost.append("temporary Map")
+        if (!parameterMap(makeMap(n), at, search, n)) lost.append("parameter Map")
+        if (!outerMap(at, search, n)) lost.append("outer Map")
+        if (!indirectMap(n, function)) lost.append("indirect Map")
+        if (!localClosure(at, search, n)) lost.append("local Closure")
+        if (!temporaryClosure(at, search, n)) lost.append("temporary Closure")
+        if (!parameterClosure(makeClosure(n), at, search, n)) lost.append("parameter Closure")
+        if (!outerClosure(at, search, n)) lost.append("outer Closure")
+        if (!indirectClosure(n, function)) lost.append("indirect Closure")
+        if (!localInterface(at, search, n)) lost.append("local Interface")
+        if (!temporaryInterface(at, search, n)) lost.append("temporary Interface")
+        if (!parameterInterface(makeInterface(n), at, search, n)) lost.append("parameter Interface")
+        if (!outerInterface(at, search, n)) lost.append("outer Interface")
+        if (!indirectInterface(n, function)) lost.append("indirect Interface")
+        if (!localNullable(at, search, n)) lost.append("local Nullable")
+        if (!temporaryNullable(at, search, n)) lost.append("temporary Nullable")
+        if (!parameterNullable(makeNullable(n), at, search, n)) lost.append("parameter Nullable")
+        if (!outerNullable(at, search, n)) lost.append("outer Nullable")
+        if (!indirectNullable(n, function)) lost.append("indirect Nullable")
+        if (!localObject(at, search, n)) lost.append("local Object")
+        if (!temporaryObject(at, search, n)) lost.append("temporary Object")
+        if (!parameterObject(makeObject(n), at, search, n)) lost.append("parameter Object")
+        if (!outerObject(at, search, n)) lost.append("outer Object")
+        if (!indirectObject(n, function)) lost.append("indirect Object")
+        if (!inRegion(at, search, n)) lost.append("region")
+        if (!keyText(at, search) || !keyCString(at, search)) lost.append("key")
+    }
+    if (lost.size > 0 || damaged > 0 || calls != 3 * 48) {
+        println("FAIL: lost ${lost.size} of the held values (${lost.join(", ")}), $damaged keys, over $calls calls")
+        return 1
+    }
+    println("gc pointer call roots ok: $calls calls")
+    0
+}

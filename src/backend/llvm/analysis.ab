@@ -574,6 +574,10 @@ fun bootstrapLlvmXtensaInterruptCode(
     resident
 }
 
+// A call of a native function through its address (`ablaUnsafeCall...`, abla/unsafe/native).
+fun bootstrapLlvmCallsThroughAddress(instruction: BootstrapInstruction): bool =
+    instruction.opcode == "extern.intrinsic" && instruction.text.startsWith("ablaUnsafeCall")
+
 fun bootstrapLlvmInstructionMayCollect(
     instruction: BootstrapInstruction,
     functionIndex: BootstrapLlvmNameIndex,
@@ -588,6 +592,8 @@ fun bootstrapLlvmInstructionMayCollect(
     // collect while this function holds values in temporaries across the call, so they are rooted like any value live across a call of a
     // function that collects, and so are the variables read after it. (LLVM's own C API does not call back.)
     if (instruction.opcode == "extern.c" && !bootstrapLlvmIsLlvmCall(instruction)) result = true
+    // So may a C function called through its address: a graphics or compute API's entry point runs the callbacks it was given.
+    if (bootstrapLlvmCallsThroughAddress(instruction)) result = true
     // A blocking native call is bracketed so the thread counts as stopped (bootstrapLlvmNativeBracket, the same
     // predicate): another thread may collect meanwhile, so what is live across it is rooted. The syscall intrinsic is
     // not an extern.c call and was bracketed without its live values being rooted.
@@ -816,6 +822,8 @@ fun bootstrapLlvmCollectingFunctions(
                 bootstrapLlvmInstructionMayAllocate(candidate)) direct = true
             if (automaticPressure && !runtimeImplementation &&
                 bootstrapLlvmBlockingNative(candidate)) direct = true
+            if (automaticPressure && !runtimeImplementation &&
+                bootstrapLlvmCallsThroughAddress(candidate)) direct = true
             // A peer may collect during the launcher's stdin wait even in manual mode.
             // Syscall numbers can be dynamic and the WASI import can have a local alias.
             if (threadedWasi && !direct) {
@@ -847,9 +855,14 @@ fun bootstrapLlvmCollectingFunctions(
     val edgeCallees: array<int> = []
     val edgeCallers: array<int> = []
     val indirectCallers: array<int> = []
+    // Without automatic collection a C call is no reason to collect by itself, but C may call back a function whose
+    // address it was given: when one of those may collect, so may every function that calls C.
+    val callbackTaken: array<bool> = if (automaticPressure) [] else filledArray(program.functions.size, false)
+    val nativeCallers: array<int> = []
     function = 0
     while (function < program.functions.size) {
         var indirect = false
+        var native = false
         var instruction = 0
         while (instruction < program.functions[function].instructions.size) {
             val candidate = program.functions[function].instructions[instruction]
@@ -870,9 +883,18 @@ fun bootstrapLlvmCollectingFunctions(
             }
             if (candidate.opcode == "call.indirect" ||
                 candidate.opcode == "call.indirect.once") indirect = true
+            if (!automaticPressure) {
+                if (candidate.opcode == "native.function.address") {
+                    val callback = functionIndex.find(candidate.text)
+                    if (callback >= 0) callbackTaken[callback] = true
+                }
+                if (candidate.opcode == "extern.c" && !bootstrapLlvmIsLlvmCall(candidate) ||
+                    bootstrapLlvmCallsThroughAddress(candidate)) native = true
+            }
             instruction = instruction + 1
         }
         if (indirect) indirectCallers.append(function)
+        if (native && !bootstrapLlvmRuntimeFunction(program.functions[function])) nativeCallers.append(function)
         function = function + 1
     }
     // The callers of function f are callers[callerStarts[f] until callerStarts[f + 1]].
@@ -917,6 +939,7 @@ fun bootstrapLlvmCollectingFunctions(
         function = function + 1
     }
     var indirectMayCollect = false
+    var callbackMayCollect = false
     var next = 0
     while (next < pending.size) {
         val collecting = pending[next]
@@ -939,6 +962,15 @@ fun bootstrapLlvmCollectingFunctions(
                     pending.append(indirectCallers[indirect])
                 }
                 indirect = indirect + 1
+            }
+        }
+        if (!callbackMayCollect && collecting < callbackTaken.size && callbackTaken[collecting]) {
+            callbackMayCollect = true
+            for (caller in nativeCallers) {
+                if (!result[caller]) {
+                    result[caller] = true
+                    pending.append(caller)
+                }
             }
         }
     }
