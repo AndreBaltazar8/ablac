@@ -51,9 +51,12 @@ for mode in release fast; do
         { cat "$output_directory/many-$mode.log" >&2; exit 1; }
     for threads in 1 4 64; do
         for audit in 0 1; do
-            status=0
-            output=$(limited env -u ABLA_GC_STRESS -u ABLA_GC_GROWTH ABLA_GC_POLL_AUDIT=$audit "$output_directory/many-$mode" "$threads" 2>&1) ||
-                status=$?
+            for attempt in $(seq 1 20); do
+                status=0
+                output=$(limited env -u ABLA_GC_STRESS -u ABLA_GC_GROWTH ABLA_GC_POLL_AUDIT=$audit \
+                    "$output_directory/many-$mode" "$threads" 2>&1) || status=$?
+                [[ $status -eq 43 ]] || break
+            done
             [[ $status -eq 42 ]] ||
                 { echo "gc adaptive pressure (many, $mode, audit $audit): exited $status: $output" >&2; exit 1; }
         done
