@@ -16,6 +16,11 @@ rm -rf "$output_directory"
 mkdir -p "$output_directory"
 fail() { echo "ct stop threads: $1" >&2; [[ -z ${2:-} ]] || cat "$2" >&2; exit 1; }
 
+# A pending join is observable even when the helper got to finish first.
+# Disable automatic batches so only the test itself can start one.
+"$compiler" build "$cases/count.ab" --fast --no-cache -o "$output_directory/count"
+ABLA_GC_BACKGROUND=0 "$output_directory/count" || fail "a heap helper leaked into the thread count"
+
 runs=${CT_STOP_THREADS_RUNS:-6}
 for run in $(seq 1 "$runs"); do
     log=$output_directory/orphan-$run.log

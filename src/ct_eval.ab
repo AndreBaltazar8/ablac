@@ -25,6 +25,8 @@ import "parser.ab"
 import "abla/sys/linux"
 import "abla/sys/linux/process"
 import "abla/sys/linux/io"
+import "abla/sys/linux/fs"
+import "abla/integer"
 import "abla/unsafe/memory/raw"
 import "ct_native_effects.ab"
 import "ct_native.ab"
@@ -1035,8 +1037,11 @@ trusted fun bootstrapCtCall(entry: int, label: string = ""): BootstrapCtCallResu
 // out of the compiler's libSystem imports. It returned -1 there before, so a stop beside a running thread let the
 // compiler go on beside it and crash (#831 on macOS: "Segmentation fault: 11").
 trusted fun bootstrapCtThreadCount(): int {
+    // Allocate before waiting. A collection between the join and the system call
+    // could start a new helper and hide a real thread when it goes away.
     if (ablaHostIsMacOS()) {
         val info = nativeByteBuffer(96)
+        __ablaRuntimePlatformMemoryWaitForFree()
         val size = ablaDarwinSyscall(336, 2, linuxProcessId(), 4, 0, nativePointerAddress(info.address), 96)
         val count = if (size == 96) (info.loadI64(80) >> 32) & 4294967295 else -1
         info.close()
@@ -1044,7 +1049,11 @@ trusted fun bootstrapCtThreadCount(): int {
     }
     val status = linuxOpen("/proc/self/status", 524288)
     if (status.descriptor < 0) return -1
-    val text = status.read(8192)
+    val buffer = nativeByteBuffer(8193)
+    val address = nativePointerAddress(buffer.address)
+    __ablaRuntimePlatformMemoryWaitForFree()
+    val size = linuxSyscall3(0, status.descriptor, address, 8192)
+    val text = linuxExactString(buffer, if (size > 0) size else 0, 8193)
     status.close()
     val key = "\nThreads:"
     var at = 0
@@ -1059,7 +1068,33 @@ trusted fun bootstrapCtThreadCount(): int {
         index = index + 1
         digits = digits + 1
     }
-    if (digits == 0) -1 else count
+    if (digits == 0) return -1
+    if (count <= 1) return count
+    // On Linux pthread_join can return after the kernel clears the child tid
+    // but before it removes the task from Threads. Ignore threads already
+    // in do_exit (PF_EXITING) or gone by the time we open their stat.
+    val tasks: array<Path> = []
+    if (linuxDirectoryScan(Path("/proc/self/task"), tasks) != 0) return count
+    __ablaRuntimePlatformMemoryWaitForFree()
+    var live = 0
+    for (entry in tasks) {
+        val path = entry.child("stat")
+        val file = linuxOpen(path.text, 524288)
+        if (file.descriptor == -2 || file.descriptor == -3) continue
+        if (file.descriptor < 0) return count
+        val stat = file.read(512)
+        file.close()
+        if (stat == "" && !entry.exists()) continue
+        // The name (field 2) may contain both spaces and parentheses.
+        val end = stat.lastIndexOf(")")
+        if (end < 0 || end + 2 >= stat.size) return count
+        val fields = stat.slice(end + 2, stat.size).split(" ")
+        if (fields.size < 8) return count
+        val flags = fields[6].parseInt() ?? -1
+        if (flags < 0) return count
+        if ((flags & 4) == 0) live = live + 1
+    }
+    if (live > 0 && live < count) live else count
 }
 
 // A native call stopped (a panic, an abort, the time limit, a bad access) while threads it started may still
@@ -1069,11 +1104,6 @@ trusted fun bootstrapCtThreadCount(): int {
 trusted fun bootstrapCtStopBesideThreads(threadsBefore: int, how: int, label: string): void {
     var waited = 0
     var running = bootstrapCtThreadCount() - threadsBefore
-    if (running > 0) {
-        // The compiler's own heap helper may have started during the call. It is not the site's: wait until it has finished.
-        runtimeMemoryReleaseFree()
-        running = bootstrapCtThreadCount() - threadsBefore
-    }
     while (running > 0 && waited < 500) {
         linuxSleep(10)
         waited = waited + 10
