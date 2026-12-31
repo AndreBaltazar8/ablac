@@ -79,7 +79,12 @@ runs plain
 
 # What the packaged compiler embeds for `ablac run` is linked in its process: no pair of an image's own is there to call.
 if [[ $(uname -m) == x86_64 ]]; then
-    ABLA_CACHE_DIR=$out/cache ABLA_ORC_RUNTIME_BITCODE=$out/runtime.bc ABLA_FAST_RUNTIME_OBJECT=1 "$compiler" build --fast --offline --no-cache \
+    # (A root of its own: a toolchain that ships its fast runtime, as `make ablac` seeds one, would not build it here.)
+    mkdir "$out/root"
+    ln -s "$root/stdlib" "$out/root/stdlib"
+    ln -s "$root/runtime" "$out/root/runtime"
+    env -u ABLA_SEED_FAST_RUNTIME ABLA_SYSROOT="$out/root" ABLA_STDLIB="$root/stdlib" \
+        ABLA_CACHE_DIR=$out/cache ABLA_ORC_RUNTIME_BITCODE=$out/runtime.bc ABLA_FAST_RUNTIME_OBJECT=1 "$compiler" build --fast --offline --no-cache \
         tests/cases/tour/01-hello.ab -o "$out/hello" > "$out/runtime.log" 2>&1 || fail 'the runtime bitcode does not build' "$out/runtime.log"
     [[ -s $out/runtime.bc ]] || fail 'no runtime bitcode was written' "$out/runtime.log"
     llvm-nm "$out/runtime.bc" > "$out/runtime.nm"
