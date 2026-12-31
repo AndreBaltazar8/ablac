@@ -24,7 +24,7 @@ cat "$cases/inspect.ab" >> "$stdlib/abla/runtime/self/entry.ab"
 export ABLA_STDLIB="$stdlib"
 
 tests=("${@:2}")
-if [[ ${#tests[@]} == 0 ]]; then tests=(mark retire lazy stats checkpoint fork freeze relabel double-free inside-free); fi
+if [[ ${#tests[@]} == 0 ]]; then tests=(mark retire lazy stats checkpoint fork freeze relabel grant main double-free inside-free); fi
 
 for mode in release fast; do
     flags=()

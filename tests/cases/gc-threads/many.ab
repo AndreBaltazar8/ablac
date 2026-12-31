@@ -1,0 +1,47 @@
+// Many threads on a small heap (--stdlib-internals, for the raw count of live bytes). Each thread takes blocks and room for
+// many of them ahead of time. None of it may put off a collection for long (whatever is live here is garbage but for a few
+// arrays, so the bytes counted live must stay near the collector's 8 MB floor), nor fill that floor by itself, which would
+// collect again and again: however many threads allocate, about 45 collections do.
+import "abla/integer"
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+private trusted fun peakAddress(): int = nativeStaticAllocate(8)
+
+private trusted fun notePeak(): void {
+    val live = __ablaRuntimeHostLiveBytes
+    var seen = ablaRuntimeAtomicLoadI64(peakAddress())
+    while (live > seen) {
+        val before = ablaRuntimeAtomicCompareExchangeI64(peakAddress(), seen, live)
+        if (before == seen) return
+        seen = before
+    }
+}
+
+private fun work(seed: int, rounds: int): int {
+    val keep = [seed, seed + 1]
+    var total = 0
+    for (round in 0 until rounds) {
+        val texts: array<string> = []
+        for (index in 0 until 16) texts.append("n$seed-$index-$round")
+        total += texts[round & 15].size
+        if ((round & 15) == 0) notePeak()
+    }
+    if (total > 0) keep[1] - keep[0] else 0
+}
+
+trusted fun main: int {
+    val threads = processArgument(0).parseInt() ?? 64
+    val rounds = 128000 / threads
+    val tasks = array<Thread<int>>()
+    for (index in 1 until threads) tasks.append(thread { work(index, rounds) })
+    var done = work(0, rounds)
+    for (other in move(tasks)) done += await other
+    val peak = ablaRuntimeAtomicLoadI64(peakAddress())
+    println("threads $threads done $done collections ${memoryHeapStat(14)} peak ${peak >> 10} KB")
+    if (done == threads && memoryHeapStat(14) >= 5 && memoryHeapStat(14) < 200 && peak < 25165824) 42 else 1
+}

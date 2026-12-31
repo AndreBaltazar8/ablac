@@ -253,6 +253,78 @@ private trusted fun relabel(): int {
     42
 }
 
+// Allocates `count` native buffers of `size` bytes, each holding the address of the one before; returns the last.
+private trusted fun chain(count: int, size: int, before: int): int {
+    var last = before
+    for (i in 0 until count) {
+        val block = __ablaRuntimePlatformAllocateLayout(size, 10)
+        ablaRuntimeStoreI64(block, last)
+        last = block
+    }
+    last
+}
+
+private trusted fun freeChain(first: int): void {
+    var block = first
+    while (block != 0) {
+        val next = ablaRuntimeLoadI64(block)
+        __ablaRuntimePlatformFree(block)
+        block = next
+    }
+}
+
+// One grant serves many batches. One that is refused near the memory limit leaves every count exact.
+private trusted fun grant(): int {
+    val live = memoryHeapStat(141)
+    val traffic = memoryHeapStat(142)
+    if (__ablaRuntimeHostCacheCreditPayload != 0 || __ablaRuntimeHostCacheCreditSlots != 0) return 70
+    var last = chain(1, 24, 0)
+    val granted = __ablaRuntimeHostCacheCreditPayload
+    if (!detached(last) || granted < 32 * 24 * 8) return 71
+    last = chain(32 * 7, 24, last)
+    // Closed batches are counted live, and no longer in the grant.
+    if (!detached(last) || __ablaRuntimeHostLiveBytes == live ||
+        __ablaRuntimeHostCacheCreditPayload + __ablaRuntimeHostLiveBytes != granted + live) return 72
+    if (memoryHeapStat(141) - live != 225 * 24 || memoryHeapStat(142) - traffic != 225 * 24) return 73
+    if (__ablaRuntimeHostCacheCreditPayload != 0 || __ablaRuntimeHostCacheCreditSlots != 0) return 74
+
+    // A grant that replaces a used one covers the batches still open, here one of 40-byte blocks.
+    var last40 = chain(1, 40, 0)
+    var used = 0
+    val held = __ablaRuntimeHostCacheCreditPayload + __ablaRuntimeHostLiveBytes
+    while (__ablaRuntimeHostCacheCreditPayload + __ablaRuntimeHostLiveBytes == held && used < 10000) {
+        last40 = chain(1, 24, last40)
+        used = used + 1
+    }
+    if (__ablaRuntimeHostCacheCreditPayload < granted + 32 * 40) return 82
+    freeChain(last40)
+    if (memoryHeapStat(141) - live != 225 * 24) return 83
+    val between = memoryHeapStat(142) - traffic - 225 * 24
+    if (between != used * 24 + 40) return 84
+
+    // Room for one grant and little more: the next is refused while the batches of two sizes are open.
+    val original = __ablaRuntimePlatformMemoryLimit()
+    __ablaRuntimePlatformMemorySetLimit(live + 225 * 24 + granted + 4096)
+    last = chain(5, 40, last)
+    if (!detached(last)) return 75
+    var small = 0
+    while (__ablaRuntimeHostCacheCreditPayload != 0 && small < 10000) {
+        last = chain(1, 24, last)
+        small = small + 1
+    }
+    if (small == 10000 || detached(last)) return 76
+    val bytes = (225 + small) * 24 + 5 * 40
+    if (__ablaRuntimeHostLiveBytes - live != bytes) return 77
+    __ablaRuntimePlatformMemorySetLimit(original)
+    if (memoryHeapStat(141) - live != bytes || memoryHeapStat(142) - traffic != bytes + between) return 78
+    last = chain(100, 24, last)
+    if (!detached(last)) return 79
+    if (memoryHeapStat(141) - live != bytes + 2400 || memoryHeapStat(142) - traffic != bytes + between + 2400) return 80
+    freeChain(last)
+    if (memoryHeapStat(141) != live) return 81
+    42
+}
+
 // Trap: a second free of an unpublished block, and a free of an address inside one.
 private trusted fun invalidFree(inside: bool): int {
     val block = __ablaRuntimePlatformAllocateLayout(64, 10)
@@ -282,6 +354,8 @@ private fun modeOf(name: string): int {
     if (name == "relabel") return 8
     if (name == "double-free") return 9
     if (name == "inside-free") return 10
+    if (name == "grant") return 11
+    if (name == "main") return 12
     0
 }
 
@@ -294,6 +368,7 @@ private trusted fun runCase(mode: int): int {
     if (mode == 8) return relabel()
     if (mode == 9) return invalidFree(false)
     if (mode == 10) return invalidFree(true)
+    if (mode == 11) return grant()
     2
 }
 
@@ -307,7 +382,19 @@ trusted fun main: int {
         result = 24
         val worker = thread { retire() }
         val returned = await worker
-        if (!detached(nativeCacheTestArrayAddress(returned)) && returned[0][7] == 77) result = 42
+        // The thread's grant went with it: what is left is this thread's own.
+        val own = __ablaRuntimeHostCacheOwners
+        val kept = if (own == 0) 0 else ablaRuntimeLoadI64(own + 24)
+        val returnedGrant = __ablaRuntimeHostCacheCreditPayload == kept && (own == 0 || ablaRuntimeLoadI64(own) == 0)
+        if (returnedGrant && !detached(nativeCacheTestArrayAddress(returned)) && returned[0][7] == 77) result = 42
+    } else if (__ablaRuntimeHostCacheForkReady() && mode == 12) {
+        // The main thread has batches too while others run. They close when the others are gone.
+        val worker = thread { 0 }
+        val open = __ablaRuntimePlatformAllocateLayout(24, 10)
+        val wasOpen = detached(open)
+        await worker
+        result = if (!wasOpen) 25 else if (detached(open) || __ablaRuntimeHostCacheCreditPayload != 0) 26 else 42
+        __ablaRuntimePlatformFree(open)
     } else if (__ablaRuntimeHostCacheForkReady() && mode == 4) {
         result = statsAndLimit()
     } else if (__ablaRuntimeHostCacheForkReady()) {

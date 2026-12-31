@@ -8,6 +8,8 @@
 #   - tests/cases/gc-threads/poll-window.ab (--stdlib-internals, for a raw allocation): a native charge made inside a
 #     window is collected at the next safe point, a thread spinning without allocating parks for each of ten stops, and
 #     churned 16-byte nodes stay inside what a window allows.
+#   - tests/cases/gc-threads/many.ab (--stdlib-internals, for the raw live count): 1, 4 and 64 threads that churn small blocks
+#     collect about as often as one another and stay near the collector's floor.
 set -euo pipefail
 
 compiler=${1:-build/ablac.bin}
@@ -42,6 +44,18 @@ for mode in release fast; do
         --stdlib-internals "${flags[@]}" 2> "$output_directory/poll-window-$mode.log" ||
         { cat "$output_directory/poll-window-$mode.log" >&2; exit 1; }
     check poll-window "$mode" 'charge=true stopped=true abandoned=0 nodes=1638200'
+    "$compiler" build "$project_root/tests/cases/gc-threads/many.ab" -o "$output_directory/many-$mode" \
+        --stdlib-internals "${flags[@]}" 2> "$output_directory/many-$mode.log" ||
+        { cat "$output_directory/many-$mode.log" >&2; exit 1; }
+    for threads in 1 4 64; do
+        for audit in 0 1; do
+            status=0
+            output=$(limited env -u ABLA_GC_STRESS -u ABLA_GC_GROWTH ABLA_GC_POLL_AUDIT=$audit "$output_directory/many-$mode" "$threads" 2>&1) ||
+                status=$?
+            [[ $status -eq 42 ]] ||
+                { echo "gc adaptive pressure (many, $mode, audit $audit): exited $status: $output" >&2; exit 1; }
+        done
+    done
     if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
         "$compiler" build "$project_root/tests/cases/gc-threads/native-cache-credit.ab" \
             -o "$output_directory/native-cache-credit-$mode" --stdlib-internals "${flags[@]}" \

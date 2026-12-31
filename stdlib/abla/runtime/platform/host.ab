@@ -385,8 +385,6 @@ var __ablaRuntimeHostHeapCursor: int = 0
 var __ablaRuntimeHostHeapEnd: int = 0
 // The chunk's addresses from here up have never been written (a fresh block there is zero already).
 var __ablaRuntimeHostHeapClean: int = 0
-/// Indicates that the native heap is shared between threads.
-var __ablaRuntimeHostHeapShared: bool = false
 // Set while __ablaRuntimeHostHeapTrim runs: nothing is kept.
 var __ablaRuntimeHostHeapTrimming: bool = false
 // Bytes of the blocks parked on the class lists, and of the chunks mapped.
@@ -665,26 +663,6 @@ trusted fun __ablaRuntimeHostHeapPoison(address: int, size: int): void {
     return
 }
 
-// A fork leaves only the forking thread in the child, so a lock another thread held stays held for ever (#812).
-// No fork hook is needed, and no system call on the allocation path: one page of its own holds a 1, and
-// MADV_WIPEONFORK (Linux 4.14) makes the kernel zero it in the child. The first lock the child takes looks at
-// that word, finds a 0, and repairs what the vanished threads may have left (below). Without the advice (an
-// older kernel) the word is never wiped and a fork with a lock held is not detected.
-var __ablaRuntimeHostForkPage: int = 0
-
-// Only owned Linux x86-64 heaps with a verified wipe-on-fork marker can
-// support unlocked allocation publication. Darwin and AArch64 keep their
-// existing locked allocator and child repair. The Windows syscall shim
-// rejects MADV_WIPEONFORK, so it cannot enable the cache either.
-var __ablaRuntimeHostCacheForkEnabled: bool = false
-/// Whether the kernel accepted the wipe-on-fork advice for the marker page. The first refill asks for it.
-var __ablaRuntimeHostCacheForkArmed: bool = false
-/// Set in a forked child whose copy of the heap may hold blocks a parent thread was still publishing: a free leaves such a block
-/// alone, and nothing collects.
-var __ablaRuntimeHostCacheForkDirtyChild: bool = false
-/// The marker page a forked child finds wiped, 0 where the heap has none.
-var __ablaRuntimeHostCacheForkPage: int = 0
-
 /// The backend clears this constant when no native thread entry is retained.
 var __ablaRuntimeHostCacheProgram: bool = true
 
@@ -703,9 +681,6 @@ trusted fun __ablaRuntimeHostCacheForkReady(): bool {
 // Set in a child that found the heap's lock held: nothing parked or merged before the fork is trusted, so no
 // merge ever consults a block's header from before it (a free block's links may be half written).
 var __ablaRuntimeHostHeapNoMerge: bool = false
-// Set in a child that found the runtime mutex or the heap lock held: a thread that did not survive may have been in
-// the middle of registering an allocation, so the collector never walks the registry in that child.
-var __ablaRuntimeHostForkNoCollect: bool = false
 
 /// Attempts to install the memory marker that identifies a Linux child after fork.
 trusted fun __ablaRuntimeHostForkArm(): void {
@@ -1524,16 +1499,6 @@ trusted fun __ablaRuntimePlatformThreadSignalStackLeave(stack: int): void {
     return
 }
 
-// The tracked heap stays lock-free until a program actually starts an Abla
-// thread. Thread creation happens before the worker can run, so this one-time
-// transition does not add a synchronization branch to initialization.
-var __ablaRuntimeHostHeapMutex: int = 0
-/// Counts started threads that still need to be joined.
-var __ablaRuntimeHostActiveThreads: int = 0
-/// 1 once a shared library's export has been entered: its callers are threads the library did not start, which can overlap
-/// whatever the runtime counts (so no transaction runs as the only thread's, and a `retry` can wait for them).
-var __ablaRuntimeHostExportsEntered: int = 0
-
 /// Enables runtime synchronization for multithreaded execution.
 trusted fun __ablaRuntimePlatformThreadsEnable(): void {
     __ablaRuntimeHostThreadsShare()
@@ -1694,9 +1659,6 @@ private trusted fun __ablaRuntimeHostStwRecordCell(): int =
 /// The calling thread's record, or 0 before its first registration.
 trusted fun __ablaRuntimeHostStwRecord(): int =
     ablaRuntimeLoadI64(__ablaRuntimeHostStwRecordCell())
-
-/// Controls host collector tracing.
-var __ablaRuntimeHostGcTrace: bool = __ablaRuntimeHostGcTraceConfigured()
 
 /// Returns whether the startup environment enables collector tracing.
 @noinline
@@ -2458,10 +2420,6 @@ trusted fun __ablaRuntimePlatformStmSetDescriptor(descriptor: int): void {
     ablaRuntimeStoreI64(__ablaRuntimeHostStmCell(), descriptor)
 }
 
-// The thread that holds the global lock (its transaction-descriptor slot, the token a `by lazy` claim uses), or 0: a
-// refused RawAllocate made under the lock lets it go before it panics, and only the holder may.
-var __ablaRuntimeHostGlobalHolder: int = 0
-
 // A lock over rare runtime-wide changes (the heap's own; held without allocating tracked memory).
 @inline
 trusted fun __ablaRuntimePlatformGlobalLock(): int {
@@ -2528,17 +2486,6 @@ trusted fun __ablaRuntimePlatformUnwindRestore(at: int): void {
     __ablaRuntimeHostRegionStore(ablaRuntimeLoadI64(at + 8))
 }
 
-// Host allocations are registered in allocation order: an array of their headers, each
-// header holding its slot (its first word). A freed allocation leaves an empty slot, which
-// the next collection compacts away; trailing empty slots are dropped at once, so the last
-// slot is always the latest allocation still held. Checkpoints are registry positions, so
-// a region or compiler phase can release its complete allocation suffix in one bounded
-// walk without involving the LLVM backend. A collection reads the registry in order
-// instead of chasing links through the whole heap. An entry is the header's address, plus
-// 1 for an allocation too large for the collection's page directory (header and payload
-// past `CollectionSmallBytes`): the directory is built from the registry alone, without
-// reading a header.
-var __ablaRuntimeHostRegistry: int = 0
 /// Counts occupied and vacant registry slots in use.
 var __ablaRuntimeHostRegistrySlots: int = 0
 /// Holds the number of allocated registry slots.
@@ -2584,10 +2531,6 @@ var __ablaRuntimeHostCollectionEnabled: bool = true
 val __ablaRuntimeHostGcFloor: int = 8388608
 /// Caps the adaptive post-collection growth budget in bytes.
 val __ablaRuntimeHostGcCap: int = 134217728
-// A negative threshold compares the full pressure footprint. A positive one
-// compares payload alone, so explicit pacing keeps its single hot comparison.
-// Zero remains the stop-the-world and stress sentinel.
-var __ablaRuntimeHostCollectionThreshold: int = -__ablaRuntimeHostGcFloor
 // Zero selects adaptive pacing. An explicit growth setting uses the payload
 // step that tuned callers (including the compiler) have always configured.
 var __ablaRuntimeHostCollectionGrowth: int = __ablaRuntimeHostGcGrowthConfigured()
@@ -2602,23 +2545,124 @@ trusted fun __ablaRuntimeHostNativePressure(): int = nativeStaticAllocate(8)
 /// pressure check (__ablaRuntimeMemoryPressure; below zero: closed); 8 the audit's shadow of it (ABLA_GC_POLL_AUDIT=1);
 /// 16 counts changes begun and ended (__ablaRuntimeHostPollChangeBegin and End); 24 counts the changes under way; 32 hands
 /// out the closed values, each written once; 40 the allocated count: tracked payload bytes ever counted live, which only
-/// grows (__ablaRuntimeHostCountAllocated); 48 tracks outstanding cache traffic credit; 56 enables owner allocations
-/// while the cohort has at least two child workers. All words are atomic.
+/// grows (__ablaRuntimeHostCountAllocated); 144 tracks outstanding cache traffic credit; 224 enables owner allocations
+/// while the cohort has at least two child workers (each away from the words that every allocation writes). All words are atomic.
 ///
 /// A global holds the block: static storage is per module (a --fast build's runtime object has its own), and a global is
 /// the program's one (a val would fold to each module's own address). Its initializer folds to the block's address, a constant
 /// there before any code runs, so no reader checks for zero, and nothing writes it again. The words start at zero: the window
 /// closed, nothing counted.
-var __ablaRuntimeHostPollBlock: int = nativeStaticAllocate(64)
+var __ablaRuntimeHostPollBlock: int = nativeStaticAllocate(320)
+
+// The words from here to __ablaRuntimeHostCollectionThreshold are read at nearly every allocation or safe point and seldom
+// written. They are declared together, so that they share cache lines with each other: on a line with a counter that each
+// allocation writes, every read by another thread fetches the line again (4 server threads answered 6% more on it, 2026-12-31).
+
+// The tracked heap stays lock-free until a program actually starts an Abla
+// thread. Thread creation happens before the worker can run, so this one-time
+// transition does not add a synchronization branch to initialization.
+var __ablaRuntimeHostHeapMutex: int = 0
+
+/// Counts started threads that still need to be joined.
+var __ablaRuntimeHostActiveThreads: int = 0
+
+/// 1 once a shared library's export has been entered: its callers are threads the library did not start, which can overlap
+/// whatever the runtime counts (so no transaction runs as the only thread's, and a `retry` can wait for them).
+var __ablaRuntimeHostExportsEntered: int = 0
+
+// Only owned Linux x86-64 heaps with a verified wipe-on-fork marker can
+// support unlocked allocation publication. Darwin and AArch64 keep their
+// existing locked allocator and child repair. The Windows syscall shim
+// rejects MADV_WIPEONFORK, so it cannot enable the cache either.
+var __ablaRuntimeHostCacheForkEnabled: bool = false
+
+/// Whether the kernel accepted the wipe-on-fork advice for the marker page. The first refill asks for it.
+var __ablaRuntimeHostCacheForkArmed: bool = false
+
+/// Set in a forked child whose copy of the heap may hold blocks a parent thread was still publishing: a free leaves such a block
+/// alone, and nothing collects.
+var __ablaRuntimeHostCacheForkDirtyChild: bool = false
+
+/// The marker page a forked child finds wiped, 0 where the heap has none.
+var __ablaRuntimeHostCacheForkPage: int = 0
+
+// A fork leaves only the forking thread in the child, so a lock another thread held stays held for ever (#812).
+// No fork hook is needed, and no system call on the allocation path: one page of its own holds a 1, and
+// MADV_WIPEONFORK (Linux 4.14) makes the kernel zero it in the child. The first lock the child takes looks at
+// that word, finds a 0, and repairs what the vanished threads may have left (below). Without the advice (an
+// older kernel) the word is never wiped and a fork with a lock held is not detected.
+var __ablaRuntimeHostForkPage: int = 0
+
+// Set in a child that found the runtime mutex or the heap lock held: a thread that did not survive may have been in
+// the middle of registering an allocation, so the collector never walks the registry in that child.
+var __ablaRuntimeHostForkNoCollect: bool = false
+
+/// Indicates that the native heap is shared between threads.
+var __ablaRuntimeHostHeapShared: bool = false
+
+// ABLA_GC_STRESS=1 (read once, at startup): every safe point collects, which
+// makes a missing root fail at once. Set here, it zeroes the threshold; the
+// safe point's check is the same compare either way.
+var __ablaRuntimeHostGcStress: bool = __ablaRuntimeHostGcStressConfigured()
+
+// Sweeps poison what they free if ABLA_GC_POISON is set. Keep both initializers literal: freeing an object can
+// drain a pending sweep, and an export that can free must not acquire a runtime initialization guard from it.
+var __ablaRuntimeHostGcPoison: bool = false
+
+// ABLA_GC_POLL_AUDIT=1 (read once, at startup): every safe point runs the poll, which checks each one a skip window
+// would have skipped (__ablaRuntimeHostPollAudit).
+var __ablaRuntimeHostGcPollAudit: bool = __ablaRuntimeHostGcPollAuditConfigured()
+
+/// Controls host collector tracing.
+var __ablaRuntimeHostGcTrace: bool = __ablaRuntimeHostGcTraceConfigured()
+
+// Both tracked formats end with the exact size and the packed registry slot/state.
+// The state takes the low six bits (0..47), leaving 58 bits for the reverse slot.
+// The registry names payload starts. Its bit 0 marks a large block, bit 1 is
+// the parallel sweep's garbage tag, and bit 2 marks a compact native block.
+// A region has no registry slot: state 63 names its owner at payload - 24.
+/// The native header width for small class allocations, or zero before configuration.
+var __ablaRuntimeHostSmallClassHeaderWidth: int = 0
+
+/// The end of the lazy sweep's range (the registry's slots when the collection ended), or 0 when none is under way.
+var __ablaRuntimeHostLazyEnd: int = 0
+
+// Host allocations are registered in allocation order: an array of their headers, each
+// header holding its slot (its first word). A freed allocation leaves an empty slot, which
+// the next collection compacts away; trailing empty slots are dropped at once, so the last
+// slot is always the latest allocation still held. Checkpoints are registry positions, so
+// a region or compiler phase can release its complete allocation suffix in one bounded
+// walk without involving the LLVM backend. A collection reads the registry in order
+// instead of chasing links through the whole heap. An entry is the header's address, plus
+// 1 for an allocation too large for the collection's page directory (header and payload
+// past `CollectionSmallBytes`): the directory is built from the registry alone, without
+// reading a header.
+var __ablaRuntimeHostRegistry: int = 0
+
+// How many live checkpoint markers __ablaRuntimeHostMarkers holds.
+var __ablaRuntimeHostMarkerCount: int = 0
+
+// The thread that holds the global lock (its transaction-descriptor slot, the token a `by lazy` claim uses), or 0: a
+// refused RawAllocate made under the lock lets it go before it panics, and only the holder may.
+var __ablaRuntimeHostGlobalHolder: int = 0
+
+// A negative threshold compares the full pressure footprint. A positive one
+// compares payload alone, so explicit pacing keeps its single hot comparison.
+// Zero remains the stop-the-world and stress sentinel.
+var __ablaRuntimeHostCollectionThreshold: int = -__ablaRuntimeHostGcFloor
 
 /// The word that is 1 while threads may take blocks from their own batches, and 0 otherwise.
-@inline trusted fun __ablaRuntimeHostCacheCohortAddress(): int = __ablaRuntimeHostPollBlock + 56
+@inline trusted fun __ablaRuntimeHostCacheCohortAddress(): int = __ablaRuntimeHostPollBlock + 224
 
 // Under valgrind the words stay closed: it tracks each block at its own allocation.
+// The caller holds the heap lock. When the word closes, the open batches do too: the main thread has some, and lives on.
 private @inline trusted fun hostCacheUpdateCohort(children: int): void {
     if (__ablaRuntimeHostValgrind()) return
-    ablaRuntimeAtomicStoreI64(__ablaRuntimeHostCacheCohortAddress(),
-        if (__ablaRuntimeHostCacheForkEnabled && children >= 2) 1 else 0)
+    val word = __ablaRuntimeHostCacheCohortAddress()
+    val next = if (__ablaRuntimeHostCacheForkEnabled && children >= 2) 1 else 0
+    val before = ablaRuntimeAtomicLoadI64(word)
+    ablaRuntimeAtomicStoreI64(word, next)
+    if (before != 0 && next == 0) __ablaRuntimeHostCacheSealAll()
 }
 
 /// Adds `size` bytes, about to be counted live, to the allocated count, before the allocation adds its registry slot and
@@ -2671,7 +2715,7 @@ var __ablaRuntimeHostCacheCreditSlots: int = 0
 // This word also tells a raw-fork child that an unlocked publication was possible.
 // Use the shared poll block so fast runtime and program-owned allocator
 // code observe the same accounting. Its address is initialized statically.
-private @inline trusted fun hostCacheCreditGrossAddress(): int = __ablaRuntimeHostPollBlock + 48
+private @inline trusted fun hostCacheCreditGrossAddress(): int = __ablaRuntimeHostPollBlock + 144
 
 /// Reserves unpublished payload, registry slots and gross traffic under the heap lock.
 trusted fun __ablaRuntimeHostCacheReserveCredit(payload: int, slots: int, gross: int): bool {
@@ -2700,7 +2744,7 @@ trusted fun __ablaRuntimeHostCacheReserveCredit(payload: int, slots: int, gross:
 trusted fun __ablaRuntimeHostCacheReturnCredit(payload: int, slots: int, gross: int, spent: int): void {
     if (!__ablaRuntimeHostCachePlatform()) ablaRuntimeTrap()
     val outstanding = ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress())
-    if (payload <= 0 || slots <= 0 || gross < payload ||
+    if (payload < 0 || slots < 0 || gross <= 0 || gross < payload ||
         spent < 0 || spent > gross || payload > __ablaRuntimeHostCacheCreditPayload ||
         slots > __ablaRuntimeHostCacheCreditSlots || gross > outstanding) ablaRuntimeTrap()
     __ablaRuntimeHostPollChangeBegin()
@@ -2711,6 +2755,17 @@ trusted fun __ablaRuntimeHostCacheReturnCredit(payload: int, slots: int, gross: 
     __ablaRuntimeHostCacheCreditSlots = __ablaRuntimeHostCacheCreditSlots - slots
     ablaRuntimeAtomicStoreI64(hostCacheCreditGrossAddress(), outstanding - gross)
     __ablaRuntimeHostPollChangeEnd()
+}
+
+/// Takes blocks that have just been counted live out of the credit that stood for them. The caller holds the heap lock since
+/// before they were counted: live bytes and credit together, and so the room a pressure check finds, stay what they were.
+trusted fun __ablaRuntimeHostCacheSpendCredit(payload: int, slots: int): void {
+    if (payload < 0 || slots < 0 || payload > __ablaRuntimeHostCacheCreditPayload ||
+        slots > __ablaRuntimeHostCacheCreditSlots) ablaRuntimeTrap()
+    __ablaRuntimeHostCacheCreditPayload = __ablaRuntimeHostCacheCreditPayload - payload
+    val admission = if (__ablaRuntimeHostLimit < 0) 0 else __ablaRuntimeHostLimit
+    if (payload != 0) __ablaRuntimeHostLimit = admission + payload
+    __ablaRuntimeHostCacheCreditSlots = __ablaRuntimeHostCacheCreditSlots - slots
 }
 
 /// The part of the footprint a worker can add without advancing the published allocation count.
@@ -2854,18 +2909,8 @@ var __ablaRuntimeHostGrowthEstimate: int = 0
 var __ablaRuntimeHostCollectionKept: int = 0
 // Foreground collections finished, serial or parallel (memoryHeapStat(14)).
 var __ablaRuntimeHostCollections: int = 0
-// ABLA_GC_STRESS=1 (read once, at startup): every safe point collects, which
-// makes a missing root fail at once. Set here, it zeroes the threshold; the
-// safe point's check is the same compare either way.
-var __ablaRuntimeHostGcStress: bool = __ablaRuntimeHostGcStressConfigured()
-// Sweeps poison what they free if ABLA_GC_POISON is set. Keep both initializers literal: freeing an object can
-// drain a pending sweep, and an export that can free must not acquire a runtime initialization guard from it.
-var __ablaRuntimeHostGcPoison: bool = false
 /// Whether the first collection has read ABLA_GC_POISON.
 var __ablaRuntimeHostGcPoisonRead: bool = false
-// ABLA_GC_POLL_AUDIT=1 (read once, at startup): every safe point runs the poll, which checks each one a skip window
-// would have skipped (__ablaRuntimeHostPollAudit).
-var __ablaRuntimeHostGcPollAudit: bool = __ablaRuntimeHostGcPollAuditConfigured()
 /// Counts registry slots considered by the current collection.
 var __ablaRuntimeHostCollectionCount: int = 0
 // Whether a collection has run (memorySetCollectionGrowth moves the first one only).
@@ -3143,14 +3188,6 @@ trusted fun __ablaRuntimeHostRegistryGrow(): void {
     if (old != 0) __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(old))
     return
 }
-
-// Both tracked formats end with the exact size and the packed registry slot/state.
-// The state takes the low six bits (0..47), leaving 58 bits for the reverse slot.
-// The registry names payload starts. Its bit 0 marks a large block, bit 1 is
-// the parallel sweep's garbage tag, and bit 2 marks a compact native block.
-// A region has no registry slot: state 63 names its owner at payload - 24.
-/// The native header width for small class allocations, or zero before configuration.
-var __ablaRuntimeHostSmallClassHeaderWidth: int = 0
 
 private trusted fun __ablaRuntimeHostCompactHeadersConfigured(): bool {
     // Enable the compact lane only for runtime-owned x86-64 processes with an
@@ -3605,7 +3642,7 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
         }
         return __ablaRuntimeHostAllocateGeneral(requested, layout)
     }
-    if (__ablaRuntimeHostCachePlatform() && (layout == 1 || layout == 4 || layout == 10) &&
+    if (__ablaRuntimeHostCachePlatform() && layout <= 10 && ((1 << layout) & 1303) != 0 &&
         ablaRuntimeAtomicLoadI64(__ablaRuntimeHostCacheCohortAddress()) != 0) {
         val cached = __ablaRuntimeHostCacheTry(requested, layout)
         if (cached != 0) return cached
@@ -3692,8 +3729,6 @@ trusted fun __ablaRuntimePlatformMemoryCheckpoint(): int {
 // which a collection's compaction keeps and __ablaRuntimeHostPlaceBeforeMarkers only rotates. A marker leaves the list
 // when a reset frees it.
 var __ablaRuntimeHostMarkers: int = 0
-// How many live checkpoint markers __ablaRuntimeHostMarkers holds.
-var __ablaRuntimeHostMarkerCount: int = 0
 // How many markers __ablaRuntimeHostMarkers has room for before it grows.
 var __ablaRuntimeHostMarkerCapacity: int = 0
 
@@ -6653,8 +6688,6 @@ trusted fun __ablaRuntimeHostBackgroundSweep(): void {
 
 /// Lazy sweeps begun (memoryHeapStat 140).
 var __ablaRuntimeHostLazySweeps: int = 0
-/// The end of the lazy sweep's range (the registry's slots when the collection ended), or 0 when none is under way.
-var __ablaRuntimeHostLazyEnd: int = 0
 /// The next slot the lazy sweep reads.
 var __ablaRuntimeHostLazyCursor: int = 0
 /// The survivors the lazy sweep has kept: they are at slots [0, LazyKept).
