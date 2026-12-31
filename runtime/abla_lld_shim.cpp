@@ -288,7 +288,27 @@ extern "C" int optMain(int argc, char **argv, llvm::ArrayRef<std::function<void(
 extern "C" int optMainUtf8(int argc, char **argv, llvm::ArrayRef<std::function<void(llvm::PassBuilder &)>> PassBuilderCallbacks);
 #endif
 
-extern "C" int abla_shim_version() { return 7; }
+#if defined(__linux__) && defined(__x86_64__)
+#include "llvm/Support/DynamicLibrary.h"
+extern "C" int abla_materialize_part(llvm::Module *);
+#endif
+
+extern "C" int abla_shim_version() {
+#if defined(__linux__) && defined(__x86_64__)
+    // Optional, so a compiler linked with an older shim still reads eagerly.
+    static const bool registered = [] {
+        llvm::sys::DynamicLibrary::AddSymbol("abla_materialize_part",
+                                            reinterpret_cast<void *>(&abla_materialize_part));
+        // Static LLVM does not export deleteBodyImpl. Keep the Function*
+        // stable in the lazy reader just as in the dynamic compiler.
+        auto drop = +[](llvm::Function *function, void *, void *) { function->deleteBody(); };
+        llvm::sys::DynamicLibrary::AddSymbol("abla_part_drop_body", reinterpret_cast<void *>(drop));
+        return true;
+    }();
+    (void)registered;
+#endif
+    return 7;
+}
 
 #include "abla_print_functions.h"
 #if defined(__linux__) && defined(__x86_64__)

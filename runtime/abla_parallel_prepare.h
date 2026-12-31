@@ -30,6 +30,16 @@
 #include <unistd.h>
 #include <vector>
 
+// Only the bodies kept by this release worker remain materializable. Do not
+// expose llvm::Error (or its target-dependent return ABI) to the C caller.
+extern "C" int abla_materialize_part(llvm::Module *module) {
+    if (auto error = module->materializeAll()) {
+        llvm::logAllUnhandledErrors(std::move(error), llvm::errs(), "cannot read release part: ");
+        return 1;
+    }
+    return 0;
+}
+
 static const unsigned ablaPrepareParts = 8;
 
 #define ABLA_PREPARE_CFG \

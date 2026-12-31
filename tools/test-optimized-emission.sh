@@ -69,6 +69,46 @@ IR
 else
     ABLA_CODEGEN_INPROCESS=0 ABLA_LLVM_OUT_OF_PROCESS=1 refuse external main
 fi
+# A broken bitcode header must fail before stripping. Corrupt only a local
+# constant inside a function for the second failure. Locate its byte by
+# changing the constant, without relying on a module header size.
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+    assemble=(opt)
+    if [[ ${2:-} == static ]]; then assemble=("$compiler" --llvm-tool opt); fi
+    for value in 1234 1235; do
+        cat >"$out/part.ll" <<IR
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @probe(i64 %v) {
+  %sum = add i64 %v, $value
+  ret i64 %sum
+}
+IR
+        "${assemble[@]}" -passes=verify "$out/part.ll" -o "$out/$value.bc"
+    done
+    offset=$(cmp -l "$out/1234.bc" "$out/1235.bc" | awk 'NR==1 {print $1}' || :)
+    [[ $offset =~ ^[0-9]+$ ]] || fail 'cannot find the body constant'
+    head -c 32 "$out/1234.bc" >"$out/header.bc"
+    cp "$out/1234.bc" "$out/body.bc"
+    printf '\377' | dd of="$out/body.bc" bs=1 seek=$((offset-1)) conv=notrunc status=none
+    export ABLA_CACHE_DIR="$out/part-cache"
+    for input in header body; do
+        echo 1 >"$out/$input.bc.plan"
+        rc=0
+        ABLA_CODEGEN_UNITS_TRACE=1 "$compiler" --emit-object "$out/$input.bc" "$out/$input.o" 1 2>"$out/err" || rc=$?
+        [[ $rc == 145 && ! -e $out/$input.o && ! -e $out/$input.bc.1 ]] || fail "$input status $rc or left output"
+    done
+    if [[ -d $ABLA_CACHE_DIR && -n $(find "$ABLA_CACHE_DIR" -name '*.o' -print -quit) ]]; then
+        fail 'cached an object from bad bitcode'
+    fi
+    if grep -Fq 'release part: lazy' "$out/err"; then
+        grep -Fq 'cannot read release part:' "$out/err" || fail 'missing materialization error'
+        # The data part never reads that same corrupted function.
+        "$compiler" --emit-object "$out/body.bc" "$out/data.o" 0 || fail 'read an unowned body'
+        [[ -s $out/data.o ]] || fail 'missing data object'
+    elif [[ ${2:-} == static ]] && LC_ALL=C grep -aFq 'cannot read release part:' "$compiler"; then
+        fail 'a static compiler carrying the helper read eagerly'
+    fi
+fi
 # .warning and a valid template must each still produce usable output.
 sed 's/no_such_operation/.warning \\"kept warning\\"/' "$out/main.ab" >"$out/good.ab"
 "$compiler" build "$out/good.ab" --emit object -o "$out/valid.o" >"$out/stdout" 2>"$out/err" || fail "warning rejected"
