@@ -1,7 +1,7 @@
 # Migrating to v0.2.114
 
-If you are upgrading from v0.2.112 or earlier, also read the
-[v0.2.113 migration guide](migrating-to-v0.2.113.md).
+v0.2.112 and v0.2.113 were never published, so their changes reach you in this
+version. Read the [v0.2.113 migration guide](migrating-to-v0.2.113.md) too.
 
 ## A `Mutex.with` callback can return an object
 
