@@ -683,6 +683,13 @@ var __ablaRuntimeHostRunPlanted: int = 0
 @inline trusted fun __ablaRuntimeHostRunIn(address: int): bool =
     __ablaRuntimeHostCachePlatform() && u64(address - __ablaRuntimeHostRunBase) < u64(1073741824)
 
+/// Whether the world can be stopped while the calling thread runs: C started it, or it is in native code and was called back from
+/// there. Such a thread changes a block of a run only with the heap lock, which a collection holds.
+@inline trusted fun __ablaRuntimeHostStopMisses(): bool {
+    val record = __ablaRuntimeHostStwRecord()
+    record == 0 || ablaRuntimeAtomicLoadI64(record + 24) < 0
+}
+
 /// The block of a run that `candidate`, an address in one, points into, or 0 (for a freeze: the world is stopped).
 trusted fun __ablaRuntimeHostRunBlock(candidate: int): int = __ablaRuntimeHostRunLocate(candidate)
 
@@ -4197,7 +4204,11 @@ trusted fun __ablaRuntimePlatformFree(address: int): void {
         return
     }
     if (__ablaRuntimeHostRunIn(address)) {
-        __ablaRuntimeHostRunFree(address)
+        if (__ablaRuntimeHostStopMisses()) {
+            val held = __ablaRuntimeHostHeapLock()
+            __ablaRuntimeHostRunFree(address)
+            __ablaRuntimeHostHeapUnlock(held)
+        } else __ablaRuntimeHostRunFree(address)
         return
     }
     if (__ablaRuntimeHostCachePlatform() && address != 0 && ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress()) != 0 &&
@@ -4695,6 +4706,12 @@ trusted fun __ablaRuntimePlatformMemorySetLayout(
     if (address == 0 || layout < 0 || layout >= 16) ablaRuntimeTrap()
     // A region's block has no layout to change, and stays one until its region ends.
     if ((ablaRuntimeLoadI64(address - 8) & 63) == 63) return
+    if (__ablaRuntimeHostRunIn(address) && __ablaRuntimeHostStopMisses()) {
+        val held = __ablaRuntimeHostHeapLock()
+        __ablaRuntimeHostCacheRelabel(address, false, layout)
+        __ablaRuntimeHostHeapUnlock(held)
+        return
+    }
     if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheRelabel(address, false, layout)) return
     val mutex = __ablaRuntimeHostHeapLock()
     val packed = ablaRuntimeLoadI64(address - 8)
