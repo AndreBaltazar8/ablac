@@ -239,7 +239,7 @@ private trusted fun bootstrapRunFallback(var session: LlvmOrcSession, context: i
     session.addModule(context, module, "")
 }
 
-// Only the first generation of a static split-runtime run can use this route.
+// Only initial generations in the static compiler can use this route.
 // Never publish individual parts. Each attempt owns a fresh scratch directory,
 // and the run cache captures the one linked object through the usual lookup.
 private trusted fun bootstrapRunParts(var session: LlvmOrcSession, module: i64*, context: i64*,
@@ -277,23 +277,30 @@ private trusted fun bootstrapRunParts(var session: LlvmOrcSession, module: i64*,
     session.addObjectBuffer(buffer)
 }
 
-trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string, splitRuntime: bool = false): LlvmOrcGeneration {
+trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string, splitRuntime: bool = false,
+    eager: bool = false): LlvmOrcGeneration {
     val context = bootstrapLlvmHeldContext
     val module = bootstrapLlvmHeldModule
     bootstrapRunRenameEmutls(module)
     val fast = passes == llvmPassesFast()
-    if (fast) {
+    // Apply exactly the passes that addModule would run, once on the whole
+    // module. The static shim configures the worker machines for LLJIT TLS.
+    val balanced = eager && bootstrapRunMachineInstalled && passes == llvmPassesBalanced() &&
+        bootstrapHostTargetName() == "x86_64-linux"
+    if (fast || balanced) {
         val options = LLVMCreatePassBuilderOptions()
         // Even the first generation contains unused private bridges and helpers.
         // ORC materializes the whole module at first lookup. Keep only the helpers
         // reachable from this generation's external definitions, after the dump.
-        val pipeline = "globaldce,$passes"
+        val pipeline = if (fast) "globaldce,$passes" else passes
         val status = llvmConsumeError(LLVMRunPasses(module, pipeline, nativeNullPointer(), options), 129)
         LLVMDisposePassBuilderOptions(options)
         if (status != 0) {
             bootstrapLiveDisposeHeld()
             return bootstrapFailedOrcGeneration(status)
         }
+    }
+    if (fast) {
         val noInline = LLVMCreateEnumAttribute(context, bootstrapLlvmAttributeKind("noinline"), 0)
         val noOpt = LLVMCreateEnumAttribute(context, bootstrapLlvmAttributeKind("optnone"), 0)
         val always = bootstrapLlvmAttributeKind("alwaysinline")
@@ -315,7 +322,8 @@ trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string, spl
     bootstrapLlvmHeldModule = nativeNullPointer()
     // Below 20k instructions starting child compilers can cost as much as code generation.
     // Watch, REPL and later live generations always use the in-session module.
-    if (splitRuntime && fast && bootstrapRunMachineInstalled && bootstrapHostTargetName() == "x86_64-linux" &&
+    if ((balanced || (splitRuntime && fast && bootstrapRunMachineInstalled &&
+        bootstrapHostTargetName() == "x86_64-linux")) &&
         bootstrapCodegenModuleSize(module, 20000) >= 20000) {
         val workers = bootstrapRunWorkers()
         val directory = Path(bootstrapCacheDirectory()).child("run-scratch")
@@ -344,7 +352,7 @@ trusted fun bootstrapRunAddHeld(var session: LlvmOrcSession, passes: string, spl
             }
         }
     }
-    session.addModule(context, module, if (fast) "" else passes)
+    session.addModule(context, module, if (fast || balanced) "" else passes)
 }
 
 var bootstrapLiveRuntime = ""

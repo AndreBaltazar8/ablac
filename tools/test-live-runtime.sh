@@ -20,6 +20,7 @@ require_split() {
         exit 1
     fi
 }
+test_split_runtime() {
 run_hello() {
     "$compiler" run --fast --offline "$hello" >"$work/out" 2>"$work/err" || { cat "$work/err"; exit 1; }
     [[ $(cat "$work/out") == 'Hello, Abla!' ]]
@@ -86,6 +87,14 @@ sed "s/i < 50/i < $edits/;s/result == 67/result == $((edits+17))/" tests/cases/l
     { tail -n 10 "$work/result" "$work/log"; exit 1; }
 require_split "$work/log"
 grep -q "worker $((edits+17)) drops 1" "$work/result"
+}
+
+# The same unit and fallback checks cover both first-generation paths.
+parts_flag=
+if [[ ${2:-} != --balanced ]]; then
+    parts_flag=--fast
+    test_split_runtime "$@"
+fi
 # A static run miss large enough to exercise separate objects. The HTTP code
 # must be reachable but never actually bind a socket. getpid also exists in
 # the host, whose positive answer would break both initializers.
@@ -119,13 +128,13 @@ for units in 1 4; do
     for trace in stored hit; do
         status=0
         ABLA_CODEGEN_UNITS=$units ABLA_CODEGEN_JOBS=$units ABLA_CODEGEN_UNITS_TRACE=1 \
-            ABLA_CACHE_DIR="$work/parts-$units" "$compiler" run --fast --offline "$work/parts.ab" \
+            ABLA_CACHE_DIR="$work/parts-$units" "$compiler" run ${parts_flag:+"$parts_flag"} --offline "$work/parts.ab" \
             >"$work/result" 2>"$work/log" || status=$?
         if [[ $status != 101 || $(cat "$work/result") != $'13\n24' ]]; then
             cat "$work/result" "$work/log" >&2
             exit 1
         fi
-        require_split "$work/log"
+        if [[ $parts_flag ]]; then require_split "$work/log"; fi
         grep -Fq "[jit-cache] $trace " "$work/log"
         grep -Fxq 'panic: expected' "$work/log"
         grep -F "parts.ab:$site:" "$work/log" >"$work/site"
@@ -155,7 +164,7 @@ if ((cores >= 2 && free_kib >= 262144)); then
         }
         { echo 'panic: expected'; cat "$work/baseline"; } >"$work/expected.err"
         export ABLA_CACHE_DIR="$work/killed"
-        "$compiler" run --fast --offline "$work/parts.ab" >"$work/fallback.out" 2>"$work/fallback.err" &
+        "$compiler" run ${parts_flag:+"$parts_flag"} --offline "$work/parts.ab" >"$work/fallback.out" 2>"$work/fallback.err" &
         parent=$!
         killed=
         while [[ -r /proc/$parent/task/$parent/children && ! $killed ]]; do
@@ -177,7 +186,7 @@ if ((cores >= 2 && free_kib >= 262144)); then
         if command -v strace >/dev/null && strace -qq -o /dev/null true 2>/dev/null; then
             export ABLA_CACHE_DIR="$work/count"
             status=0
-            strace -qq -y -e trace=fork,write -o "$work/calls" -- "$compiler" run --fast --offline "$work/parts.ab" \
+            strace -qq -y -e trace=fork,write -o "$work/calls" -- "$compiler" run ${parts_flag:+"$parts_flag"} --offline "$work/parts.ab" \
                 >"$work/fallback.out" 2>"$work/fallback.err" || status=$?
             check_fallback "$status"
             bitcode=$(awk '/^write\(/ {n++} /^write\(.*joined.o.units.bc>/ {print n;exit}' "$work/calls")
@@ -187,11 +196,56 @@ if ((cores >= 2 && free_kib >= 262144)); then
                 export ABLA_CACHE_DIR="$work/$injection"
                 status=0
                 strace -qq -e trace=write,fork -e "inject=$injection" -o "$work/injected" -- \
-                    "$compiler" run --fast --offline "$work/parts.ab" >"$work/fallback.out" 2>"$work/fallback.err" || status=$?
+                    "$compiler" run ${parts_flag:+"$parts_flag"} --offline "$work/parts.ab" >"$work/fallback.out" 2>"$work/fallback.err" || status=$?
                 grep -q INJECTED "$work/injected"
                 check_fallback "$status"
             done
         fi
     )
 fi
-echo "live runtime: startup, fallback, restart, rollback and $edits edits with a worker passed"
+if [[ $parts_flag ]]; then
+    echo "live runtime: startup, fallback, restart, rollback and $edits edits with a worker passed"
+    exit 0
+fi
+
+# The explicit live path must still use LLJIT directly, even on a miss.
+status=0
+ABLA_CODEGEN_UNITS_TRACE=1 ABLA_CACHE_DIR="$work/explicit" \
+    "$compiler" run --live --offline "$work/parts.ab" >"$work/result" 2>"$work/log" || status=$?
+[[ $status == 101 && $(cat "$work/result") == $'13\n24' ]]
+if grep -q '(native-run)' "$work/log"; then exit 1; fi
+
+# Default run remains live. Keep a callback and a mutated global across
+# the first edit. Only the original generation may have worker objects.
+{
+    echo 'import "abla/live"'
+    echo 'import "abla/text"'
+    echo 'import "abla/io"'
+    echo 'import "abla/sys/linux/fs"'
+    echo 'import "abla/sys/linux/process"'
+    sed 's/fun main: int/fun serve: int/' examples/event-http-server.ab
+    cat <<'AB'
+var saved = 1
+fun answer(): int = saved + 2
+fun main: int {
+    if (linuxArgumentCount() == 999) return serve()
+    saved = 40
+    val before: () -> int = answer
+    if (!liveAvailable() || before() != 42) return 1
+    val source = Path(linuxArgument(linuxArgumentCount() - 1))
+    if (!source.writeText(source.readText().replace("saved + " + "2", "saved + 3"))) return 2
+    if (!liveReload().applied()) return 3
+    if (saved != 40 || before() != 43 || answer() != 43) return 4
+    println("reloaded")
+    0
+}
+AB
+} >"$work/edit.ab"
+ABLA_CODEGEN_UNITS=4 ABLA_CODEGEN_JOBS=4 ABLA_CODEGEN_UNITS_TRACE=1 \
+    "$compiler" run --offline "$work/edit.ab" -- "$work/edit.ab" >"$work/result" 2>"$work/log" ||
+    { cat "$work/result" "$work/log" >&2; exit 1; }
+[[ $(cat "$work/result") == reloaded ]]
+if ((cores >= 2 && free_kib >= 262144)); then
+    [[ $(grep -c '(native-run)' "$work/log") == 1 ]]
+fi
+echo "balanced run: initializers, TLS, cache, failure cleanup, panic site and reload passed"

@@ -177,6 +177,11 @@ if [[ -n ${ABLA_STATIC_LLVM_INCLUDE:-} && -n ${ABLA_STATIC_LLVM_LIB:-} && -n ${A
     "$out/test-live-printer" || fail "live function printer differs from LLVM"
 fi
 
+# The release compiler carries the LLJIT TLS shim and relocatable linker.
+if ((compiler_profile)) && [[ $(uname -m) == x86_64 && $machine == *X86-64* ]]; then
+    tools/test-live-runtime.sh "$artifact" --balanced
+fi
+
 # 3. the fixpoint
 if ((fixpoint)); then
     [[ -n ${ABLA_STATIC_LLVM_LIB:-} && -f ${ABLA_STATIC_LLVM_LIB}/libLLVMSupport.a ]] ||
