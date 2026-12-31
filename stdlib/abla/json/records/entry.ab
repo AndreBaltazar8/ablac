@@ -220,22 +220,41 @@ private @noinline trusted fun recordIntField(var out: ByteBuffer, prefix: string
     out.appendInt(value)
 }
 
+private noescape extern:"intrinsic" fun ablaSimdTargetArch(): int
+
+private @inline trusted fun recordPlain(text: string): bool {
+    val n = text.size
+    val arch = ablaSimdTargetArch()
+    if (n >= 4 && n <= 8 && (arch == 1 || arch == 2 || arch == 3)) {
+        // Overlap for 4..7, so neither load can reach outside the string.
+        val p = ablaUnsafeStringAddress(text)
+        val word = ablaUnsafeLoadU32(nativePointerFromAddress(p)) |
+            (ablaUnsafeLoadU32(nativePointerFromAddress(p + n - 4)) << 32)
+        val quote = word ^ 2459565876494606882
+        val slash = word ^ 6655295901103053916
+        // High bits, bytes below space, or a zero after XOR need the
+        // full check. A borrow can only send us to that check sooner.
+        val bad = word | (word - 2314885530818453536) |
+            ((quote - 72340172838076673) & ~quote) |
+            ((slash - 72340172838076673) & ~slash)
+        if ((bad & -9187201950435737472) == 0) return true
+    }
+    ablaJsonStringIsPlain(text)
+}
+
 private @noinline trusted fun recordStringField(var out: ByteBuffer, prefix: string, value: string): bool {
-    if (!ablaAtCompileTime() && value.size <= 8 && prefix.size <= 64) {
+    if (!ablaAtCompileTime() && value.size <= 128 && prefix.size <= 64 && recordPlain(value)) {
         val length = prefix.size + value.size + 2
+        val dest = out.stageReserve(length)
         val offset = out.staged
-        val stage = out.stage
-        if (offset >= 0 && offset <= stage.size - length && ablaJsonStringIsPlain(value)) {
-            val source = ablaUnsafeStringAddress(value)
-            val dest = ablaUnsafeStringAddress(stage) + offset
-            ablaUnsafeCopyMemory(dest, ablaUnsafeStringAddress(prefix), prefix.size)
-            ablaUnsafeStoreU8(nativePointerFromAddress(dest + prefix.size), 34)
-            if (value.size != 0) ablaUnsafeCopyMemory(dest + prefix.size + 1, source, value.size)
-            ablaUnsafeStoreU8(nativePointerFromAddress(dest + length - 1), 34)
-            out.staged = offset + length
-            out.byteCount += length
-            return true
-        }
+        val source = ablaUnsafeStringAddress(value)
+        ablaUnsafeCopyMemory(dest, ablaUnsafeStringAddress(prefix), prefix.size)
+        ablaUnsafeStoreU8(nativePointerFromAddress(dest + prefix.size), 34)
+        if (value.size != 0) ablaUnsafeCopyMemory(dest + prefix.size + 1, source, value.size)
+        ablaUnsafeStoreU8(nativePointerFromAddress(dest + length - 1), 34)
+        out.staged = offset + length
+        out.byteCount += length
+        return true
     }
     if (!value.isValidUtf8()) return false
     out.appendText(prefix)
