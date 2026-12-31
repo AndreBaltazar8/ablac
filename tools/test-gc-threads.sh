@@ -128,7 +128,7 @@ fi
 if [[ $(uname -sm) == "Linux x86_64" ]]; then
     "$compiler" build tests/cases/gc-threads/runs-free.ab -o "$output_directory/runs-free" --stdlib-internals --no-cache \
         2> "$output_directory/runs-free.log" || { cat "$output_directory/runs-free.log" >&2; fail "runs-free did not build"; }
-    for case in adopt foreign native; do
+    for case in adopt foreign native inside twice; do
         # A free that must trap ends the program with SIGILL (128 + 4).
         expected=42; [[ $case != inside && $case != twice ]] || expected=132
         for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do
