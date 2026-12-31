@@ -75,3 +75,16 @@ fun main: int {
 AB
 refuse '$: expected a plain class' 6
 echo "ok   jsonEncodeAs: field order, round trips, limits, paths and refused schemas"
+cat >"$out/bad.ab" <<'AB'
+import "abla/json/records"
+import "abla/result"
+class Page<T>(val items: array<T>)
+fun send(p: Page<int>): string {
+    val text = jsonEncodeAs(p)
+    if (text is Err) return "error"
+    text.value
+}
+fun main {}
+AB
+refuse '$: `Page<int>` is a generic class. Use a class without type parameters' 5
+[[ $(grep -c '^error\[' "$out/err") == 1 ]] || { cat "$out/err"; exit 1; }

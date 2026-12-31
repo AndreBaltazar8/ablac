@@ -62,7 +62,20 @@ AB
 refuse "expected a plain class" 6
 sed 's/class Order(val id: int)/class G<T>(val v: T)\nclass Order(val id: int)/;s/Map<string,int>/G<int>/' "$out/bad.ab" >"$out/generic.ab"
 mv "$out/generic.ab" "$out/bad.ab"
-refuse "expected a plain class" 7
+refuse '`G<int>` is a generic class. Use a class without type parameters' 7
+cat >"$out/bad.ab" <<'AB'
+import "abla/json/records"
+import "abla/result"
+class Page<T>(val items: array<T>)
+fun count(s: string): int {
+    val page = jsonDecodeAs<Page<int>>(s)
+    if (page is Err) return 0
+    page.value.items.size
+}
+fun main {}
+AB
+refuse '`Page<int>` is a generic class.' 5
+[[ $(grep -c '^error\[' "$out/log") == 1 ]] || { cat "$out/log"; exit 1; }
 cat >"$out/bad.ab" <<'AB'
 @__abla_json_records
 fun <T> fake(x: T): T = x
