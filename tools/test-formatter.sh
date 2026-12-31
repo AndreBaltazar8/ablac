@@ -218,6 +218,14 @@ fmt 2 "$invalid" "$out/w1" -
 [[ ! -s "$out/w1" ]] || fail "invalid stdin produced stdout"
 is "$valid" 'fun main:int=0\n' "a valid file was written beside an invalid one"
 is "$invalid" 'fun broken( {\n' "an invalid file was written"
+# fmt does not execute a raw provider. Its delimiter error belongs at
+# the opening brace of the opaque invocation, not the end of the file.
+prefix='fun main(): int = $cycleTest '
+printf '%s%s\n' "$prefix" '{it"s } text `!!}' > "$out/opaque.ab"
+fmt 2 "$out/opaque.ab" "$out/w1" -
+[[ ! -s "$out/w1" ]] && grep -Fq 'error[E_PARSE_UNCLOSED_DELIMITER]' "$out/stderr" &&
+    grep -Fxq "source[parser]:<memory>:${#prefix}:$((${#prefix} + 1))" "$out/stderr" ||
+    fail "opaque invocation: expected a refusal at the opening brace"
 fmt 2 /dev/null "$out/w1" --width 0 "$valid"
 fmt 2 /dev/null "$out/w1" --unknown "$valid"
 : > "$out/empty"
