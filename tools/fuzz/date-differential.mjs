@@ -5,7 +5,7 @@ import fs from "node:fs";
 // and dateDaysInMonth (the last day of the month), and utcIso8601Parse and httpDateParse on texts Date wrote, damaged at
 // a random place. Times cover Date's whole range (+-8.64e15 ms), with weight on days around 1970, year 0, leap days and the
 // year 10000. Parsing follows abla/date's documented grammar (Date.parse takes far more): an ISO date, or date, "T", time,
-// optional ".mmm", "Z"; an IMF-fixdate with the right weekday; valid fields; the value then is Date's.
+// optional ".mmm", "Z" or a numeric offset; an IMF-fixdate with the right weekday; valid fields; the value then is Date's.
 //   node date-differential.mjs cases SEED COUNT | expected SEED COUNT | compare CASES EXPECTED ANSWERS
 const [mode, seedText = "1", countText = "1000"] = process.argv.slice(2);
 let seed = Number(seedText) >>> 0 || 1;
@@ -36,12 +36,17 @@ function damage(s) {
     return s.replace(/\d\d/, () => pick(["00", "13", "24", "29", "30", "31", "32", "59", "60", "99"]));
 }
 const isoText = (t) => { const s = new Date(t).toISOString(); const r = below(3); return r === 0 ? s.slice(0, s.indexOf("T")) : r === 1 ? s.replace(/\.\d{3}Z$/, "Z") : s; };
-// utcIso8601Parse's grammar: [+-]yyyyyy or yyyy, "-mm-dd", then optionally "Thh:mm:ss" [".mmm"] "Z"; "-000000" isn't a year.
+// utcIso8601Parse's grammar: [+-]yyyyyy or yyyy, "-mm-dd", then optionally "Thh:mm:ss" [".mmm"] zone; "-000000" isn't a year.
 function isoParse(s) {
-    const m = /^(?:([+-])(\d{6})|(\d{4}))-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{3}))?Z)?$/.exec(s);
+    const m = /^(?:([+-])(\d{6})|(\d{4}))-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{3}))?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/.exec(s);
     if (!m || (m[1] === "-" && m[2] === "000000")) return null;
     const year = m[3] !== undefined ? Number(m[3]) : (m[1] === "-" ? -1 : 1) * Number(m[2]);
-    return fromFields(year, Number(m[4]), Number(m[5]), Number(m[6] ?? 0), Number(m[7] ?? 0), Number(m[8] ?? 0), Number(m[9] ?? 0));
+    const local = fromFields(year, Number(m[4]), Number(m[5]), Number(m[6] ?? 0), Number(m[7] ?? 0), Number(m[8] ?? 0), Number(m[9] ?? 0));
+    if (local === null || !m[6] || s.endsWith("Z")) return local;
+    // Ask Node to apply the zone in a year within Date's range.
+    const cycles = Math.floor((year - 1600) / 400);
+    const stamp = String(year - cycles * 400) + s.slice(m[3] === undefined ? 7 : 4);
+    return BigInt(Date.parse(stamp)) + BigInt(cycles) * 146097n * BigInt(day);
 }
 // The time of valid fields (Date's), or null when any is out of range (Date would roll it over). abla/date takes years past
 // Date's range: the Gregorian calendar repeats every 400 years (146097 days), so the year moves into 1600 to 1999 by whole
@@ -74,7 +79,17 @@ const ops = {
     leapYear: () => { const y = pick([below(3000), -below(3000), pick([0, 100, 200, 400, 1900, 2000, 2100, -100, -400, -4, 4, 1600, 275760, -271821])]); const d = new Date(0); d.setUTCFullYear(y, 1, 29); return [[`${y}`], `${d.getUTCMonth() === 1}`]; },
     daysInMonth: () => { const y = pick([below(3000), -below(3000), 2000, 1900, 2100, 0, -1]), m = 1 + below(12); const d = new Date(0); d.setUTCFullYear(y, m, 0); return [[`${y}`, `${m}`], `${d.getUTCDate()}`]; },
     // Now and then the year "-000000", which toISOString never writes and abla/date refuses (it isn't a year).
-    isoParse: () => { let s = isoText(time()); if (below(20) === 0) s = "-000000" + s.slice(s.indexOf("-", 1)); s = damage(s); const t = isoParse(s); return [[hex(s)], t === null ? "null" : `${t}`]; },
+    isoParse: () => {
+        let s = isoText(time());
+        if (s.endsWith("Z") && below(2)) {
+            const pair = n => String(n).padStart(2, "0");
+            s = s.slice(0, -1) + pick(["+", "-"]) + pair(below(24)) + ":" + pair(below(60));
+        }
+        if (below(20) === 0) s = "-000000" + s.slice(s.indexOf("-", 1));
+        s = damage(s);
+        const t = isoParse(s);
+        return [[hex(s)], t === null ? "null" : `${t}`];
+    },
     httpParse: () => { let t = time(); if (!inHttpRange(t)) t = 951782400000 + below(400) * day; const s = damage(new Date(t).toUTCString()); const v = httpParse(s); return [[hex(s)], v === null ? "null" : `${v}`]; },
 };
 const names = Object.keys(ops);

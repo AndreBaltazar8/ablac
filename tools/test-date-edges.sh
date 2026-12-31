@@ -3,7 +3,7 @@
 # century boundaries, years 0, 1, 9999, 10000 and the extremes of JS's range, and 500 pseudo-random ones) give the same
 # civil fields, weekday and day of the year as Date's getUTC* methods and the text JS writes (a year outside 0..9999 as a sign and
 # six digits); a
-# time rebuilt from the fields, and the formatted text parsed back, give the time; 1309 ISO 8601 texts (valid
+# time rebuilt from the fields, and the formatted text parsed back, give the time; 1349 ISO 8601 texts (valid
 # and invalid dates, 24:00, 60 minutes, short and long fractions, offsets, spaces, lower case, other digits), 50 HTTP dates
 # (IMF-fixdate and asctime) and 305 httpDateParseAt cases (RFC 850's two-digit years read against five times `now`) parse to what an independent check in JS says or are refused. The results are recorded in cases.expected so that the test
 # also runs without node; every case runs as ordinary code and under `#` (interpreter and ABLA_COMPILE_EVAL=jit).

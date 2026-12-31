@@ -381,7 +381,7 @@ fun main {
 | `dateLeapYear(year)`, `dateDaysInMonth(year, month)`, `dateWeekdayName(weekday)`, `dateMonthName(month)` | calendar facts |
 
 Use `utcIso8601Parse` to validate dates from a file. It accepts a bare date.
-If you add a time, include the trailing `Z`. The numeric constructor
+If you add a time, include `Z` or an offset such as `+01:00`. The numeric constructor
 `utcMilliseconds` can carry an extra day into the following month.
 
 ```abla
@@ -405,11 +405,15 @@ fun main {
 The current time comes from `utcNow()` in `abla/process/time`
 ([system.md](system.md#time-ablaprocesstime)).
 
-For log timestamps, `utcIso8601Parse` accepts `YYYY-MM-DD` at midnight
-UTC or the same date followed by `Thh:mm:ssZ` or `Thh:mm:ss.sssZ`.
-The time needs a capital `T` and the UTC suffix `Z`. A fraction needs
-exactly three digits. Numeric offsets and longer fractions return `null`.
-For numeric offsets, use [`rfc3339Parse`](#log-timestamps-with-offsets) below.
+For log timestamps, `utcIso8601Parse` reads `YYYY-MM-DD` as midnight UTC.
+A time starts with a capital `T` and needs hours, minutes, seconds and
+a zone. Use `Z` or a numeric offset from `-23:59` to `+23:59`. Both
+`-00:00` and `+00:00` mean the same instant as `Z`. For example,
+`2024-01-01T00:15:00+01:00` is `2023-12-31T23:15:00Z`.
+A missing zone, a leap second or an invalid offset gives `null`.
+If you include a fraction, use exactly three digits. For other lengths,
+use [`rfc3339Parse`](#log-timestamps-with-offsets).
+
 Keep a count of rejected rows. Stripping an offset can put an event in
 the wrong UTC day.
 
@@ -429,7 +433,8 @@ fun main {
 }
 // output:
 // 2024-01-01
-// rejected 2
+// 2024-01-02
+// rejected 1
 ```
 
 ### Log timestamps with offsets
