@@ -19531,13 +19531,25 @@ class BootstrapAnalyzer(
         this.headline("A thread cannot assign to `$name` from outside the thread. Share changes through a TVar inside `atomic`.$example")
     }
 
-    fun threadSharedExample(name: string, type: string): string {
+    fun threadCopyHint(name: string): string {
+        val base = "${name}Copy"
+        var copy = base
+        var suffix = 2
+        // Also avoid introducing a shadow inside the thread or a duplicate
+        // of a later declaration in the enclosing body.
+        while (this.hasVisibleLocal(copy) || this.hasSymbol(copy) || bootstrapThreadNameUsed(this.currentBody, copy)) {
+            copy = "$base$suffix"
+            suffix += 1
+        }
+        "Copy `$name` before starting the thread with `val $copy = $name`, then use `$copy` in the thread."
+    }
+
+    fun threadSharedExample(name: string, type: string, hint: string): string {
         if (type == "LineReader" && bootstrapCliTypeFrom(this, type, "io/lines"))
             return "Keep the reader on the main thread and send each line to workers through a `Channel<string>`."
         if (this.typeIsCopyableScalar(type)) {
-            val copy = "Copy it first, as in `val copy = $name`, and use `copy` in the thread."
-            if (!this.localIsMutable(name)) return copy
-            return "$copy If the thread must see later changes, declare `$name` with `by TVar(...)`."
+            if (!this.localIsMutable(name)) return hint
+            return "$hint If the thread must see later changes, declare `$name` with `by TVar(...)`."
         }
         "Put the data in a resource class before starting the thread. Use `Shared` for reading or `Mutex` for changes."
     }
@@ -19585,14 +19597,16 @@ class BootstrapAnalyzer(
                     capture += 1
                     continue
                 }
-                if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapThreadCaptureHelp(name, captureType)
+                val hint = if (this.typeIsCopyableScalar(captureType)) this.threadCopyHint(name) else ""
+                val help = bootstrapThreadCaptureHelp(name, captureType, hint)
+                if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = help
                 val display = bootstrapCollectSentences || this.display != null
                 if (display && this.typeIsCopyableScalar(captureType) && !this.nameIsDelegated(name))
                     this.headline("A thread cannot use `$name` directly, because ${if (this.localIsMutable(name)) "a `var`" else
                         "a parameter"} can still be assigned to.",
-                        bootstrapThreadCaptureHelp(name, captureType), this.threadSharedExample(name, captureType))
+                        help, this.threadSharedExample(name, captureType, hint))
                 else if (display) this.headline("A thread cannot capture `$name` of type `${bootstrapShownCodeType(captureType)}`.",
-                    bootstrapThreadCaptureHelp(name, captureType), this.threadSharedExample(name, captureType))
+                    help, this.threadSharedExample(name, captureType, hint))
                 this.fail("thread.capture-type:$name:$captureType")
                 if (display) {
                     val use = bootstrapThreadUse(body, name)
@@ -27884,11 +27898,17 @@ private fun bootstrapThreadUse(expression: BootstrapExpression, name: string): i
     -1
 }
 
-private fun bootstrapThreadCaptureHelp(name: string, type: string): string {
+private fun bootstrapThreadNameUsed(expression: BootstrapExpression, name: string): bool {
+    if (expression.text == name) return true
+    for (child in expression.children) if (bootstrapThreadNameUsed(child, name)) return true
+    false
+}
+
+private fun bootstrapThreadCaptureHelp(name: string, type: string, hint: string): string {
     val local = bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(name))
     val shown = bootstrapShownCodeType(type)
-    if (bootstrapIsNumericScalarType(type) || type == "bool" || type == "string")
-        return "a thread cannot use a `var` or a parameter directly, because it can still be assigned to. Copy it first, as in `val copy = $local`, and use `copy` in the thread. A `TVar` shares later changes."
+    if (hint != "")
+        return "a thread cannot use a `var` or a parameter directly, because it can still be assigned to. $hint A `TVar` shares later changes."
     "a thread can use a `val` or loop variable holding a number, `bool`, `string` or enum, and `Shared`, `Mutex`, `Weak`, `TVar` or `Channel`. `$local` is `$shown`. Put the data in a resource class and use `Shared` for reading or `Mutex` for changes."
 }
 

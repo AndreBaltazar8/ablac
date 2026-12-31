@@ -80,8 +80,27 @@ for diagnostic in "${diagnostics[@]}"; do
 done
 grep -Fq 'A thread cannot use `value` directly, because a `var` can still be assigned to.' "$output_directory/invalid.err"
 grep -Fq 'note: `value` is captured here' "$output_directory/invalid.err"
-grep -Fq 'Copy it first, as in `val copy = value`, and use `copy` in the thread.' "$output_directory/invalid.err"
+grep -Fq 'Copy `value` before starting the thread with `val valueCopy = value`, then use `valueCopy` in the thread.' "$output_directory/invalid.err"
 [[ ! -e $output_directory/invalid ]] || exit 1
+
+# Both suggestions must work together, even with the first choice taken.
+cat >"$output_directory/captures.ab" <<'AB'
+fun launch(port: int, tries: int): int {
+    val portCopy = 1
+    val job = thread { port + tries + portCopy }
+    await job
+}
+fun main: int = launch(1, 2) - 4
+AB
+if "$compiler" check "$output_directory/captures.ab" 2>"$output_directory/captures.err"; then
+    echo 'concurrency: two direct parameter captures accepted' >&2
+    exit 1
+fi
+grep -Fq 'Copy `port` before starting the thread with `val portCopy2 = port`, then use `portCopy2` in the thread.' "$output_directory/captures.err"
+grep -Fq 'Copy `tries` before starting the thread with `val triesCopy = tries`, then use `triesCopy` in the thread.' "$output_directory/captures.err"
+sed 's/val job = thread { port + tries/val portCopy2 = port; val triesCopy = tries; val job = thread { portCopy2 + triesCopy/' \
+    "$output_directory/captures.ab" >"$output_directory/copied.ab"
+"$compiler" check "$output_directory/copied.ab"
 
 defer_fixtures=(invalid-defer-result invalid-defer-control)
 defer_diagnostics=(defer.result defer.control)
