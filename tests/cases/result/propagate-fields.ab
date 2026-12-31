@@ -1,4 +1,6 @@
 import "abla/result"
+import "abla/process/exit"
+import "abla/text"
 
 class Table(val rows: array<array<string>>)
 
@@ -18,5 +20,46 @@ fun main: int {
     if ((count(false).valueOrNull() ?? 0) != 5) return 1
     val error = count(true).failureOrNull() ?? return 2
     if (error.code != "table.missing") return 3
+    if (parseLine(Ok("id=2")).unwrap() != "2id=2") return 4
+    if (parseLine(Ok("id")).failureOrNull()?.code != "line") return 5
+    if (optionalLine(Ok<string?>("id=2")).unwrap() != "id") return 6
+    if (optionalLine(Ok<string?>(null)).failureOrNull()?.code != "empty") return 7
+    if (firstLine("id=2").unwrap() != "2") return 8
     0
+}
+
+// Named argument resolution needs the payload before the generated Ok<T>
+// cast has an instance, even when the next expression is a destructuring.
+fun <T> keep(value: T): T = value
+
+fun parseLine(input: Result<string>): Result<string> {
+    val line = input ?? return
+    val (key, value) = line.splitOnce("=") ?? return failed<string>("line", "missing =")
+    val suffix = { name: string -> name + line }
+    Ok(suffix(keep(value)))
+}
+
+fun optionalLine(input: Result<string?>): Result<string> {
+    val maybe = input ?? return
+    val line = maybe ?? return failed<string>("empty", "no line")
+    val (key, value) = line.splitOnce("=") ?? panic("missing =")
+    Ok(keep(key))
+}
+
+resource class Lines(val text: string) {
+    fun drop(): void {}
+    fun read(): Result<string?> = Ok<string?>(this.text)
+}
+
+fun firstLine(text: string): Result<string> {
+    val opened: ResourceResult<Lines> = ResourceOk<Lines>(Lines(text))
+    var reader = when (opened) {
+        is ResourceOk<Lines> -> move(opened.value)
+        is ResourceErr<Lines> -> return Err<string>(opened.error)
+        else -> return failed<string>("open", "failed")
+    }
+    val line = reader.read() ?? return
+    if (line == null) return failed<string>("empty", "no line")
+    val (key, value) = line.splitOnce("=") ?? return failed<string>("line", "missing =")
+    Ok(value)
 }
