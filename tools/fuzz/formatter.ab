@@ -248,17 +248,26 @@ fun fuzzFmtFormatJob(runner: FuzzRunner, width: int, input: string, out: string)
         0, 0, [])
 }
 
-// These fixtures deliberately run forever. As in test-ct-site-errors.sh,
-// stop them at a deterministic interpreter step limit, before timeout(1).
-private fun fuzzFmtEndless(origin: string): bool =
-    origin == "tests/cases/ct-site-errors/action-endless.ab" ||
-    origin == "tests/cases/ct-site-errors/transform-endless.ab"
+// These three fixtures deliberately run forever. Mirror test-ct-site-errors.sh
+// and test-compile-eval-jit.sh so the compiler diagnoses them before timeout(1).
+private fun fuzzFmtExpectedLimit(origin: string): string {
+    if (origin == "tests/cases/ct-site-errors/action-endless.ab" ||
+        origin == "tests/cases/ct-site-errors/transform-endless.ab") return "E_EVAL_STEP_LIMIT"
+    if (origin == "tests/cases/compile-eval-jit/endless.ab") return "E_CT_TIME_LIMIT"
+    ""
+}
 
 fun fuzzFmtEmitJob(runner: FuzzRunner, source: string, out: string, origin: string): FuzzJob {
     Path("$out.spans").remove()
     val names = ["ABLA_FUZZ_RAW_SPANS"]
     val values = ["$out.spans"]
-    if (fuzzFmtEndless(origin)) {
+    val limit = fuzzFmtExpectedLimit(origin)
+    if (limit == "E_CT_TIME_LIMIT") {
+        names.append("ABLA_COMPILE_EVAL")
+        values.append("jit")
+        names.append("ABLA_COMPILE_EVAL_TIME_LIMIT")
+        values.append("1")
+    } else if (limit == "E_EVAL_STEP_LIMIT") {
         names.append("ABLA_COMPILE_EVAL")
         values.append("interp")
         names.append("ABLA_EVAL_STEP_LIMIT")
@@ -273,9 +282,9 @@ private fun fuzzFmtTimedOut(job: FuzzJob): bool {
     false
 }
 
-private fun fuzzFmtStepLimit(job: FuzzJob, errors: string): bool {
+private fun fuzzFmtDiagnosedLimit(job: FuzzJob, errors: string, limit: string): bool {
     if (job.statuses.size == 0 || job.statuses[0] == 0) return false
-    for (line in errors.split("\n")) if (line.startsWith("error[E_EVAL_STEP_LIMIT]:")) return true
+    for (line in errors.split("\n")) if (line.startsWith("error[${limit}]:")) return true
     false
 }
 
@@ -395,12 +404,12 @@ private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: a
         val refusal = fuzzReadText("$place/out.fmt1.err")
         val errors = fuzzReadText("$place/x.err")
         val syntax = fuzzFmtSyntaxError(errors)
-        val original = audit || index % variants == 0
+        val expected = if (audit || index % variants == 0) fuzzFmtExpectedLimit(inputs[index / variants].origin) else ""
         if (fuzzFmtTimedOut(job)) faults.append("$label: fmt timed out, $place")
         if (fuzzFmtTimedOut(jobs[2 * index + 1])) {
             faults.append("$label: --emit-llvm timed out before formatting, $place")
-        } else if (original && fuzzFmtEndless(inputs[index / variants].origin) && !fuzzFmtStepLimit(jobs[2 * index + 1], errors)) {
-            faults.append("$label: expected E_EVAL_STEP_LIMIT before formatting, $place")
+        } else if (expected != "" && !fuzzFmtDiagnosedLimit(jobs[2 * index + 1], errors, expected)) {
+            faults.append("$label: expected $expected before formatting, $place")
         }
         if (status != 0) {
             val said = textJoin(fuzzFirstLines(refusal, 1), "")
@@ -431,7 +440,7 @@ private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: a
             if (fuzzFmtComments(formatted) != fuzzFmtComments(texts[index])) {
                 faults.append("$label: a comment changed (${fuzzFmtFirstDifference(fuzzFmtComments(texts[index]), fuzzFmtComments(formatted))}), $place")
             }
-            if (formatted != texts[index] || (original && fuzzFmtEndless(inputs[index / variants].origin))) {
+            if (formatted != texts[index] || expected != "") {
                 fuzzFmtPlace("$place/y", names[index], formatted, inputs[index / variants].siblings)
                 compare.append(index)
                 emits.append(fuzzFmtEmitJob(runner, "$place/y/${names[index]}", "$place/y", inputs[index / variants].origin))
@@ -467,9 +476,9 @@ private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: a
             faults.append("$label: --emit-llvm timed out after formatting, $place")
             continue
         }
-        if ((audit || index % variants == 0) && fuzzFmtEndless(inputs[index / variants].origin) &&
-            !fuzzFmtStepLimit(emits[at], fuzzReadText("$place/y.err"))) {
-            faults.append("$label: expected E_EVAL_STEP_LIMIT after formatting, $place")
+        val expected = if (audit || index % variants == 0) fuzzFmtExpectedLimit(inputs[index / variants].origin) else ""
+        if (expected != "" && !fuzzFmtDiagnosedLimit(emits[at], fuzzReadText("$place/y.err"), expected)) {
+            faults.append("$label: expected $expected after formatting, $place")
         }
         if (fuzzFmtTimedOut(jobs[2 * index + 1])) continue
         val before = jobs[2 * index + 1].statuses

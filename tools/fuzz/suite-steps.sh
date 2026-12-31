@@ -151,6 +151,7 @@ SH
         done
         echo "formatter: only the planted refusal outside the raw provider was reported"
         printf '%s\n' tests/cases/ct-site-errors/{action,transform}-endless.ab > "$controls/endless-list"
+        echo tests/cases/compile-eval-jit/endless.ab >> "$controls/endless-list"
         fuzz --audit-formatter "$controls/endless-list"
         # Identical empty diagnostics from two timed-out compilers are not a match.
         printf 'fun main:int=1\n' > "$controls/timeout.ab"
