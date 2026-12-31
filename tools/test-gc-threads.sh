@@ -125,6 +125,20 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
         done
     done
 fi
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    "$compiler" build tests/cases/gc-threads/runs-free.ab -o "$output_directory/runs-free" --stdlib-internals --no-cache \
+        2> "$output_directory/runs-free.log" || { cat "$output_directory/runs-free.log" >&2; fail "runs-free did not build"; }
+    for case in adopt; do
+        # A free that must trap ends the program with SIGILL (128 + 4).
+        expected=42; [[ $case != inside && $case != twice ]] || expected=132
+        for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do
+            status=0
+            ( ulimit -c 0; export "$setting" ABLA_GC_RUNS=1; limited "$output_directory/runs-free" "$case" ) \
+                > "$output_directory/runs-free.out" 2>&1 < /dev/null || status=$?
+            [[ $status -eq $expected ]] || { cat "$output_directory/runs-free.out" >&2; fail "runs-free $case under $setting: status $status"; }
+        done
+    done
+fi
 # Random work against a model, with threads that own whole batches of blocks (ABLA_GC_RUNS=1, for now off by default) and without.
 "$compiler" build tests/cases/gc-threads/runs.ab -o "$output_directory/runs" --stdlib-internals --no-cache \
     2> "$output_directory/runs.log" || { cat "$output_directory/runs.log" >&2; fail "runs did not build"; }

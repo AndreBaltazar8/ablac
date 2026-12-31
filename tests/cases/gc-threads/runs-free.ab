@@ -1,0 +1,165 @@
+// Who frees a block of a run, and what (--stdlib-internals, for raw blocks and the heap lock). Two threads wait meanwhile, so that
+// this one takes whole batches. The argument says what is checked:
+//   foreign  a thread that C started frees a block, or changes its layout, only when no one holds the heap lock.
+//   native   the same for a thread that counts as stopped because it is in native code.
+//   adopt    (under stress) buffers given an ordinary layout and freed while limits are set leave the buffers beside them pinned.
+//   inside   freeing an address inside a block traps, and
+//   twice    so does freeing a block again.
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+trusted extern:"c" fun pthread_create(handle: i64*, attributes: i64*, entry: i64*, argument: i64*): i32
+trusted extern:"c" fun pthread_join(handle: int, result: i64*): i32
+
+// 0 the end, 1 the threads that wait, 2 a thread is ready to change a block, 3 a pthread, 4 and 5 the blocks, 6 the lock is held.
+private trusted fun word(index: int): int = nativeStaticAllocate(64) + index * 8
+
+private trusted fun waiter(): int {
+    ablaRuntimeAtomicFetchAddI64(word(1), 1)
+    while (ablaRuntimeAtomicLoadI64(word(0)) == 0) usleep(i32(500))
+    0
+}
+
+trusted fun changing(native: int): int {
+    if (native == 1) __ablaRuntimePlatformNativeEnter()
+    ablaRuntimeAtomicStoreI64(word(2), 1)
+    while (ablaRuntimeAtomicLoadI64(word(6)) == 0) usleep(i32(100))
+    ablaRuntimeAtomicStoreI64(word(6), 0)
+    __ablaRuntimePlatformFree(ablaRuntimeLoadI64(word(4)))
+    if (native == 1) __ablaRuntimePlatformNativeLeave()
+    0
+}
+
+trusted fun retagging(native: int): int {
+    if (native == 1) __ablaRuntimePlatformNativeEnter()
+    ablaRuntimeAtomicStoreI64(word(2), 1)
+    while (ablaRuntimeAtomicLoadI64(word(6)) == 0) usleep(i32(100))
+    ablaRuntimeAtomicStoreI64(word(6), 0)
+    __ablaRuntimePlatformMemorySetLayout(ablaRuntimeLoadI64(word(5)), 1)
+    if (native == 1) __ablaRuntimePlatformNativeLeave()
+    0
+}
+
+private trusted fun live(address: int): bool =
+    !__ablaRuntimeHostRunIn(address) || __ablaRuntimeHostRunBlock(address) == address
+
+private trusted fun layoutOf(address: int): int = ablaRuntimeLoadI64(address - 8) & 15
+
+// Holds the heap lock until the thread has had time for its change, and says whether it was made by then. No loop and no call that
+// could reach a safe point while the lock is held.
+private trusted fun early(): int {
+    while (ablaRuntimeAtomicLoadI64(word(2)) == 0) usleep(i32(100))
+    val freed = ablaRuntimeLoadI64(word(4))
+    val tagged = ablaRuntimeLoadI64(word(5))
+    val go = word(6)
+    val lock = __ablaRuntimeHostHeapLock()
+    ablaRuntimeAtomicStoreI64(go, 1)
+    usleep(i32(50000))
+    val still = __ablaRuntimeHostRunBlock(freed)
+    val packed = ablaRuntimeLoadI64(tagged - 8)
+    __ablaRuntimeHostHeapUnlock(lock)
+    ablaRuntimeAtomicStoreI64(word(2), 0)
+    if (still != freed || (packed & 15) != 10) 1 else 0
+}
+
+private trusted fun blocks(): void {
+    ablaRuntimeStoreI64(word(4), __ablaRuntimePlatformAllocateLayout(208, 10))
+    ablaRuntimeStoreI64(word(5), __ablaRuntimePlatformAllocateLayout(208, 10))
+}
+
+private trusted fun foreign(): int {
+    blocks()
+    var bad = 0
+    for (step in 0 until 2) {
+        val entry = if (step == 0) nativeFunctionAddress(changing) else nativeFunctionAddress(retagging)
+        if (int(pthread_create(nativePointerFromAddress(word(3)), nativePointerFromAddress(0),
+            nativePointerFromAddress(entry), nativePointerFromAddress(0))) != 0) return 100
+        bad += early()
+        pthread_join(ablaRuntimeLoadI64(word(3)), nativePointerFromAddress(0))
+        if (step == 0) ablaRuntimeStoreI64(word(4), ablaRuntimeLoadI64(word(5)))
+    }
+    if (layoutOf(ablaRuntimeLoadI64(word(5))) != 1) bad += 10
+    bad
+}
+
+private trusted fun native(): int {
+    blocks()
+    val freer = thread { changing(1) }
+    var bad = early()
+    await freer
+    if (__ablaRuntimeHostRunIn(ablaRuntimeLoadI64(word(4))) && live(ablaRuntimeLoadI64(word(4)))) bad += 10
+    ablaRuntimeStoreI64(word(4), ablaRuntimeLoadI64(word(5)))
+    val tagger = thread { retagging(1) }
+    bad += early()
+    await tagger
+    if (layoutOf(ablaRuntimeLoadI64(word(5))) != 1) bad += 10
+    bad
+}
+
+// Takes buffers two at a time, keeps one of 32 pairs and gives up its neighbour.
+private trusted fun adopter(): int {
+    val kept = __ablaRuntimePlatformAllocateLayout(2048, 10)
+    for (index in 0 until 256) ablaRuntimeStoreI64(kept + index * 8, 0)
+    var bad = 0
+    var round = 0
+    while (ablaRuntimeAtomicLoadI64(word(2)) == 0) {
+        val given = __ablaRuntimePlatformAllocateLayout(208, 10)
+        val slot = kept + round % 256 * 8
+        val old = ablaRuntimeLoadI64(slot)
+        if (old != 0) {
+            for (index in 0 until 26) if (ablaRuntimeLoadI64(old + index * 8) != old) { bad += 1; break }
+            __ablaRuntimePlatformFree(old)
+        }
+        val fresh = __ablaRuntimePlatformAllocateLayout(208, 10)
+        for (index in 0 until 26) ablaRuntimeStoreI64(fresh + index * 8, fresh)
+        ablaRuntimeStoreI64(slot, fresh)
+        __ablaRuntimePlatformMemorySetLayout(given, 1)
+        __ablaRuntimePlatformFree(given)
+        round += 1
+    }
+    bad
+}
+
+private trusted fun adopt(): int {
+    val one = thread { adopter() }
+    val two = thread { adopter() }
+    for (round in 0 until 200) {
+        for (step in 0 until 1000) memorySetLimit(memoryLimit())
+        memoryCollect()
+    }
+    ablaRuntimeAtomicStoreI64(word(2), 1)
+    val first = await one
+    val second = await two
+    first + second
+}
+
+trusted fun main: int {
+    val what = processArgument(0)
+    val first = thread { waiter() }
+    val second = thread { waiter() }
+    while (ablaRuntimeAtomicLoadI64(word(1)) < 2) usleep(i32(100))
+    var bad = 0
+    if (what == "foreign") bad = foreign()
+    else if (what == "native") bad = native()
+    else if (what == "adopt") bad = adopt()
+    else {
+        val block = __ablaRuntimePlatformAllocateLayout(208, 10)
+        for (index in 0 until 26) ablaRuntimeStoreI64(block + index * 8, 1000003)
+        val again = if (what == "twice") block else block + 64
+        if (what == "twice") __ablaRuntimePlatformFree(block)
+        __ablaRuntimePlatformFree(again)
+        bad = 1
+    }
+    ablaRuntimeAtomicStoreI64(word(0), 1)
+    await first
+    await second
+    println("runs-free $what bad $bad runs ${__ablaRuntimeHostRunCount}")
+    if (bad == 0) 42 else 1
+}
