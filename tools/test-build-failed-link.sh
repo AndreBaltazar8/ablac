@@ -106,3 +106,17 @@ if [[ ! -w locked ]]; then
     grep -F "locked/shop" err | grep -F 'permission denied' || fail "missing permission error"
 fi
 chmod 755 locked
+
+if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+    cat > vat.ab <<'AB'
+noescape extern:"c" fun missing_vat_function(): i32
+fun main: int = int(missing_vat_function())
+AB
+    for mode in '' --fast; do
+        status=0
+        "$compiler" build $mode vat.ab --no-cache -o vat >out 2>err || status=$?
+        [[ $status == 1 && ! -e vat ]] || fail "unresolved C function $mode"
+        grep -F missing_vat_function err || fail "missing symbol name $mode"
+        grep -F vat.ab err | grep -F nativeLibraries || fail "missing extern help $mode"
+    done
+fi
