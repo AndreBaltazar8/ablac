@@ -1,0 +1,101 @@
+import "abla/fs"
+import "abla/io"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+
+// A large heap (host.ab, __ablaRuntimeHostHeapHugeTake): past 64 MiB its chunks are 2 MiB, aligned, and in huge pages where the
+// kernel gives them. Freed ones go back whole, half-free ones keep what is in use, and discarding part of one ends its huge page.
+
+// 1,285 blocks of 816 bytes (808 and a header) fill exactly the lower half of a huge chunk, as many bytes as a whole ordinary chunk.
+val size = 808
+val huge = 2097152
+
+trusted fun lowerHalf(block: int): bool = (block & (huge - 1)) < huge / 2
+
+trusted fun intact(blocks: array<int>, from: int): bool {
+    for (i in from until blocks.size) {
+        val block = blocks[i]
+        if (block != 0 && (ablaRuntimeLoadI64(block) != i || ablaRuntimeLoadI64(block + size - 8) != ~i)) return false
+    }
+    true
+}
+
+// Allocates `count` blocks, each holding its number at both ends.
+trusted fun fill(var blocks: array<int>, count: int): void {
+    for (n in 0 until count) {
+        val block = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(size))
+        val i = blocks.size
+        ablaRuntimeStoreI64(block, i)
+        ablaRuntimeStoreI64(block + size - 8, ~i)
+        blocks.append(block)
+    }
+}
+
+trusted fun release(var blocks: array<int>, i: int): void {
+    __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(blocks[i]))
+    blocks[i] = 0
+}
+
+fun occurs(path: string, prefix: string, part: string): bool {
+    for (line in Path(path).readTextResult().text.split("\n")) if (line.startsWith(prefix) && line.contains(part)) return true
+    false
+}
+
+fun fail(what: string): int { println("huge pages: $what"); 1 }
+
+// A mapping that advice about its middle has split still grows.
+trusted fun split(): bool {
+    val bytes = 8388608
+    var block = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(bytes))
+    for (page in 0 until bytes / 4096) ablaRuntimeStoreI64(block + page * 4096, page)
+    __ablaRuntimeOsHugePages((block + huge) & -huge, huge)
+    block = ablaRuntimePointerAddress(__ablaRuntimeHostRealloc(ablaRuntimePointerFromAddress(block), 2 * bytes))
+    if (block == 0) return false
+    for (page in 0 until bytes / 4096) if (ablaRuntimeLoadI64(block + page * 4096) != page) return false
+    __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(block))
+    true
+}
+
+trusted fun main: int {
+    if (!split()) return fail("a split mapping did not grow")
+    val linux = Path("/proc/self/smaps_rollup").exists()
+    // The system's setting, and the process's own (some containers turn them off).
+    val asked = (occurs("/sys/kernel/mm/transparent_hugepage/enabled", "", "[madvise]") ||
+        occurs("/sys/kernel/mm/transparent_hugepage/enabled", "", "[always]")) &&
+        !occurs("/proc/self/status", "THP_enabled:", "0")
+    var blocks: array<int> = []
+    fill(blocks, 80000)
+    // The heap was small so far: these stay where they are.
+    val first = blocks.size
+    fill(blocks, 160000)
+    if (!intact(blocks, 0)) return fail("a block lost its contents")
+    if (asked && occurs("/proc/self/smaps_rollup", "AnonHugePages:", " 0 kB")) return fail("none in a large heap")
+    if (__ablaRuntimeHostHeapVerify() != 0) return fail("full: check ${__ablaRuntimeHostHeapVerify()} failed")
+    val full = __ablaRuntimeHostHeapStat(0)
+    // Past the first region's start every chunk is a huge one: free their lower halves only.
+    for (i in first + 20000 until blocks.size) if (lowerHalf(blocks[i])) release(blocks, i)
+    __ablaRuntimeHostHeapTrim()
+    if (__ablaRuntimeHostHeapVerify() != 0) return fail("half free: check ${__ablaRuntimeHostHeapVerify()} failed")
+    if (__ablaRuntimeHostHeapStat(0) != full) return fail("a half-free chunk was unmapped")
+    if (!intact(blocks, 0)) return fail("a block lost its contents when its neighbours were freed")
+    // `nh` marks a mapping that is not to have huge pages.
+    if (linux && asked && !occurs("/proc/self/smaps", "VmFlags:", " nh")) return fail("a discarded part would be filled again")
+    // Everything past the first blocks, then those: the heap ends as small as it began.
+    for (i in first until blocks.size) if (blocks[i] != 0) release(blocks, i)
+    __ablaRuntimeHostHeapTrim()
+    if (!intact(blocks, 0)) return fail("a block lost its contents when later chunks were unmapped")
+    if (__ablaRuntimeHostHeapStat(0) > 80 * 1048576) return fail("free chunks were kept: ${__ablaRuntimeHostHeapStat(0)} bytes mapped")
+    // Again, through the rest of the region in use.
+    fill(blocks, 100000)
+    if (!intact(blocks, 0) || __ablaRuntimeHostHeapVerify() != 0) return fail("filled again")
+    // Blocks that leave a chunk's last bytes over, which become a free block of their own.
+    var pages: array<int> = []
+    for (n in 0 until 30000) pages.append(ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(4000)))
+    for (i in 0 until pages.size) release(pages, i)
+    for (i in 0 until blocks.size) if (blocks[i] != 0) release(blocks, i)
+    __ablaRuntimeHostHeapTrim()
+    if (__ablaRuntimeHostHeapVerify() != 0) return fail("empty: check ${__ablaRuntimeHostHeapVerify()} failed")
+    if (__ablaRuntimeHostHeapStat(0) > 16 * 1048576) return fail("the empty heap keeps ${__ablaRuntimeHostHeapStat(0)} bytes")
+    println("huge pages ok")
+    0
+}

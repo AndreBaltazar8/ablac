@@ -2,6 +2,7 @@
 # The runtime heap's allocator (stdlib/abla/runtime/platform/host.ab; #806 step 5): sizes 0 to 4096 and
 # large, aligned, disjoint, calloc zeroing, realloc growth and shrink, large blocks unmapped when freed,
 # and four threads allocating and freeing at once; and the collector's helper freeing a batch while the program uses the heap (helper.ab).
+# huge.ab: a large heap's chunks of huge pages, handed back whole or in part.
 # Built release and --fast.
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -26,5 +27,11 @@ for mode in release fast; do
         exit 1
     }
     [[ $result == 'heap helper ok' ]] || { echo "heap allocator, the collector's helper ($mode): '$result'" >&2; exit 1; }
+    "$compiler" build "$project_root/tests/cases/heap-allocator/huge.ab" -o "$out/huge.$mode" "${flags[@]}"
+    result=$(${runner[@]+"${runner[@]}"} "$out/huge.$mode") || {
+        echo "heap allocator, huge pages ($mode): $result" >&2
+        exit 1
+    }
+    [[ $result == 'huge pages ok' ]] || { echo "heap allocator, huge pages ($mode): '$result'" >&2; exit 1; }
 done
 echo 'heap allocator ok'
