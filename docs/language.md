@@ -730,6 +730,7 @@ Use `counts.addTo(word, 1)` to count each word as it arrives.
 `get` returns `V?`; `isEmpty()` and `isNotEmpty()` need no import; `import "abla/map"` adds
 `getOrDefault(key, fallback)` for values that are integers, floats, `bool` or `string` (`m.get(key) ?? fallback` for others); `remove` returns whether the key was present; `keys()`
 and `values()` return arrays in insertion order; `clear()` empties the map.
+For a large read-only loop, take `keys()` and `values()` once each without changing the map between calls, then read both arrays at the same index to avoid allocating a `MapEntry` for every pair.
 A `Map()` with no type takes one from where it goes (`val m: Map<string, int> = Map()`, an argument, a field) or, for a local
 (`var seen = Map()`), from its first `set` or `addTo`. For example, `seen.set("a", true)` makes it a `Map<string, bool>`. Reading one before
 anything types it is `map.untyped` (write `Map<string, int>()`), other key types are
