@@ -293,9 +293,10 @@ done
 
 "$project_root/tools/test-optimized-emission.sh" "$compiler"
 
-# A warning must remain visible, and must not prevent execution.
+# A warning must remain visible, and must not prevent execution. A program from
+# an earlier run of this test would start without assembling it again.
 sed 's/no_such_operation/.warning \\"assembly warning\\"/' "$output_directory/invalid-asm.ab" >"$output_directory/warn.ab"
-"$compiler" run "$output_directory/warn.ab" >"$output_directory/out" 2>"$err"
+ABLA_CACHE_DIR="$output_directory/warn-cache" "$compiler" run "$output_directory/warn.ab" >"$output_directory/out" 2>"$err"
 if ! grep -Fxq executed "$output_directory/out" || ! grep -Fq 'assembly warning' "$err"; then
     echo "expected an assembly warning and a running program" >&2
     cat "$err" >&2
