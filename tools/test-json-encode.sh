@@ -74,17 +74,34 @@ fun main: int {
 }
 AB
 refuse '$: expected a plain class' 6
-echo "ok   jsonEncodeAs: field order, round trips, limits, paths and refused schemas"
-cat >"$out/bad.ab" <<'AB'
+# Substitution must precede validation on both sides.
+for kind in 'secretU64?' Handle; do
+    cat >"$out/bad.ab" <<AB
 import "abla/json/records"
 import "abla/result"
+resource class Handle(val id: int) { fun drop(): void {} }
 class Page<T>(val items: array<T>)
-fun send(p: Page<int>): string {
-    val text = jsonEncodeAs(p)
-    if (text is Err) return "error"
-    text.value
-}
-fun main {}
+fun send(p: Page<$kind>): Result<string> = jsonEncodeAs(p)
+fun main { val read = jsonDecodeAs<Page<$kind>>("{}") }
 AB
-refuse '$: `Page<int>` is a generic class. Use a class without type parameters' 5
-[[ $(grep -c '^error\[' "$out/err") == 1 ]] || { cat "$out/err"; exit 1; }
+    if [[ $kind == Handle ]]; then
+        refuse '$.items[]: a record cannot be a resource' 4
+        grep -Fq 'jsonDecodeAs: a record cannot be a resource' "$out/err"
+    else
+        refuse '$.items[]: a secret cannot be written' 4
+        grep -Fq 'jsonDecodeAs: a secret cannot be read' "$out/err"
+    fi
+done
+
+generic=tests/cases/json-encode/generic.ab
+[[ $("$compiler" run "$generic") == 'generic records ok' ]]
+[[ $("$compiler" run --fast "$generic") == 'generic records ok' ]]
+for tier in interp jit; do
+    ABLA_COMPILE_EVAL=$tier "$compiler" build "$generic" --no-cache -o "$out/generic"
+    [[ $(tools/run-limited.sh "$out/generic") == 'generic records ok' ]]
+done
+if command -v wasmtime >/dev/null; then
+    "$compiler" build "$generic" --target wasm32-wasi --no-cache -o "$out/generic.wasm"
+    [[ $(wasmtime "$out/generic.wasm") == 'generic records ok' ]]
+fi
+echo "ok   jsonEncodeAs: field order, round trips, generic records, limits, paths and refused schemas"

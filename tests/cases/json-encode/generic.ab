@@ -1,0 +1,61 @@
+import "abla/io"
+import "abla/json"
+import "abla/json/records"
+import "abla/process/exit"
+import "abla/result"
+import "abla/text"
+
+class Item(val name: string)
+class Page<T>(val items: array<T>)
+class Pair<A, B>(val a: A, val b: B? = null)
+class Shelf<T>(val page: Page<T>, val pinned: T? = null)
+class Catalog(val section: Shelf<Item>)
+class Entry<T>(val value: T)
+class Choice<T>(val next: T = 42)
+class Mutable(var n: int)
+class Combo(val a: Entry<Mutable>, val b: Entry<int>)
+
+fun <T> decode(text: string): Result<Page<T>> = jsonDecodeAs<Page<T>>(text)
+fun <T> write(page: Page<T>): Result<string> = jsonEncodeAs(page)
+
+fun sample(): string {
+    val choice = jsonDecodeAs<Choice<int>>("{}")
+    if (choice is Err || choice.value.next != 42) return "default"
+    val parsed = decode<int>("{\"items\":[3,4]}")
+    if (parsed is Err) return "decode"
+    write(parsed.value).unwrap()
+}
+
+compile fun readSample(): string = sample()
+val fromCompile = #readSample()
+
+fun main {
+    if (sample() != "{\"items\":[3,4]}" || sample() != fromCompile) panic("int")
+    val nested = "{\"items\":[{\"items\":[2]},{\"items\":[]}]}"
+    val pages = decode<Page<int>>(nested)
+    if (pages is Err || write(pages.value).unwrap() != nested) panic("nested")
+    val list = "[{\"items\":[{\"name\":\"tea\"}]},{\"items\":[]}]"
+    val batch = jsonDecodeAs<array<Page<Item>>>(list)
+    if (batch is Err || jsonEncodeAs(batch.value).unwrap() != list) panic("pages")
+    val maybe = "{\"items\":[null,{\"name\":\"cake\"}]}"
+    val optional = decode<Item?>(maybe)
+    if (optional is Err || write(optional.value).unwrap() != maybe) panic("nullable")
+    val catalog = jsonDecodeAs<Catalog>("{\"section\":{\"page\":{\"items\":[]}}}")
+    if (catalog is Err || jsonEncodeAs(catalog.value).unwrap() != "{\"section\":{\"page\":{\"items\":[]},\"pinned\":null}}") panic("default")
+    val pair = jsonDecodeAs<Pair<int, string>>("{\"a\":2}")
+    if (pair is Err || jsonEncodeAs(pair.value).unwrap() != "{\"a\":2,\"b\":null}") panic("pair")
+    val mixed = "{\"a\":{\"value\":{\"n\":1}},\"b\":{\"value\":2}}"
+    val combo = jsonDecodeAs<Combo>(mixed)
+    if (combo is Err || jsonEncodeAs(combo.value).unwrap() != mixed) panic("mixed")
+    val flat = "[{\"value\":1},{\"value\":2}]"
+    val entries = jsonDecodeAs<array<Entry<int>>>(flat)
+    if (entries is Err || jsonEncodeAs(entries.value).unwrap() != flat) panic("compact")
+    val bad = decode<Item>("{\"items\":[{\"name\":\"a\"},{\"name\":\"b\"},{\"name\":\"c\"},{\"name\":3}]}")
+    val problem = bad.failureOrNull() ?? panic("accepted number")
+    if (!problem.message.startsWith("$.items[3].name ")) panic(problem.message)
+    val rows = Page([Item("a"), Item("b"), Item("c"), Item("longer")])
+    val encoded = jsonEncodeAs(rows, JsonLimits(1024, 8, 100, 5, 8, true))
+    val limit = encoded.failureOrNull() ?? panic("accepted text")
+    if (!limit.message.startsWith("$.items[3].name ")) panic(limit.message)
+    println("generic records ok")
+}

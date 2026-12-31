@@ -60,22 +60,24 @@ fun main: int {
 }
 AB
 refuse "expected a plain class" 6
-sed 's/class Order(val id: int)/class G<T>(val v: T)\nclass Order(val id: int)/;s/Map<string,int>/G<int>/' "$out/bad.ab" >"$out/generic.ab"
-mv "$out/generic.ab" "$out/bad.ab"
-refuse '`G<int>` is a generic class. Use a class without type parameters' 7
+# Neither repeating the same instance nor growing a new one at every
+# field describes a finite schema. Check the field, not a backend error.
 cat >"$out/bad.ab" <<'AB'
 import "abla/json/records"
 import "abla/result"
 class Page<T>(val items: array<T>)
-fun count(s: string): int {
-    val page = jsonDecodeAs<Page<int>>(s)
-    if (page is Err) return 0
-    page.value.items.size
-}
-fun main {}
+class Grow<T>(val next: Grow<Page<T>>?)
+fun write(g: Grow<int>): bool = jsonEncodeAs(g).isOk()
+fun main { val g = jsonDecodeAs<Grow<int>>("{}") }
 AB
-refuse '`Page<int>` is a generic class.' 5
-[[ $(grep -c '^error\[' "$out/log") == 1 ]] || { cat "$out/log"; exit 1; }
+refuse 'jsonDecodeAs: generic record `Grow` is nested too deeply' 4
+grep -F 'jsonEncodeAs:' "$out/log" | grep -F 'generic record `Grow` is nested too deeply' >/dev/null
+cat >"$out/bad.ab" <<'AB'
+import "abla/json/records"
+class Ring<T>(val next: Ring<T>?)
+fun main { val g = jsonDecodeAs<Ring<int>>("{}") }
+AB
+refuse 'contain itself' 2
 cat >"$out/bad.ab" <<'AB'
 @__abla_json_records
 fun <T> fake(x: T): T = x

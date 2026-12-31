@@ -16,7 +16,6 @@ private class RecordWriter(
     val lines: array<string>,
     val defaults: Map<string, BootstrapExpression>,
     val operation: string,
-    val explain: bool,
     var rootError: string = "",
     var diagnostics: string = "",
     var count: int = 0,
@@ -27,7 +26,9 @@ private class RecordWriter(
     // including duplicates across the matched prefix and the rest.
     fun compact(type: BootstrapGenericType): void {
         if (type.head != "array" || type.arguments.size != 1) return
-        val row = this.schema(type.arguments[0].head) ?? return
+        val item = type.arguments[0]
+        val row = this.schema(item) ?? return
+        val instance = recordName(item)
         val width = row.parameters.size
         if (width == 0 || width > 512) return
         val args: array<string> = []
@@ -35,7 +36,7 @@ private class RecordWriter(
         var longest = 0
         for (i in 0 until width) {
             val name = row.parameters[i]
-            val kind = bootstrapNormalizeType(row.parameterTypes[i])
+            val kind = this.fieldType(item, row, i)
             if (kind != "string" && kind != "i64" && kind != "bool") return
             val read = recordScalar(kind)
             if (name.size > longest) longest = name.size
@@ -44,7 +45,7 @@ private class RecordWriter(
             args.append("f$i")
         }
         this.lines.append("if (limits.maximumDepth >= 3 && limits.maximumStringBytes >= $longest && limits.maximumObjectMembers >= $width) {")
-        this.lines.append("val rows: array<${row.name}> = []")
+        this.lines.append("val rows: array<${instance}> = []")
         this.lines.append("val input = jsonArrayReader(source, limits)")
         this.lines.append("val maximum = (limits.maximumNodes - 1) / ${width + 1}")
         // This reader is private to the ordered probe. nextExpectedRaw never
@@ -59,21 +60,43 @@ private class RecordWriter(
         this.lines.append("row.first = true; row.done = false")
         this.lines.append(body.join("\n"))
         this.lines.append("if (!row.finishNested()) break")
-        this.lines.append("rows.append(${row.name}(${args.join(", ")}))\nif (!input.next()) break\n}\n}")
+        this.lines.append("rows.append(${instance}(${args.join(", ")}))\nif (!input.next()) break\n}\n}")
         this.lines.append("if (input.done && input.finish()) return Ok<T>(rows)\n}")
     }
 
-    fun schema(name: string): BootstrapDeclaration? {
-        for (d in this.declarations) if (d.kind == "class" && d.name == name) return d
+    fun schema(type: BootstrapGenericType): BootstrapDeclaration? {
+        if (!type.instance && type.arguments.size != 0) return null
+        for (d in this.declarations) if (d.kind == "class" && d.name == type.head &&
+            d.typeParameters.size == type.arguments.size) return d
         null
     }
 
-    fun unsupported(type: BootstrapGenericType): string {
-        if (this.explain && type.instance && this.schema(type.head) != null) {
-            val name = bootstrapShownCodeType(bootstrapGenericTypeString(type))
-            return "`$name` is a generic class. Use a class without type parameters, such as `class IntPage(val items: array<int>)`."
-        }
-        "expected a plain class, array, string, int, f64 or bool"
+    // A nested class can still be queued for specialization. Resolve its
+    // constructor signature from the template, as the generic pass does.
+    // Literal defaults keep their source nodes and get this concrete type.
+    fun fieldType(item: BootstrapGenericType, row: BootstrapDeclaration, index: int): string {
+        val raw = row.parameterTypes[index]
+        if (!item.instance && !raw.contains("<")) return bootstrapNormalizeType(raw)
+        val sources: array<string> = []
+        for (arg in item.arguments) sources.append(bootstrapGenericSourceType(arg))
+        val field = bootstrapGenericSubstituteWords(raw, bootstrapGenericParameterNames(row), sources)
+        val ignored: array<string> = []
+        bootstrapNormalizeType(bootstrapGenericRewriteType(field, this.table, ignored))
+    }
+
+    // Compare concrete names, not templates: Page<Page<int>> is finite.
+    // Grow<T> -> Grow<Page<T>> never repeats a name, so use the same
+    // nesting bound here as in the specialization queue.
+    fun record(type: BootstrapGenericType, owner: BootstrapDeclaration, field: int,
+        stack: string, prefix: string): BootstrapDeclaration? {
+        val row = this.schema(type)
+        if (row == null) this.reject(owner, field, "${prefix}expected a plain class, array, string, int, f64 or bool")
+        else if (type.instance && bootstrapGenericTooDeep(type))
+            this.reject(owner, field, "${prefix}generic record `${type.head}` is nested too deeply. Check for a recursive field.")
+        else if (row.isResource || stack.contains("|${recordName(type)}|"))
+            this.reject(owner, field, "${prefix}a record cannot be a resource or contain itself")
+        else return row
+        null
     }
 
     fun reject(d: BootstrapDeclaration, field: int, reason: string): void {
@@ -101,10 +124,10 @@ private class RecordWriter(
     // A flat object whose shortest encoding already exceeds the first
     // 64-byte stage can start at the next growth step. Count the opening
     // brace or comma, quoted name and colon per field, plus the final brace.
-    fun startObject(row: BootstrapDeclaration): void {
+    fun startObject(item: BootstrapGenericType, row: BootstrapDeclaration): void {
         var minimum = 1
         for (i in 0 until row.parameters.size) {
-            val kind = bootstrapNormalizeType(row.parameterTypes[i])
+            val kind = this.fieldType(item, row, i)
             if (kind != "string" && kind != "i64" && kind != "bool") return
             minimum += row.parameters[i].size + 4
             minimum += if (kind == "string") 2 else if (kind == "bool") 4 else 1
@@ -158,21 +181,14 @@ private class RecordWriter(
             else if (token == "") this.lines.append("ablaJsonWriteValue(out, $v)")
             else if (kind == "i64") this.lines.append("recordIntField(out, $token, $v)")
         } else {
-            val row = this.schema(kind)
             if (bootstrapIsSecretType(kind)) {
                 this.reject(owner, field, "$label: a secret cannot be written as JSON")
                 return
             }
-            if (row == null || type.arguments.size != 0) {
-                this.reject(owner, field, "$label: ${this.unsupported(type)}")
-                return
-            }
-            if (row.isResource || stack.contains("|$kind|")) {
-                this.reject(owner, field, "$label: a record cannot be a resource or contain itself")
-                return
-            }
+            val row = this.record(type, owner, field, stack, "$label: ") ?? return
+            val instance = recordName(type)
             this.guard("limits.maximumObjectMembers < ${row.parameters.size}", path, 6)
-            if (depth == 1 && !counted) this.startObject(row)
+            if (depth == 1 && !counted) this.startObject(type, row)
             if (row.parameters.size == 0) this.lines.append("out.appendText(\"{\")")
             for (i in 0 until row.parameters.size) {
                 val key = row.parameters[i]
@@ -185,11 +201,11 @@ private class RecordWriter(
                 // A field name is a source identifier. It cannot contain a
                 // quote or escape, so include its punctuation in one append.
                 val prefix = if (i == 0) "{" else ","
-                val child = bootstrapGenericParse(bootstrapNormalizeType(row.parameterTypes[i]))
+                val child = bootstrapGenericParse(this.fieldType(type, row, i))
                 val pair = key.size <= 60 && (child.head == "i64" || child.head == "string")
                 val fragment = "\"$prefix\\\"$key\\\":\""
                 if (!pair) this.lines.append("out.appendText($fragment)")
-                this.write(child, "$v.$key", indices, "$label.$key", row, i, "$stack$kind|", depth + 1,
+                this.write(child, "$v.$key", indices, "$label.$key", row, i, "$stack$instance|", depth + 1,
                     false, if (pair) fragment else "")
             }
             this.lines.append("out.appendText(\"}\")")
@@ -266,15 +282,12 @@ private class RecordWriter(
             this.check(path, id, if (kind == "i64") "int" else kind)
             if (kind == "f64") this.lines.append("if ($v - $v != 0.0) return Err<T>(recordRange(state, $path, at$id))")
         } else {
-            val found = this.schema(kind)
-            if (found == null || type.arguments.size != 0) {
-                this.reject(owner, field, this.unsupported(type))
+            if (bootstrapIsSecretType(kind)) {
+                this.reject(owner, field, "a secret cannot be read from JSON")
                 return ""
             }
-            if (found.isResource || stack.contains("|$kind|")) {
-                this.reject(owner, field, "a record cannot be a resource or contain itself")
-                return ""
-            }
+            val found = this.record(type, owner, field, stack, "") ?? return ""
+            val instance = recordName(type)
             if (reuseRowReader) {
                 // next() established expectingValue without an error. Consume
                 // a compact opening brace just like JsonArrayReader.readObject.
@@ -287,7 +300,7 @@ private class RecordWriter(
                 this.lines.append("} else { $input.readObject() }")
             } else this.lines.append("val $n = $input.readObject()")
             this.check(path, id, "object")
-            this.objectFields(found, id, path, "$stack$kind|", depth)
+            this.objectFields(type, found, id, path, "$stack$instance|", depth)
         }
         v
     }
@@ -295,7 +308,8 @@ private class RecordWriter(
     // The reader tracks every decoded key, including skipped ones, so it
     // also catches escaped duplicates. A required field needs no sentinel
     // value: even zero, false and the empty string are present.
-    fun objectFields(row: BootstrapDeclaration, id: int, path: string, stack: string, depth: int): void {
+    fun objectFields(item: BootstrapGenericType, row: BootstrapDeclaration, id: int, path: string, stack: string, depth: int): void {
+        val instance = recordName(item)
         val n = "reader$id"
         val args: array<string> = []
         val types: array<BootstrapGenericType> = []
@@ -307,7 +321,7 @@ private class RecordWriter(
                 return
             }
             if (row.parameterKinds[i] == "var") mutableParent = true
-            val child = bootstrapGenericParse(bootstrapNormalizeType(row.parameterTypes[i]))
+            val child = bootstrapGenericParse(this.fieldType(item, row, i))
             types.append(child)
             val fallback = row.parameterDefaults[i]
             val local = "member${id}_$i"
@@ -363,8 +377,8 @@ private class RecordWriter(
         for (i in 0 until row.parameters.size) {
             val local = "member${id}_$i"
             val child = if (types[i].head == "nullable") types[i].arguments[0] else types[i]
-            val transfer = !mutableParent && (this.mutableRecords.get(child.head) ?? false)
-            if (transfer || mutableParent) this.mutableRecords.set(row.name, true)
+            val transfer = !mutableParent && (this.mutableRecords.get(recordName(child)) ?? false)
+            if (transfer || mutableParent) this.mutableRecords.set(instance, true)
             var argument = local
             if (types[i].head != "nullable" && row.parameterDefaults[i].kind == "missing") {
                 this.lines.append("val present$local = $local ?? return failed<T>(\"json.missing\", recordIssue($path + \".${row.parameters[i]}\", state.offset - 1, \"missing required field\"))")
@@ -376,7 +390,7 @@ private class RecordWriter(
             // of a fresh slot exactly once, at the end of the object.
             args.append(if (transfer) "[$argument].takeAt(0)" else argument)
         }
-        this.lines.append("val v$id = ${row.name}(${args.join(", ")})")
+        this.lines.append("val v$id = ${instance}(${args.join(", ")})")
     }
 }
 
@@ -407,6 +421,9 @@ private fun recordWritePath(label: string, indices: string): string {
     "$result, -1"
 }
 
+private fun recordName(type: BootstrapGenericType): string =
+    if (type.instance) bootstrapGenericTypeString(type) else type.head
+
 private fun recordLiteral(e: BootstrapExpression): bool =
     e.kind == "integer" || e.kind == "float" || e.kind == "string" ||
     e.kind == "true" || e.kind == "false" || e.kind == "null" ||
@@ -423,10 +440,10 @@ private fun recordScalar(kind: string): string = when (kind) {
 
 fun bootstrapJsonRecordBody(type: string, declarations: array<BootstrapDeclaration>,
     template: BootstrapDeclaration, table: BootstrapGenericTable, instance: string,
-    resolutions: array<BootstrapOverloadResolution>, explain: bool): BootstrapJsonBody {
+    resolutions: array<BootstrapOverloadResolution>): BootstrapJsonBody {
     val operation = bootstrapCanonicalDeclarationSourceName(template.name)
     val writer = RecordWriter(type, table, Map<string, bool>(), declarations, [], Map<string, BootstrapExpression>(),
-        operation, explain)
+        operation)
     if (operation == "jsonEncodeAs") {
         writer.lines.append("fun write {")
         writer.lines.append("if (!recordLimitsValid(limits)) return failed<string>(\"input_limit\", recordRoot() + \" invalid JSON limits\")")

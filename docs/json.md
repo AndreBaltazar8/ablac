@@ -73,7 +73,11 @@ An absent field takes its literal default, then `null` if nullable.
 Otherwise it is required. An explicit `null` needs a nullable field even
 when a default exists.
 
-For both `jsonDecodeAs` and `jsonEncodeAs`, use a class without type parameters, such as `IntPage` instead of `Page<int>`.
+Both `jsonDecodeAs` and `jsonEncodeAs` accept generic classes when the type
+arguments are known. For `class Page<T>(val items: array<T>)`, read a page
+with `jsonDecodeAs<Page<Order>>(text)` and write it with `jsonEncodeAs(page)`.
+The field rules below apply after replacing `T` with `Order`.
+
 Use plain classes with `val` or `var` constructor fields, strings, booleans,
 `int`, finite `f64`, arrays and nullable values. Classes can nest but cannot
 refer back to themselves or own resources. An `int` needs an integer token
