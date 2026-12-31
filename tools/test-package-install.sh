@@ -172,7 +172,8 @@ done
         local expected=$1 usage=$2 rc=0
         shift 2
         "$compiler" build "$@" > build.log 2>&1 || rc=$?
-        [[ $rc == 2 ]] && grep -Fq "$expected" build.log || fail "build $* expected $expected" build.log
+        # Usage goes with exit 2, a failed build with 1.
+        [[ $rc == $((usage + 1)) ]] && grep -Fq "$expected" build.log || fail "build $* expected $expected" build.log
         [[ $(grep -c '^usage:' build.log || true) == "$usage" ]] || fail "build $* unexpected usage count" build.log
     }
     build_error 'missing package manifest' 0

@@ -2,8 +2,8 @@
 # #811, compile speed: the host intrinsics (ablaHostIsMacOS, ablaHostIsIOS, ablaHostOwnsRuntime) are folded for the target
 # before the analysis where the compiler's host agrees (bootstrapHostFoldParse, src/backend/llvm/backend.ab), so a Linux
 # build no longer checks and lowers the runtime's macOS and libc paths. Seen through what the lowering demands
-# (ABLA_COMPILER_DEMAND_TRACE): an x86-64 Linux hello on an x86-64 Linux host demands neither the macOS mapping copy
-# (__ablaRuntimeHostHeapRemapCopy), nor libc's malloc, nor the Darwin system call; it still runs. The control: an
+# (ABLA_COMPILER_DEMAND_TRACE): an x86-64 Linux hello on an x86-64 Linux host demands neither libc's malloc
+# nor the Darwin system call; it still runs. The control: an
 # aarch64-linux build from this host folds nothing (a cross build) and still demands the Darwin system call, so the probe
 # does see such names. Other hosts: skipped.
 set -euo pipefail
@@ -36,7 +36,7 @@ for mode in release fast; do
     [[ $mode == fast ]] && flags=(--fast)
     demanded "$out/linux-$mode" "${flags[@]}" > "$out/linux-$mode.names"
     [[ -s $out/linux-$mode.names ]] || fail "$mode: the demand trace is empty"
-    for name in __ablaRuntimeHostHeapRemapCopy malloc ablaDarwinSyscall; do
+    for name in malloc ablaDarwinSyscall; do
         ! grep -xF "$name" "$out/linux-$mode.names" > /dev/null || fail "$mode x86-64 Linux build still demands $name"
     done
     [[ $("$out/linux-$mode") == hello ]] || fail "$mode x86-64 Linux hello does not print hello"

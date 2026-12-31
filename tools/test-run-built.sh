@@ -78,13 +78,13 @@ rm main.ab
     done
 )
 
-# A valid invocation can also exit 2 before compilation. Its specific
+# A valid invocation can also fail before compilation, with exit 1. Its specific
 # diagnostic should stand alone, without the command-line synopsis.
 project_error() {
     local message=$1 rc=0
     shift
     "$compiler" run "$@" > /dev/null 2> project.err || rc=$?
-    if [[ $rc != 2 ]] || ! grep -Fq "$message" project.err || grep -q '^usage:' project.err; then
+    if [[ $rc != 1 ]] || ! grep -Fq "$message" project.err || grep -q '^usage:' project.err; then
         cat project.err >&2
         exit 1
     fi

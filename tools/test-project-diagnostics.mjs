@@ -53,7 +53,7 @@ try {
   write('abla.toml', manifest + '[dependecies]\n')
   assert.match(run(project), /Did you mean .\[dependencies\]/)
   write('abla.toml', manifest + '[dependecies]\ntool = { git = "example", tag = "v1" }\n')
-  assert.match(run(project, 2), /Did you mean .\[dependencies\]/)
+  assert.match(run(project, 1), /Did you mean .\[dependencies\]/)
   write('abla.toml', manifest + '[dependecies]\n[dependencies]\n')
   assert.equal(run(project), '')
   write('abla.toml', manifest + '[project]\nvisibily = "imports"\n[exports]\n"versin" = "main.ab"\n')
@@ -61,10 +61,10 @@ try {
   assert.equal(near.split(spelling).length, 2)
   assert.match(near, /visibily.*visibility/)
   write('abla.toml', manifest.replace('entry', 'entyr'))
-  assert.match(run(project, 2), /Did you mean .entry./)
+  assert.match(run(project, 1), /Did you mean .entry./)
   write('abla.toml', 'entry = true\n')
-  assert.match(run(project, 2), /abla.toml:1:1\nhelp: Quote the path/)
-  assert.match(run(legacy + project, 2), /the compiler reads only/)
+  assert.match(run(project, 1), /abla.toml:1:1\nhelp: Quote the path/)
+  assert.match(run(legacy + project, 1), /the compiler reads only/)
 
   write('abla.toml', manifest)
   mkdirSync(resolve(cwd, 'lib'))
@@ -89,10 +89,10 @@ try {
     'source = "' + url + '"', 'selector-kind = "tag"', 'selector = "v1"', 'revision = "' + 'a'.repeat(40) + '"',
     'digest = "' + 'b'.repeat(40) + '"', 'entry = "src/main.ab"', ''
   ].join('\n'))
-  const disagreement = run(project, 2)
+  const disagreement = run(project, 1)
   assert.match(disagreement, /E_PACKAGE_LOCK_DISAGREEMENT.*v2.*v1/)
   assert.match(disagreement, /abla.toml:4:1/)
-  assert.match(run(legacy + project, 2), /E_PACKAGE_OFFLINE_MISS/)
+  assert.match(run(legacy + project, 1), /E_PACKAGE_OFFLINE_MISS/)
   console.log('project, import and command diagnostics passed')
 } finally {
   rmSync(cwd, { recursive: true, force: true })

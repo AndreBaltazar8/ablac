@@ -84,7 +84,7 @@ fun label(): string = "one"
 AB
 status=0
 "$compiler" build "$dir/build.ab" --fast -o "$dir/driver" >"$dir/log" 2>&1 || status=$?
-test "$status" = 154
+test "$status" = 1
 grep -F 'error[E_EXPORT_TARGET_CAPABILITY]: `label` returns `string`' "$dir/log" >/dev/null
 grep -F 'plain.ab:4:1' "$dir/log" >/dev/null
 grep -F 'set `javascript = true` in `wasmBuildModule`' "$dir/log" >/dev/null
