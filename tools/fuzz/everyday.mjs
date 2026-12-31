@@ -169,6 +169,71 @@ fun partition(): int {
 }
 `, {partition:1+parts.reduce((x,y)=>x+y)%99});
 
+// Each seed uses every source on both sides. Eight consecutive seeds cover
+// every ordered pair for each type. Keep a direct comparison at each site:
+// passing both operands to a common helper would hide their representations.
+const optionalTypes = [
+    ["int", "17", "-8"], ["bool", "true", "false"],
+    ["f32", "f32(0.5)", "f32(-1.25)"], ["f64", "0.5", "-1.25"],
+    ["string", '"oak"', '"elm"'], ["Tint", "Tint.Red", "Tint.Blue"],
+    ["Item", "Item(4)", "Item(4)"] // equal fields, distinct identities
+];
+let optional = `
+enum Tint { Red, Blue }
+class Item(val id: int)
+fun <T> relay(value: T?): T? = value
+`;
+const equality = {};
+const equalitySites = {};
+for (const [i, [type, one, two]] of optionalTypes.entries()) {
+    // Three bits per source. OR the five scenarios so every comparison
+    // executes even if an earlier one disagreed with the oracle.
+    const t = type + "?";
+    const source = side => [`box.${side}`, `local${side}`, side, `call${i}(${side})`,
+        `items[${side === "a" ? 0 : 1}]`, `m.get(${side === "a" ? 0 : 1})`,
+        `relay<${type}>(${side})`, `erased${side}`];
+    const left = source("a"), right = source("b");
+    const name = "optional" + type;
+    const sites = equalitySites[name] = [];
+    const checks = left.map((x, j) => {
+        const y = right[(j + Number(start)) % right.length];
+        // An any pattern isn't legal on a typed subject. Put the erased
+        // value first in that when, keeping both other comparisons ordered.
+        const [subject, pattern] = y === "erasedb" ? [y,x] : [x,y];
+        sites.push(`${x} == ${y}`, `${x} != ${y}`, `when (${subject}) { ${pattern} -> … }`);
+        return `    if ((${x} ${choose("==","!=")} ${y}) != same) failures += ${1 << (3*j)}
+    if ((${x} ${choose("!=","==")} ${y}) == same) failures += ${2 << (3*j)}
+    if ((when (${subject}) { ${pattern} -> true; else -> false }) ${choose("!=","==")} same) failures += ${4 << (3*j)}`;
+    });
+    optional += `
+class Pair${i}(val a: ${t}, val b: ${t})
+fun call${i}(x: ${t}): ${t} = x
+fun compare${i}(a: ${t}, b: ${t}, same: bool): int {
+    val box = Pair${i}(a, b)
+    val locala = a
+    val localb = b
+    val items: array<${t}> = [a, b]
+    val m: Map<int, ${t}> = Map()
+    m.set(0, a)
+    m.set(1, b)
+    val eraseda: any = a
+    val erasedb: any = b
+    var failures = 0
+${checks.join("\n")}
+    failures
+}
+fun ${name}(): int {
+    val x: ${type} = ${one}
+    val y: ${type} = ${two}
+    return compare${i}(x, x, true) | compare${i}(x, y, false) |
+        compare${i}(null, x, false) | compare${i}(x, null, false) |
+        compare${i}(null, null, true)
+}
+`;
+    equality[name] = 0;
+}
+group("optional", optional, equality);
+
 fs.mkdirSync(work);
 process.chdir(work);
 let failed = false;
@@ -249,6 +314,10 @@ for (const {name, declarations, checks} of groups) {
             r.status === 0 && mismatches === names.length && lines.length === names.length + 1 && lines.at(-1) === "";
         const matches = r.status === (byExit ? checks.partition : 0) && r.stdout.equals(Buffer.from(expected));
         if (!(control ? planted : matches)) {
+            if (name === "optional") names.forEach((key, i) => {
+                const sites = equalitySites[key].filter((_, bit) => Number(lines[i]) & (1 << bit));
+                if (sites.length) console.error("COMPARISON", start, mode, key, sites.join(", "));
+            });
             console.error("DIFF",start,name,mode,r.status,JSON.stringify(r.stdout.toString()),"want",JSON.stringify(checks));
             failed = true;
         } else {
