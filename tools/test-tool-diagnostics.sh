@@ -659,3 +659,25 @@ fun processArgument(i: int): string = ""
 fun main { val name = processArgument(0) ?? "guest" }
 AB
 has 'Remove `??` and the fallback.'
+
+reject 1 <<'AB'
+import "abla/fs"
+fun main { val file = Path("notes"); file.isFile() }
+AB
+has 'Call `file.info().isFile()`'
+reject 1 <<'AB'
+import "abla/fs"
+fun folder(p: Path): bool = p.isDirectory()
+fun main {}
+AB
+has 'Call `p.info().isDirectory()`'
+accept <<'AB'
+import "abla/fs"
+fun folder(p: Path): bool = p.info().isDirectory()
+fun main { val file = Path("notes"); file.info().isFile() }
+AB
+reject 1 <<'AB'
+class Path(val name: string)
+fun main { Path("notes").isFile() }
+AB
+if grep -F '.info()' "$tmp/errors"; then exit 1; fi
