@@ -527,15 +527,36 @@ private trusted fun caller(seed: int): int {
     bad
 }
 
+// Nearly always in C with its region open: a stop has to let it go on, or hardly one succeeds.
+private trusted fun inside(): int {
+    var bad = 0
+    while (word(1) == 0) {
+        // Under ABLA_GC_STRESS=1 most passes of a loop are no safe point.
+        __ablaRuntimeMemoryPressure()
+        add(2, 1)
+        val region = __ablaRuntimePlatformRegionBegin()
+        val made = block(64)
+        usleep(i32(200))
+        if (ablaRuntimeLoadI64(made) != 64) bad += 1
+        __ablaRuntimePlatformRegionEnd(region)
+    }
+    bad
+}
+
 private trusted fun calls(threads: int): int {
     val lines = array<Thread<int>>()
-    for (index in 0 until threads) lines.append(thread { if (index % 2 == 0) caller(index + 1) else quick() })
+    for (index in 0 until threads) {
+        lines.append(thread { if (index % 4 == 1) quick() else if (index % 4 == 2) inside() else caller(index + 1) })
+    }
     var stops = 0
     var moved = 0
     val givenUp = memoryHeapStat(8)
     var round = 0
-    // Every third round tries one: with a stop given up now and then, some more rounds.
-    while (stops < 100 && round < 3000) {
+    // Every third round tries one. A stop is given up when the system pauses a thread inside a region, and none is tried in the
+    // 200 ms after: on a busy machine that is most rounds, so time is the limit, not their number.
+    val started = __ablaRuntimeHostStwMilliseconds()
+    while (stops < 100 && __ablaRuntimeHostStwMilliseconds() - started < 30000) {
+        var pause = 100
         round += 1
         if (round % 3 == 0) memoryCollect()
         else if (round % 3 == 1) {
@@ -549,17 +570,18 @@ private trusted fun calls(threads: int): int {
                 for (wait in 0 until 20) __ablaRuntimeHostStwSleep()
                 if (word(2) != before) moved += 1
                 stops += 1
-            }
+            } else pause = 5000
             __ablaRuntimeHostStwDone(stopped)
         }
-        usleep(i32(100))
+        usleep(i32(pause))
     }
+    val took = __ablaRuntimeHostStwMilliseconds() - started
     val lost = memoryHeapStat(8) - givenUp
     add(1, 1)
     var bad = 0
     for (line in move(lines)) bad += await line
     dropKept()
-    println("calls stops $stops in $round given up $lost moved $moved bad $bad dropped ${word(3)} reserved ${__ablaRuntimeHostRegionReserved} region bytes ${__ablaRuntimeHostRegionLiveBytes}")
+    println("calls stops $stops in $round rounds, $took ms, given up $lost moved $moved bad $bad dropped ${word(3)} reserved ${__ablaRuntimeHostRegionReserved} region bytes ${__ablaRuntimeHostRegionLiveBytes}")
     if (stops == 100 && moved == 0 && bad == 0 && word(3) > 0 && __ablaRuntimeHostRegionReserved == 0 && __ablaRuntimeHostRegionLiveBytes == 0) 42 else 1
 }
 
