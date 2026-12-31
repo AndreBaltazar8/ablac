@@ -13683,6 +13683,28 @@ class BootstrapAnalyzer(
         this.functionDeclarations.find(name.slice(0, mark))
     }
 
+    // Match the declaration as written, including its position. A suffix
+    // such as __i64 can also be part of a name the user actually chose.
+    fun writtenFunctionName(declaration: BootstrapDeclaration): string {
+        val name = declaration.name
+        if ((!bootstrapCollectSentences && this.display == null) || !name.contains("__")) return name
+        val source = bootstrapGenericSourceFile(declaration.sourceIdentity)
+        for (original in this.suggestionSource) {
+            if (original.sourceIdentity != source) continue
+            if (original.begin == declaration.begin && name.startsWith("${original.name}__")) return original.name
+            for (method in original.methods) {
+                if (method.begin == declaration.begin && name.startsWith("${method.name}__")) return method.name
+            }
+        }
+        name
+    }
+
+    fun writtenCallName(owner: string, name: string): string {
+        if ((!bootstrapCollectSentences && this.display == null) || !name.contains("__")) return name
+        val index = this.overloadDeclarationIndex(owner, name)
+        if (index < 0) name else this.writtenFunctionName(this.overloadDeclaration(owner, index))
+    }
+
     fun argumentSentence(expr: BootstrapExpression, name: string, number: int, expected: string, actual: string, indirect: bool = false) {
         var target = if (indirect) "this function" else "`$name`"
         var position = number
@@ -15012,7 +15034,7 @@ class BootstrapAnalyzer(
                 val role = if (declaration.kind == "fun" || declaration.kind == "extern") "result type" else "type"
                 val repair = if (declaration.kind == "fun" && declaration.expression.kind != "missing")
                     "Write the type, or omit `:` if the result can be inferred." else "Write the type after the colon."
-                this.headline("The $role of `${declaration.name}` is missing after `:`.", bootstrapSemanticHelp("type.missing:${declaration.name}"), repair)
+                this.headline("The $role of `${this.writtenFunctionName(declaration)}` is missing after `:`.", bootstrapSemanticHelp("type.missing:${declaration.name}"), repair)
                 this.failAtOffset("type.missing:${declaration.name}", offsets.get("") ?? declaration.begin)
             } else if (declaration.resultType != "inferred") this.checkTypeName(declaration.resultType, owner, reported, seen)
         }
@@ -21801,7 +21823,7 @@ class BootstrapAnalyzer(
                             if ((bootstrapCollectSentences || this.display != null) &&
                                 !bootstrapDiagnosticTypeUnavailable(parameterType) && !bootstrapDiagnosticTypeUnavailable(defaultType)) {
                                 val origin = bootstrapDefaultPackageOrigin(declaration.sourceIdentity)
-                                this.headline("${origin}The default for parameter `${declaration.parameters[parameter]}` of `${declaration.name}` must be `${bootstrapShownCodeType(parameterType)}`, but is `${bootstrapShownCodeType(defaultType)}`.")
+                                this.headline("${origin}The default for parameter `${declaration.parameters[parameter]}` of `${this.writtenFunctionName(declaration)}` must be `${bootstrapShownCodeType(parameterType)}`, but is `${bootstrapShownCodeType(defaultType)}`.")
                             }
                             this.fail("function.default:${declaration.name}")
                         }
@@ -21834,16 +21856,17 @@ class BootstrapAnalyzer(
                         declaration.expression
                     )) {
                     val defaultPrefix = bootstrapExtensionFieldDefaultName("")
+                    val written = this.writtenFunctionName(declaration)
                     var binding = -1
                     if (actual == "void") {
                         val body = declaration.expression
                         val last = if (body.kind == "block" && body.children.size > 0) body.children[body.children.size - 1] else body
                         // The initializer has a value. It is the binding itself that gives none.
                         if (last.kind == "local.val" || last.kind == "local.var") binding = last.begin
-                        bootstrapPendingTypedHelp = bootstrapMissingReturnHelp(declaration.name,
+                        bootstrapPendingTypedHelp = bootstrapMissingReturnHelp(written,
                             bootstrapNormalizeType(declaration.resultType), last)
                     } else if (declaration.extensionOwner == "" || !declaration.name.startsWith(defaultPrefix)) {
-                        bootstrapPendingTypedHelp = bootstrapResultHelp(declaration.name, bootstrapNormalizeType(declaration.resultType), actual)
+                        bootstrapPendingTypedHelp = bootstrapResultHelp(written, bootstrapNormalizeType(declaration.resultType), actual)
                     }
                     val code = if (declaration.extensionOwner != "" && declaration.name.startsWith(defaultPrefix)) {
                         // An extension field's default (its default function).
@@ -21855,11 +21878,11 @@ class BootstrapAnalyzer(
                         val original = this.constantTemplateIndex(declaration.name)
                         val subject = if (declaration.generatedNamespace != "") "This generated function"
                             else if (original >= 0) "`${bootstrapCanonicalDeclarationSourceName(this.declarations[original].name)}`"
-                            else "`${declaration.name}`"
+                            else "`$written`"
                         if (bootstrapIsBorrowType(declared))
                             this.headline(bootstrapBorrowResultSentence(subject, declared, this.currentBorrowResultSource))
                         else this.headline("$subject must return `${bootstrapShownCodeType(declared)}`, but $result.",
-                            bootstrapResultHelp(declaration.name, declared, actual), bootstrapConversionRepair(this, declaration.expression, declared, actual))
+                            bootstrapResultHelp(written, declared, actual), bootstrapConversionRepair(this, declaration.expression, declared, actual))
                     }
                     if (binding >= 0) this.failAtOffset(code, binding) else this.fail(code)
                 }
@@ -22090,9 +22113,9 @@ class BootstrapAnalyzer(
                     )) {
                     val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
                     if (bootstrapIsBorrowType(this.currentResultType))
-                        this.headline(bootstrapBorrowResultSentence("`${method.name}`", this.currentResultType, this.currentBorrowResultSource))
+                        this.headline(bootstrapBorrowResultSentence("`${this.writtenFunctionName(method)}`", this.currentResultType, this.currentBorrowResultSource))
                     else if (!bootstrapDiagnosticTypeUnavailable(actual))
-                        this.headline("`${bootstrapShownCodeType(owner.name)}.${method.name}` must return `${bootstrapShownCodeType(bootstrapNormalizeType(method.resultType))}`, but $result.")
+                        this.headline("`${bootstrapShownCodeType(owner.name)}.${this.writtenFunctionName(method)}` must return `${bootstrapShownCodeType(bootstrapNormalizeType(method.resultType))}`, but $result.")
                     this.fail("method.result:${owner.name}.${method.name}")
                 }
                 val transferResult = if (method.resultType == "inferred") actual
@@ -24331,7 +24354,8 @@ fun bootstrapInferCall(
         if (effectiveParameterCount < 0 ||
             expression.children.size > effectiveParameterCount ||
             expression.children.size < requiredCount) {
-            bootstrapPendingTypedHelp = bootstrapArityHelp("`${expression.text}`", requiredCount, effectiveParameterCount, expression.children.size)
+            val spelling = if (localCallable) expression.text else analyzer.writtenCallName("", expression.text)
+            bootstrapPendingTypedHelp = bootstrapArityHelp("`$spelling`", requiredCount, effectiveParameterCount, expression.children.size)
             val original = if (localCallable) -1 else analyzer.constantTemplateIndex(expression.text)
             if (original >= 0) {
                 val template = analyzer.declarations[original]
@@ -24341,7 +24365,7 @@ fun bootstrapInferCall(
                 analyzer.aritySentence("`${bootstrapCanonicalDeclarationSourceName(template.name)}`",
                     requiredCount + removed, total, expression.children.size + removed)
             } else {
-                val target = bootstrapGenericVisible(bootstrapCanonicalDeclarationSourceName(expression.text))
+                val target = bootstrapGenericVisible(bootstrapCanonicalDeclarationSourceName(spelling))
                 val open = target.indexOf("<")
                 val name = if (open > 0) target.slice(0, open) else target
                 analyzer.aritySentence("`$name`", requiredCount, effectiveParameterCount, expression.children.size)
@@ -24425,7 +24449,8 @@ fun bootstrapInferCall(
                 !(!localCallable && expected == "string" && expression.children.size == 1 &&
                     bootstrapPrintArgument(analyzer, expression, actual))) {
                 val shown = if (expression.text.startsWith("__abla_named_selected_"))
-                    bootstrapSelectedSpelling(analyzer.currentBody, expression) ?? expression.text else expression.text
+                    bootstrapSelectedSpelling(analyzer.currentBody, expression) ?? expression.text
+                    else if (localCallable) expression.text else analyzer.writtenCallName("", expression.text)
                 bootstrapPendingTypedHelp = bootstrapCallLambdaHelp(analyzer.currentBody, expression, argument, expected) ??
                     bootstrapArgumentHelp(shown, expected, actual)
                 bootstrapDefaultArgumentSite(analyzer, expression, argument, argument)
@@ -25696,7 +25721,7 @@ fun bootstrapInferMemberCall(
                    suppliedCount < requiredCount) {
             if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
                 bootstrapMethodArityHelp(receiver, expression.text, requiredCount, parameterCount, suppliedCount)
-            analyzer.aritySentence("`${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(expression.text)}`",
+            analyzer.aritySentence("`${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(analyzer.writtenCallName(receiver, expression.text))}`",
                 requiredCount, parameterCount, suppliedCount)
             if (receiver == "Json" && suppliedCount == 0 && requiredCount == 1 &&
                 (expression.text == "intOrNull" || expression.text == "stringOrNull" || expression.text == "boolOrNull") &&
@@ -25804,7 +25829,7 @@ fun bootstrapInferMemberCall(
                 } else if (!bootstrapDiagnosticTypeUnavailable(expected) && !bootstrapDiagnosticTypeUnavailable(actual) &&
                     !analyzer.callbackSentence(expression, receiver, argument, expected, actual) &&
                     !analyzer.routerHandlerSentence(expression, receiver, expected, actual))
-                    analyzer.argumentSentence(expression.children[argument], "${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(expression.text)}", argument, expected, actual)
+                    analyzer.argumentSentence(expression.children[argument], "${bootstrapShownCodeType(receiver)}.${bootstrapDiagnosticMethod(analyzer.writtenCallName(receiver, expression.text))}", argument, expected, actual)
                 analyzer
                     .fail("method.argument:${receiver}.${expression.text}@${expression.children[argument].begin}:$expected:$actual")
                 val before = analyzer.diagnostics.size

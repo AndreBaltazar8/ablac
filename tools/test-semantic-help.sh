@@ -36,6 +36,31 @@ absent() { # case text
     fi
 }
 
+# Human headings use the written name. Detail records still identify
+# the selected overload and a literal user suffix survives.
+cat >"$output_directory/overloaded.ab" <<'ABLA'
+import "abla/result"
+import "abla/process"
+fun command(): Result<int> = 4
+fun rate(n: int = "bad"): int = n
+fun rate(text: string): int = text.size
+fun kept__i64(n: int): int = "x"
+class Box {
+    fun size(x: int): int = "x"
+    fun size(s: string): int = s.size
+}
+fun main { val x = command() }
+ABLA
+if "$compiler" check "$output_directory/overloaded.ab" >"$output_directory/overloaded.log" 2>&1; then
+    echo "semantic-help: invalid overloads accepted" >&2
+    exit 1
+fi
+expect overloaded 'error[E_SEMANTIC]: `command` must return `Result<int>`, but its result is `int`.'
+expect overloaded 'detail: function.result:command__:Result<i64>:i64'
+expect overloaded 'error[E_SEMANTIC]: The default for parameter `n` of `rate` must be `int`, but is `string`.'
+expect overloaded 'error[E_SEMANTIC]: `Box.size` must return `int`, but its result is `string`.'
+expect overloaded 'error[E_SEMANTIC]: `kept__i64` must return `int`, but its result is `string`.'
+
 # Generic fallbacks belong to their own error. A more specific spelling or import hint replaces them.
 cat >"$output_directory/fallback.ab" <<'ABLA'
 class Box<T>(val value: T)
