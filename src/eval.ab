@@ -2207,7 +2207,8 @@ fun bootstrapEvalInteger(value: int): BootstrapEvalValue =
 /** An integer of scalar type `width` (eval_scalar.ab), wrapped to it, of the
  *  nominal scalar type `nominal` when that is not "". */
 fun bootstrapEvalScalar(value: int, width: string, nominal: string): BootstrapEvalValue =
-    bootstrapEvalMake("integer", bootstrapEvalWrap(value, width), false, nominal,
+    if (width == "" && nominal == "") bootstrapEvalInteger(value)
+    else bootstrapEvalMake("integer", bootstrapEvalWrap(value, width), false, nominal,
         BOOTSTRAP_EVAL_NO_ELEMENTS, width, BOOTSTRAP_EVAL_NO_FIELDS)
 
 /** Whether `value` leaves its expression: a `return`, `break` or `continue`
@@ -3072,6 +3073,10 @@ fun bootstrapEvalWeakUpgrade(value: BootstrapEvalValue): BootstrapEvalValue {
     result
 }
 
+// Keep only the spelling of up to 16 store sites, never the answer: the
+// analysis can record another type for the same site between evaluations.
+class BootstrapEvalStoreSite(val source: string, val begin: int, val end: int, val kind: string, val key: string)
+
 // What every evaluation over one declarations array shares: its affine type names and
 // its name index. A caller that evaluates many times reuses a context while the array
 // keeps its size (bootstrapEvalContextFor); a subparser stage that grows it gets a new
@@ -3103,7 +3108,8 @@ class BootstrapEvalContext(
     // The declarations array it was built for and the graph then being built (bootstrapEvalContextIsFor).
     val declarations: array<BootstrapDeclaration> = [],
     val graph: int = -1,
-    val testCallSites: bool = false
+    val testCallSites: bool = false,
+    val storeSites: array<BootstrapEvalStoreSite> = []
 )
 
 /** How many times a compile-time Map has lost a key (remove, take, clear), in any evaluation. */
@@ -6046,7 +6052,7 @@ class BootstrapEvaluator(
                 val callNames: array<string> = []
                 val callValues: array<BootstrapEvalValue> = []
                 val callMutable: array<bool> = []
-                val defaultOwners: array<BootstrapEvalValue> = []
+                var defaultOwners = BOOTSTRAP_EVAL_NO_ELEMENTS
                 var argument = 0
                 while (argument < declaration.parameters.size) {
                     // A default sees the parameters bound before it: the name
@@ -6066,6 +6072,7 @@ class BootstrapEvaluator(
                     } else if (argument < declaration.parameterDefaults.size &&
                         declaration.parameterDefaults[argument].kind !=
                             "missing") {
+                        if (defaultOwners.size == 0) defaultOwners = []
                         callValues.append(bootstrapEvalDefaultArgument(
                             this,
                             declaration.parameterDefaults[argument],
@@ -9523,8 +9530,9 @@ fun bootstrapEvaluateBlock(
     var deferred = BOOTSTRAP_EVAL_NO_FIELDS
     var result = bootstrapEvalVoid()
     var assigned = false
-    val namedDefaultOwners: array<BootstrapEvalValue> = []
-    val namedBorrowedLocals: array<int> = []
+    // As with deferred, only a block containing a named default needs storage.
+    var namedDefaultOwners = BOOTSTRAP_EVAL_NO_ELEMENTS
+    var namedBorrowedLocals = BOOTSTRAP_EVAL_NO_SCOPE_SLOTS
     var statement = 0
     while (statement < expression.children.size &&
            result.kind != "return" && result.kind != "break" &&
@@ -9539,12 +9547,14 @@ fun bootstrapEvaluateBlock(
             val mark = evaluator.names.size
             result = evaluator.evaluate(current)
             if (bootstrapNamedDefaultKind(current) == "named.default.borrow") {
+                if (namedBorrowedLocals.size == 0) namedBorrowedLocals = []
                 namedBorrowedLocals.append(evaluator.names.size - 1)
             }
             var owner = mark
             while (owner < evaluator.names.size) {
                 if (evaluator.names[owner].startsWith("__abla_temporary_") &&
                     evaluator.values[owner].kind != "uninitialized") {
+                    if (namedDefaultOwners.size == 0) namedDefaultOwners = []
                     namedDefaultOwners.append(evaluator.values[owner])
                     evaluator.values[owner] = evaluator.uninitializedValue()
                     evaluator.names[owner] = ""
@@ -9688,7 +9698,7 @@ fun bootstrapEvaluateLocal(
     evaluator.mutable.append(expression.kind == "local.var")
     result = bootstrapEvalVoid()
     // An initializer that left its expression leaves the block too.
-    if (bootstrapEvalFirstEscape([value]) == 0) result = value
+    if (bootstrapEvalLeaves(value)) result = value
     result
 }
 
@@ -9699,7 +9709,25 @@ fun bootstrapEvalStored(var evaluator: BootstrapEvaluator, expression: Bootstrap
     val value = evaluator.evaluate(expression)
     if (value.kind != "integer" || bootstrapStoreTypes.size == 0) return value
     val source = if (evaluator.storeSource != "") evaluator.storeSource else evaluator.sourceIdentity
-    val type = bootstrapStoreType(source, expression)
+    if (source == "") return value
+    val key = if (bootstrapEvalMemoAllowed(evaluator.context)) {
+        val sites = evaluator.context.storeSites
+        val id = bootstrapSourceKey(source)
+        val index = expression.begin % 16
+        if (index >= 0 && index < sites.size && sites[index].begin == expression.begin &&
+            sites[index].end == expression.end && sites[index].kind == expression.kind && sites[index].source == id) {
+            sites[index].key
+        } else {
+            val text = bootstrapStoreTypeKey(source, expression)
+            if (index >= 0) {
+                val site = BootstrapEvalStoreSite(id, expression.begin, expression.end, expression.kind, text)
+                while (evaluator.context.storeSites.size <= index) evaluator.context.storeSites.append(site)
+                evaluator.context.storeSites[index] = site
+            }
+            text
+        }
+    } else bootstrapStoreTypeKey(source, expression)
+    val type = bootstrapStoreType(key)
     if (type == "" || type == value.owner && value.text == "") value
     else bootstrapEvalCoerce(evaluator, value, type)
 }
@@ -10064,11 +10092,17 @@ fun bootstrapEvaluateIndex(
 ): BootstrapEvalValue {
     var result = bootstrapEvalInvalid()
     val ownerMark = evaluator.names.size
-    val ownerLeaves: array<BootstrapExpression> = []
-    if (evaluator.suppressProjectionOwner == 0) {
-        bootstrapProjectionFreshLeaves(expression.children[0], ownerLeaves)
+    // A bare identifier has no locals inside the projection. It can never
+    // contribute a fresh leaf (bootstrapProjectionFreshLeavesIn).
+    val subject = expression.children[0]
+    val direct = subject.kind == "identifier" || evaluator.suppressProjectionOwner > 0
+    var hasOwner = false
+    if (!direct) {
+        val ownerLeaves: array<BootstrapExpression> = []
+        bootstrapProjectionFreshLeaves(subject, ownerLeaves)
+        hasOwner = ownerLeaves.size > 0
     }
-    val rawReceiver = evaluator.evaluateProjectionReceiver(expression.children[0])
+    val rawReceiver = if (direct) evaluator.evaluate(subject) else evaluator.evaluateProjectionReceiver(subject)
     if (bootstrapEvalLeaves(rawReceiver)) return rawReceiver
     val receiver = bootstrapEvalUnwrapBorrow(rawReceiver)
     val indexValue = evaluator.evaluate(expression.children[1])
@@ -10095,7 +10129,7 @@ fun bootstrapEvaluateIndex(
         evaluator.errors = evaluator.errors + 1
         result = result
     }
-    if (!evaluator.valueIsAffine(result) && ownerLeaves.size > 0) {
+    if (hasOwner && !evaluator.valueIsAffine(result)) {
         var owner = ownerMark
         while (owner < evaluator.names.size) {
             if (evaluator.names[owner].startsWith("__abla_temporary_projection_") &&

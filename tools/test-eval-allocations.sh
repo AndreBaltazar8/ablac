@@ -31,3 +31,38 @@ while read -r kind max; do
 done < "$cases/budget.txt"
 [[ $status == 0 ]] || exit 1
 echo "eval allocations: $total values, within the budget of $limit"
+
+# Same store spans and expression kinds in two files, different widths.
+# The stored literal in byteSum wraps on addition, the other stays an int.
+# Alternate the calls so a memo that forgets the source returns a wrong key.
+cat > "$out/bytes.ab" <<'ABLA'
+fun byteSum(): int {
+    var x: u8  = 0
+    x = 255
+    int(x + x)
+}
+ABLA
+cat > "$out/words.ab" <<'ABLA'
+fun wordSum(): int {
+    var x: int = 0
+    x = 255
+    int(x + x)
+}
+ABLA
+cat > "$out/sites.ab" <<'ABLA'
+import "bytes.ab"
+import "words.ab"
+fun stores(): int {
+    var total = 0
+    var i = 0
+    while (i < 10) {
+        total += byteSum() + wordSum()
+        i += 1
+    }
+    total
+}
+val result = #stores()
+fun main: int = if (result == 7640) 0 else 1
+ABLA
+ABLA_COMPILE_EVAL=interp "$compiler" build "$out/sites.ab" --fast --no-cache -o "$out/sites"
+"$out/sites" || { echo "eval allocations: store types crossed source files" >&2; exit 1; }
