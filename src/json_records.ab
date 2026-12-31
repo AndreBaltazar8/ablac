@@ -81,6 +81,21 @@ private class RecordWriter(
         this.lines.append("if ($condition) return recordWriteFailure($kind, $path)")
     }
 
+    // A flat object whose shortest encoding already exceeds the first
+    // 64-byte stage can start at the next growth step. Count the opening
+    // brace or comma, quoted name and colon per field, plus the final brace.
+    fun startObject(row: BootstrapDeclaration): void {
+        var minimum = 1
+        for (i in 0 until row.parameters.size) {
+            val kind = bootstrapNormalizeType(row.parameterTypes[i])
+            if (kind != "string" && kind != "i64" && kind != "bool") return
+            minimum += row.parameters[i].size + 4
+            minimum += if (kind == "string") 2 else if (kind == "bool") 4 else 1
+            if (minimum > 128) return
+        }
+        if (minimum > 64) this.lines.append("recordStartObject(out, limits.maximumBytes, $minimum)")
+    }
+
     fun write(type: BootstrapGenericType, input: string, indices: string, label: string,
         owner: BootstrapDeclaration, field: int, stack: string, depth: int, counted: bool = false, token: string = ""): void {
         if (this.diagnostics != "") return
@@ -140,6 +155,7 @@ private class RecordWriter(
                 return
             }
             this.guard("limits.maximumObjectMembers < ${row.parameters.size}", path, 6)
+            if (depth == 1 && !counted) this.startObject(row)
             if (row.parameters.size == 0) this.lines.append("out.appendText(\"{\")")
             for (i in 0 until row.parameters.size) {
                 val key = row.parameters[i]

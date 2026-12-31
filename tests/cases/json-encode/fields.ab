@@ -29,7 +29,31 @@ fun check(p: SetOfPairs, limits: JsonLimits): void {
     if (ref.value != got.value) panic("field bytes differ")
 }
 
+// Even the shortest encoding crosses the first 64-byte stage. Nullable
+// fields with the same values still use the ordinary buffer growth path.
+class Report(val description: string, val submitted_by: string, val total_count: int, val approved: bool)
+class ReferenceReport(val description: string?, val submitted_by: string?, val total_count: int?, val approved: bool?)
+
+fun checkReport(): void {
+    for (text in ["", "café", "a\x00b", "abc\xff", "12345678", "a\\\"b", "abcdefghijklmnopqrstuvwxyz0123456789"]) {
+        val n = -9223372036854775807 - 1
+        val row = Report(text, text, n, false)
+        val ref = ReferenceReport(text, text, n, false)
+        for (size in 1 until 180) {
+            val limits = JsonLimits(size, 2, 5, 64, 4, true)
+            val actual = jsonEncodeAs(row, limits)
+            val expected = jsonEncodeAs(ref, limits)
+            if (expected is Err) {
+                val e = expected.failureOrNull() ?? panic("missing reference error")
+                val a = actual.failureOrNull() ?? panic("expected rejection")
+                if (e.code != a.code || e.message != a.message) panic("first error changed")
+            } else if (actual is Err || actual.value != expected.value) panic("report bytes differ")
+        }
+    }
+}
+
 fun main {
+    checkReport()
     for (s in ["", "a", "aa", "abc", "\\", "a\x00b", "é", "\n", "quote\"", "\xff", "\xc0\x80", "abcdefgh", "abcdefghi"]) {
         for (n in [-9223372036854775807 - 1, -1, 0, 9, 10, 99, 100, 999, 1000, 9999, 10000, 9223372036854775807]) {
             val p = SetOfPairs([Pair(s, n, true, null, s), Pair("q", n, false, s, s)])
