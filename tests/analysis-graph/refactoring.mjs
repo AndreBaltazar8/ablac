@@ -40,3 +40,6 @@ rejected('arm', 'fun describe(b: bool): int =\n    when (b) {\n        true -> 1
 writeFileSync(dir + '/refactor-sibling.ab', 'import "abla/array"\nfun other(xs: array<string>): string? = xs.getOrNull(1)\n');
 rejected('array-import', 'import "./refactor-sibling.ab"\nfun first(xs: array<string>): string? = xs.getOrNull(0)',
     ['`array<string>.getOrNull`', 'import "abla/array"'], ['array:string']);
+
+rejected('map', 'fun collect() {\n    val rows: Map<int, string> = Map()\n    rows.append("item")\n    for (row in rows) {}\n}',
+    ['Use `.set(key, value)`', 'Loop over `.values()`']);
