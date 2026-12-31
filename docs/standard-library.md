@@ -392,9 +392,11 @@ the platform allocator for memory. Native resource allocations are pinned
 until explicit ownership drop or region reset.
 
 While other threads run, a `region { }` reserves up to 64 KB of the limit at a
-time for the blocks it places next. `memoryLiveBytes()` leaves out what the
-calling thread's regions have not used yet, but may count that of another
-thread's open region. An allocation that would pass the limit first takes back
+time for the blocks it places next. With at most 16 threads running, a thread
+that ends a small region keeps its memory, one megabyte with up to 192 KB of the
+limit, for the next one it opens, until a collection. `memoryLiveBytes()` leaves
+out what the calling thread's regions have not used, but may count that of
+another thread, up to 192 KB for each region open or kept. An allocation that would pass the limit first takes back
 everything reserved and not used, so a program can use its limit to the last byte.
 
 `memoryCensus()` says what the tracked heap holds, for diagnostics: per

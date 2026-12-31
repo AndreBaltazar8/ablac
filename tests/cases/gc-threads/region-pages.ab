@@ -11,11 +11,17 @@
 //   leave  a region left without its end, as by a panic that is recovered, keeps no room reserved; nor does a suspended one.
 //   ends   threads leave their regions open as they end, or by a panic, some with the region suspended, while another thread
 //          allocates up to the limit: nothing stays reserved.
+//   keep   a thread keeps the region it ended for the next one: the counts are exact when asked, and a collection drops it.
+//   own    blocks freed and shortened in the active region, in one around it, and by another thread through a Mutex.
+//   idle   threads that keep a region and wait: one allocates all that the limit has left, and a collection drops them all.
+//   many   more threads than keep a region: none is kept.
+//   pace   regions that also make garbage on the heap: collections come, and the heap stays small.
 // The second argument is how many threads run at once.
 import "abla/integer"
 import "abla/io"
 import "abla/memory"
 import "abla/process/arguments"
+import "abla/runtime/memory"
 import "abla/runtime/platform/host.ab"
 import "abla/runtime/scalar"
 import "abla/unsafe/memory/raw"
@@ -34,6 +40,15 @@ private trusted fun add(index: int, value: int) = ablaRuntimeAtomicFetchAddI64(w
 private trusted fun waitFor(index: int, value: int): void {
     while (word(index) < value) usleep(i32(1000))
 }
+
+// Gives back the region this thread keeps, so that the counts below are of open regions only.
+private trusted fun dropKept(): void {
+    val mutex = __ablaRuntimeHostHeapLock()
+    __ablaRuntimeHostRegionDropKept(__ablaRuntimeHostRootFrameAddress())
+    __ablaRuntimeHostHeapUnlock(mutex)
+}
+
+private trusted fun keeps(): bool = ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress() + 32) != 0
 
 private fun textOf(seed: int): string = "text-$seed-${seed * 7}"
 
@@ -100,6 +115,7 @@ private trusted fun churn(threads: int): int {
     for (index in 1 until threads) lines.append(thread { churnWork(index * 100000) })
     var bad = churnWork(0)
     for (line in move(lines)) bad += await line
+    dropKept()
     println("churn bad $bad reserved ${__ablaRuntimeHostRegionReserved} region bytes ${__ablaRuntimeHostRegionLiveBytes}")
     if (bad == 0 && __ablaRuntimeHostRegionReserved == 0 && __ablaRuntimeHostRegionLiveBytes == 0) 42 else 1
 }
@@ -172,7 +188,21 @@ private trusted fun freer(): int {
     0
 }
 
+// Returns room all the time: frees, shortens, and ends regions that it keeps.
+private trusted fun returner(): int {
+    while (word(4) == 0) {
+        val region = __ablaRuntimePlatformRegionBegin()
+        for (index in 0 until 50) {
+            __ablaRuntimePlatformFree(__ablaRuntimePlatformAllocateLayout(48, 1))
+            __ablaRuntimePlatformRegionShrink(__ablaRuntimePlatformAllocateLayout(64, 1), 16)
+        }
+        __ablaRuntimePlatformRegionEnd(region)
+    }
+    0
+}
+
 private trusted fun race(): int {
+    val returning = thread { returner() }
     val placing = thread { placer() }
     val freeing = thread { freer() }
     var rounds = 0
@@ -183,7 +213,9 @@ private trusted fun race(): int {
     }
     await placing
     await freeing
+    await returning
     memorySetLimit(memoryLimit())
+    dropKept()
     val left = __ablaRuntimeHostRegionLiveBytes
     println("race region bytes $left reserved ${__ablaRuntimeHostRegionReserved}")
     if (left == 0 && __ablaRuntimeHostRegionReserved == 0) 42 else 1
@@ -234,6 +266,7 @@ private trusted fun forks(threads: int): int {
     }
     add(6, 1)
     for (line in move(lines)) failures += await line
+    dropKept()
     println("fork failures $failures region bytes ${__ablaRuntimeHostRegionLiveBytes}")
     if (failures == 0 && __ablaRuntimeHostRegionLiveBytes == 0) 42 else 1
 }
@@ -311,7 +344,7 @@ private trusted fun ends(threads: int): int {
         for (index in 0 until 98) ablaRuntimeStoreI64(blocks + index * 8, __ablaRuntimePlatformAllocateLayout(4000, 10))
         for (line in move(lines)) await line
         val left = __ablaRuntimeHostRegionLiveBytes - region
-        if (__ablaRuntimeHostRegionReserved != 0 || left != others * 192) {
+        if (__ablaRuntimeHostRegionReserved != 0 || left != others * 192 || keeps()) {
             println("ends round $round left $left reserved ${__ablaRuntimeHostRegionReserved}")
             return 1
         }
@@ -322,8 +355,206 @@ private trusted fun ends(threads: int): int {
     42
 }
 
+private trusted fun block(size: int): int {
+    val made = __ablaRuntimePlatformAllocateLayout(size, 1)
+    ablaRuntimeStoreI64(made, size)
+    made
+}
+
+private trusted fun keep(): int {
+    await thread { 0 }
+    // The first region has nothing kept to begin from.
+    val first = __ablaRuntimePlatformRegionBegin()
+    block(64)
+    __ablaRuntimePlatformRegionEnd(first)
+    if (!keeps()) return 1
+    val live = memoryLiveBytes()
+    val allocated = memoryHeapStat(142)
+    if (__ablaRuntimeHostRegionLiveBytes != 0) return 2
+    for (round in 0 until 1000) {
+        val region = __ablaRuntimePlatformRegionBegin()
+        if (region != first || keeps()) return 3
+        for (index in 0 until 10) if (ablaRuntimeLoadI64(block(64 + index * 16)) != 64 + index * 16) return 4
+        // One inside it: the thread keeps the inner one first, and the outer one ends as any other.
+        if (round % 100 == 99) {
+            __ablaRuntimePlatformRegionEnd(__ablaRuntimePlatformRegionBegin())
+        }
+        __ablaRuntimePlatformRegionEnd(region)
+        if (!keeps()) return 5
+    }
+    if (memoryHeapStat(142) - allocated != 1000 * 1360) return 6
+    if (memoryLiveBytes() != live || __ablaRuntimeHostRegionLiveBytes != 0) return 7
+    // A buffer larger than a region reserves, shortened: after the first two, its room is there without the lock.
+    for (round in 0 until 10) {
+        val region = __ablaRuntimePlatformRegionBegin()
+        val left = ablaRuntimeAtomicLoadI64(region + 24)
+        if (round > 1 && left < 82000 && !__ablaRuntimeHostGcStress) return 12
+        __ablaRuntimePlatformRegionShrink(block(82000), 500)
+        if (round > 1 && ablaRuntimeAtomicLoadI64(region + 24) != left - 500) return 13
+        __ablaRuntimePlatformRegionEnd(region)
+        if (!keeps()) return 14
+    }
+    // Too large to keep: more than its share placed, or a second page.
+    for (size in [200000, 2000000]) {
+        dropKept()
+        val region = __ablaRuntimePlatformRegionBegin()
+        block(64)
+        block(size)
+        __ablaRuntimePlatformRegionEnd(region)
+        if (keeps() || __ablaRuntimeHostRegionLiveBytes != 0) return 8
+    }
+    val last = __ablaRuntimePlatformRegionBegin()
+    block(64)
+    __ablaRuntimePlatformRegionEnd(last)
+    if (!keeps()) return 9
+    memoryCollect()
+    if (keeps() || __ablaRuntimeHostRegionReserved != 0 || memoryLiveBytes() > live) return 10
+    val frozen = __ablaRuntimePlatformRegionBegin()
+    block(64)
+    __ablaRuntimePlatformRegionEnd(frozen)
+    val constant = Frozen([1, 2, 3])
+    if (keeps() || constant.get().size != 3) return 11
+    42
+}
+
+private trusted fun own(): int {
+    await thread { 0 }
+    for (round in 0 until 50) {
+        val outer = __ablaRuntimePlatformRegionBegin()
+        val around = block(4000)
+        val before = memoryLiveBytes()
+        val inner = __ablaRuntimePlatformRegionBegin()
+        val mine = block(3000)
+        val other = block(1000)
+        // The active region's blocks: shortened only at the end of its page.
+        if (__ablaRuntimePlatformRegionShrink(mine, 8) || !__ablaRuntimePlatformRegionShrink(other, 600)) return 1
+        if (memoryLiveBytes() != before + 3600) return 2
+        __ablaRuntimePlatformFree(mine)
+        if (memoryLiveBytes() != before + 600 || ablaRuntimeLoadI64(other) != 1000) return 3
+        // Its page's end is not the outer page's, and the outer region's block is not its own.
+        if (__ablaRuntimePlatformRegionShrink(around, 8)) return 4
+        __ablaRuntimePlatformFree(around)
+        if (memoryLiveBytes() != before - 3400 || ablaRuntimeLoadI64(inner + 16) != 600) return 5
+        __ablaRuntimePlatformRegionEnd(inner)
+        if (memoryLiveBytes() != before - 4000 || ablaRuntimeLoadI64(outer + 40) != 4000) return 6
+        __ablaRuntimePlatformRegionEnd(outer)
+    }
+    // A large one's room is not kept as reserved: others would count it.
+    val wide = __ablaRuntimePlatformRegionBegin()
+    block(64)
+    __ablaRuntimePlatformFree(block(500000))
+    if (ablaRuntimeAtomicLoadI64(wide + 24) > 196608) return 9
+    __ablaRuntimePlatformRegionEnd(wide)
+    // Another thread, itself in a region, frees blocks of this one's.
+    val region = __ablaRuntimePlatformRegionBegin()
+    val before = memoryLiveBytes()
+    val given = block(5000)
+    await thread {
+        val theirs = __ablaRuntimePlatformRegionBegin()
+        block(64)
+        __ablaRuntimePlatformFree(given)
+        __ablaRuntimePlatformRegionEnd(theirs)
+        0
+    }
+    if (ablaRuntimeLoadI64(region + 40) < 5000 || memoryLiveBytes() - before >= 5000) return 7
+    __ablaRuntimePlatformRegionEnd(region)
+    dropKept()
+    if (__ablaRuntimeHostRegionLiveBytes == 0 && __ablaRuntimeHostRegionReserved == 0) 42 else 8
+}
+
+// Keeps a region and waits, as in a call to C or for a lock.
+private trusted fun keeper(): int {
+    val region = __ablaRuntimePlatformRegionBegin()
+    block(64)
+    __ablaRuntimePlatformRegionEnd(region)
+    add(0, if (keeps()) 1 else 1000)
+    __ablaRuntimePlatformNativeEnter()
+    waitFor(1, 1)
+    __ablaRuntimePlatformNativeLeave()
+    val gone = !keeps()
+    val again = __ablaRuntimePlatformRegionBegin()
+    val right = ablaRuntimeLoadI64(block(72)) == 72
+    __ablaRuntimePlatformRegionEnd(again)
+    if (gone && right) 0 else 1
+}
+
+private trusted fun idle(threads: int): int {
+    val lines = array<Thread<int>>()
+    for (index in 1 until threads) lines.append(thread { keeper() })
+    waitFor(0, threads - 1)
+    val held = __ablaRuntimeHostRegionLiveBytes
+    val limit = memoryLimit()
+    val exact = memoryLiveBytes() - held
+    ablaRuntimeAtomicStoreI64(__ablaRuntimeHostRootFrameAddress() + 32, 0)
+    val room = held + 1000
+    __ablaRuntimeHostLimit = __ablaRuntimeHostLiveBytes + 1000
+    val last = __ablaRuntimePlatformAllocateLayout(room, 10)
+    val full = __ablaRuntimeHostLiveBytes == exact + room && __ablaRuntimeHostRegionLiveBytes == 0
+    __ablaRuntimePlatformFree(last)
+    memorySetLimit(limit)
+    memoryCollect()
+    val dropped = __ablaRuntimeHostRegionReserved == 0
+    add(1, 1)
+    var bad = 0
+    for (line in move(lines)) bad += await line
+    println("idle held $held full $full dropped $dropped bad $bad count ${word(0)}")
+    // Under stress every safe point collects, so none is left to count.
+    val counted = if (__ablaRuntimeHostGcStress) held == 0 else held > 0 && full
+    if (counted && dropped && bad == 0 && word(0) == threads - 1) 42 else 1
+}
+
+private trusted fun waiter(): int {
+    add(0, 1)
+    waitFor(1, 1)
+    0
+}
+
+private trusted fun many(): int {
+    val lines = array<Thread<int>>()
+    for (index in 0 until 20) lines.append(thread { waiter() })
+    waitFor(0, 20)
+    val region = __ablaRuntimePlatformRegionBegin()
+    block(64)
+    __ablaRuntimePlatformRegionEnd(region)
+    val kept = keeps()
+    add(1, 1)
+    for (line in move(lines)) await line
+    if (!kept && __ablaRuntimeHostRegionReserved == 0) 42 else 1
+}
+
+private fun paceWork(seed: int): int {
+    var bad = 0
+    for (round in 0 until 20000) {
+        var kept = ""
+        bad += region {
+            val made = textOf(seed + round)
+            kept = memoryPromoteString(made + made)
+            if (made == textOf(seed + round)) 0 else 1
+        }
+        if (kept != textOf(seed + round) + textOf(seed + round)) bad += 1
+        val list: array<int> = []
+        for (index in 0 until 200) list.append(index)
+        bad += list.size - 200
+    }
+    bad
+}
+
+private trusted fun pace(threads: int): int {
+    memorySetCollectionGrowth(1048576)
+    val before = memoryHeapStat(142)
+    val lines = array<Thread<int>>()
+    for (index in 1 until threads) lines.append(thread { paceWork(index * 100000) })
+    var bad = paceWork(0)
+    for (line in move(lines)) bad += await line
+    val collections = memoryHeapStat(14)
+    val allocated = memoryHeapStat(142) - before
+    println("pace bad $bad collections $collections live ${memoryLiveBytes()} allocated $allocated")
+    if (bad == 0 && collections >= 5 && memoryLiveBytes() < 40000000 && allocated > threads * 20000 * 1600) 42 else 1
+}
+
 trusted fun main: int {
     val what = processArgument(0)
     val threads = processArgument(1).parseInt() ?? 4
-    if (what == "limit") limit(threads) else if (what == "leave") leave() else if (what == "race") race() else if (what == "ends") ends(threads) else if (what == "fork") forks(threads) else churn(threads)
+    if (what == "limit") limit(threads) else if (what == "leave") leave() else if (what == "race") race() else if (what == "ends") ends(threads) else if (what == "keep") keep()
+        else if (what == "own") own() else if (what == "idle") idle(threads) else if (what == "many") many() else if (what == "pace") pace(threads) else if (what == "fork") forks(threads) else churn(threads)
 }

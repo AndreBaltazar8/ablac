@@ -1814,6 +1814,11 @@ trusted fun __ablaRuntimePlatformThreadUnregister(): void {
     if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostCacheRetire()
     if (__ablaRuntimeHostRegionLoad() != 0) __ablaRuntimeHostRegionsLeave(0)
     val cell = __ablaRuntimeHostRootFrameAddress()
+    if (ablaRuntimeLoadI64(cell + 32) != 0) {
+        val mutex = __ablaRuntimeHostHeapLock()
+        __ablaRuntimeHostRegionDropKept(cell)
+        __ablaRuntimeHostHeapUnlock(mutex)
+    }
     val stw = __ablaRuntimeHostStwAddress()
     __ablaRuntimeFutexLock(stw + 8)
     var at = stw + 16
@@ -3180,11 +3185,12 @@ val __ablaRuntimeHostRegionCachedPages: int = 32
 // between workers lets their push/pop sequences interleave and makes a valid
 // pop look corrupt. Resolve this address at each use so LLVM's local-exec TLS
 // model selects the calling thread's independent head cell. The thread's
-// region follows it, then its innermost recovery frame (a checked export's), then how many regions it has suspended.
+// region follows it, then its innermost recovery frame (a checked export's), then how many regions it has suspended,
+// then the region it keeps (__ablaRuntimeHostRegionKeep).
 @inline
 trusted fun __ablaRuntimeHostRootFrameAddress(): int =
     nativeThreadLocalBytes(
-        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     )
 
 /// Returns the current thread's root frame chain head.
@@ -3581,7 +3587,13 @@ private @inline trusted fun __ablaRuntimeHostRegionPlace(regionState: int, page:
 // region's words, but for 40, are its thread's.
 //
 // A region: 0 the one around it, 8 its page, 16 the bytes placed, 24 the bytes reserved and not used, 40 the bytes freed (a thread
-// that grows an array behind a Mutex can free another's block), 48 the next and 56 the previous region that reserved.
+// that grows an array behind a Mutex can free another's block), 48 the next and 56 the previous region that reserved, 72 the bytes
+// returned to word 24 after a use, and 80 how many of those the allocated count has (under the lock).
+//
+// Room is used again without the lock: what the region's thread frees or shortens in it returns to word 24, and so does all that
+// was placed when the region ends, if the thread keeps it (__ablaRuntimeHostRegionKeep). It stays counted as live, so the live bytes
+// don't grow and the pressure check is not late. The allocated count gets it when someone asks or it is taken back, used again or not:
+// never less than was allocated (__ablaRuntimeHostRegionCountReused).
 val __ablaRuntimeHostRegionBytes: int = 128
 // What a region reserves at once. More than four threads share what four would have: all of it counts as live, and must stay
 // small beside the collector's 8 MB floor.
@@ -3599,8 +3611,84 @@ private val __ablaRuntimeHostRegionReserveBytes: int = 65536
     __ablaRuntimeHostRegionPlace(region, page, offset, size)
 }
 
+// The most that a region has reserved once room returned to it without the lock, and so the most that a kept one has. Enough for a
+// buffer of 82 KB that a request fills in part and shortens, as a JSON reply does, beside what a region reserves.
+private val __ablaRuntimeHostRegionKeptBytes: int = 196608
+// The most threads running for each to keep a region: its page, a megabyte, stays with it.
+private val __ablaRuntimeHostRegionKeepers: int = 16
+
+/// Whether the block at `address` is in `region`, the calling thread's active one, and what it gives up may return to the
+/// region's reserve without the lock. Not for a region around it, nor for one of another thread, reached through a Mutex: those
+/// blocks take the lock, and so do `bytes` that would leave the region with too much reserved. The caller owns the block, so its
+/// header doesn't change meanwhile.
+@inline trusted fun __ablaRuntimeHostRegionOwn(region: int, address: int, bytes: int): bool =
+    region != 0 && __ablaRuntimeHostHeapMutex != 0 && (ablaRuntimeLoadI64(address - 8) & 63) == 63 &&
+        ablaRuntimeLoadI64(address - 24) == region && ablaRuntimeLoadI64(region + 32) != 0 && !__ablaRuntimeHostRegionReserveOff &&
+        ablaRuntimeAtomicLoadI64(region + 24) + bytes <= __ablaRuntimeHostRegionKeptBytes
+
+/// Returns `bytes` that the calling thread placed in its region to the region's reserve.
+@inline trusted fun __ablaRuntimeHostRegionReturn(region: int, bytes: int): void {
+    ablaRuntimeAtomicStoreI64(region + 72, ablaRuntimeAtomicLoadI64(region + 72) + bytes)
+    ablaRuntimeAtomicFetchAddI64(region + 24, bytes)
+    return
+}
+
+/// Ends the calling thread's region without the lock and keeps it, with its page and what it had counted as live, for the next one
+/// the thread begins. False, changing nothing, for any that is not ordinary: one with several pages or a large one, one that
+/// suspended or never reserved, one with blocks that another thread freed, a second one, or with many threads running.
+trusted fun __ablaRuntimeHostRegionKeep(region: int): bool {
+    val cell = __ablaRuntimeHostRootFrameAddress()
+    if (region == 0 || ablaRuntimeLoadI64(cell + 8) != region || ablaRuntimeLoadI64(cell + 32) != 0 ||
+        ablaRuntimeLoadI64(region + 32) == 0 || ablaRuntimeAtomicLoadI64(region + 40) != 0 ||
+        __ablaRuntimeHostRegionReserveOff || __ablaRuntimeHostActiveThreads > __ablaRuntimeHostRegionKeepers) return false
+    val page = ablaRuntimeLoadI64(region + 8)
+    val placed = ablaRuntimeLoadI64(region + 16)
+    if (page == 0 || ablaRuntimeLoadI64(page) != 0 || ablaRuntimeLoadI64(page + 8) != __ablaRuntimeHostRegionPageBytes ||
+        ablaRuntimeAtomicLoadI64(region + 24) + placed > __ablaRuntimeHostRegionKeptBytes) return false
+    ablaRuntimeStoreI64(page + 16, 0)
+    ablaRuntimeStoreI64(region + 16, 0)
+    ablaRuntimeStoreI64(cell + 8, ablaRuntimeLoadI64(region))
+    ablaRuntimeStoreI64(region, 0)
+    ablaRuntimeStoreI64(cell + 32, region)
+    __ablaRuntimeHostRegionReturn(region, placed)
+    true
+}
+
+/// Gives back the region that the thread whose root cell is at `cell` keeps, with its page. The caller holds the heap lock, and
+/// the thread is the calling one or stopped.
+@noinline
+trusted fun __ablaRuntimeHostRegionDropKept(cell: int): void {
+    val region = ablaRuntimeLoadI64(cell + 32)
+    if (region == 0) return
+    ablaRuntimeStoreI64(cell + 32, 0)
+    __ablaRuntimeHostRegionReserveEnd(region)
+    __ablaRuntimeHostRegionPagesRelease(ablaRuntimeLoadI64(region + 8))
+    __ablaRuntimeHostRegionDescriptorRelease(region)
+}
+
+/// The same for every thread, while all of them are stopped (a collection, a freeze). The caller holds the heap lock.
+trusted fun __ablaRuntimeHostRegionDropAllKept(): void {
+    val me = __ablaRuntimeHostRootFrameAddress()
+    __ablaRuntimeHostRegionDropKept(me)
+    if (!__ablaRuntimePlatformThreadsEnabled()) return
+    var other = ablaRuntimeLoadI64(__ablaRuntimeHostStwAddress() + 16)
+    while (other != 0) {
+        val cell = ablaRuntimeLoadI64(other + 8)
+        if (cell != me) __ablaRuntimeHostRegionDropKept(cell)
+        other = ablaRuntimeLoadI64(other)
+    }
+}
+
+/// Adds to the allocated count what `region` returned to its reserve since it was last asked. The caller holds the heap lock.
+trusted fun __ablaRuntimeHostRegionCountReused(region: int): void {
+    val reused = ablaRuntimeAtomicLoadI64(region + 72)
+    __ablaRuntimeHostCountAllocated(reused - ablaRuntimeLoadI64(region + 80))
+    ablaRuntimeStoreI64(region + 80, reused)
+}
+
 /// Takes back what `region` has reserved and not used. The caller holds the heap lock.
 trusted fun __ablaRuntimeHostRegionTakeBack(region: int): void {
+    __ablaRuntimeHostRegionCountReused(region)
     var left = ablaRuntimeAtomicLoadI64(region + 24)
     while (left != 0) {
         val seen = ablaRuntimeAtomicCompareExchangeI64(region + 24, left, 0)
@@ -4029,6 +4117,14 @@ trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {
 
 /// Frees a tracked allocation under the runtime heap lock.
 trusted fun __ablaRuntimePlatformFree(address: int): void {
+    val region = __ablaRuntimeHostRegionLoad()
+    if (region != 0 && address != 0 && __ablaRuntimeHostRegionOwn(region, address, ablaRuntimeLoadI64(address - 16))) {
+        val size = ablaRuntimeLoadI64(address - 16)
+        ablaRuntimeStoreI64(address - 16, 0)
+        ablaRuntimeStoreI64(region + 16, ablaRuntimeLoadI64(region + 16) - size)
+        __ablaRuntimeHostRegionReturn(region, size)
+        return
+    }
     if (__ablaRuntimeHostCachePlatform() && address != 0 && ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress()) != 0 &&
         __ablaRuntimeHostCacheRelabel(address, true, 0)) return
     val mutex = __ablaRuntimeHostHeapLock()
@@ -4185,13 +4281,15 @@ trusted fun __ablaRuntimeHostQuarantine(address: int): void {
     __ablaRuntimeHostHeapUnlock(mutex)
 }
 
-/// Takes back what the calling thread's regions have reserved, so that the counts are exact for it. Another thread's open region
-/// may still count up to 64 KB that it has not used.
+/// Takes back what the calling thread's regions, the kept one too, have reserved, so that the counts are exact for it. Another
+/// thread's may still count up to 192 KB that it has not used, for each region open or kept.
 @noinline
 trusted fun __ablaRuntimeHostRegionSettle(): void {
     var region = __ablaRuntimeHostRegionLoad()
-    if (region == 0 || __ablaRuntimeHostHeapMutex == 0) return
+    val kept = ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress() + 32)
+    if ((region | kept) == 0 || __ablaRuntimeHostHeapMutex == 0) return
     val mutex = __ablaRuntimeHostHeapLock()
+    if (kept != 0) __ablaRuntimeHostRegionTakeBack(kept)
     while (region != 0) {
         __ablaRuntimeHostRegionTakeBack(region)
         region = ablaRuntimeLoadI64(region)
@@ -4222,6 +4320,13 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
         __ablaRuntimeHostRegionSettle()
         val mutex = __ablaRuntimeHostHeapLock()
         if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkEnabled && which <= 142) __ablaRuntimeHostCacheSealAll()
+        if (which == 142) {
+            var region = __ablaRuntimeHostRegionReserved
+            while (region != 0) {
+                __ablaRuntimeHostRegionCountReused(region)
+                region = ablaRuntimeLoadI64(region + 48)
+            }
+        }
         val result = if (which == 141) __ablaRuntimeHostLiveBytes
             else if (which == 142) ablaRuntimeAtomicLoadI64(__ablaRuntimeHostPollBlock + 40)
             else if (which == 143) __ablaRuntimeHostLazyDrains
@@ -4505,6 +4610,8 @@ trusted fun __ablaRuntimePlatformMemorySetLayout(
     layout: int
 ): void {
     if (address == 0 || layout < 0 || layout >= 16) ablaRuntimeTrap()
+    // A region's block has no layout to change, and stays one until its region ends.
+    if ((ablaRuntimeLoadI64(address - 8) & 63) == 63) return
     if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheRelabel(address, false, layout)) return
     val mutex = __ablaRuntimeHostHeapLock()
     val packed = ablaRuntimeLoadI64(address - 8)
@@ -6250,6 +6357,7 @@ trusted fun __ablaRuntimePlatformMemoryCollectMode(mode: int): int {
     if (stopped == 0) return 0
     val mutex = __ablaRuntimeHostHeapLock()
     if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkEnabled) __ablaRuntimeHostCacheSealAll()
+    __ablaRuntimeHostRegionDropAllKept()
     // The last collection's lazy sweep ends before this one reads the registry.
     if (__ablaRuntimeHostGcTrace && __ablaRuntimeHostLazyEnd != 0) {
         __ablaRuntimeHostStwTrace("gc: lazy sweep unfinished, slots left ", 38, __ablaRuntimeHostLazyEnd - __ablaRuntimeHostLazyCursor, "\n", 1)
@@ -6434,6 +6542,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollectMode(mode: int): int {
     if (stopped == 0) return 0
     val mutex = __ablaRuntimeHostHeapLock()
     if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkEnabled) __ablaRuntimeHostCacheSealAll()
+    __ablaRuntimeHostRegionDropAllKept()
     // The last collection's lazy sweep ends before this one reads the registry.
     if (__ablaRuntimeHostGcTrace && __ablaRuntimeHostLazyEnd != 0) {
         __ablaRuntimeHostStwTrace("gc: lazy sweep unfinished, slots left ", 38, __ablaRuntimeHostLazyEnd - __ablaRuntimeHostLazyCursor, "\n", 1)
@@ -7498,6 +7607,14 @@ trusted fun __ablaRuntimeHostPressureCollect(): int {
 
 /// Opens an allocation region and returns its descriptor address.
 trusted fun __ablaRuntimePlatformRegionBegin(): int {
+    val cell = __ablaRuntimeHostRootFrameAddress()
+    val kept = ablaRuntimeLoadI64(cell + 32)
+    if (kept != 0) {
+        ablaRuntimeStoreI64(cell + 32, 0)
+        ablaRuntimeStoreI64(kept, ablaRuntimeLoadI64(cell + 8))
+        ablaRuntimeStoreI64(cell + 8, kept)
+        return kept
+    }
     val mutex = __ablaRuntimeHostHeapLock()
     var regionAddress: int = __ablaRuntimeHostRegionCache
     if (regionAddress != 0) {
@@ -7514,13 +7631,27 @@ trusted fun __ablaRuntimePlatformRegionBegin(): int {
     ablaRuntimeStoreI64(regionAddress + 24, 0)
     ablaRuntimeStoreI64(regionAddress + 32, 0)
     ablaRuntimeStoreI64(regionAddress + 40, 0)
+    ablaRuntimeStoreI64(regionAddress + 72, 0)
+    ablaRuntimeStoreI64(regionAddress + 80, 0)
     __ablaRuntimeHostRegionStore(regionAddress)
     __ablaRuntimeHostHeapUnlock(mutex)
     regionAddress
 }
 
+/// Puts a region's descriptor away for the next one, or frees it. The caller holds the heap lock.
+trusted fun __ablaRuntimeHostRegionDescriptorRelease(regionAddress: int): void {
+    if (__ablaRuntimeHostRegionCacheCount <
+        __ablaRuntimeHostRegionCachedDescriptors) {
+        ablaRuntimeStoreI64(regionAddress, __ablaRuntimeHostRegionCache)
+        __ablaRuntimeHostRegionCache = regionAddress
+        __ablaRuntimeHostRegionCacheCount =
+            __ablaRuntimeHostRegionCacheCount + 1
+    } else __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(regionAddress))
+}
+
 /// Releases the region's pages and restores the enclosing region.
 trusted fun __ablaRuntimePlatformRegionEnd(regionAddress: int): void {
+    if (__ablaRuntimeHostHeapMutex != 0 && __ablaRuntimeHostRegionKeep(regionAddress)) return
     val mutex = __ablaRuntimeHostHeapLock()
     if (regionAddress == 0 ||
         regionAddress != __ablaRuntimeHostRegionLoad()) ablaRuntimeTrap()
@@ -7533,13 +7664,7 @@ trusted fun __ablaRuntimePlatformRegionEnd(regionAddress: int): void {
     __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes - live
     __ablaRuntimeHostRegionPagesRelease(pages)
     __ablaRuntimeHostRegionStore(parent)
-    if (__ablaRuntimeHostRegionCacheCount <
-        __ablaRuntimeHostRegionCachedDescriptors) {
-        ablaRuntimeStoreI64(regionAddress, __ablaRuntimeHostRegionCache)
-        __ablaRuntimeHostRegionCache = regionAddress
-        __ablaRuntimeHostRegionCacheCount =
-            __ablaRuntimeHostRegionCacheCount + 1
-    } else __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(regionAddress))
+    __ablaRuntimeHostRegionDescriptorRelease(regionAddress)
     __ablaRuntimeHostHeapUnlock(mutex)
 }
 
@@ -7551,24 +7676,28 @@ trusted fun __ablaRuntimePlatformRegionActive(): bool =
 /// region: the region's next block starts there. False, changing nothing, for any other block (an ordinary one, another
 /// region's, one with a block after it) or a `keep` outside 1 to its size. The caller owns the block and nobody else has its address.
 trusted fun __ablaRuntimePlatformRegionShrink(address: int, keep: int): bool {
-    val mutex = __ablaRuntimeHostHeapLock()
     val region = __ablaRuntimeHostRegionLoad()
+    // Most blocks that arrive here are not the region's: no lock for those.
+    if (region == 0 || (ablaRuntimeLoadI64(address - 8) & 63) != 63 || ablaRuntimeLoadI64(address - 24) != region) return false
+    val own = __ablaRuntimeHostRegionOwn(region, address, ablaRuntimeLoadI64(address - 16))
+    val mutex = if (own) 0 else __ablaRuntimeHostHeapLock()
     var shrunk = false
-    if (region != 0 && (ablaRuntimeLoadI64(address - 8) & 63) == 63 && ablaRuntimeLoadI64(address - 24) == region) {
-        val size = ablaRuntimeLoadI64(address - 16)
-        val page = ablaRuntimeLoadI64(region + 8)
-        // A region's own block implies a page; its end is where the page's next block would start, before rounding.
-        if (keep > 0 && keep <= size && address + size == page + 32 + ablaRuntimeLoadI64(page + 16)) {
-            val freed = size - keep
-            ablaRuntimeStoreI64(address - 16, keep)
-            ablaRuntimeStoreI64(page + 16, ablaRuntimeLoadI64(page + 16) - freed)
-            ablaRuntimeStoreI64(region + 16, ablaRuntimeLoadI64(region + 16) - freed)
+    val size = ablaRuntimeLoadI64(address - 16)
+    val page = ablaRuntimeLoadI64(region + 8)
+    // A region's own block implies a page; its end is where the page's next block would start, before rounding.
+    if (keep > 0 && keep <= size && address + size == page + 32 + ablaRuntimeLoadI64(page + 16)) {
+        val freed = size - keep
+        ablaRuntimeStoreI64(address - 16, keep)
+        ablaRuntimeStoreI64(page + 16, ablaRuntimeLoadI64(page + 16) - freed)
+        ablaRuntimeStoreI64(region + 16, ablaRuntimeLoadI64(region + 16) - freed)
+        if (own) __ablaRuntimeHostRegionReturn(region, freed)
+        else {
             __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes - freed
             __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - freed
-            shrunk = true
         }
+        shrunk = true
     }
-    __ablaRuntimeHostHeapUnlock(mutex)
+    if (!own) __ablaRuntimeHostHeapUnlock(mutex)
     shrunk
 }
 
