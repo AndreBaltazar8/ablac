@@ -61,6 +61,29 @@ expect overloaded 'error[E_SEMANTIC]: The default for parameter `n` of `rate` mu
 expect overloaded 'error[E_SEMANTIC]: `Box.size` must return `int`, but its result is `string`.'
 expect overloaded 'error[E_SEMANTIC]: `kept__i64` must return `int`, but its result is `string`.'
 
+cat >"$output_directory/result-ok.ab" <<'ABLA'
+import "abla/result"
+fun value(): Result<int> = ok(4)
+fun next(n: int): Result<int> = ok(n + 1)
+fun main {}
+ABLA
+cat >"$output_directory/own-ok.ab" <<'ABLA'
+fun ok(): int = 0
+fun main: int = ok(4)
+ABLA
+for example in result-ok own-ok; do
+    if "$compiler" check "$output_directory/$example.ab" >"$output_directory/$example.log" 2>&1; then
+        echo "semantic-help: $example accepted" >&2
+        exit 1
+    fi
+    expect "$example" 'error[E_SEMANTIC]: `ok` expects no arguments, but this call supplies 1.'
+done
+expect result-ok 'help: `ok()` is for `Result<void>`. To return a value, write `Ok(4)`.'
+expect result-ok 'help: `ok()` is for `Result<void>`. To return a value, write `Ok(n + 1)`.'
+absent own-ok 'Result<void>'
+sed 's/ = ok(/ = Ok(/' "$output_directory/result-ok.ab" >"$output_directory/result-fixed.ab"
+"$compiler" check "$output_directory/result-fixed.ab"
+
 # Generic fallbacks belong to their own error. A more specific spelling or import hint replaces them.
 cat >"$output_directory/fallback.ab" <<'ABLA'
 class Box<T>(val value: T)
