@@ -187,3 +187,57 @@ ABLA
 "$compiler" --emit-llvm "$output_directory/lambda-types.ab" > /dev/null 2> "$output_directory/lambda-types.err" || {
     echo "unknown type: declared lambda parameter types refused" >&2; cat "$output_directory/lambda-types.err" >&2; exit 1; }
 echo "unknown type: ${#fixtures[@]} refused signatures rejected once each, the known types build"
+
+# Renaming a class leaves bad annotations, not immutable fields or bad loans.
+cat > "$output_directory/rename.ab" <<'ABLA'
+class Lobby(var count: int)
+fun dec(var r: Room) {
+    val name = r.names.get(1) ?? return
+    r.count -= 1
+    val line = "left $name"
+}
+fun show(r: Room) { for (key in r.names.keys()) {} }
+fun main { var room = Lobby(0); dec(room); show(room) }
+ABLA
+check_rename() {
+    if "$compiler" "$@" check "$output_directory/rename.ab" >"$output_directory/rename.log" 2>&1; then
+        echo 'rename unexpectedly accepted' >&2; exit 1
+    fi
+    grep -Fq 'type.unknown:Room' "$output_directory/rename.log"
+}
+check_rename
+grep -Fq 'appears 2 times' "$output_directory/rename.log"
+[[ $(grep -c '^error\[' "$output_directory/rename.log") == 1 ]]
+check_rename --diagnostic-format=legacy
+for code in ownership.mutable-borrow-type:dec member.assign:Room.count member.immutable:Room.count string.interpolation:never for.source; do
+    grep -Fq "]: $code" "$output_directory/rename.log"
+done
+echo 'fun unrelated(r: Lobby) { val x = r.absent }' >> "$output_directory/rename.ab"
+check_rename
+grep -Fq 'member:Lobby.absent' "$output_directory/rename.log"
+
+# Check the RHS even when the owner of the field is unknown.
+cat > "$output_directory/rename.ab" <<'ABLA'
+class Lobby(var n: int)
+class Held(val room: Room)
+fun revive(): Room = Lobby(0)
+fun change(var r: Room) {
+    r.missing = missing()
+    val x: Lobby = r
+    val y = Held(Lobby(0))
+}
+fun main {}
+ABLA
+check_rename
+[[ $(grep -c '^error\[' "$output_directory/rename.log") == 2 ]]
+grep -Fq 'call.target:missing' "$output_directory/rename.log"
+
+# A genuine never expression still needs a sentence, not the record key.
+cat > "$output_directory/never.ab" <<'ABLA'
+import "abla/process/exit"
+fun stop(): never = panic("stop")
+fun main { val line = "left ${stop()}" }
+ABLA
+if "$compiler" check "$output_directory/never.ab" >"$output_directory/never.log" 2>&1; then exit 1; fi
+grep -Fq 'detail: string.interpolation:never' "$output_directory/never.log"
+grep -Fq ']: This expression does not produce a value' "$output_directory/never.log"

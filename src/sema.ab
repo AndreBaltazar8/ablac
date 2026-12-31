@@ -12719,6 +12719,7 @@ class BootstrapAnalyzer(
     var missingSignatureType: bool = false,
     // Only the final signature check reports unknown types. Probes and
     // other analyses must not inherit its reasons for omitting errors.
+    var signatureCounts: Map<string, int>? = null,
     var reportedSignatureTypes: BootstrapStringSet? = null,
     // The next effect denial can name a user call in a different file from its compile site.
     var pendingLocation: string = "",
@@ -14205,7 +14206,15 @@ class BootstrapAnalyzer(
             if (bootstrapMissingMember(base)) return true
             base = base.children[0]
         }
-        (base.kind == "identifier" || base.kind == "call") && this.failedLocal(this.visibleLocalIndex(base.text))
+        if (base.kind != "identifier" && base.kind != "call") return false
+        val index = this.visibleLocalIndex(base.text)
+        this.failedLocal(index) || (index >= 0 && this.missingSignature(this.locals[index].type))
+    }
+
+    fun failedOperand(expr: BootstrapExpression): bool {
+        if (expr.kind != "identifier" || !(bootstrapCollectSentences || this.display != null)) return false
+        val local = this.visibleLocalIndex(expr.text)
+        local >= 0 && this.failedInferences.has(this.locals[local].identity)
     }
 
     fun varFlow(name: string): int = this.varFlowAt(this.visibleLocalIndex(name))
@@ -14978,6 +14987,47 @@ class BootstrapAnalyzer(
         if (reported.keys.size > 0) this.reportedSignatureTypes = reported
     }
 
+    // Only the human diagnostic pass recovers from a bad signature. Keep
+    // the original records and counts for legacy consumers.
+    fun missingSignature(type: string): bool {
+        if (this.reportedSignatureTypes == null || !(bootstrapCollectSentences || this.display != null)) return false
+        this.reportedUnknownReceiver(type) || this.reportedUnknownReceiver(this.firstUnknownTypeName(type))
+    }
+
+    // Count written annotations on the first failure, before specialization
+    // can multiply a single spelling into many copies.
+    fun signatureCount(name: string): int {
+        val known = this.signatureCounts
+        if (known != null) return known.get(name) ?? 0
+        val counts: Map<string, int> = Map()
+        for (d in this.suggestionSource) {
+            if (d.generatedNamespace != "" || d.sourceIdentity.contains("/stdlib/abla/")) continue
+            this.countSignature(d, counts)
+            for (method in d.methods) this.countSignature(method, counts)
+        }
+        this.signatureCounts = counts
+        counts.get(name) ?? 0
+    }
+
+    fun countSignature(d: BootstrapDeclaration, var counts: Map<string, int>) {
+        for (type in d.parameterTypes) this.countTypeWords(type, counts)
+        this.countTypeWords(d.resultType, counts)
+        this.countTypeWords(d.extensionOwner, counts)
+    }
+
+    fun countTypeWords(type: string, var counts: Map<string, int>) {
+        var i = 0
+        while (i < type.size) {
+            if (!bootstrapTypeWordByte(type[i])) { i += 1; continue }
+            val start = i
+            while (i < type.size && bootstrapTypeWordByte(type[i])) i += 1
+            if (start == 0 || type[start - 1] != 64) {
+                val word = type.slice(start, i)
+                counts.set(word, (counts.get(word) ?? 0) + 1)
+            }
+        }
+    }
+
     fun reportedUnknownReceiver(receiver: string): bool {
         val reported = this.reportedSignatureTypes ?? return false
         reported.contains(receiver)
@@ -15107,7 +15157,9 @@ class BootstrapAnalyzer(
             else -> "Check the spelling or import the module that declares this type."
         }
         val at = if (written) this.placeWrittenType(name, begin, end) else begin
-        this.headline("No type called `$name` is visible here.", bootstrapSemanticHelp("type.unknown:$name"), help)
+        val count = if (!written && (bootstrapCollectSentences || this.display != null)) this.signatureCount(name) else 0
+        this.headline("No type called `$name` is visible here.", bootstrapSemanticHelp("type.unknown:$name"),
+            if (count > 1) "The name appears $count times in declarations. $help" else help)
         this.failAtOffset("type.unknown:$name", at)
     }
 
@@ -18565,7 +18617,7 @@ class BootstrapAnalyzer(
             if (bootstrapIsFunctionType(actual) && !bootstrapIsMutableFunctionType(actual) &&
                 !bootstrapIsOnceFunctionType(actual)) valid = true
         }
-        if (!valid) {
+        if (!valid && !this.missingSignature(expected)) {
             // A buffer fallback is already refused as a mutable receiver.
             // Explain the insertion here instead of adding a second warning.
             if (expected == "ByteBuffer" && context.startsWith("receiver.ByteBuffer.") &&
@@ -21758,7 +21810,7 @@ class BootstrapAnalyzer(
                     if (parameter < declaration.parameterKinds.size &&
                         declaration.parameterKinds[parameter] == "var") {
                         parameterKind = "mutable.parameter"
-                        if (!this.typeIsBorrowTracked(parameterType)) {
+                        if (!this.typeIsBorrowTracked(parameterType) && !this.missingSignature(parameterType)) {
                             this.fail("ownership.mutable-borrow-type:${declaration.name}")
                         }
                         if (parameter < declaration.parameterDefaults.size &&
@@ -21872,7 +21924,7 @@ class BootstrapAnalyzer(
                         bootstrapNormalizeType(declaration.resultType),
                         actual,
                         declaration.expression
-                    )) {
+                    ) && !this.missingSignature(this.currentResultType) && !this.missingSignature(actual)) {
                     val defaultPrefix = bootstrapExtensionFieldDefaultName("")
                     val written = this.writtenFunctionName(declaration)
                     var binding = -1
@@ -22005,7 +22057,7 @@ class BootstrapAnalyzer(
                     if (parameter < method.parameterKinds.size &&
                         method.parameterKinds[parameter] == "var") {
                         parameterKind = "mutable.parameter"
-                        if (!this.typeIsBorrowTracked(parameterType)) {
+                        if (!this.typeIsBorrowTracked(parameterType) && !this.missingSignature(parameterType)) {
                             this.fail("ownership.mutable-borrow-type:${owner.name}.${method.name}")
                         }
                         if (parameter < method.parameterDefaults.size &&
@@ -22128,7 +22180,7 @@ class BootstrapAnalyzer(
                         bootstrapNormalizeType(method.resultType),
                         actual,
                         method.expression
-                    )) {
+                    ) && !this.missingSignature(this.currentResultType) && !this.missingSignature(actual)) {
                     val result = if (actual == "void") "this body gives no value" else "its result is `${bootstrapShownCodeType(actual)}`"
                     if (bootstrapIsBorrowType(this.currentResultType))
                         this.headline(bootstrapBorrowResultSentence("`${this.writtenFunctionName(method)}`", this.currentResultType, this.currentBorrowResultSource))
@@ -22391,7 +22443,7 @@ class BootstrapAnalyzer(
                     if (!this.typesOrUpcast(
                         declaredType,
                         inferredType
-                    )) {
+                    ) && !this.missingSignature(declaredType) && !this.missingSignature(inferredType)) {
                         if (!bootstrapDiagnosticTypeUnavailable(declaredType) && !bootstrapDiagnosticTypeUnavailable(inferredType))
                             this.headline("`${declaration.name}` is declared as `${bootstrapShownCodeType(declaredType)}`, but its initial value is `${bootstrapShownCodeType(inferredType)}`.")
                         this.fail("global.type:${declaration.name}")
@@ -22865,7 +22917,9 @@ fun bootstrapInferStringTemplate(
         if (!float && !integer && !wide && partType != "string" &&
             partType != "bool" && partType != "null" &&
             partType != "any" && partType != "opaque" &&
-            !(partType == "unknown" && analyzer.errors > 0)) {
+            !(partType == "unknown" && analyzer.errors > 0) &&
+            !(partType == "never" && analyzer.failedOperand(expression.children[part])) &&
+            !analyzer.missingSignature(partType)) {
             // A class has no text of its own in a template: say the two ways (its fields, or a `text()` the class's author writes).
             if (analyzer.findKind(partType) == "class") {
                 bootstrapPendingTypedHelp = "a class has no text in a template unless it implements `Text` (`import \"abla/text/render\"`, then `class $partType(...) : Text` with a `fun text(): string`): or interpolate one of its fields"
@@ -23766,7 +23820,7 @@ fun bootstrapInferCallValue(
         analyzer.contextualizeLambdaParameters(expression.children[argument], expected)
         analyzer.contextualizeArrayLiteral(expression.children[argument], expected)
         val actual = if (analyzer.hasVarFlows) analyzer.inferArgument(expression.children[argument], expected) else analyzer.infer(expression.children[argument])
-        if (!analyzer.typesOrUpcast(expected, actual)) {
+        if (!analyzer.typesOrUpcast(expected, actual) && !analyzer.missingSignature(expected) && !analyzer.missingSignature(actual)) {
             bootstrapPendingTypedHelp = bootstrapArgumentHelp("value", expected, actual)
             analyzer.argumentSentence(expression.children[argument], "value", argument, expected, actual, true)
             analyzer
@@ -24474,6 +24528,7 @@ fun bootstrapInferCall(
                 expression.children[argument]
             ) &&
                 !analyzer.upcastsToInterface(expected, actual) &&
+                !analyzer.missingSignature(expected) && !analyzer.missingSignature(actual) &&
                 !(!localCallable && expected == "string" && expression.children.size == 1 &&
                     bootstrapPrintArgument(analyzer, expression, actual))) {
                 // The detail keeps the instance's name (`call<string>`); the sentence shows the function as it was written.
@@ -24820,6 +24875,7 @@ fun bootstrapDefaultArgumentSite(var analyzer: BootstrapAnalyzer, call: Bootstra
 @noinline
 fun bootstrapConstructorArgumentError(var analyzer: BootstrapAnalyzer, call: BootstrapExpression,
     declaration: BootstrapDeclaration, parameter: int, expected: string, actual: string): void {
+    if (analyzer.missingSignature(expected) || analyzer.missingSignature(actual)) return
     val argument = call.children[parameter]
     val value = bootstrapArgumentValue(argument)
     val site = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
@@ -25839,7 +25895,8 @@ fun bootstrapInferMemberCall(
                 actual,
                 expression.children[argument]
             ) &&
-                !analyzer.upcastsToInterface(expected, actual)) {
+                !analyzer.upcastsToInterface(expected, actual) &&
+                !analyzer.missingSignature(expected) && !analyzer.missingSignature(actual)) {
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
                     bootstrapCallLambdaHelp(analyzer.currentBody, expression, argument, expected) ?? ""
                 val fallback = bootstrapPendingTypedHelp == ""
@@ -26022,6 +26079,7 @@ fun bootstrapInferMemberAssign(
             analyzer.fail("logical.assignment.bool:${expression.text}@${expression.begin}")
         "bool"
     } else analyzer.infer(rhs)
+    if (analyzer.missingSignature(receiver)) return actual
     // One that can't be made is reported once: it becomes its value alone.
     if (delegated != "") {
         var action = "assign"
@@ -29023,7 +29081,8 @@ fun bootstrapInferLocal(
             } else {
                 type = declaredType
                 if (hasInitializer &&
-                    !analyzer.typesCompatible(type, initializerType)) {
+                    !analyzer.typesCompatible(type, initializerType) &&
+                    !analyzer.missingSignature(type) && !analyzer.missingSignature(initializerType)) {
                     if (initializerType != "unknown") {
                         bootstrapPendingTypedHelp = bootstrapLambdaArityHelp(expression.children[0], type) ??
                             bootstrapTypedMismatchHelp(expression.text, type, initializerType, "initializer")
