@@ -3182,6 +3182,48 @@ private fun bootstrapLlvmRowDominates(function: BootstrapIrFunction, index: int,
     true
 }
 
+// Specialize __ablaRuntimeStringEqualBool for a nonempty right literal.
+// The other string may still be a rope. Only load a rope header on that arm.
+private fun bootstrapLlvmMatchLiteral(
+    backend: BootstrapLlvmBackend, fn: i64*, compare: i64*, source: i64*,
+    literal: i64*, count: int
+): i64* {
+    val builder = backend.builder
+    val payload = bootstrapLlvmSnapshotPayload(backend, source)
+    val data = LLVMBuildExtractValue(builder, payload, 0, "string.direct")
+    val extra = LLVMBuildExtractValue(builder, payload, 1, "string.extra")
+    val zero = LLVMConstNull(backend.i64Type)
+    val indirect = LLVMBuildAnd(builder,
+        LLVMBuildICmp(builder, llvmIntEqual(), data, zero, ""),
+        LLVMBuildICmp(builder, llvmIntNotEqual(), extra, zero, ""), "")
+    val plain = LLVMGetInsertBlock(builder)
+    val rope = LLVMAppendBasicBlockInContext(backend.context, fn, "string.rope")
+    val checkSize = LLVMAppendBasicBlockInContext(backend.context, fn, "string.size")
+    val bytes = LLVMAppendBasicBlockInContext(backend.context, fn, "string.bytes")
+    val done = LLVMAppendBasicBlockInContext(backend.context, fn, "string.equal.done")
+    LLVMBuildCondBr(builder, indirect, rope, checkSize)
+    LLVMPositionBuilderAtEnd(builder, rope)
+    val header = LLVMBuildIntToPtr(builder, extra, backend.pointerType, "")
+    val ropeLength = LLVMBuildLoad2(builder, backend.i64Type, header, "")
+    LLVMSetAlignment(ropeLength, 4)
+    LLVMBuildBr(builder, checkSize)
+    LLVMPositionBuilderAtEnd(builder, checkSize)
+    val length = LLVMBuildPhi(builder, backend.i64Type, "")
+    bootstrapLlvmAddPhiIncoming(length, extra, plain)
+    bootstrapLlvmAddPhiIncoming(length, ropeLength, rope)
+    val size = LLVMConstInt(backend.i64Type, count, 0)
+    LLVMBuildCondBr(builder, LLVMBuildICmp(builder, llvmIntEqual(), length, size, ""), bytes, done)
+    LLVMPositionBuilderAtEnd(builder, bytes)
+    val same = bootstrapLlvmCall(backend, compare,
+        [data, extra, LLVMConstPtrToInt(literal, backend.i64Type), size, size], "", false, [])
+    LLVMBuildBr(builder, done)
+    LLVMPositionBuilderAtEnd(builder, done)
+    val result = LLVMBuildPhi(builder, backend.i1Type, "string.literal.equal")
+    bootstrapLlvmAddPhiIncoming(result, LLVMConstNull(backend.i1Type), checkSize)
+    bootstrapLlvmAddPhiIncoming(result, same, bytes)
+    result
+}
+
 fun bootstrapLlvmEmitScalarOperation(
     backend: BootstrapLlvmBackend,
     llvmFunction: i64*,
@@ -9751,12 +9793,15 @@ fun bootstrapLlvmEmitFunction(
             } else if (instruction.result < tables.elided.size &&
                 tables.elided[instruction.result]) {
                 tables.strings[instruction.result] = pointer
-            } else bootstrapLlvmCallNamed(
-                backend, "abla_string_static",
-                [storage.values[instruction.result], pointer,
-                 LLVMConstInt(backend.i64Type, literal.size, 0)],
-                "", true, [false, false, false]
-            )
+            } else {
+                if (instruction.result < tables.strings.size) tables.strings[instruction.result] = pointer
+                bootstrapLlvmCallNamed(
+                    backend, "abla_string_static",
+                    [storage.values[instruction.result], pointer,
+                     LLVMConstInt(backend.i64Type, literal.size, 0)],
+                    "", true, [false, false, false]
+                )
+            }
         }
         if (reachable && ((opcodeHead == 99 && opcode == "const.null") ||
                           (opcodeHead == 99 && opcode == "const.void"))) {
@@ -10302,7 +10347,29 @@ fun bootstrapLlvmEmitFunction(
             )
         }
         var scalarOperation = false
-        if (reachable) scalarOperation = bootstrapLlvmEmitScalarOperation(
+        if (reachable && opcodeHead == 115 && opcode == "string.equal" &&
+            instructionIndex > 0 && bootstrapLlvmDetectReleaseOptimizations &&
+            !runtimeImplementation && !debug.variables &&
+            instruction.result >= 0 && storage.valueTypes[instruction.result] == "bool" &&
+            instruction.right >= 0 && instruction.right < tables.producer.size &&
+            tables.producer[instruction.right] == instructionIndex - 1 &&
+            !pointerIsNull(tables.strings[instruction.right])) {
+            val literal = function.instructions[instructionIndex - 1]
+            if (literal.opcode == "const.string" && literal.text.size > 0) {
+                val id = functionIndex.find("__ablaRuntimeStringBytesEqual")
+                if (id >= 0) {
+                    val target = LLVMGetNamedFunction(backend.module,
+                        bootstrapLlvmDirectFunctionSymbol(identities.symbols[id]))
+                    if (!pointerIsNull(target)) {
+                        val same = bootstrapLlvmMatchLiteral(backend, llvmFunction, target,
+                            storage.values[instruction.left], tables.strings[instruction.right], literal.text.size)
+                        bootstrapLlvmSetNativeValue(backend, storage, instruction.result, same)
+                        scalarOperation = true
+                    }
+                }
+            }
+        }
+        if (reachable && !scalarOperation) scalarOperation = bootstrapLlvmEmitScalarOperation(
             backend, llvmFunction, storage, debug, instruction
         )
         if (scalarOperation) matched = true
