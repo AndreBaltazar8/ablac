@@ -43,3 +43,6 @@ rejected('array-import', 'import "./refactor-sibling.ab"\nfun first(xs: array<st
 
 rejected('map', 'fun collect() {\n    val rows: Map<int, string> = Map()\n    rows.append("item")\n    for (row in rows) {}\n}',
     ['Use `.set(key, value)`', 'Loop over `.values()`']);
+
+rejected('inner', 'fun <T> encode(x: T): int = 0\nfun runPage(): int = encode(OldPage(1))',
+    ['Check the call to `OldPage` first', 'generic.cannot-infer:encode:T']);
