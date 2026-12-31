@@ -44,7 +44,7 @@ private @inline @runtimeImplementation trusted fun hostCacheGrantShare(full: int
 }
 // A thread's record: 0 the next one, 8 the bytes and 16 the blocks in open batches. The grant: 64 its bytes (0: none), of which
 // 32 are left for new batches, and 40 blocks; 24 its bytes and 56 its blocks that are not counted live yet; 48 the bytes
-// handed out since it began. The banks follow.
+// handed out since it began. 72 the bytes in its open batches of runs. The banks follow.
 private val hostCacheRecordBytes: int = 80
 
 private @inline @runtimeImplementation trusted fun hostCacheOwnerCell(): int =
@@ -274,7 +274,7 @@ private @runtimeImplementation trusted fun hostCacheSealOwner(owner: int): void 
     val mutex = __ablaRuntimeHostHeapLock()
     var each = 0
     while (each < hostCacheKinds) {
-        hostRunClose(hostCacheBank(owner, each))
+        hostRunClose(owner, hostCacheBank(owner, each))
         each = each + 1
     }
     hostCacheSealOwner(owner)
@@ -487,10 +487,10 @@ private @runtimeImplementation trusted fun hostReadyTake(bank: int, total: int, 
     val count = hostCacheKeyCount(key)
     val start = hostCacheBatch - count
     val bank = hostCacheBank(owner, if (fixed >= 0) fixed else hostCacheFind(owner, key))
-    hostRunClose(bank)
+    hostRunClose(owner, bank)
     hostCacheSeal(owner, bank)
     ablaRuntimeStoreI64(bank + 16, key)
-    if (size <= hostRunLargest && hostRunsOn() && hostRunRoom(hostRunStride(size))) {
+    if (size <= hostRunLargest && hostRunsOn() && hostRunFits(owner, size) && hostRunRoom(hostRunStride(size))) {
         val opened = hostRunOpen(owner, bank, hostRunStride(size), layout)
         __ablaRuntimeHostHeapUnlock(mutex)
         return if (opened) hostRunTake(bank, size, layout) else 0
@@ -662,7 +662,7 @@ private trusted fun hostRunPush(record: int, stride: int): void {
 
 // Closes the batch of a run that `bank` has open, if any: the places it has not issued are free again. By its own thread, with the
 // heap lock.
-private trusted fun hostRunClose(bank: int): void {
+private trusted fun hostRunClose(owner: int, bank: int): void {
     val record = hostRunBank(bank)
     if (record == 0) return
     val stride = ablaRuntimeLoadI64(bank + 40)
@@ -676,6 +676,7 @@ private trusted fun hostRunClose(bank: int): void {
     }
     ablaRuntimeStoreI64(record + 40, 0)
     ablaRuntimeStoreI64(bank + 8, 0)
+    ablaRuntimeStoreI64(owner + 72, ablaRuntimeLoadI64(owner + 72) - (stride - 16) * 32)
     // Fewer are not worth a refill: the next sweep lists it when it has more.
     if (hostRunCount(ablaRuntimeLoadI64(record + 56) & ~ablaRuntimeAtomicLoadI64(record)) >= 8) hostRunPush(record, stride)
 }
@@ -759,7 +760,52 @@ private trusted fun hostRunOpen(owner: int, bank: int, stride: int, layout: int)
     ablaRuntimeStoreI64(owner + 48, ablaRuntimeLoadI64(owner + 48) + hostRunCount(free) * capacity)
     ablaRuntimeStoreI64(owner + 8, ablaRuntimeLoadI64(owner + 8) - capacity * 32)
     ablaRuntimeStoreI64(owner + 16, ablaRuntimeLoadI64(owner + 16) - 32)
+    ablaRuntimeStoreI64(owner + 72, ablaRuntimeLoadI64(owner + 72) + capacity * 32)
     true
+}
+
+// Whether the thread may open a batch of a run for blocks of `size`. All of it counts as live from then on, used or not, so a
+// thread holds only so much, and a limit that this is more than a sixteenth of has no runs.
+private trusted fun hostRunFits(owner: int, size: int): bool =
+    ablaRuntimeLoadI64(owner + 72) + (hostRunStride(size) - 16) * 32 <= hostCacheHeldLimit &&
+        __ablaRuntimePlatformMemoryLimit() / (16 * hostCacheHeldLimit) >= __ablaRuntimeHostActiveThreads
+
+/// Before a memory limit is reported as reached, or a lower one set: closes the calling thread's batches of runs, and no longer
+/// counts as live what was freed in any run since the last sweep. The caller holds the heap lock.
+///
+/// A forked child does the second part only. It opens no batch and never collects (its marker page is wiped), and the batches open
+/// at the fork, its own among them, may have been in the middle of a change: they stay as they are, all of their places live.
+@noinline trusted fun __ablaRuntimeHostRunsRecall(): void {
+    if (__ablaRuntimeHostRunTable == 0) return
+    val owner = ablaRuntimeLoadI64(hostCacheOwnerCell())
+    if (owner != 0 && !__ablaRuntimeHostForkNoCollect) {
+        var kind = 0
+        while (kind < hostCacheKinds) {
+            hostRunClose(owner, hostCacheBank(owner, kind))
+            kind = kind + 1
+        }
+    }
+    var run = 0
+    while (run < __ablaRuntimeHostRunCount) {
+        val info = __ablaRuntimeHostRunInfo + run * 32
+        val capacity = ablaRuntimeLoadI64(info) - 16
+        var batch = (ablaRuntimeLoadI64(info + 16) + 31) / 32
+        while (batch > 0) {
+            batch = batch - 1
+            val record = hostRunRecord(run, batch)
+            val counted = ablaRuntimeLoadI64(record + 48)
+            // Read before the charge of native buffers, which reads it again: one freed in between stays counted.
+            val freed = counted & ~ablaRuntimeAtomicLoadI64(record)
+            if (freed == 0) continue
+            hostRunNative(record, capacity)
+            ablaRuntimeStoreI64(record + 48, counted & ~freed)
+            __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - hostRunCount(freed) * capacity
+            __ablaRuntimeHostRunLive = __ablaRuntimeHostRunLive - hostRunCount(freed)
+        }
+        run = run + 1
+    }
+    // A child forked in the middle of such a change can have one batch counted in its record and not here.
+    if (__ablaRuntimeHostLiveBytes < 0) __ablaRuntimeHostLiveBytes = 0
 }
 
 /// Frees a block of a run, without the lock.
