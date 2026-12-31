@@ -1888,7 +1888,7 @@ trusted fun bootstrapDiscardOptimizedLocalNames(): void {
 
 // Mirrors llvmAotEmitObjectFileConfigured's balanced settings, with the module
 // the frontend already owns. It is disposed here after optimization/emission.
-trusted fun bootstrapEmitHeldBalancedObject(objectPath: string): int {
+trusted fun bootstrapEmitHeldBalancedObject(objectPath: string, places: BootstrapCodegenUnitPlaces, jobs: int): int {
     val nullPointer = nativeNullPointer()
     val module = bootstrapLlvmHeldModule
     var status = if (pointerIsNull(module)) 130 else llvmInitializeNativeTarget()
@@ -1917,7 +1917,16 @@ trusted fun bootstrapEmitHeldBalancedObject(objectPath: string): int {
         status = llvmConsumeError(LLVMRunPasses(module, llvmPassesBalanced(), machine, options),
             134)
     }
-    if (status == 0 && bootstrapCheckedEmit(machine, module, objectPath, 1,
+    // A native library requires the host linker. Keep the whole balanced
+    // pipeline, then emit the same four units used by medium fast builds.
+    if (status == 0 && jobs > 1 && bootstrapCodegenModuleSize(module, 20000) >= 20000) {
+        var noReport: BootstrapCtFailure? = null
+        val counts = bootstrapWriteCodegenUnits(module, objectPath, false, noReport, medium = true)
+        bootstrapDisposeHeldModule()
+        status = if (counts.size == 0) 145 else bootstrapRunCodegenUnits(
+            "native-elf-o1", nativeCString(triple), objectPath, places, counts, jobs
+        )
+    } else if (status == 0 && bootstrapCheckedEmit(machine, module, objectPath, 1,
         message.address) != 0) status = 135
     if (!pointerIsNull(options)) LLVMDisposePassBuilderOptions(options)
     if (!pointerIsNull(layout)) LLVMDisposeTargetData(layout)
@@ -2402,13 +2411,15 @@ trusted fun bootstrapEmitCodegenUnit(
     // 2 GB that static code's 32-bit addresses reach). No unit holds a thread-local: JITLink takes no TLS relocation,
     // and LLJIT emulates them, which no target machine made through the C API can.
     val jit = kind == "native-jit"
+    val balanced = kind == "native-elf-o1"
     if (status == 0) {
         val features = if (threaded) BOOTSTRAP_WASM_THREAD_FEATURES else ""
         machine = if (wasm) LLVMCreateTargetMachine(target.load(), triple, "", features, 0, 1, 0)
             else if (jit || kind == "native-run") LLVMCreateTargetMachine(target.load(), triple, llvmHostCpuName(), llvmHostCpuFeatures(), 2, 2, 0)
-            else LLVMCreateTargetMachine(target.load(), triple, "generic", llvmAotHostedFeatures(nativeCString(triple)), 0, 2, 0)
+            else LLVMCreateTargetMachine(target.load(), triple, "generic", llvmAotHostedFeatures(nativeCString(triple)),
+                if (balanced) 1 else 0, 2, 0)
         if (pointerIsNull(machine)) status = 166
-        else if (!wasm) LLVMSetTargetMachineGlobalISel(machine, 0)
+        else if (!wasm && !balanced) LLVMSetTargetMachineGlobalISel(machine, 0)
         if (status == 0 && kind == "native-run" && bootstrapRunMachine(module, machine) != 0) status = 166
     }
     if (status == 0) {
@@ -6586,12 +6597,13 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // A held object and the text fallback can have different section layouts.
     // Unit count/threshold also select one object versus an archive and its
     // layout, so changing either must not reuse the other configuration.
-    val mediumJobs = if (nativeUnits && target.name == "x86_64-linux" &&
+    val linkedBalanced = balancedHeldCandidate && nativeLibraries.size > 0
+    val mediumJobs = if ((nativeUnits || linkedBalanced) && target.name == "x86_64-linux" &&
         bootstrapHostTargetName() == target.name) bootstrapMediumJobs() else 1
     val mediumKey = if (mediumJobs > 1) "-medium4" else ""
     val unitMode = if (nativeUnits || inProcessCodegen)
         "-units${bootstrapCodegenUnitCount()}-min${bootstrapCodegenUnitMinimum()}$mediumKey" else "-single"
-    val nativeMode = if (balancedHeldCandidate) "-held-o1-single-v1" else if (nativeHeld) {
+    val nativeMode = if (balancedHeldCandidate) "-held-o1-v2$mediumKey" else if (nativeHeld) {
         "-held$unitMode"
     } else if (compilerBitcodeCandidate) "-release-bitcode" else ""
     val wasmMode = if (inProcessCodegen) "-wasm-held$unitMode"
@@ -7105,7 +7117,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                         "box-v3-$compilerImageSize-$compilerFirstHash-$compilerSecondHash-${llvmLibraryVersion()}"
                     )
                     status = if (balancedHeldCandidate)
-                        bootstrapEmitHeldBalancedObject(emittedObjectPath)
+                        bootstrapEmitHeldBalancedObject(emittedObjectPath, places, mediumJobs)
                         else if (inProcessCodegen)
                         bootstrapEmitHeldWasmObject(target.llvmTriple, emittedObjectPath, places)
                         else bootstrapEmitHeldNativeObject(
@@ -7675,7 +7687,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             // so named as it loads it plainly.)
             val linkedObject = if (ltoEligible && !linkLlvm) ltoObjectPath else objectPath
             if (nativeUnits && macTarget) link.argument("-Wl,-force_load,$objectPath")
-            else if (nativeUnits) {
+            else if (nativeUnits || (linkedBalanced && mediumJobs > 1 && nativeHeld)) {
                 link.argument("-Wl,--whole-archive")
                 link.argument(objectPath)
                 link.argument("-Wl,--no-whole-archive")

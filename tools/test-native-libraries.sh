@@ -150,6 +150,51 @@ AB
     grep -F 'abla_missing_probe' err | grep -F "$PWD" > /dev/null || { cat err >&2; exit 1; }
 )
 
+# A balanced run with a native dependency links the emitted units into a
+# host executable. Force the HTTP graph to remain reachable without binding.
+if [[ $host == Linux && $(uname -m) == x86_64 ]] &&
+    (( $(nproc) >= 3 )) && awk '/^MemAvailable:/ {ok = $2 >= 262144} END {exit !ok}' /proc/meminfo; then
+    (
+        cd "$output_directory"
+        export LIBRARY_PATH="$PWD${LIBRARY_PATH:+:$LIBRARY_PATH}"
+        export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
+        unset ABLA_CODEGEN_UNITS ABLA_CODEGEN_UNITS_MINIMUM ABLA_NATIVE_JOBS
+        export ABLA_CODEGEN_UNITS_TRACE=1
+        mkdir -p linked/src
+        cp "$fixture/abla.toml" linked/
+        {
+            echo 'import "abla/process/arguments"'
+            echo 'import "abla/io"'
+            sed 's/fun main: int/fun serve: int/' "$project_root/examples/event-http-server.ab"
+            cat <<'AB'
+noescape extern:"c" fun abla_native_probe(): i32
+fun main: int {
+    if (processArgumentCount() == 999) return serve()
+    println("value ${int(abla_native_probe())} ${processArgument(0)}")
+    0
+}
+AB
+        } >linked/src/main.ab
+        linked_run() {
+            ABLA_CODEGEN_JOBS=$1 "$compiler" run --cache-dir "$cache" --project linked -- demo >out 2>err ||
+                { cat err >&2; exit 1; }
+            grep -Fxq "$2 42 demo" out || { cat out err >&2; exit 1; }
+        }
+        cache=$(mktemp -d "$PWD/link-cache.XXXXXX")
+        trap 'rm -rf "$cache"' EXIT
+        linked_run 1 value
+        if grep -Fq '(native-elf-o1)' err; then echo 'split a serial host link' >&2; exit 1; fi
+        linked_run 2 value
+        grep -Fq '2 at once (native-elf-o1)' err || { cat err >&2; exit 1; }
+        linked_run 4 value
+        sed 's/println("value /println("edited /' linked/src/main.ab >edited
+        mv edited linked/src/main.ab
+        linked_run 4 edited
+        grep -Fq '(native-elf-o1)' err || { cat err >&2; exit 1; }
+    )
+fi
+
 # The Windows cross-link has no user import libraries. The same manifest
 # must work when the Windows entry never calls the declared library.
 if [[ $host == Linux ]]; then

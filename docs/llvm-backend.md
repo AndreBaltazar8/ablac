@@ -202,6 +202,9 @@ By default a module of at least 150,000 instructions uses eight code units
 plus the data unit. On x86-64 Linux, native `--fast` executables in the range
 80,000–149,999 use four code units if the CPU, memory and job limits allow
 at least two workers while leaving one CPU free. Otherwise they use one object.
+On the same host, a balanced `run` that links native libraries can also use
+four units under those resource limits. It splits after optimization when
+at least 20,000 instructions remain.
 These layouts have distinct cache keys. Within a layout, changing the number
 of workers leaves the object bytes unchanged. `ABLA_CODEGEN_JOBS` limits
 concurrency. An explicit `ABLA_CODEGEN_UNITS` or `ABLA_CODEGEN_UNITS_MINIMUM`
