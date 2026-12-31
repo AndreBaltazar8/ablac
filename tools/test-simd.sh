@@ -37,6 +37,20 @@ out=build/simd
 rm -rf "$out"
 mkdir -p "$out"
 
+# A target check must remove the other architecture's extern even without
+# inlining. Check the relocations, including that the live call remains.
+for arch in x86_64 aarch64; do
+    "$compiler" build "$cases/target-link.ab" --fast --target "$arch-linux" --emit object --no-cache -o "$out/$arch.o"
+    llvm-nm -uj "$out/$arch.o" >"$out/$arch.names"
+    want=x86Only
+    if [[ $arch == aarch64 ]]; then want=armOnly; fi
+    if [[ $(grep -E '^(x86Only|armOnly|otherOnly)$' "$out/$arch.names") != "$want" ]]; then
+        echo "simd: expected only $want on $arch" >&2
+        cat "$out/$arch.names" >&2
+        exit 1
+    fi
+done
+
 for mode in "" --fast; do
     ABLA_TEST_FAST_BUILDS=0 "$compiler" build "$cases/native.ab" -o "$out/native" --no-cache $mode
     "$out/native" || { echo "simd native ${mode:-release}: check $? failed" >&2; exit 1; }

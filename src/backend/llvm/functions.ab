@@ -3,6 +3,7 @@ import "runtime.ab"
 import "escape.ab"
 import "debug.ab"
 import "../../ir.ab"
+import "../../codegen_units.ab"
 import "../../module_paths.ab"
 import "analysis.ab"
 import "core.ab"
@@ -19,6 +20,16 @@ import "../../simd_types.ab"
 import "../../fast_runtime.ab"
 import "abla/text"
 import "../../diagnostic_positions.ab"
+
+// A target-only extern must disappear even in --fast, without relying on
+// inlining. Only a direct return of the intrinsic proves the wrapper's result.
+private fun bootstrapLlvmReturnsArch(f: BootstrapIrFunction): bool {
+    if (f.instructions.size != 2 || f.resultType != "i64") return false
+    val read = f.instructions[0]
+    val ret = f.instructions[1]
+    read.opcode == "extern.intrinsic" && read.text == "ablaSimdTargetArch" &&
+        ret.opcode == "return" && ret.left == read.result
+}
 
 // The module initializer, or one of the pieces it calls in order (a large one's
 // globals are cut into pieces: BOOTSTRAP_IR_GLOBALS_CHUNK).
@@ -10626,7 +10637,12 @@ fun bootstrapLlvmEmitFunction(
                     callOutput
                 )
                 if (calledIsScalar) {
-                    bootstrapLlvmSetNativeValue(backend, storage, instruction.result, directResult)
+                    // Keep the call for instrumentation. A reload can change its body.
+                    val result = if (arguments.size == 0 && !bootstrapLlvmLiveRun &&
+                        bootstrapLlvmReturnsArch(program.functions[called]))
+                        LLVMConstInt(backend.i64Type, bootstrapLlvmSimdArch(backend.targetTriple), 0)
+                    else directResult
+                    bootstrapLlvmSetNativeValue(backend, storage, instruction.result, result)
                     bootstrapLlvmRootCStringCopy(backend, storage, instructionIndex, 0, directResult)
                 }
                 else if (bootstrapLlvmDirectResultIsVoid(program.functions[called]) &&
@@ -11077,13 +11093,17 @@ fun bootstrapLlvmEmitFunction(
                     backend, global,
                     storage.values[instruction.result], "global.load"
                 )
-                else bootstrapLlvmSetNativeValue(
-                    backend, storage, instruction.result,
-                    LLVMBuildLoad2(
-                        backend.builder, backend.type(scalar), global,
-                        "global.scalar.load"
-                    )
-                )
+                else {
+                    // The other side of a target check can be a named constant.
+                    // Only use a proven immutable definition, never a loop slot.
+                    val known = if (scalar == "i64" && !bootstrapLlvmLiveRun &&
+                        (loopGlobal == null || loopGlobal.name != instruction.text) &&
+                        LLVMIsGlobalConstant(global) != 0) LLVMGetInitializer(global) else nativeNullPointer()
+                    bootstrapLlvmSetNativeValue(backend, storage, instruction.result,
+                        if (!pointerIsNull(known) && !pointerIsNull(LLVMIsAConstantInt(known))) known
+                        else LLVMBuildLoad2(
+                            backend.builder, backend.type(scalar), global, "global.scalar.load"))
+                }
             }
         }
         if (reachable && ((opcodeHead == 103 && opcode == "global.assign") ||
