@@ -150,6 +150,22 @@ SH
                 { echo "formatter refusal control: $variant did not exercise a raw provider refusal" >&2; exit 1; }
         done
         echo "formatter: only the planted refusal outside the raw provider was reported"
+        printf '%s\n' tests/cases/ct-site-errors/{action,transform}-endless.ab > "$controls/endless-list"
+        fuzz --audit-formatter "$controls/endless-list"
+        # Identical empty diagnostics from two timed-out compilers are not a match.
+        printf 'fun main:int=1\n' > "$controls/timeout.ab"
+        printf '%s\n' "$controls/timeout.ab" > "$controls/timeout-list"
+        cat > "$controls/fmt-timeout" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == --emit-llvm && $2 == */timeout.ab ]]; then exec sleep 15; fi
+exec "$FUZZ_REAL_COMPILER" "$@"
+SH
+        chmod +x "$controls/fmt-timeout"
+        status=0
+        output=$(FUZZ_REAL_COMPILER="$compiler" tools/fuzz/run --compiler "$PWD/$controls/fmt-timeout" \
+            --timeout 2 --audit-formatter "$controls/timeout-list" 2>&1) || status=$?
+        [[ $status == 1 && $output == *"$controls/timeout.ab"*"timed out before formatting"*"timed out after formatting"* ]] ||
+            { echo "formatter timeout control: $output" >&2; exit 1; }
         ;;
     drop-differential)
         # #838: random nestings of forms around resource temporaries, each resource dropped exactly once, the log the same in all modes.
