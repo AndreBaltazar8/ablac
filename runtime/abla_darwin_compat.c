@@ -1298,8 +1298,10 @@ int64_t abla_darwin_linux_syscall(int64_t number, int64_t argument0,
     break;
   case 316:
     if (argument4 != 1) { errno = ENOTSUP; break; }
-    result = renameatx_np((int)argument0, (const char *)(uintptr_t)argument1,
-                          (int)argument2, (const char *)(uintptr_t)argument3,
+    result = renameatx_np(argument0 == -100 ? AT_FDCWD : (int)argument0,
+                          (const char *)(uintptr_t)argument1,
+                          argument2 == -100 ? AT_FDCWD : (int)argument2,
+                          (const char *)(uintptr_t)argument3,
                           RENAME_EXCL);
     break;
 #endif

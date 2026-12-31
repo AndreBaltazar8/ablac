@@ -46,6 +46,46 @@ if [[ $(uname -s) == Linux ]] && command -v strace >/dev/null; then
     grep -E '^getdents64.* = [1-9][0-9]*$' "$out/trace" >/dev/null
     grep -F 'EIO' "$out/trace" >/dev/null
 fi
+# The destination must never be replaced, even if it is a dangling symlink
+# or another writer creates it while this process is moving its file.
+cat > "$out/move.ab" <<'AB'
+import "abla/fs"
+import "abla/fs/result"
+import "abla/result"
+import "abla/io"
+import "abla/process/arguments"
+
+fun main {
+    val result = Path(processArgument(0)).moveToExclusiveResult(Path(processArgument(1)))
+    when (result) {
+        is Ok<void> -> println("ok")
+        is Err<void> -> println("${result.error.code} ${result.error.status} ${result.error.detail}")
+    }
+}
+AB
+"$compiler" build "$out/move.ab" -o "$out/move" --fast --no-cache
+(
+    cd "$out"
+    printf a >a
+    printf b >b
+    [[ $(./move missing b2) == 'move.failed 2 missing' ]]
+    [[ $(./move a b) == 'move.exists 17 b' && $(cat a) == a && $(cat b) == b ]]
+    ln -s missing link
+    [[ $(./move a link) == 'move.exists 17 link' && -L link && -f a ]]
+    if [[ $(uname -s) == Linux ]] && command -v strace >/dev/null; then
+        [[ $(strace -qq -e inject=renameat2:error=ENOSYS -o trace ./move a new) == 'move.unsupported 38 new' ]]
+        [[ -f a && ! -e new ]]
+    fi
+    ./move a parent/won >first &
+    pid=$!
+    ./move b parent/won >second
+    wait "$pid"
+    if [[ $(cat first) == ok ]]; then
+        [[ $(cat second) == 'move.exists 17 parent/won' && ! -e a && $(cat b) == b && $(cat parent/won) == a ]]
+    else
+        [[ $(cat first) == 'move.exists 17 parent/won' && $(cat second) == ok && ! -e b && $(cat a) == a && $(cat parent/won) == b ]]
+    fi
+)
 # abla/fs reaches most programs: it must leave the names of abla/result to them.
 cat > "$out/names.ab" <<'AB'
 import "abla/fs"

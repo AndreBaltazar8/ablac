@@ -387,7 +387,8 @@ fun main: int {
 | `p.createDirectories(mode = 0o777)`, `p.createParentDirectories()` | `mkdir -p`; `mode` applies to each new directory and is filtered by the process umask |
 | `p.entries()` | child paths in filesystem order. A failed open looks empty and a read error can leave a partial list |
 | `p.entriesResult()` | the same scan as a `Result<array<Path>>`. Only a successful empty scan gives `Ok([])`. A failure gives `directory.open` or `directory.read`, with the path in `detail` and the positive system error number in `status`, never a partial list. Import `abla/fs/result`, and `abla/result` to match `Ok` and `Err` |
-| `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move and return `true` on success |
+| `p.copyTo(destination)`, `p.copyTreeTo(destination, followLinks = false)`, `p.moveTo(destination)` | copy a file; copy a tree into `destination`, merging with what is there, and return the number of files and links copied; move, replacing an existing file, and return `true` on success |
+| `p.moveToExclusiveResult(destination)` | create destination parents and move only if the destination is free. Import `abla/fs/result`. Returns `Result<void>` with `move.exists` for an existing entry, `move.unsupported` if an atomic move is unavailable, or `move.failed` for other errors |
 | `p.remove()`, `p.removeTree()` | delete a file or empty directory, or a whole tree: a link in it is removed itself, never followed, even if swapped in while the removal runs; it stays on the path's filesystem (a mount point inside is left; on Linux a directory whose mount id cannot be read is refused, so a bind mount is never crossed); it refuses `/`, a path ending in `.` or `..`, and systems without directory-relative calls (WASI) |
 | `watchFile(p)`, `watchFiles(paths)` | a `FileWatch`; `changed()` reports a change since the last `refresh()` |
 
@@ -397,6 +398,8 @@ To rename a file in its own directory, build the destination from the source's
 parent. A relative destination such as `Path("a.txt")` starts in the program's
 working directory. Check the boolean result of `source.moveTo(target)`. It can
 replace an existing file.
+Use `source.moveToExclusiveResult(target)` when another process might create
+the target during the move and you must keep its file.
 
 ```abla
 import "abla/fs"
