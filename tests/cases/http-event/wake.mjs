@@ -14,8 +14,10 @@ function descriptors(p) {
     try {
         return readdirSync(dir).filter(name => Number(name) >= 3).map(name => readlinkSync(dir + name))
     } catch (e) {
-        if (e.code !== 'ENOENT') throw e
-        return [] // a descriptor closed during enumeration
+        // A descriptor closed during enumeration, or a process that is exiting: it has no memory left, and Linux then
+        // refuses the directory instead of calling it missing.
+        if (e.code !== 'ENOENT' && e.code !== 'EACCES') throw e
+        return []
     }
 }
 const timers = p => descriptors(p).filter(x => x === 'anon_inode:[timerfd]').length
