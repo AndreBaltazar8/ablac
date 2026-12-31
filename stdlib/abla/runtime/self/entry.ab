@@ -2524,6 +2524,45 @@ trusted fun __ablaRuntimeArrayAppend(value: any, element: any): any {
     __ablaRuntimeVoid()
 }
 
+// Grow in the array owner's region. Only the live prefix is scanned by the collector.
+@inline
+trusted fun __ablaRuntimeArrayGrow(array: int, kind: int, length: int, values: int, next: int): int {
+    val width = if (kind == 0) 24 else 8
+    val replacement = __ablaRuntimePlatformAllocateOwned(
+        next * width, if (kind == 0) 8 else 1, array
+    )
+    // Nothing allocates or reaches a safe point between the copy and the
+    // stores that publish it: until then the array keeps its old elements.
+    val bytes = length * width
+    if (bytes > __ablaRuntimePlatformWordCopyBytes()) ablaUnsafeCopyMemory(replacement, values, bytes)
+    else {
+        var offset: int = 0
+        while (offset < bytes) {
+            ablaRuntimeStoreI64(replacement + offset, ablaRuntimeLoadI64(values + offset))
+            offset = offset + 8
+        }
+    }
+    __ablaRuntimeArraySetCapacity(array, kind, next)
+    ablaRuntimeStoreI64(array + 16, replacement)
+    if (values != 0 && values != array + 24) __ablaRuntimeFree(values)
+    replacement
+}
+
+// The capacity occupies 56 bits. Even at 24 bytes per slot the byte count fits in an int.
+trusted fun __ablaRuntimeArrayReserve(value: any, countValue: any, emptyKind: any): any {
+    val array = __ablaRuntimeArrayAddress(value)
+    val n = __ablaRuntimeAsI64(countValue)
+    if (n < 0 || n > 72057594037927935) __ablaRuntimePanic("array capacity out of range ($n)")
+    val capacity = __ablaRuntimeArrayCapacity(array)
+    if (n > capacity) {
+        val kind = if (capacity == 0) __ablaRuntimeAsI64(emptyKind) else __ablaRuntimeArrayKind(array)
+        // Keep the first hint exact. Repeated reserve(size + 1) must still grow geometrically.
+        val next = if (capacity <= 36028797018963967 && capacity * 2 > n) capacity * 2 else n
+        __ablaRuntimeArrayGrow(array, kind, ablaRuntimeLoadI64(array), ablaRuntimeLoadI64(array + 16), next)
+    }
+    __ablaRuntimeVoid()
+}
+
 // Append when the array must grow or change its storage first: a fresh array
 // takes the storage of its first element; a dense one is boxed before it
 // stores anything else. New storage is made where the array lives
@@ -2556,24 +2595,7 @@ trusted fun __ablaRuntimeArrayAppendGrowing(array: int, element: any): void {
     var values: int = ablaRuntimeLoadI64(array + 16)
     if (length == capacity) {
         val next = if (capacity == 0) 4 else capacity * 2
-        val replacement = __ablaRuntimePlatformAllocateOwned(
-            next * width, if (kind == 0) 8 else 1, array
-        )
-        // Nothing allocates or reaches a safe point between the copy and the
-        // stores that publish it: until then the array keeps its old elements.
-        val bytes = length * width
-        if (bytes > __ablaRuntimePlatformWordCopyBytes()) ablaUnsafeCopyMemory(replacement, values, bytes)
-        else {
-            var offset: int = 0
-            while (offset < bytes) {
-                ablaRuntimeStoreI64(replacement + offset, ablaRuntimeLoadI64(values + offset))
-                offset = offset + 8
-            }
-        }
-        __ablaRuntimeArraySetCapacity(array, kind, next)
-        ablaRuntimeStoreI64(array + 16, replacement)
-        if (values != 0 && values != array + 24) __ablaRuntimeFree(values)
-        values = replacement
+        values = __ablaRuntimeArrayGrow(array, kind, length, values, next)
         capacity = next
     }
     if (kind != 0) {

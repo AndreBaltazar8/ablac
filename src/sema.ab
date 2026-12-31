@@ -775,7 +775,7 @@ fun bootstrapExpressionMayMutateReceiver(
             owner
         )
         if ((expression.text == "append" || expression.text == "takeAt" || expression.text ==
-            "truncate" ||
+            "truncate" || expression.text == "reserve" ||
              expression.text == "clear" ||
              (bootstrapIsMapType(receiverType) &&
               (expression.text == "set" || expression.text == "remove")) ||
@@ -1884,7 +1884,7 @@ fun bootstrapIsMapType(type: string): bool =
 /** Whether the built-in method `method` of an array or map of type `type` changes it (adds, removes or replaces an element). */
 fun bootstrapCollectionMethodMutates(type: string, method: string): bool {
     val receiver = bootstrapNormalizeType(type)
-    if (bootstrapIsArrayType(receiver)) method == "append" || method == "takeAt" || method == "truncate" || method == "clear"
+    if (bootstrapIsArrayType(receiver)) method == "append" || method == "takeAt" || method == "reserve" || method == "truncate" || method == "clear"
     else if (bootstrapIsMapType(receiver)) method == "set" || method == "remove" || method == "clear" || method == "take"
     else false
 }
@@ -8852,7 +8852,7 @@ fun bootstrapRegionExpressionCallsUnsafe(
     }
     if (expression.kind == "member.call" && summary.unsafeMembers.contains(expression.text) &&
         expression.text != "append" && expression.text != "slice" &&
-        expression.text != "takeAt" && expression.text != "truncate" && expression.text !=
+        expression.text != "takeAt" && expression.text != "reserve" && expression.text != "truncate" && expression.text !=
         "clear" &&
         expression.text != "clone" && expression.text != "get" &&
         expression.text != "downgrade" &&
@@ -11539,7 +11539,7 @@ fun bootstrapValueDeclarationIndex(
  *  each, and tools/test-builtin-docs.sh checks the two against the compiler. */
 fun bootstrapBuiltinMemberKey(receiver: string, name: string): string {
     if (bootstrapIsArrayType(receiver)) {
-        if (name == "size" || name == "append" || name == "takeAt" || name == "truncate" || name == "clear") return "array.$name"
+        if (name == "size" || name == "append" || name == "takeAt" || name == "reserve" || name == "truncate" || name == "clear") return "array.$name"
     } else if (receiver == "string") {
         if (name == "size" || name == "slice") return "string.$name"
     } else if (bootstrapIsMapType(receiver)) {
@@ -14606,6 +14606,10 @@ class BootstrapAnalyzer(
         var missing: Map<string, int>? = null
         // (An extension field with an unknown receiver has its own error.)
         if (declaration.extensionOwner != "" && (declaration.kind == "fun" || declaration.kind == "extern")) {
+            if (declaration.name == "reserve" && bootstrapIsArrayType(bootstrapNormalizeType(declaration.extensionOwner))) {
+                this.headline("Arrays already have a `reserve` method. Choose another name for this extension.")
+                this.failAtOffset("array.reserve-extension", declaration.begin)
+            }
             this.checkTypeName(declaration.extensionOwner, owner, reported, seen)
         }
         // (A `compile fun` takes and returns the compile-time interface's own classes `ImportSource`, `ResolvedImport`: the evaluator makes them.)
@@ -24898,13 +24902,13 @@ fun bootstrapInferMemberCall(
         }
         // Unlike indexing, this detaches the slot: the result is owned.
         result = bootstrapArrayElementType(receiver)
-    } else if ((expression.text == "truncate" ||
+    } else if ((expression.text == "reserve" || expression.text == "truncate" ||
                 expression.text == "clear") &&
                bootstrapIsArrayType(receiver)) {
-        bootstrapCheckLoopShrink(analyzer, expression)
-        // `items.truncate(n)` keeps the first n elements (0 <= n <=
-        // size, else a trap) and `items.clear()` keeps none; the
-        // array keeps its capacity for what is appended next.
+        if (expression.text != "reserve") bootstrapCheckLoopShrink(analyzer, expression)
+        // Reserve moves storage without dropping elements. Truncate and
+        // clear can remove elements, so they also need the loop and
+        // ownership checks.
         if (bootstrapIsBorrowType(rawReceiver)) {
             analyzer.failBorrowMutation(expression.children[0], "${expression.text}")
         }
@@ -24918,16 +24922,20 @@ fun bootstrapInferMemberCall(
         )
         val arity = if (expression.text == "clear") 1 else 2
         if (expression.children.size != arity) {
-            bootstrapPendingTypedHelp = if (arity == 1) "`clear` takes no arguments"
-                else "`truncate` takes one argument, how many elements to keep, as in `truncate(1)`"
-            analyzer.headline(if (arity == 1) "`clear` takes no arguments." else "`truncate` needs the number of elements to keep.")
+            if (expression.text == "reserve") analyzer.aritySentence("`reserve`", 1, 1, expression.children.size - 1)
+            else {
+                bootstrapPendingTypedHelp = if (arity == 1) "`clear` takes no arguments"
+                    else "`truncate` takes one argument, how many elements to keep, as in `truncate(1)`"
+                analyzer.headline(if (arity == 1) "`clear` takes no arguments." else "`truncate` needs the number of elements to keep.")
+            }
             analyzer.fail("${expression.text}.arity")
         } else if (arity == 2 &&
                    analyzer.infer(expression.children[1]) != "i64") {
-            analyzer.headline("Pass the number of elements to keep to `truncate` as an `int`.")
-            analyzer.fail("truncate.size")
+            analyzer.headline(if (expression.text == "reserve") "Pass the total capacity to `reserve` as an `int`."
+                else "Pass the number of elements to keep to `truncate` as an `int`.")
+            analyzer.fail("${expression.text}.size")
         }
-        if (analyzer.typeIsAffine(bootstrapArrayElementType(receiver))) {
+        if (expression.text != "reserve" && analyzer.typeIsAffine(bootstrapArrayElementType(receiver))) {
             analyzer.fail("ownership.affine-drop:${expression.text}")
         }
         result = "void"

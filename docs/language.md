@@ -608,6 +608,7 @@ fun main {
 - An empty literal needs an expected type, or names it: `array<int>()` is
   `[]` as an `array<int>`, usable wherever an expression goes
   (`val names = array<string>()`, `total(array<int>())`).
+- `reserve(n)` makes room for at least `n` elements in total. Smaller requests leave the capacity alone. The size and contents stay the same. A count outside `0..72057594037927935` panics.
 - `append(value)` adds at the end, `truncate(n)` keeps the first `n`
   elements (all of them when `n` is at least the size), `clear()` removes
   all, and `filledArray(count, value)` creates a filled array.

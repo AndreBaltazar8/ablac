@@ -1,6 +1,6 @@
 # Arrays
 
-The `array<T>` type, indexing, `append`, `truncate`, `clear` and `takeAt` are built into
+The `array<T>` type, indexing, `append`, `reserve`, `truncate`, `clear` and `takeAt` are built into
 the language ([arrays](../language.md#arrays)), as are `isEmpty()`, `isNotEmpty()`, `first()` and `last()`, which need no import.
 The [automatic methods](../language.md#methods-of-built-in-types-need-no-import)
 `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all` and `contains` also need no import.
@@ -276,6 +276,9 @@ in array order. For a key that never occurred, `get` returns `null`.
 
 ## Appending another array
 
+When you know roughly how many elements are coming, call `values.reserve(n)` to make room for `n` elements in total without changing the size or contents.
+A smaller request does nothing. A negative count or one above 72,057,594,037,927,935 panics.
+
 `values.appendAll(more)` appends each element of `more` to the end of `values`,
 in order, and leaves `more` as it was. The elements must be copyable: moving
 resources from one array to another is a loop that takes each one. An array
@@ -287,6 +290,7 @@ import "abla/io"
 
 fun main {
     val names = ["ada"]
+    names.reserve(3)
     names.appendAll(["alan", "grace"])
     println("${names.size} ${names[2]}")
 }
