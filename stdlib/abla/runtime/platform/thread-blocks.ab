@@ -580,6 +580,13 @@ private @noinline @runtimeImplementation trusted fun hostCacheAllocate(fixed: in
 //
 // A bank with a batch of a run open has a 2 at 8, and 24 its unissued places from the next one on, 32 that one's payload,
 // 40 the stride, 48 the record. Only its thread changes those, or a collection while that thread is stopped.
+//
+// Who writes a record. Whoever holds a live block clears its live bit (a free) and changes its pinned bit (a new layout) at any time,
+// without the lock: so everything else that writes those two words while threads run adds or subtracts, atomically, only bits that no
+// holder can touch: an opening batch those of free places, a closing one those not issued, a charge the pinned bits of freed places.
+// Plain writes to them, and all writes to the marks, happen only while the world is stopped. The other words change under the heap
+// lock, whether threads run or not. A batch is in a list or open in a bank, never both: a list never gets one whose word 40 is set.
+// Only that word says whether a batch is open. The counted places do not: a memory limit takes the freed ones out of any batch.
 private val hostRunLargest: int = 512
 private val hostRunLimit: int = 16384
 // The header word of a block of a run, without its layout: the slot it names is beyond any registry's.
@@ -966,7 +973,8 @@ trusted fun __ablaRuntimeHostRunsSweep(): void {
             batch = batch - 1
             val record = hostRunRecord(run, batch)
             val counted = ablaRuntimeLoadI64(record + 48)
-            if (counted == 0) {
+            // One that is open can have no counted place either: all were used and freed, and a memory limit was set since.
+            if (counted == 0 && ablaRuntimeLoadI64(record + 40) == 0) {
                 hostRunPush(record, stride)
                 continue
             }

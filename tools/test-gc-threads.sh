@@ -115,7 +115,7 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
     "$compiler" build tests/cases/gc-threads/runs-limit.ab -o "$output_directory/runs-limit" --stdlib-internals --no-cache \
         2> "$output_directory/runs-limit.log" || { cat "$output_directory/runs-limit.log" >&2; fail "runs-limit did not build"; }
     for runs in 1 0; do
-        for case in freed lower small held fork; do
+        for case in freed lower small held emptied fork; do
             for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do
                 status=0
                 ( export "$setting" ABLA_GC_RUNS=$runs; limited "$output_directory/runs-limit" "$case" ) \

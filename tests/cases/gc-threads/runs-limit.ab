@@ -4,6 +4,7 @@
 //   lower   a limit below what the freed places held can be set.
 //   small   under a limit too small for batches no run begins.
 //   held    a thread that asks for one block of each of many sizes holds at most 256 KB for them, and nothing once a limit is set.
+//   emptied a batch whose places were all used and freed stays with the thread that has it open, over a limit and a collection.
 //   fork    children forked while threads allocate use, free and replace the parent's blocks, up to a limit.
 import "abla/io"
 import "abla/memory"
@@ -96,6 +97,64 @@ private trusted fun held(): int {
     if (more <= 262144 && left <= 0 && (runs == 0 || begun >= 60)) 0 else 1
 }
 
+// Native buffers of 400 bytes, which nothing else here uses; the first word of each is a number of its own.
+private trusted fun take(blocks: int, first: int, begin: int, end: int): void {
+    for (index in begin until end) {
+        val block = __ablaRuntimePlatformAllocateLayout(400, 10)
+        ablaRuntimeStoreI64(block, first + index)
+        ablaRuntimeStoreI64(blocks + index * 8, block)
+    }
+}
+
+private trusted fun lost(blocks: int, first: int, count: int): int {
+    var bad = 0
+    for (index in 0 until count) if (ablaRuntimeLoadI64(ablaRuntimeLoadI64(blocks + index * 8)) != first + index) bad += 1
+    bad
+}
+
+private trusted fun turn(step: int): void {
+    ablaRuntimeAtomicStoreI64(word(2), step)
+}
+
+private trusted fun reached(step: int): void {
+    while (ablaRuntimeAtomicLoadI64(word(2)) != step) usleep(i32(200))
+}
+
+private trusted fun emptier(): int {
+    val blocks = __ablaRuntimePlatformAllocateLayout(4096, 10)
+    take(blocks, 1000, 0, 32)
+    for (index in 0 until 32) __ablaRuntimePlatformFree(ablaRuntimeLoadI64(blocks + index * 8))
+    turn(1)
+    reached(2)
+    take(blocks, 1000, 0, 1)
+    turn(3)
+    reached(4)
+    take(blocks, 1000, 1, 200)
+    turn(5)
+    reached(6)
+    lost(blocks, 1000, 200)
+}
+
+private trusted fun emptied(): int {
+    val blocks = __ablaRuntimePlatformAllocateLayout(4096, 10)
+    val other = thread { emptier() }
+    reached(1)
+    memorySetLimit(memoryLimit())
+    memoryCollect()
+    take(blocks, 5000, 0, 10)
+    turn(2)
+    reached(3)
+    memoryCollect()
+    turn(4)
+    reached(5)
+    take(blocks, 5000, 10, 200)
+    turn(6)
+    val theirs = await other
+    val mine = lost(blocks, 5000, 200)
+    println("emptied lost $mine and $theirs")
+    mine + theirs
+}
+
 private trusted fun forks(): int {
     val status = nativeStaticAllocate(8)
     var bad = 0
@@ -127,6 +186,7 @@ trusted fun main: int {
     var bad = 0
     if (what == "held") bad = held()
     else if (what == "fork") bad = forks()
+    else if (what == "emptied") bad = emptied()
     else if (what == "small") {
         for (index in 0 until 1000) __ablaRuntimePlatformAllocateLayout(64, 1)
         bad = __ablaRuntimeHostRunCount
