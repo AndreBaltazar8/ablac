@@ -38,6 +38,7 @@ import "live_globals.ab"
 import "escape.ab"
 import "inline_blocks.ab"
 import "../../sema.ab"
+import "../../shared_payload.ab"
 import "../../parser.ab"
 import "../../staged_parser.ab"
 import "../../ct_eval.ab"
@@ -2132,7 +2133,11 @@ private @noinline fun bootstrapPrepareLlvmCompilation(
     // `@kernel` functions (#1233): checked against the GPU subset and built for CUDA; kernelPtx() becomes the PTX.
     val kernels = if (emitProgram && program.errors == 0 && bootstrapKernelWanted(parsed)) bootstrapKernelBuild(parsed, program)
         else BootstrapKernelResult("", 0)
-    val emit = emitProgram && kernels.errors == 0
+    // Nothing outside a `Mutex` or `Shared` may still reach what it owns (shared_payload.ab).
+    val payloadDiagnostics: array<string> = []
+    val payloadErrors = if (emitProgram && program.errors == 0 && kernels.errors == 0)
+        bootstrapSharedPayloadDiagnostics(program, parsed.declarations, payloadDiagnostics) else 0
+    val emit = emitProgram && kernels.errors == 0 && payloadErrors == 0
     val verificationOrigins: array<BootstrapIrVerificationOrigin> = if (emit && program.errors > 0)
         bootstrapIrVerificationOrigins(program, parsed) else []
     BootstrapLlvmPreparation(
@@ -2143,13 +2148,13 @@ private @noinline fun bootstrapPrepareLlvmCompilation(
         floatKinds = floatKinds,
         parserErrors = written.errors - parsed.extensionErrors - namedArgumentErrors,
         extensionErrors = extensionErrors,
-        semanticErrors = semanticErrors + annotationErrors + actionErrors + diagnosedLowering + kernels.errors,
+        semanticErrors = semanticErrors + annotationErrors + actionErrors + diagnosedLowering + kernels.errors + payloadErrors,
         analysisErrors = analyzed.errors,
         actionErrors = actionErrors,
         diagnosedLowering = diagnosedLowering,
         // A kernel outside the subset stops the build as an annotation error does (counted in the total when nothing is emitted).
-        annotationErrors = annotationErrors + kernels.errors,
-        diagnostics = "${analyzed.diagnostics}$actionDiagnostics${kernels.diagnostics}",
+        annotationErrors = annotationErrors + kernels.errors + payloadErrors,
+        diagnostics = "${analyzed.diagnostics}$actionDiagnostics${kernels.diagnostics}${payloadDiagnostics.join("")}",
         verificationOrigins = verificationOrigins
     )
 }

@@ -6774,6 +6774,45 @@ tests.lambda_arity_help_v2 = () => lambdaArityHelp('graph-v2');
 tests.named_lambda_context = () => namedLambdaContext('graph-v1');
 tests.named_lambda_context_v2 = () => namedLambdaContext('graph-v2');
 
+// What a Mutex owns has one name: the saved file's functions are checked together; what an imported one does is left to the build.
+async function sharedPayloadOnSave(mode) {
+    const source = [
+        'import "dep.ab"',
+        'class Row(var n: int)',
+        'resource class Box(var rows: array<Row>, var ids: array<int>)',
+        'class Kept(var rows: array<Row>, var ids: array<int>)',
+        'val kept = Kept([], [])',
+        'val limit = 1',
+        'fun save(var b: Box): int { kept.rows = b.rows; if (limit > 0) return 1; b.rows = []; return 0 }',
+        'fun swap(var b: Box): int { kept.rows = b.rows; b.rows = []; return limit }',
+        'fun count(var b: Box): int { return both(b.ids, kept.ids) }',
+        'fun main { val m = Mutex(Box([Row(1)], [])); m.with(count); m.with(swap); m.with(save) }', '',
+    ].join('\n');
+    const p = fixture('shared-payload-' + mode, { 'main.ab': source, 'dep.ab': 'fun both(a: array<int>, b: array<int>): int = a.size + b.size\n' });
+    const file = path.join(p, 'main.ab'), target = uri(file);
+    const s = await start(p, { mode, initialize: false, env: process.env });
+    try {
+        await succeeded(s, 'initialize', { workspaceRoots: [p], clientName: 'save', clientVersion: '1', analysisMode: mode, ownershipOnSave: true });
+        const checked = async (version, text) => {
+            fs.writeFileSync(file, text);
+            if (version === 1) await succeeded(s, 'document/open', { uri: target, version, text });
+            else await succeeded(s, 'document/change', { uri: target, version, text });
+            const revision = (await s.analyze()).revision;
+            return succeeded(s, 'query/ownership', { uri: target, version, revision });
+        };
+        const refused = await checked(1, source);
+        assert.equal(refused.checked, true);
+        assert.equal(refused.diagnostics.length, 1, JSON.stringify(refused.diagnostics));
+        const [finding] = refused.diagnostics;
+        assert.match(finding.message, /ownership.shared-escape:kept/);
+        assert.match(finding.display.sentence, /can be reached through the global `kept` after the lock/);
+        assert.equal(finding.related[0].range.start, Buffer.from(source).indexOf('return 1'));
+        assert(finding.help.length > 0);
+        const fixed = await checked(2, source.replace('if (limit > 0) return 1; ', ''));
+        assert.deepEqual(fixed.diagnostics, []);
+    } finally { await s.close(); }
+}
+
 async function ownershipOnSave(mode) {
     const source = [
         'import "abla/io"',
@@ -6933,6 +6972,7 @@ async function unclosedParameters(mode) {
 }
 tests.unclosed_parameters = () => unclosedParameters('graph-v1');
 tests.unclosed_parameters_v2 = () => unclosedParameters('graph-v2');
+tests.shared_payload_save = () => sharedPayloadOnSave('graph-v1');
 tests.ownership_save = () => ownershipOnSave('graph-v1');
 tests.ownership_save_v2 = () => ownershipOnSave('graph-v2');
 

@@ -189,6 +189,10 @@ fun main {
 
 One caller sees 10 and the other 20, in either order. The sum is always 30.
 
+Lists and objects inside a Mutex have [one name](ownership.md#one-name-for-what-a-mutex-or-shared-owns):
+the compiler refuses a program that keeps another one outside, where it could
+be changed without the lock.
+
 ## Two workers, ordered results
 
 Save these two files in the same directory as the program,

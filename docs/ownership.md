@@ -1118,6 +1118,63 @@ parameter, `{ var counter -> ... }`, which may change what it captures (an
 `FnMut`): it runs once, under the lock, before `with` returns. A callback of
 another shape is refused (`mutex.with.callback`, `mutex.with.callback-mode`).
 
+### One name for what a Mutex or Shared owns
+
+A lock protects a value only while every use of it goes through the lock. So
+nothing outside a `Mutex` or `Shared` may keep a name for a value inside it
+that can be changed: a list, a map, an object with a `var` field, or a closure
+that captured one. Numbers, text and objects that never change can be kept
+freely.
+
+```abla error
+class Job(var id: int)
+resource class Queue(var jobs: array<Job>)
+
+fun main {
+    val jobs = [Job(1)]
+    val queue = Mutex(Queue(jobs))
+    jobs[0].id = 2
+    queue.with { var q -> q.jobs.size }
+}
+// error: ownership.shared-alias
+```
+
+- **Putting a value in:** create it in the call, or hand it over with
+  `move(jobs)`. A function that gets a list as a parameter stores a copy: its
+  caller still has the list.
+- **Taking one out:** copy it, take it out of a list or map with `takeAt` or
+  `take`, or store a new value in the same field in the same callback, as here:
+
+```abla
+import "abla/io"
+
+class Job(var id: int)
+resource class Queue(var jobs: array<Job>)
+class Batch(var jobs: array<Job>)
+
+fun main {
+    val first = [Job(1), Job(2)]
+    val queue = Mutex(Queue(move(first)))
+    val batch = Batch([])
+    queue.with { var q -> batch.jobs = q.jobs; q.jobs = []; 0 }
+    batch.jobs[0].id = 10
+    println("took ${batch.jobs.size}, left ${queue.with { var q -> q.jobs.size }}")
+}
+// output:
+// took 2, left 0
+```
+
+The new value must be stored on every path to the end of the callback: also
+before an early `return`, a `break` or a `?? return`. Until then the old
+field can still be read for a number or a size (`q.jobs.size`), but not taken
+a second time. The error's note shows the path without a new value. A panic
+needs none: the lock stays held.
+
+The check looks at one callback, with the functions it calls, at a time. It
+does not see that an earlier callback stored the same list in two fields of
+the payload (`p.right = p.left`): when a later one takes the list out of
+`left`, `right` still has it. Store a copy in the second field instead.
+
 ## Closures and ownership
 
 A closure captures variables, not values: a captured `var` is one shared
@@ -1246,5 +1303,8 @@ to `consume`, and the value is `ticket`.
 | `resource.drop-duplicate`, `resource.drop-signature` | A bad `drop` declaration | one `fun drop(): void` |
 | `shared.element-affine`, `mutex.element-affine`, `cell.element-copy` | A wrapper with a payload it doesn't accept | see [sharing](#sharing-cell-shared-weak-mutex) |
 | `mutex.with.result` | The callback returns a value that could retain a reference | Return a scalar such as an index, then do I/O outside the lock. |
+| `ownership.shared-alias` | A value that can be changed goes into a `Mutex` or `Shared` and keeps a name outside | `move(xs)`, create it there, or [store a copy](#one-name-for-what-a-mutex-or-shared-owns) |
+| `ownership.shared-escape` | A `with` callback leaves a value both in the `Mutex` and outside | copy it, `takeAt`/`take` it, or put a new value in its place |
+| `ownership.shared-callback` | `with` runs a function that is only known at run time | pass a lambda, or name the function |
 | `E_BORROW_CONFLICT` | An owner is moved, replaced or changed while a view or alias of it is used later | finish using the view first |
 | `E_DELEGATE_BORROW_CONFLICT` | A delegate is replaced while a `^name` view is used later | see [delegated bindings](language.md#delegated-bindings) |

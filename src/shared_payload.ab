@@ -1,0 +1,1354 @@
+import "ir.ab"
+import "sema.ab"
+import "parser.ab"
+import "simd_types.ab"
+
+// A value that can be changed may enter the payload of a `Mutex` or `Shared` only when nothing outside can reach it afterwards, and what
+// the payload holds may not be stored outside it by a `with` callback. Read from the lowered program: there, every alias, move, capture and
+// lock is an instruction.
+//
+// Per function, the values that can be changed are nodes of a graph, joined where one is stored in, read from or made of the other. What is
+// connected may share memory. A function's summary is which of its parameters, its result and the globals are connected, and which
+// parameters it hands to a payload (the callers must then give those up). Summaries are made only for functions a payload's value can pass
+// through, and only when the program makes or locks a `Mutex` or `Shared`.
+
+class BootstrapPayloadSummary(
+    // By parameter, then the result, then the globals: equal numbers are connected.
+    val groups: array<int>,
+    // By parameter: it enters a payload here (an `own` parameter, or a moved capture).
+    val given: array<bool>,
+    // By parameter: a function that is called with a payload.
+    val callback: array<bool>,
+    // The parameters this function is called with a payload in.
+    val payloads: array<int>,
+    // By parameter: the type of the elements that are taken out of it into a payload, or "".
+    val givenElements: array<string>,
+    // The parameters a callback hands (a part of) its payload to, and `groups` for such a call: what is replaced in there has left them.
+    val inside: array<int>,
+    val insideGroups: array<int>,
+    // The first value of such a parameter that goes out without a new one in its place (or none): why, and where.
+    val missedWhy: array<string>,
+    val missedAt: array<int>
+)
+
+class BootstrapPayloadFacts(
+    val function: BootstrapIrFunction,
+    val types: array<string>,
+    val names: Map<string, int>,
+    val nameList: array<string>,
+    val nameTypes: array<string>,
+    // By value: the instruction that makes it.
+    val makers: array<int>,
+    // By value: only the cell a `cell.set` writes.
+    val rewritten: array<bool>,
+    // By label: its instruction.
+    val labels: Map<int, int>,
+    val moved: Map<string, bool>,
+    // By value: the instructions that use it, and the variable and fields it was read from ("b.rows"), or "".
+    val uses: array<array<int>>,
+    val places: array<string>
+)
+
+/** What a callback does with the values it reads from its payload. By instruction. */
+class BootstrapPayloadTakes(
+    // The value read there has left the payload: a new one takes its place on every path.
+    val gone: Map<int, bool>,
+    // The other reads of the same value.
+    val same: Map<int, array<int>>,
+    // Why the value read there has not left, and where that shows.
+    val missedWhy: Map<int, string>,
+    val missedAt: Map<int, int>
+)
+
+class BootstrapPayloadEdge(val from: int, val to: int, val instruction: int, val stores: bool)
+
+class BootstrapPayloadGraph(
+    val edges: array<BootstrapPayloadEdge>,
+    val nodes: array<array<int>>,
+    var groups: array<int> = []
+)
+
+class BootstrapPayloadChecker(
+    val code: array<BootstrapIrFunction>,
+    val nativeTypes: array<string>,
+    val globalTypes: array<string>,
+    // Only one file's functions are here: a call of any other says nothing.
+    val partial: bool,
+    val declarations: array<BootstrapDeclaration>,
+    val classes: Map<string, int>,
+    val functions: Map<string, int>,
+    val natives: Map<string, int>,
+    val globals: Map<string, int>,
+    val changeable: Map<string, bool>,
+    val facts: Map<int, BootstrapPayloadFacts>,
+    val summaries: Map<int, BootstrapPayloadSummary>,
+    // By lambda: the function and the instruction that make it.
+    val lambdaOwners: Map<string, int>,
+    val lambdaMakers: Map<string, int>,
+    val callers: Map<string, array<int>>,
+    val touched: array<int>,
+    val isTouched: Map<int, bool>,
+    val findings: array<string>,
+    val reported: Map<string, bool>,
+    var changed: bool = false,
+    var collecting: bool = false
+)
+
+private fun payloadBareType(type: string): string {
+    var bare = type
+    while (true) {
+        if (bare.startsWith("nullable:")) bare = bare.slice(9, bare.size)
+        else if (bare.startsWith("borrow:")) bare = bare.slice(7, bare.size)
+        else return bare
+    }
+    bare
+}
+
+private fun payloadScalar(type: string): bool =
+    type == "i64" || type == "bool" || type == "string" || type == "void" || type == "null" || type == "never" || type == "char" ||
+    type == "cstring" || bootstrapIsNumericScalarType(type) || bootstrapIsMachineValueType(type) || type.startsWith("ptr") ||
+    type.endsWith("*")
+
+fun BootstrapPayloadChecker.canChange(written: string): bool {
+    val type = payloadBareType(written)
+    if (payloadScalar(type)) return false
+    val known = this.changeable.get(type)
+    if (known != null) return known
+    if (type.startsWith("shared:") || type.startsWith("mutex:") || type.startsWith("weak:")) return false
+    if (type.startsWith("TVar<") || type.startsWith("Channel<") || type.startsWith("Frozen<") || type == "TVar" || type == "Channel") return false
+    val index = this.classes.get(type)
+    if (index == null) return true
+    val declaration = this.declarations[index]
+    if (declaration.kind != "class") return true
+    // A class that holds itself: only its other fields can say.
+    this.changeable.set(type, false)
+    var answer = false
+    for (i in 0 until declaration.parameters.size) {
+        if (i < declaration.parameterKinds.size && declaration.parameterKinds[i] == "var") answer = true
+        else if (this.canChange(bootstrapNormalizeType(declaration.parameterTypes[i]))) answer = true
+    }
+    this.changeable.set(type, answer)
+    answer
+}
+
+private fun payloadFieldType(var checker: BootstrapPayloadChecker, owner: string, field: string): string {
+    val type = payloadBareType(owner)
+    if (type == "string" || bootstrapIsArrayType(type) || bootstrapIsMapType(type)) return "i64"
+    val index = checker.classes.get(type)
+    if (index == null) return "unknown"
+    val declaration = checker.declarations[index]
+    for (i in 0 until declaration.parameters.size) {
+        if (declaration.parameters[i] == field) return bootstrapNormalizeType(declaration.parameterTypes[i])
+    }
+    "unknown"
+}
+
+private fun payloadElementType(written: string): string {
+    val type = payloadBareType(written)
+    if (bootstrapIsArrayType(type)) return bootstrapArrayElementType(type)
+    if (bootstrapIsMapType(type)) return bootstrapMapValueType(type)
+    if (type == "string") return "i64"
+    val colon = type.indexOf(":")
+    if (colon > 0 && (type.startsWith("shared:") || type.startsWith("mutex:") || type.startsWith("cell:") || type.startsWith("task:") ||
+        type.startsWith("thread:") || type.startsWith("generator:") || type.startsWith("weak:"))) return type.slice(colon + 1, type.size)
+    "unknown"
+}
+
+private fun payloadIsReturn(opcode: string): bool = opcode == "return"
+
+/** The type `function` returns: a lambda declares none, so what it returns says. */
+private fun payloadResultType(var checker: BootstrapPayloadChecker, index: int): string {
+    val function = checker.code[index]
+    if (function.resultType != "unknown" && function.resultType != "") return bootstrapNormalizeType(function.resultType)
+    val facts = checker.factsOf(index)
+    var type = "void"
+    for (instruction in function.instructions) if (payloadIsReturn(instruction.opcode) && instruction.left >= 0) {
+        val returned = facts.types[instruction.left]
+        if (type == "void" || checker.canChange(returned)) type = returned
+    }
+    type
+}
+
+private fun payloadLambdaWrites(var checker: BootstrapPayloadChecker, name: string, capture: int): bool {
+    val index = checker.functions.get(name)
+    if (index == null) return true
+    val function = checker.code[index]
+    if (capture >= function.parameters.size) return false
+    payloadWritesCell(checker, function, function.parameters[capture])
+}
+
+/** Whether `function`, or a lambda it makes, assigns the captured variable `name`. */
+private fun payloadWritesCell(var checker: BootstrapPayloadChecker, function: BootstrapIrFunction, name: string): bool {
+    val loads: Map<int, bool> = Map()
+    for (instruction in function.instructions) {
+        val opcode = instruction.opcode
+        if ((opcode == "local.load" || opcode == "parameter.load" || opcode == "place.root") && instruction.text == name) {
+            loads.set(instruction.result, true)
+        } else if (opcode == "cell.set" && loads.has(instruction.left)) return true
+        else if (opcode == "closure.create") {
+            for (i in 0 until instruction.operands.size) {
+                if (loads.has(instruction.operands[i]) && payloadLambdaWrites(checker, instruction.text, i)) return true
+            }
+        }
+    }
+    false
+}
+
+fun BootstrapPayloadChecker.factsOf(index: int): BootstrapPayloadFacts {
+    val known = this.facts.get(index)
+    if (known != null) return known
+    val function = this.code[index]
+    val names: Map<string, int> = Map()
+    val nameList: array<string> = []
+    val nameTypes: array<string> = []
+    // A lambda's captures have no declared type: what its maker captured says.
+    var captured: array<string> = []
+    val owner = this.lambdaOwners.get(function.name)
+    val maker = this.lambdaMakers.get(function.name)
+    if (owner != null && maker != null && owner != index) {
+        val outer = this.factsOf(owner)
+        for (operand in this.code[owner].instructions[maker].operands) captured.append(outer.types[operand])
+    }
+    for (i in 0 until function.parameters.size) {
+        names.set(function.parameters[i], nameList.size)
+        nameList.append(function.parameters[i])
+        var type = if (i < function.parameterTypes.size) bootstrapNormalizeType(function.parameterTypes[i]) else "unknown"
+        if (type == "unknown" && i < captured.size) type = captured[i]
+        nameTypes.append(type)
+    }
+    for (i in 0 until function.locals.size) {
+        val name = function.locals[i].name
+        if (names.has(name)) continue
+        names.set(name, nameList.size)
+        nameList.append(name)
+        nameTypes.append(if (i < function.localTypes.size) bootstrapNormalizeType(function.localTypes[i]) else "unknown")
+    }
+    var count = 0
+    for (instruction in function.instructions) if (instruction.result >= count) count = instruction.result + 1
+    val types = filledArray(count, "unknown")
+    val makers = filledArray(count, -1)
+    val rewritten = filledArray(count, false)
+    val labels: Map<int, int> = Map()
+    val moved: Map<string, bool> = Map()
+    val uses: array<array<int>> = []
+    val places: array<string> = []
+    payloadFillPlaces(function, names, count, uses, places)
+    val facts = BootstrapPayloadFacts(function, types, names, nameList, nameTypes, makers, rewritten, labels, moved, uses, places)
+    this.facts.set(index, facts)
+    // A captured local is wrapped in a cell made from itself, and its type says so (`cell:T`, like a program's own `Cell<T>`). The cell is
+    // state of its own only when something assigns the variable; else it counts as what it holds.
+    val wrapped: Map<string, bool> = Map()
+    for (instruction in function.instructions) if (instruction.opcode == "cell.create" && instruction.left >= 0) {
+        for (load in function.instructions) if (load.result == instruction.left && load.opcode == "local.load") {
+            val slot = names.get(load.text)
+            if (slot == null || wrapped.has(load.text)) continue
+            wrapped.set(load.text, true)
+            val held = if (nameTypes[slot].startsWith("cell:")) nameTypes[slot].slice(5, nameTypes[slot].size) else nameTypes[slot]
+            nameTypes[slot] = if (payloadWritesCell(this, function, load.text)) "cell:$held" else held
+        }
+    }
+    for (at in 0 until function.instructions.size) {
+        val instruction = function.instructions[at]
+        if (instruction.opcode == "label") labels.set(instruction.target, at)
+        if (instruction.opcode == "local.move") moved.set(instruction.text, true)
+        if (instruction.opcode == "cell.set" && instruction.left >= 0) rewritten[instruction.left] = true
+        if (instruction.result < 0) continue
+        makers[instruction.result] = at
+        types[instruction.result] = payloadValueType(this, facts, instruction)
+    }
+    facts
+}
+
+private fun payloadValueType(var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, instruction: BootstrapInstruction): string {
+    val opcode = instruction.opcode
+    val types = facts.types
+    val left = if (instruction.left >= 0 && instruction.left < types.size) types[instruction.left] else "unknown"
+    if (opcode.startsWith("const.")) return if (opcode == "const.null") "null" else if (opcode == "const.void") "void" else "i64"
+    if (opcode == "local.load" || opcode == "parameter.load" || opcode == "place.root" || opcode == "resource.peek") {
+        val slot = facts.names.get(instruction.text)
+        return if (slot != null) facts.nameTypes[slot] else "unknown"
+    }
+    if (opcode.startsWith("local.")) return left
+    if (opcode == "global.load") {
+        val global = checker.globals.get(instruction.text)
+        return if (global != null) bootstrapNormalizeType(checker.globalTypes[global]) else "unknown"
+    }
+    if (opcode == "object.create" || opcode == "object.allocate") return bootstrapNormalizeType(instruction.text)
+    if (opcode == "cell.create") return left
+    if (opcode == "cell.get") return if (left.startsWith("cell:")) left.slice(5, left.size) else left
+    if (opcode == "array.create") {
+        var element = if (instruction.operands.size > 0) types[instruction.operands[0]] else "unknown"
+        for (operand in instruction.operands) if (checker.canChange(types[operand])) element = types[operand]
+        return "array:$element"
+    }
+    if (opcode == "array.filled") return "array:${if (instruction.operands.size > 1) types[instruction.operands[1]] else "unknown"}"
+    if (opcode == "array.copy.dense") return left
+    if (opcode.startsWith("field.get") || opcode.startsWith("array.get")) {
+        if (opcode.endsWith(".i64") || opcode.endsWith(".f64") || opcode.endsWith(".f32") || opcode.endsWith(".bool")) return "i64"
+        return if (opcode.startsWith("field.get")) payloadFieldType(checker, left, instruction.text) else payloadElementType(left)
+    }
+    if (opcode == "index.get" || opcode == "map.get" || opcode == "map.take" || opcode == "array.take" || opcode == "await" ||
+        opcode == "generator.value" || opcode == "generator.forvalue" || opcode == "shared.get" || opcode == "shared.lock" ||
+        opcode == "shared.release") return payloadElementType(left)
+    if (opcode == "map.keys") return "array:${bootstrapMapKeyType(payloadBareType(left))}"
+    if (opcode == "map.values") return "array:${bootstrapMapValueType(payloadBareType(left))}"
+    if (opcode == "shared.create") return "shared:${instruction.text}"
+    if (opcode == "shared.clone") return left
+    if (opcode.startsWith("weak.")) return if (opcode == "weak.upgrade") "shared:unknown" else "weak:unknown"
+    if (opcode == "call") {
+        val callee = checker.functions.get(instruction.text)
+        if (callee != null) return payloadResultType(checker, callee)
+        val native = checker.natives.get(instruction.text)
+        return if (native != null) bootstrapNormalizeType(checker.nativeTypes[native]) else "unknown"
+    }
+    if (opcode == "closure.create" || opcode == "function.ref") return "closure:${instruction.text}"
+    if (opcode == "call.indirect" || opcode == "call.indirect.once") {
+        if (left.startsWith("closure:")) {
+            val callee = checker.functions.get(left.slice(8, left.size))
+            return if (callee != null) payloadResultType(checker, callee) else "unknown"
+        }
+        return bootstrapNormalizeType(bootstrapFunctionResultType(payloadBareType(left)))
+    }
+    if (opcode == "scalar.cast" || opcode == "scalar.convert") return if (instruction.text != "") bootstrapNormalizeType(instruction.text) else left
+    if (opcode.startsWith("value.erase") || opcode == "interface.cast") return left
+    if (opcode == "map.create" || opcode == "generator.create" || opcode == "task.create" || opcode == "thread.create" ||
+        opcode == "interface.dispatch" || opcode == "invalid") return "unknown"
+    // Arithmetic, comparisons, sizes, text, and changes that hand nothing on.
+    "i64"
+}
+
+private fun payloadGlobalNode(facts: BootstrapPayloadFacts): int = facts.types.size + facts.nameList.size
+private fun payloadResultNode(facts: BootstrapPayloadFacts): int = facts.types.size + facts.nameList.size + 1
+
+private fun payloadNameNode(facts: BootstrapPayloadFacts, name: string): int {
+    val slot = facts.names.get(name)
+    if (slot != null) facts.types.size + slot else -1
+}
+
+private fun payloadJoin(var graph: BootstrapPayloadGraph, from: int, to: int, at: int, stores: bool) {
+    if (from < 0 || to < 0 || from == to) return
+    graph.nodes[from].append(graph.edges.size)
+    graph.nodes[to].append(graph.edges.size)
+    graph.edges.append(BootstrapPayloadEdge(from, to, at, stores))
+}
+
+private fun payloadIsStore(opcode: string): bool =
+    opcode.startsWith("field.set") || opcode == "index.set" || opcode == "array.append" || opcode == "map.set" || opcode == "cell.set"
+
+/** The functions the value `value` can be: the lambda or function made there, or each one a local was given. */
+private fun payloadCallees(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, value: int, var found: array<string>, var parameters: array<int>, depth: int
+): void {
+    if (value < 0 || depth > 8 || facts.makers[value] < 0) return
+    val instruction = facts.function.instructions[facts.makers[value]]
+    if (instruction.opcode == "closure.create" || instruction.opcode == "function.ref") {
+        if (!found.contains(instruction.text)) found.append(instruction.text)
+        return
+    }
+    if (instruction.opcode == "cell.get" || instruction.opcode == "scalar.cast") {
+        payloadCallees(checker, facts, instruction.left, found, parameters, depth + 1)
+        return
+    }
+    if (instruction.opcode != "local.load" && instruction.opcode != "parameter.load" && instruction.opcode != "place.root") return
+    val slot = facts.names.get(instruction.text)
+    if (slot != null && slot < facts.function.parameters.size && !parameters.contains(slot)) parameters.append(slot)
+    for (store in facts.function.instructions) {
+        if ((store.opcode == "local.declare" || store.opcode == "local.assign" || store.opcode == "local.set") && store.text == instruction.text) {
+            payloadCallees(checker, facts, store.left, found, parameters, depth + 1)
+        }
+    }
+}
+
+private fun payloadTouch(var checker: BootstrapPayloadChecker, index: int) {
+    if (checker.isTouched.has(index)) return
+    checker.isTouched.set(index, true)
+    checker.touched.append(index)
+    val function = checker.code[index]
+    val groups: array<int> = []
+    val insideGroups: array<int> = []
+    for (i in 0 until function.parameters.size + 2) {
+        groups.append(i)
+        insideGroups.append(i)
+    }
+    checker.summaries.set(index, BootstrapPayloadSummary(
+        groups, filledArray(function.parameters.size, false), filledArray(function.parameters.size, false), [],
+        filledArray(function.parameters.size, ""), [], insideGroups, [], []
+    ))
+    checker.changed = true
+}
+
+private fun payloadSummary(var checker: BootstrapPayloadChecker, name: string): BootstrapPayloadSummary? {
+    val index = checker.functions.get(name)
+    if (index == null) return null
+    payloadTouch(checker, index)
+    checker.summaries.get(index)
+}
+
+private fun payloadIsLoad(opcode: string): bool = opcode == "local.load" || opcode == "parameter.load" || opcode == "place.root"
+private fun payloadIsLocalStore(opcode: string): bool = opcode == "local.declare" || opcode == "local.assign" || opcode == "local.set"
+private fun payloadIsElementRead(opcode: string): bool = opcode.startsWith("array.get") || opcode == "index.get" || opcode == "map.get"
+private fun payloadIsElementTake(opcode: string): bool = opcode == "map.take" || opcode == "array.take"
+
+private fun payloadFillPlaces(
+    function: BootstrapIrFunction, names: Map<string, int>, count: int, var uses: array<array<int>>, var places: array<string>
+): void {
+    for (i in 0 until count) {
+        uses.append([])
+        places.append("")
+    }
+    val instructions = function.instructions
+    // A local that is given a value once is another name for the place that value was read from.
+    val stores: Map<string, int> = Map()
+    // By value: the captured local whose cell it is. Wrapping a local in its cell gives it no other value.
+    val cells: Map<int, string> = Map()
+    val loads: Map<int, string> = Map()
+    for (at in 0 until instructions.size) {
+        val instruction = instructions[at]
+        if (instruction.opcode == "local.load") loads.set(instruction.result, instruction.text)
+        if (instruction.opcode == "cell.create") {
+            val wrapped = loads.get(instruction.left)
+            if (wrapped != null) cells.set(instruction.result, wrapped)
+        }
+        if (payloadIsLocalStore(instruction.opcode) && !(cells.get(instruction.left) == instruction.text && names.has(instruction.text) &&
+            stores.has(instruction.text))) {
+            val known = stores.get(instruction.text)
+            stores.set(instruction.text, if (known == null) at else -1)
+        }
+        if (instruction.left >= 0) uses[instruction.left].append(at)
+        if (instruction.right >= 0 && instruction.right != instruction.left) uses[instruction.right].append(at)
+        for (operand in instruction.operands) {
+            if (operand >= 0 && operand != instruction.left && operand != instruction.right) uses[operand].append(at)
+        }
+    }
+    for (instruction in instructions) {
+        if (instruction.result < 0) continue
+        if (payloadIsLoad(instruction.opcode)) {
+            val slot = names.get(instruction.text)
+            val store = stores.get(instruction.text)
+            if (slot != null && slot < function.parameters.size) {
+                if (store == null) places[instruction.result] = instruction.text
+            } else if (store != null && store >= 0 && instructions[store].left >= 0) {
+                val from = places[instructions[store].left]
+                places[instruction.result] = if (from != "") from else instruction.text
+            }
+        } else if (instruction.opcode == "cell.get") {
+            places[instruction.result] = places[instruction.left]
+        } else if (instruction.opcode.startsWith("field.get") && instruction.left >= 0 && places[instruction.left] != "") {
+            places[instruction.result] = "${places[instruction.left]}.${instruction.text}"
+        }
+    }
+    return
+}
+
+/** What becomes of the value `value`: 0 when it is only looked at, 1 when something is also stored in it, 2 when it goes anywhere else. */
+private fun payloadFate(var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, value: int, depth: int): int {
+    if (depth > 12) return 2
+    var fate = 0
+    for (at in facts.uses[value]) {
+        val instruction = facts.function.instructions[at]
+        val opcode = instruction.opcode
+        val changeable = instruction.result >= 0 && checker.canChange(facts.types[instruction.result])
+        var here = 2
+        if (payloadIsLocalStore(opcode)) {
+            // A local that only ever holds this: what becomes of its loads.
+            here = 0
+            for (other in facts.function.instructions) if (other.text == instruction.text) {
+                if (payloadIsLocalStore(other.opcode) && other.position != instruction.position || other.opcode == "local.move") here = 2
+                else if (payloadIsLoad(other.opcode) && here < 2) {
+                    val loaded = payloadFate(checker, facts, other.result, depth + 1)
+                    if (loaded > here) here = loaded
+                }
+            }
+        } else if (payloadIsStore(opcode) || opcode.startsWith("array.set") || opcode == "array.truncate" || opcode.startsWith("array.append")) {
+            var stored = instruction.right == value
+            for (i in 1 until instruction.operands.size) if (instruction.operands[i] == value) stored = true
+            if (!stored && instruction.left == value && opcode != "cell.set") here = 1
+        } else if (payloadIsElementTake(opcode) || opcode == "map.remove" || opcode == "map.clear") {
+            if (instruction.left == value) here = 1
+        } else if (opcode.startsWith("field.get") || payloadIsElementRead(opcode)) {
+            here = if (changeable) payloadFate(checker, facts, instruction.result, depth + 1) else 0
+        } else if (opcode == "array.length" || opcode == "length" || opcode == "map.size" || opcode == "map.has" || opcode == "field.has" ||
+            opcode == "object.is" || opcode == "==" || opcode == "!=" || opcode.startsWith("value.is.")) here = 0
+        if (here > fate) fate = here
+        if (fate == 2) return 2
+    }
+    fate
+}
+
+private fun payloadHoldsPlace(outer: string, inner: string): bool = outer == inner || inner.startsWith("${outer}.")
+
+/** Whether `instruction` can reach what is at `place` other than by one of its fields' names: it is given an object that holds it. */
+private fun payloadGivesPlace(facts: BootstrapPayloadFacts, instruction: BootstrapInstruction, place: string): bool {
+    val named = instruction.opcode.startsWith("field.")
+    if (instruction.left >= 0 && !named && !payloadIsLocalStore(instruction.opcode) && facts.places[instruction.left] != "" &&
+        facts.places[instruction.left] != place && payloadHoldsPlace(facts.places[instruction.left], place)) return true
+    if (instruction.right >= 0 && facts.places[instruction.right] != "" && facts.places[instruction.right] != place &&
+        payloadHoldsPlace(facts.places[instruction.right], place)) return true
+    for (i in (if (named) 1 else 0) until instruction.operands.size) {
+        val given = facts.places[instruction.operands[i]]
+        if (given != "" && given != place && payloadHoldsPlace(given, place)) return true
+    }
+    false
+}
+
+private fun payloadIsInside(facts: BootstrapPayloadFacts, inside: array<int>, value: int): bool {
+    val place = facts.places[value]
+    if (place == "") return false
+    for (slot in inside) if (payloadHoldsPlace(facts.nameList[slot], place)) return true
+    false
+}
+
+/** What the function does with the values it reads from fields of the parameters `inside`, which are (parts of) a payload. */
+private fun payloadTakes(var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, inside: array<int>): BootstrapPayloadTakes {
+    val takes = BootstrapPayloadTakes(Map(), Map(), Map(), Map())
+    val instructions = facts.function.instructions
+    val fates: Map<int, int> = Map()
+    for (at in 0 until instructions.size) {
+        val instruction = instructions[at]
+        if (instruction.opcode.startsWith("field.get") && instruction.result >= 0 && checker.canChange(facts.types[instruction.result]) &&
+            payloadIsInside(facts, inside, instruction.result)) {
+            fates.set(at, payloadFate(checker, facts, instruction.result, 0))
+        }
+    }
+    for (at in 0 until instructions.size) {
+        val fate = fates.get(at)
+        if (fate == null || fate == 0) continue
+        val place = facts.places[instructions[at].result]
+        val same: array<int> = []
+        var why = ""
+        var where = -1
+        // A lambda that has the object can read the value at any time, and one that replaces the object replaces another one's field.
+        for (other in 0 until instructions.size) if (why == "") {
+            val opcode = instructions[other].opcode
+            if (opcode == "closure.create" && payloadGivesPlace(facts, instructions[other], place)) {
+                why = "lambda"
+                where = other
+            } else if (opcode.startsWith("field.set") && facts.places[instructions[other].left] != "" &&
+                place.startsWith("${facts.places[instructions[other].left]}.${instructions[other].text}.")) {
+                why = "holder"
+                where = other
+            }
+        }
+        val seen: Map<int, bool> = Map()
+        val pending: array<int> = [at + 1]
+        while (pending.size > 0) {
+            var here = pending[pending.size - 1]
+            pending.truncate(pending.size - 1)
+            while (here < instructions.size) {
+                val instruction = instructions[here]
+                val opcode = instruction.opcode
+                if (opcode == "label") {
+                    if (seen.has(here)) break
+                    seen.set(here, true)
+                }
+                if (opcode.startsWith("field.set") && facts.places[instruction.left] != "" &&
+                    "${facts.places[instruction.left]}.${instruction.text}" == place) break
+                val again = fates.get(here)
+                if (again != null && again > 0 && facts.places[instruction.result] == place) {
+                    same.append(here)
+                    if (fate == 2 && again == 2 && why == "") {
+                        why = "again"
+                        where = here
+                    }
+                } else if (payloadGivesPlace(facts, instruction, place) && why == "") {
+                    why = "given"
+                    where = here
+                }
+                if (opcode == "return") {
+                    if (why == "") {
+                        why = "return"
+                        where = here
+                    }
+                    break
+                }
+                // A panic: the lock stays held, so nobody reaches the payload.
+                if (opcode == "unreachable") break
+                if (opcode == "jump" || opcode == "branch") {
+                    val first = facts.labels.get(instruction.target)
+                    if (first != null) pending.append(first)
+                    if (opcode == "branch") {
+                        val second = facts.labels.get(instruction.alternate)
+                        if (second != null) pending.append(second)
+                    }
+                    break
+                }
+                here = here + 1
+            }
+        }
+        takes.same.set(at, same)
+        if (why == "") takes.gone.set(at, true)
+        else if (fate == 2) {
+            takes.missedWhy.set(at, why)
+            takes.missedAt.set(at, where)
+        }
+    }
+    takes
+}
+
+/** Joins what a call of a function with `summary` connects: `nodes` are the nodes of its parameters, -1 for one that can't be changed. */
+private fun payloadJoinCall(
+    var graph: BootstrapPayloadGraph, facts: BootstrapPayloadFacts, groups: array<int>, nodes: array<int>, result: int, at: int
+) {
+    val parameters = groups.size - 2
+    val all: array<int> = []
+    for (i in 0 until parameters) all.append(if (i < nodes.size) nodes[i] else -1)
+    all.append(result)
+    all.append(payloadGlobalNode(facts))
+    for (i in 0 until all.size) for (j in i + 1 until all.size) {
+        if (groups[i] == groups[j]) payloadJoin(graph, all[i], all[j], at, true)
+    }
+}
+
+/** Which of the summary's groups a call with these arguments has: the ones for parts of a payload when they are. */
+private fun payloadCallGroups(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, var summary: BootstrapPayloadSummary, arguments: array<int>,
+    inside: array<int>
+): array<int> {
+    if (inside.size == 0) return summary.groups
+    for (i in 0 until arguments.size) {
+        if (i < summary.given.size && arguments[i] >= 0 && payloadIsInside(facts, inside, arguments[i]) && !summary.inside.contains(i)) {
+            summary.inside.append(i)
+            checker.changed = true
+        }
+    }
+    for (slot in summary.inside) {
+        if (slot >= arguments.size || arguments[slot] < 0 || !payloadIsInside(facts, inside, arguments[slot])) return summary.groups
+    }
+    summary.insideGroups
+}
+
+private fun payloadGraph(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, inside: array<int>, takes: BootstrapPayloadTakes?
+): BootstrapPayloadGraph {
+    val nodes: array<array<int>> = []
+    for (i in 0 until payloadResultNode(facts) + 1) nodes.append([])
+    var graph = BootstrapPayloadGraph([], nodes)
+    val function = facts.function
+    val types = facts.types
+    val elementTakes: array<int> = []
+    for (at in 0 until function.instructions.size) {
+        val instruction = function.instructions[at]
+        val opcode = instruction.opcode
+        if (opcode.startsWith("const.") || opcode == "label" || opcode == "jump" || opcode == "branch") continue
+        if (takes != null) {
+            val same = takes.same.get(at)
+            if (same != null) for (other in same) payloadJoin(graph, instruction.result, function.instructions[other].result, at, false)
+            if (takes.gone.has(at)) continue
+        }
+        // What is taken out of a list or map is no longer in there.
+        if (payloadIsElementTake(opcode)) {
+            elementTakes.append(at)
+            continue
+        }
+        val result = if (instruction.result >= 0 && checker.canChange(types[instruction.result])) instruction.result else -1
+        val left = if (instruction.left >= 0 && checker.canChange(types[instruction.left])) instruction.left else -1
+        if (opcode == "local.load" || opcode == "parameter.load" || opcode == "place.root") {
+            payloadJoin(graph, payloadNameNode(facts, instruction.text), result, at, false)
+        } else if (opcode == "resource.peek" || opcode == "resource.drop") {
+            continue
+        } else if (opcode == "local.declare" || opcode == "local.assign" || opcode == "local.set") {
+            payloadJoin(graph, payloadNameNode(facts, instruction.text), left, at, false)
+            payloadJoin(graph, left, result, at, false)
+        } else if (opcode == "global.load") {
+            payloadJoin(graph, payloadGlobalNode(facts), result, at, false)
+        } else if (opcode == "global.store" || opcode == "global.assign") {
+            payloadJoin(graph, payloadGlobalNode(facts), left, at, true)
+        } else if (opcode == "return") {
+            payloadJoin(graph, payloadResultNode(facts), left, at, true)
+        } else if (opcode == "call") {
+            val arguments: array<int> = []
+            for (operand in instruction.operands) arguments.append(if (checker.canChange(types[operand])) operand else -1)
+            var any = result >= 0
+            for (argument in arguments) if (argument >= 0) any = true
+            if (!any) continue
+            val summary = payloadSummary(checker, instruction.text)
+            if (summary == null && checker.partial && !checker.natives.has(instruction.text)) continue
+            if (summary != null) payloadJoinCall(graph, facts, payloadCallGroups(checker, facts, summary, arguments, inside), arguments, result, at)
+            else {
+                var first = result
+                for (argument in arguments) if (argument >= 0) {
+                    if (first >= 0) payloadJoin(graph, first, argument, at, true)
+                    first = argument
+                }
+            }
+        } else if (opcode == "call.indirect" || opcode == "call.indirect.once") {
+            val target = types[instruction.left]
+            val summary = if (target.startsWith("closure:")) payloadSummary(checker, target.slice(8, target.size)) else null
+            if (summary != null) {
+                // The function's captures are its first parameters: all of them are the closure.
+                val nodesOf: array<int> = []
+                for (i in 0 until summary.given.size - (instruction.operands.size - 1)) nodesOf.append(instruction.left)
+                for (i in 1 until instruction.operands.size) {
+                    nodesOf.append(if (checker.canChange(types[instruction.operands[i]])) instruction.operands[i] else -1)
+                }
+                payloadJoinCall(graph, facts, summary.groups, nodesOf, result, at)
+            } else {
+                for (i in 1 until instruction.operands.size) {
+                    if (checker.canChange(types[instruction.operands[i]])) payloadJoin(graph, instruction.left, instruction.operands[i], at, true)
+                }
+                payloadJoin(graph, instruction.left, result, at, true)
+            }
+        } else if (opcode == "shared.create" || opcode == "shared.get" || opcode == "shared.lock" || opcode == "shared.unlock" ||
+            opcode == "shared.clone" || opcode == "object.is" || opcode == "==" || opcode == "!=" || opcode.startsWith("value.is.")) {
+            continue
+        } else if (opcode == "array.copy.dense" || opcode == "map.keys" || opcode == "map.values") {
+            if (checker.canChange(payloadElementType(types[instruction.result]))) payloadJoin(graph, left, result, at, false)
+        } else {
+            // A lambda that stores what it is given somewhere hands its callers' values there too.
+            if (opcode == "closure.create" || opcode == "function.ref") {
+                val summary = payloadSummary(checker, instruction.text)
+                if (summary != null) {
+                    val globals = summary.groups[summary.groups.size - 1]
+                    var leaks = false
+                    for (i in 0 until summary.groups.size - 1) if (summary.groups[i] == globals) leaks = true
+                    if (leaks) payloadJoin(graph, result, payloadGlobalNode(facts), at, false)
+                }
+            }
+            val stores = payloadIsStore(opcode)
+            var first = if (stores) left else result
+            if (!stores && first < 0) first = left
+            if (first < 0) continue
+            if (left >= 0) payloadJoin(graph, first, left, at, stores)
+            if (instruction.right >= 0 && checker.canChange(types[instruction.right])) payloadJoin(graph, first, instruction.right, at, stores)
+            for (operand in instruction.operands) {
+                if (operand != instruction.left && operand != instruction.right && checker.canChange(types[operand])) {
+                    payloadJoin(graph, first, operand, at, stores)
+                }
+            }
+            if (opcode == "thread.create" && first >= 0) payloadJoin(graph, first, payloadGlobalNode(facts), at, true)
+        }
+    }
+    graph.groups = payloadGroups(graph, [])
+    // Unless it was also read there without being taken: the two may be the same.
+    if (elementTakes.size > 0) {
+            var joined = false
+        for (read in 0 until function.instructions.size) {
+            val instruction = function.instructions[read]
+            if (!payloadIsElementRead(instruction.opcode) || instruction.result < 0 || !checker.canChange(types[instruction.result])) continue
+            if (payloadFate(checker, facts, instruction.result, 0) == 0) continue
+            for (at in elementTakes) {
+                val take = function.instructions[at]
+                if (checker.canChange(types[take.result]) && graph.groups[take.left] == graph.groups[instruction.left]) {
+                    payloadJoin(graph, take.result, instruction.result, read, false)
+                    joined = true
+                }
+            }
+        }
+        if (joined) graph.groups = payloadGroups(graph, [])
+    }
+    graph
+}
+
+/** The group of each node: what is connected, without the edges `cut` (all of them count when it is empty). */
+private fun payloadGroups(graph: BootstrapPayloadGraph, cut: array<bool>): array<int> {
+    val groups = filledArray(graph.nodes.size, -1)
+    var next = 0
+    val pending: array<int> = []
+    for (start in 0 until graph.nodes.size) {
+        if (groups[start] >= 0) continue
+        groups[start] = next
+        pending.append(start)
+        while (pending.size > 0) {
+            val node = pending[pending.size - 1]
+            pending.truncate(pending.size - 1)
+            for (index in graph.nodes[node]) {
+                if (cut.size > 0 && cut[index]) continue
+                val edge = graph.edges[index]
+                val other = if (edge.from == node) edge.to else edge.from
+                if (groups[other] < 0) {
+                    groups[other] = next
+                    pending.append(other)
+                }
+            }
+        }
+        next = next + 1
+    }
+    groups
+}
+
+private fun payloadMovedAfter(facts: BootstrapPayloadFacts, value: int): string {
+    val instructions = facts.function.instructions
+    var at = facts.makers[value] + 1
+    var steps = 0
+    while (at < instructions.size && steps < 3) {
+        if (instructions[at].opcode == "local.move") return instructions[at].text
+        if (instructions[at].opcode != "cell.get" && instructions[at].opcode != "place.load") return ""
+        at = at + 1
+        steps = steps + 1
+    }
+    ""
+}
+
+private fun payloadIsTemporary(name: string): bool = !name.startsWith("local_") || name.contains("___abla_")
+
+/** Names the first part of `value` that is neither new nor given up, or "". A parameter that is given up is `given` by the callers. */
+private fun payloadKept(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, var summary: BootstrapPayloadSummary, value: int, depth: int
+): string {
+    if (value < 0 || depth > 24 || !checker.canChange(facts.types[value]) || facts.makers[value] < 0) return ""
+    val instruction = facts.function.instructions[facts.makers[value]]
+    val opcode = instruction.opcode
+    if (opcode == "object.create" || opcode == "array.create" || opcode == "array.filled") {
+        for (operand in instruction.operands) {
+            val kept = payloadKept(checker, facts, summary, operand, depth + 1)
+            if (kept != "") return kept
+        }
+        return ""
+    }
+    if (opcode == "local.load" || opcode == "parameter.load" || opcode == "place.root") {
+        val moved = payloadMovedAfter(facts, value) == instruction.text
+        val slot = facts.names.get(instruction.text)
+        if (slot != null && slot < facts.function.parameters.size) {
+            if (!moved) return instruction.text
+            if (!summary.given[slot]) {
+                summary.given[slot] = true
+                checker.changed = true
+            }
+            return ""
+        }
+        if (moved) return ""
+        if (!payloadIsTemporary(instruction.text)) return instruction.text
+        for (store in facts.function.instructions) {
+            if ((store.opcode == "local.declare" || store.opcode == "local.assign" || store.opcode == "local.set") &&
+                store.text == instruction.text) {
+                val kept = payloadKept(checker, facts, summary, store.left, depth + 1)
+                if (kept != "") return kept
+            }
+        }
+        return ""
+    }
+    if (opcode == "call") {
+        val callee = payloadSummary(checker, instruction.text)
+        for (i in 0 until instruction.operands.size) {
+            if (callee != null && (i >= callee.given.size || callee.groups[i] != callee.groups[callee.given.size])) continue
+            val kept = payloadKept(checker, facts, summary, instruction.operands[i], depth + 1)
+            if (kept != "") return kept
+        }
+        return ""
+    }
+    if (payloadIsElementTake(opcode)) return ""
+    if (opcode == "global.load") return "global ${instruction.text}"
+    if (opcode == "cell.get" || opcode == "scalar.cast" || opcode.startsWith("value.erase") || opcode == "interface.cast" ||
+        opcode.startsWith("field.get") || opcode.startsWith("array.get") || opcode == "index.get" || opcode == "map.get") {
+        return payloadKept(checker, facts, summary, instruction.left, depth + 1)
+    }
+    ""
+}
+
+/** Where `name`, or the value `value`, can be used after instruction `at` before it is given a new value, or -1. With `writes`,
+ *  assigning a captured variable is a use: the closure sees it. */
+private fun payloadUsedAfter(facts: BootstrapPayloadFacts, at: int, name: string, value: int, writes: bool): int {
+    val instructions = facts.function.instructions
+    val seen: Map<int, bool> = Map()
+    val pending: array<int> = [at + 1]
+    while (pending.size > 0) {
+        var here = pending[pending.size - 1]
+        pending.truncate(pending.size - 1)
+        while (here < instructions.size) {
+            val instruction = instructions[here]
+            val opcode = instruction.opcode
+            if (opcode == "label") {
+                if (seen.has(here)) break
+                seen.set(here, true)
+            }
+            if (value >= 0) {
+                if (instruction.result == value) break
+                if (opcode != "resource.drop" && (instruction.left == value || instruction.right == value ||
+                    instruction.operands.contains(value))) return here
+            } else if (instruction.text == name) {
+                if (opcode == "local.declare" || opcode == "local.assign" || opcode == "local.set" || opcode.startsWith("local.zero")) break
+                if ((opcode == "local.load" || opcode == "parameter.load" || opcode == "place.root") &&
+                    (writes || !facts.rewritten[instruction.result])) return here
+            }
+            if (name != "" && opcode == "cell.set" && instruction.left >= 0 &&
+                instructions[facts.makers[instruction.left]].text == name) break
+            if (opcode == "return" || opcode == "unreachable") break
+            if (opcode == "jump" || opcode == "branch") {
+                val first = facts.labels.get(instruction.target)
+                if (first != null) pending.append(first)
+                if (opcode == "branch") {
+                    val second = facts.labels.get(instruction.alternate)
+                    if (second != null) pending.append(second)
+                }
+                break
+            }
+            here = here + 1
+        }
+    }
+    -1
+}
+
+private fun payloadReport(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, at: int, code: string, name: string, why: string, related: int
+) {
+    if (!checker.collecting) return
+    val position = facts.function.instructions[at].position
+    val key = "$code:$position:$name"
+    if (checker.reported.has(key)) return
+    checker.reported.set(key, true)
+    checker.findings.append("$code\t${bootstrapIrReadableFunctionName(facts.function)}\t${bootstrapIrFindingPlace(name)}\t$why\t$position\t" +
+        "$related\t${payloadOwner(facts, at)}")
+}
+
+/** What the value enters at `at`, as far as the program says it there. */
+private fun payloadOwner(facts: BootstrapPayloadFacts, at: int): string {
+    val made = facts.function.instructions[at]
+    if (made.opcode != "shared.create" || made.result < 0) return "a `Mutex` or `Shared`"
+    var type = ""
+    for (use in facts.uses[made.result]) {
+        val instruction = facts.function.instructions[use]
+        val slot = facts.names.get(instruction.text)
+        if (payloadIsLocalStore(instruction.opcode) && slot != null) type = facts.nameTypes[slot]
+        if (payloadIsReturn(instruction.opcode)) type = facts.function.resultType
+    }
+    if (type.startsWith("mutex:")) "a `Mutex`" else if (type.startsWith("shared:")) "a `Shared`" else "a `Mutex` or `Shared`"
+}
+
+/** The value `value` enters a payload at instruction `at`: everything it holds must be out of reach afterwards. */
+private fun payloadEnter(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, var graph: BootstrapPayloadGraph, var summary: BootstrapPayloadSummary,
+    value: int, at: int, capture: bool
+) {
+    if (value < 0 || !checker.canChange(facts.types[value])) return
+    if (!capture) {
+        val kept = payloadKept(checker, facts, summary, value, 0)
+        if (kept != "") {
+            val slot = facts.names.get(kept)
+            payloadReport(checker, facts, at, "ownership.shared-alias", if (kept.startsWith("global ")) kept.slice(7, kept.size) else kept,
+                if (kept.startsWith("global ")) "global" else if (slot != null && slot < facts.function.parameters.size) "parameter" else "kept", -1)
+            return
+        }
+    }
+    val group = graph.groups[value]
+    if (!capture) payloadCheckElements(checker, facts, graph, summary, group)
+    if (graph.groups[payloadGlobalNode(facts)] == group) {
+        payloadReport(checker, facts, at, "ownership.shared-alias", "", "global", -1)
+        return
+    }
+    for (slot in 0 until facts.nameList.size) {
+        if (graph.groups[facts.types.size + slot] != group) continue
+        val name = facts.nameList[slot]
+        if (slot < facts.function.parameters.size) {
+            if (facts.moved.has(name)) {
+                if (!summary.given[slot]) {
+                    summary.given[slot] = true
+                    checker.changed = true
+                }
+            } else {
+                payloadReport(checker, facts, at, "ownership.shared-alias", name, "parameter", -1)
+                return
+            }
+        }
+        val use = payloadUsedAfter(facts, at, name, -1, !capture && facts.nameTypes[slot].startsWith("cell:"))
+        if (use >= 0) {
+            payloadReport(checker, facts, at, "ownership.shared-alias", name, "used", facts.function.instructions[use].position)
+            return
+        }
+    }
+    if (capture) return
+    for (other in 0 until facts.types.size) {
+        if (graph.groups[other] != group || facts.makers[other] < 0 || facts.makers[other] >= at) continue
+        val use = payloadUsedAfter(facts, at, "", other, false)
+        if (use >= 0) {
+            payloadReport(checker, facts, at, "ownership.shared-alias", "", "value", facts.function.instructions[use].position)
+            return
+        }
+    }
+}
+
+/** Elements of type `element` are taken out of `container` into a payload at `at`: nothing else may hold one of them. */
+private fun payloadGiveElements(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, graph: BootstrapPayloadGraph, var summary: BootstrapPayloadSummary,
+    container: int, element: string, at: int
+) {
+    val group = graph.groups[container]
+    for (slot in 0 until facts.function.parameters.size) {
+        if (graph.groups[facts.types.size + slot] == group && summary.givenElements[slot] == "") {
+            summary.givenElements[slot] = element
+            checker.changed = true
+        }
+    }
+    // What the elements are connected with other than by being in a list or map.
+    val instructions = facts.function.instructions
+    val cut = filledArray(graph.edges.size, false)
+    for (i in 0 until graph.edges.size) {
+        val edge = graph.edges[i]
+        val opcode = instructions[edge.instruction].opcode
+        if (!payloadIsElementRead(opcode) && opcode != "array.append" && opcode != "array.create" && opcode != "array.filled" &&
+            opcode != "index.set" && opcode != "map.set") continue
+        for (node in [edge.from, edge.to]) {
+            if (node < facts.types.size && payloadBareType(facts.types[node]) == element) cut[i] = true
+        }
+    }
+    val apart = payloadGroups(graph, cut)
+    val holders: Map<int, bool> = Map()
+    for (node in 0 until facts.types.size) {
+        if (graph.groups[node] == group && payloadBareType(facts.types[node]) == element) holders.set(apart[node], true)
+    }
+    val place = facts.places[container]
+    if (holders.has(apart[payloadGlobalNode(facts)])) {
+        payloadReport(checker, facts, at, "ownership.shared-alias", "", "global", -1)
+        return
+    }
+    for (slot in 0 until facts.nameList.size) {
+        if (!holders.has(apart[facts.types.size + slot])) continue
+        val name = facts.nameList[slot]
+        val type = payloadBareType(facts.nameTypes[slot])
+        // The list or map itself, and what it is a field of.
+        if (place != "" && payloadHoldsPlace(name, place)) continue
+        if ((bootstrapIsArrayType(type) || bootstrapIsMapType(type)) && payloadBareType(payloadElementType(type)) == element) continue
+        if (slot < facts.function.parameters.size) {
+            payloadReport(checker, facts, at, "ownership.shared-alias", name, "parameter", -1)
+            return
+        }
+        val use = payloadUsedAfter(facts, at, name, -1, false)
+        if (use >= 0) {
+            payloadReport(checker, facts, at, "ownership.shared-alias", name, "used", facts.function.instructions[use].position)
+            return
+        }
+    }
+}
+
+/** The elements that reach `group`, a payload's or that of a value that enters one, from lists and maps outside it. */
+private fun payloadCheckElements(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, graph: BootstrapPayloadGraph, var summary: BootstrapPayloadSummary, group: int
+) {
+    for (at in 0 until facts.function.instructions.size) {
+        val instruction = facts.function.instructions[at]
+        if (!payloadIsElementTake(instruction.opcode) || instruction.result < 0 || !checker.canChange(facts.types[instruction.result])) continue
+        if (graph.groups[instruction.result] != group || graph.groups[instruction.left] == group) continue
+        payloadGiveElements(checker, facts, graph, summary, instruction.left, payloadBareType(facts.types[instruction.result]), at)
+    }
+}
+
+/** What connects the payload's node with `target`: the instruction that stores one in the other, and whether it goes in. */
+private fun payloadPath(var graph: BootstrapPayloadGraph, from: int, target: int, var path: array<int>): int {
+    val before = filledArray(graph.nodes.size, -1)
+    val seen = filledArray(graph.nodes.size, false)
+    val queue: array<int> = [from]
+    seen[from] = true
+    var next = 0
+    while (next < queue.size && !seen[target]) {
+        val node = queue[next]
+        next = next + 1
+        for (index in graph.nodes[node]) {
+            val edge = graph.edges[index]
+            val other = if (edge.from == node) edge.to else edge.from
+            if (seen[other]) continue
+            seen[other] = true
+            before[other] = index
+            queue.append(other)
+        }
+    }
+    var node = target
+    var last = -1
+    var store = -1
+    while (node != from && before[node] >= 0) {
+        val edge = graph.edges[before[node]]
+        path.append(edge.instruction)
+        if (edge.stores && store < 0) store = before[node]
+        last = before[node]
+        node = if (edge.from == node) edge.to else edge.from
+    }
+    if (store >= 0) store else last
+}
+
+private fun payloadCheckCallback(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, var graph: BootstrapPayloadGraph, var summary: BootstrapPayloadSummary,
+    takes: BootstrapPayloadTakes, payload: int
+) {
+    val node = facts.types.size + payload
+    val group = graph.groups[node]
+    val outside: array<int> = [payloadGlobalNode(facts), payloadResultNode(facts)]
+    for (slot in 0 until facts.function.parameters.size) if (slot != payload) {
+        if (graph.groups[facts.types.size + slot] == group && facts.moved.has(facts.function.parameters[slot])) {
+            if (!summary.given[slot]) {
+                summary.given[slot] = true
+                checker.changed = true
+            }
+        } else outside.append(facts.types.size + slot)
+    }
+    for (target in outside) {
+        if (graph.groups[target] != group) continue
+        val path: array<int> = []
+        val index = payloadPath(graph, node, target, path)
+        // A value that would have been free to go, had every path put a new one in its place.
+        var missed = ""
+        var missedAt = -1
+        for (step in path) if (missed == "") {
+            val why = takes.missedWhy.get(step)
+            val where = takes.missedAt.get(step)
+            if (why != null && where != null) {
+                missed = "-$why"
+                missedAt = facts.function.instructions[where].position
+            } else if (facts.function.instructions[step].opcode == "call") {
+                val callee = payloadSummary(checker, facts.function.instructions[step].text)
+                if (callee != null && callee.missedWhy.size > 0) {
+                    missed = "-${callee.missedWhy[0]}"
+                    missedAt = callee.missedAt[0]
+                }
+            }
+        }
+        val at = if (index >= 0) graph.edges[index].instruction else 0
+        var name = if (target >= facts.types.size && target < payloadGlobalNode(facts)) facts.nameList[target - facts.types.size] else ""
+        if (target == payloadGlobalNode(facts)) for (step in path) {
+            if (name == "" && facts.function.instructions[step].opcode.startsWith("global.")) name = facts.function.instructions[step].text
+        }
+        // Whether the store puts something into the payload, or something of the payload elsewhere.
+        val store = facts.function.instructions[at]
+        val enters = payloadIsStore(store.opcode) && store.left >= 0 && payloadIsInside(facts, [payload], store.left)
+        payloadReport(checker, facts, at, "ownership.shared-escape", name,
+            "${if (target == payloadGlobalNode(facts)) "global" else if (target == payloadResultNode(facts)) "result" else "outside"}" +
+                (if (enters) "-in" else missed), if (enters) -1 else missedAt)
+    }
+    payloadCheckElements(checker, facts, graph, summary, group)
+}
+
+private fun payloadCheckFunction(var checker: BootstrapPayloadChecker, index: int) {
+    val facts = checker.factsOf(index)
+    val made = checker.summaries.get(index)
+    if (made == null) return
+    var summary: BootstrapPayloadSummary = made
+    val graph = payloadGraph(checker, facts, [], null)
+    val function = facts.function
+    for (at in 0 until function.instructions.size) {
+        val instruction = function.instructions[at]
+        if (instruction.opcode == "shared.create") {
+            payloadEnter(checker, facts, graph, summary, instruction.left, at, false)
+        } else if (instruction.opcode == "call") {
+            val callee = checker.functions.get(instruction.text)
+            val known = if (callee != null) checker.summaries.get(callee) else null
+            if (known != null) for (i in 0 until instruction.operands.size) if (i < known.given.size) {
+                if (known.given[i]) payloadEnter(checker, facts, graph, summary, instruction.operands[i], at, false)
+                if (known.givenElements[i] != "" && checker.canChange(facts.types[instruction.operands[i]])) {
+                    payloadGiveElements(checker, facts, graph, summary, instruction.operands[i], known.givenElements[i], at)
+                }
+                if (known.callback[i]) payloadMarkCallback(checker, facts, summary, instruction.operands[i], instruction)
+            }
+        } else if (instruction.opcode == "closure.create") {
+            val lambda = checker.functions.get(instruction.text)
+            val known = if (lambda != null) checker.summaries.get(lambda) else null
+            if (known != null) for (i in 0 until instruction.operands.size) {
+                if (known.given[i]) payloadEnter(checker, facts, graph, summary, instruction.operands[i], at, true)
+                if (known.givenElements[i] != "" && checker.canChange(facts.types[instruction.operands[i]])) {
+                    payloadGiveElements(checker, facts, graph, summary, instruction.operands[i], known.givenElements[i], at)
+                }
+            }
+        } else if (instruction.opcode.startsWith("call.indirect")) {
+            for (i in 1 until instruction.operands.size) {
+                val maker = facts.makers[instruction.operands[i]]
+                if (maker >= 0 && function.instructions[maker].opcode == "shared.lock") {
+                    payloadMarkCallback(checker, facts, summary, instruction.left, instruction)
+                }
+            }
+        }
+    }
+    if (summary.payloads.size > 0 || summary.inside.size > 0) {
+        val inside: array<int> = []
+        for (slot in summary.payloads) inside.append(slot)
+        for (slot in summary.inside) if (!inside.contains(slot)) inside.append(slot)
+        val takes = payloadTakes(checker, facts, inside)
+        val within = payloadGraph(checker, facts, inside, takes)
+        for (payload in summary.payloads) payloadCheckCallback(checker, facts, within, summary, takes, payload)
+        payloadSummarize(checker, facts, within, summary.insideGroups)
+        for (at in 0 until function.instructions.size) {
+            val why = takes.missedWhy.get(at)
+            val where = takes.missedAt.get(at)
+            if (summary.missedWhy.size == 0 && why != null && where != null) {
+                summary.missedWhy.append(why)
+                summary.missedAt.append(function.instructions[where].position)
+            }
+        }
+    }
+    payloadSummarize(checker, facts, graph, summary.groups)
+}
+
+/** Which of the parameters, the result and the globals are connected. */
+private fun payloadSummarize(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, graph: BootstrapPayloadGraph, var groups: array<int>
+) {
+    val function = facts.function
+    val ends: array<int> = []
+    for (slot in 0 until function.parameters.size) ends.append(facts.types.size + slot)
+    ends.append(payloadResultNode(facts))
+    ends.append(payloadGlobalNode(facts))
+    for (i in 0 until ends.size) {
+        var first = i
+        for (j in 0 until i) if (first == i && graph.groups[ends[j]] == graph.groups[ends[i]]) first = j
+        if (groups[i] != first) {
+            groups[i] = first
+            checker.changed = true
+        }
+    }
+}
+
+/** The function `value` is runs with a payload as its last parameter. */
+private fun payloadMarkCallback(
+    var checker: BootstrapPayloadChecker, facts: BootstrapPayloadFacts, var summary: BootstrapPayloadSummary, value: int, call: BootstrapInstruction
+) {
+    val found: array<string> = []
+    val parameters: array<int> = []
+    payloadCallees(checker, facts, value, found, parameters, 0)
+    for (parameter in parameters) if (!summary.callback[parameter]) {
+        summary.callback[parameter] = true
+        checker.changed = true
+    }
+    if (found.size == 0 && parameters.size == 0) payloadReport(checker, facts, facts.makers[value], "ownership.shared-callback", "", "unknown", -1)
+    for (name in found) {
+        val index = checker.functions.get(name)
+        val known = payloadSummary(checker, name)
+        if (index == null || known == null || known.given.size == 0) continue
+        var callee: BootstrapPayloadSummary = known
+        val payload = callee.given.size - 1
+        if (!callee.payloads.contains(payload)) {
+            callee.payloads.append(payload)
+            checker.changed = true
+        }
+    }
+}
+
+/** The findings, one per line: code, function, name, reason, position, related position (tab-separated). */
+private fun payloadFindings(
+    functions: array<BootstrapIrFunction>, natives: array<string>, nativeTypes: array<string>, globals: array<string>, globalTypes: array<string>,
+    declarations: array<BootstrapDeclaration>, partial: bool
+): array<string> {
+    var uses = false
+    for (function in functions) {
+        for (instruction in function.instructions) {
+            if (instruction.opcode == "shared.create" || partial && instruction.opcode == "shared.lock") uses = true
+        }
+        if (uses) break
+    }
+    if (!uses) return []
+    val findings: array<string> = []
+    var checker = BootstrapPayloadChecker(functions, nativeTypes, globalTypes, partial, declarations, Map(), Map(), Map(), Map(), Map(), Map(), Map(), Map(), Map(), Map(), [],
+        Map(), findings, Map())
+    for (i in 0 until declarations.size) {
+        val kind = declarations[i].kind
+        if ((kind == "class" || kind == "interface") && declarations[i].extensionOwner == "") checker.classes.set(declarations[i].name, i)
+    }
+    for (i in 0 until natives.size) checker.natives.set(natives[i], i)
+    for (i in 0 until globals.size) checker.globals.set(globals[i], i)
+    for (i in 0 until functions.size) checker.functions.set(functions[i].name, i)
+    for (i in 0 until functions.size) {
+        val instructions = functions[i].instructions
+        for (at in 0 until instructions.size) {
+            val opcode = instructions[at].opcode
+            if (opcode == "shared.create" || opcode == "shared.lock") payloadTouch(checker, i)
+            if (opcode == "closure.create") {
+                checker.lambdaOwners.set(instructions[at].text, i)
+                checker.lambdaMakers.set(instructions[at].text, at)
+            }
+            if (opcode == "call" || opcode == "closure.create") {
+                val known = checker.callers.get(instructions[at].text)
+                if (known == null) checker.callers.set(instructions[at].text, [i])
+                else if (known[known.size - 1] != i) known.append(i)
+            }
+        }
+    }
+    checker.changed = true
+    while (checker.changed) {
+        checker.changed = false
+        var next = checker.touched.size
+        while (next > 0) {
+            next = next - 1
+            payloadCheckFunction(checker, checker.touched[next])
+        }
+        // Whoever calls a function that hands a parameter to a payload, or runs one with a payload, is checked too.
+        for (at in 0 until checker.touched.size) {
+            val index = checker.touched[at]
+            val summary = checker.summaries.get(index)
+            if (summary == null) continue
+            var gives = summary.given.contains(true) || summary.callback.contains(true)
+            for (element in summary.givenElements) if (element != "") gives = true
+            if (!gives) continue
+            val callers = checker.callers.get(functions[index].name)
+            if (callers != null) for (caller in callers) payloadTouch(checker, caller)
+        }
+    }
+    checker.collecting = true
+    for (at in 0 until checker.touched.size) payloadCheckFunction(checker, checker.touched[at])
+    findings
+}
+
+private fun payloadMessage(fields: array<string>): string {
+    val code = fields[0]
+    val name = fields[2]
+    val why = fields[3]
+    val owner = fields[6]
+    if (code == "ownership.shared-callback") {
+        return "the function that gets the value of this `Mutex` is only known when the program runs, so nothing shows that it keeps no part of it"
+    }
+    val unlocked = "so it could be changed without the lock"
+    if (code == "ownership.shared-alias") {
+        if (why == "parameter") return "`$name` goes into $owner, but the caller still has it, $unlocked"
+        if (why == "global") {
+            return if (name != "") "the global `$name` goes into $owner and is still there for everyone, $unlocked"
+                else "what goes into $owner can still be reached through a global, $unlocked"
+        }
+        if (why == "kept") return "`$name` goes into $owner and keeps its own name for it, $unlocked"
+        return if (name != "") "`$name` is used after it, or a part of it, went into $owner, $unlocked"
+            else "a value is used after it went into $owner, $unlocked"
+    }
+    val through = if (why.startsWith("result")) "the callback's result" else if (name == "") "a global"
+        else if (why.startsWith("global")) "the global `$name`" else "`$name`"
+    if (why.endsWith("-in")) return "what is stored in the value of this `Mutex` can still be reached through $through, $unlocked"
+    "a part of what this `Mutex` owns can be reached through $through after the lock, $unlocked"
+}
+
+private fun payloadHelp(code: string, why: string): string {
+    if (code == "ownership.shared-callback") return "Pass a lambda, or name the function."
+    if (code == "ownership.shared-alias") {
+        if (why == "parameter" || why == "global") return "Store a copy, or create the value here."
+        if (why == "kept") return "Hand it over with `move(...)`, or create it here."
+        return "Use it inside `with`, or store a copy."
+    }
+    if (why.endsWith("-in")) return "Store a copy, or take it out of there with `takeAt` or `take`."
+    "Copy it, take it out with `takeAt` or `take`, or store a new value in its place on every path."
+}
+
+private fun payloadNote(code: string, why: string): string {
+    if (code == "ownership.shared-alias") return "used here"
+    if (why.endsWith("-return")) return "this path ends without a new value in its place"
+    if (why.endsWith("-again")) return "it is read again here, before a new value takes its place"
+    if (why.endsWith("-given")) return "the object it is in is handed on here, before a new value takes its place"
+    if (why.endsWith("-lambda")) return "a lambda made here can still read it"
+    if (why.endsWith("-holder")) return "the object it is in is replaced here, so a new value goes into another one"
+    "here"
+}
+
+/** The findings as diagnostics, and how many. */
+fun bootstrapSharedPayloadDiagnostics(
+    program: BootstrapIrProgram, declarations: array<BootstrapDeclaration>, var diagnostics: array<string>
+): int {
+    val natives: array<string> = []
+    val nativeTypes: array<string> = []
+    for (native in program.natives) {
+        natives.append(native.name)
+        nativeTypes.append(native.resultType)
+    }
+    val findings = payloadFindings(program.functions, natives, nativeTypes, program.globalNames, program.globalTypes, declarations, false)
+    payloadDescribe(findings, diagnostics)
+    findings.size
+}
+
+/** The same for the functions of one file, while it is edited: what a function of another file does with a value is left to the build. */
+fun bootstrapSharedPayloadOfBodies(
+    functions: array<BootstrapIrFunction>, globals: array<string>, globalTypes: array<string>, declarations: array<BootstrapDeclaration>
+): array<string> {
+    val diagnostics: array<string> = []
+    payloadDescribe(payloadFindings(functions, [], [], globals, globalTypes, declarations, true), diagnostics)
+    diagnostics
+}
+
+private fun payloadDescribe(findings: array<string>, var diagnostics: array<string>): void {
+    for (finding in findings) {
+        val fields = finding.split("\t")
+        var text = "error[E_OWNERSHIP]: ${fields[0]}:${if (fields[2] != "") fields[2] else fields[1]}: in `${fields[1]}`, ${payloadMessage(fields)}\n" +
+            bootstrapIrPositionRecord(bootstrapIrDecimal(fields[4]))
+        val related = bootstrapIrPositionRecord(if (fields[5].startsWith("-")) -1 else bootstrapIrDecimal(fields[5]))
+        if (related != "") text = "${text}note: ${payloadNote(fields[0], fields[3])}\n$related"
+        diagnostics.append("${text}help: ${payloadHelp(fields[0], fields[3])}\n")
+    }
+    return
+}
