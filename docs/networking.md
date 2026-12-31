@@ -1583,13 +1583,14 @@ ablac build worker.ab -o worker
 Send it to **each** worker with `kill -TERM "$first" "$second"`, then
 `wait "$first" "$second"`. Calling `run()` inside `thread` fails the compiler's
 shared-global check on the shutdown state. Separate loops driven with
-`step()` in threads do work, but they share one heap, and each allocation can
-wait for the others. On our test machine, with a small reply, four threads
-handled about 1.6 times the requests of one, where four processes handled about
-3.5 times. A service with routing, middleware and JSON, which allocates more,
-was slower on four threads than on one (0.4 to 0.75 times), while four processes
-handled 3.2 to 3.4 times as many. For more throughput, run one process per core
-with `reusePort`.
+`step()` in threads do work, but they share one heap and can wait for each
+other. On our test machine, with a small reply, four threads handled 1.8 times
+the requests of one on efficiency cores and about the same as one on performance
+cores, where four processes handled 3.0 to 3.7 times as many. A service with
+routing, middleware and JSON, which allocates more, handled 1.2 times as many on
+four efficiency cores but only 0.8 times on four performance cores, while four
+processes handled 3.2 to 3.5 times as many. For more throughput, run one process
+per core with `reusePort`.
 
 On a Core i9-13900K with four CPUs for the workers and four for the loopback
 client, the default build served 120,613, 234,020 and 419,577 requests/s
