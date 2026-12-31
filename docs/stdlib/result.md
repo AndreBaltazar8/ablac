@@ -30,6 +30,11 @@ fun main {
 // port.number: a port is a number (web)
 ```
 
+When a function changes from `T?` to `Result<T>`, update its callers too.
+For example, replace `port == null` with `port is Err` and handle the failure
+there. In the success branch, use `port.value` where you used the number.
+The result itself is never null, so `?.` cannot select the success branch.
+
 | | |
 |---|---|
 | `Result<T>` | a `sealed interface`: `Ok<T>` or `Err<T>`. `when` must name both (`when.non-exhaustive` otherwise) |
