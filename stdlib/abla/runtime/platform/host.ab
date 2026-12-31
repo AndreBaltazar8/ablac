@@ -1743,14 +1743,16 @@ trusted fun __ablaRuntimeExportInitEnd(): int {
 //   The stop's word: even when no collection is under way, odd (its token) from the moment a thread wins it.
 // A thread that stays in a region (more than __ablaRuntimeHostStwRegionMilliseconds), or one that never reaches a safe point
 // (blocked in the system, a loop that does not allocate), cannot park: the stop is abandoned after __ablaRuntimeHostStwWaitMilliseconds (counted, and ABLA_GC_TRACE=1 says
-// which thread) and the collection does not run; no stop starts for ten times that long afterwards. (A poll that found this
+// which thread) and the collection does not run; no stop starts for ten times that long afterwards, or for a shorter time after
+// a region (__ablaRuntimeHostStwRegionPause). (A poll that found this
 // thread off the CPU for 2 ms or more moves the deadline by that time, up to ten times the wait. At the deadline a thread the system
 // reports as R with almost no processor time since the last look has not been scheduled: the wait goes on, up to a second.)
 // The block (static storage): 0 the word  8 the registry's lock  16 its head  24 threads numbered  32 collections
 // that stopped threads  40 stops abandoned  48 the collector's record  56 the threshold before the stop  64 frames
 // of exited threads (the permanent global-roots frames)  72 stop-threshold lock  96 number scratch (32)
 // 128 no stop starts before this time (milliseconds), after one was abandoned  136 the debug hold  144 free records
-// 160 the path of a thread's stat file (48)  208 what was read from it (256)
+// 160 the path of a thread's stat file (48)  208 what was read from it (256)  464 the pause after the last stop a region made
+// fail (milliseconds), 0 once a stop succeeds
 private trusted fun __ablaRuntimeHostStwAddress(): int = nativeStaticAllocate(480)
 
 // The calling thread's record (0 before its first registration).
@@ -2091,6 +2093,16 @@ private trusted fun __ablaRuntimeHostStwUnclaim(token: int): void {
 // How long a stop waits for a thread to leave its region (a request a server is answering): it parks at the first safe point after.
 private trusted fun __ablaRuntimeHostStwRegionMilliseconds(): int = 2
 
+// How long no stop starts after one that a region made fail. Often the system had only taken the thread off the CPU in a short
+// region, and the others can allocate a lot in the meantime: 4 ms, then twice as long each time, up to the pause after any other.
+private trusted fun __ablaRuntimeHostStwRegionPause(stw: int): int {
+    val last = ablaRuntimeLoadI64(stw + 464)
+    val longest = 10 * __ablaRuntimeHostStwWaitMilliseconds()
+    val pause = if (last == 0) 4 else if (last * 2 < longest) last * 2 else longest
+    ablaRuntimeStoreI64(stw + 464, pause)
+    pause
+}
+
 // The threshold that lets another 1 MiB be allocated before a safe point asks for a collection again, or `threshold` when that
 // already does or the heap is near its limit.
 private trusted fun __ablaRuntimeHostStwPostponed(threshold: int): int {
@@ -2191,6 +2203,7 @@ trusted fun __ablaRuntimeHostStwStop(): int {
         if (blocker == 0) {
             if (__ablaRuntimeHostGcTrace) __ablaRuntimeHostStwTrace("gc: stopped ", 12, others, " thread(s)\n", 11)
             ablaRuntimeStoreI64(stw + 32, ablaRuntimeLoadI64(stw + 32) + 1)
+            ablaRuntimeStoreI64(stw + 464, 0)
             stopped = 1
         } else {
             val number = ablaRuntimeLoadI64(blocker + 16)
@@ -2240,7 +2253,8 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                     }
                 }
                 ablaRuntimeStoreI64(stw + 48, 0)
-                ablaRuntimeStoreI64(stw + 128, __ablaRuntimeHostStwMilliseconds() + 10 * __ablaRuntimeHostStwWaitMilliseconds())
+                val pause = if (reason == 2) __ablaRuntimeHostStwRegionPause(stw) else 10 * __ablaRuntimeHostStwWaitMilliseconds()
+                ablaRuntimeStoreI64(stw + 128, __ablaRuntimeHostStwMilliseconds() + pause)
                 __ablaRuntimeHostSetThreshold(__ablaRuntimeHostStwPostponed(ablaRuntimeLoadI64(stw + 56)))
                 ablaRuntimeAtomicStoreI64(stw, token + 1)
                 __ablaRuntimeFutexWake(stw, 2147483647)
