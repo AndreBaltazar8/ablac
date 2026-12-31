@@ -32,3 +32,6 @@ rejected('arity', 'fun report(n: int, limit: int): int = n\nfun runReport(): int
     ['The last parameter of this function is `limit: int`']);
 rejected('defaults', 'fun read(n: int, fallback: int = 0): int = n\nfun runRead(): int = read()',
     ['function.arity:'], ['The last parameter']);
+
+rejected('arm', 'fun describe(b: bool): int =\n    when (b) {\n        true -> 1\n    }',
+    ['when.non-exhaustive:bool', 'refactor-arm.ab:2:5']);

@@ -86,7 +86,22 @@ for (const [i, [code, source, sentence, help]] of cases.entries()) {
   assert.deepEqual(human.match(/^detail: .*$/gm), headers.map(h => h.replace('error[E_SEMANTIC]: ', 'detail: ')), human)
   // (The summary starts with `Build failed`, and with `LLVM compilation failed` in the legacy form.)
   const places = text => text.match(/^(?:source\[|  --> |note: |LLVM compilation|Build failed).*$/gm)?.map(line => line.replace(/^LLVM compilation/, 'Build'))
-  assert.deepEqual(places(human), places(legacy))
+  if (code === 'when.non-exhaustive') {
+    // All four fixtures end in a single-digit arm. Pin the historical
+    // location there and the human location at the start of the when.
+    const expected = places(legacy)
+    const last = source.lastIndexOf(' -> ') + 4
+    const start = source.indexOf('when (')
+    const position = offset => {
+      const lines = source.slice(0, offset).split('\n')
+      return lines.length + ':' + (lines.at(-1).length + 1)
+    }
+    assert.ok(expected[0].endsWith(':' + last + ':' + (last + 1)), legacy)
+    assert.ok(expected[1].endsWith(':' + position(last)), legacy)
+    expected[0] = expected[0].replace(/:\d+:\d+$/, ':' + start + ':' + (start + 1))
+    expected[1] = expected[1].replace(/:\d+:\d+$/, ':' + position(start))
+    assert.deepEqual(places(human), expected)
+  } else assert.deepEqual(places(human), places(legacy))
   assert.deepEqual(human.match(/^error\[E_SEMANTIC\]: .*$/gm),
     Array(1).fill('error[E_SEMANTIC]: ' + sentence.replaceAll('@', String.fromCharCode(96))), human)
   if (help) assert.ok(human.split('\n').some(line => line.startsWith('help: ') && line.includes(help)), human)
