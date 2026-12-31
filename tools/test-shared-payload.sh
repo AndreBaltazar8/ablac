@@ -41,6 +41,8 @@ said refused-holder-kept-too 'note: it is read again here, before a new value ta
 said refused-inner-object-replaced-by-another 'note: the object it is in is replaced here'
 said refused-palette 'can still be reached through the global `job`'
 said refused-palette 'help: Store a copy'
+said refused-append-outside-job 'help: Store a copy, or create a new value inside `with`.'
+said refused-shared-used-after 'help: Use the value before handing it over, or keep an independent copy.'
 said refused-used-after 'In `main`, `r` is used after it, or a part of it, went into a `Mutex`'
 said refused-not-moved 'help: Hand it over with `move(...)`'
 said refused-parameter 'but the caller still has it'
