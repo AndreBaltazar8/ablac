@@ -230,8 +230,18 @@ private @runtimeImplementation trusted fun hostCacheSealOwner(owner: int): void 
         hostCacheSeal(owner, hostCacheBank(owner, kind))
         kind = kind + 1
     }
-    // A batch being filled is not open yet: its credit stays.
-    if (ablaRuntimeLoadI64(owner + 8) == 0) hostCacheEndGrant(owner)
+    val held = ablaRuntimeLoadI64(owner + 8)
+    if (held == 0) {
+        hostCacheEndGrant(owner)
+        return
+    }
+    // A batch being filled is not open yet: it keeps the credit for its own blocks, and the grant has nothing left for others.
+    val slots = ablaRuntimeLoadI64(owner + 16)
+    __ablaRuntimeHostCacheSpendCredit(ablaRuntimeLoadI64(owner + 24) - held, ablaRuntimeLoadI64(owner + 56) - slots)
+    ablaRuntimeStoreI64(owner + 24, held)
+    ablaRuntimeStoreI64(owner + 56, slots)
+    ablaRuntimeStoreI64(owner + 32, 0)
+    ablaRuntimeStoreI64(owner + 40, 0)
 }
 
 /// Closes every thread's batches and publishes what they handed out. The caller holds the heap lock.
@@ -273,6 +283,8 @@ private @runtimeImplementation trusted fun hostCacheSealOwner(owner: int): void 
     __ablaRuntimeHostHeapUnlock(mutex)
 }
 
+// A bank's cursor is at its end from the start, after a seal, and still after a refill that was refused or failed halfway, whose
+// key it has: nothing is taken from any of those.
 private @inline @runtimeImplementation trusted fun hostCacheTake(bank: int): int {
     val index = ablaRuntimeAtomicLoadI64(bank)
     if (index >= hostCacheBatch) return 0
@@ -287,6 +299,119 @@ private @inline @runtimeImplementation trusted fun hostCacheTake(bank: int): int
         extra) __ablaRuntimeHostRegistryGrow()
 }
 
+// Ready batches: the lazy sweep, which has each freed block's header in its cache, writes the addresses of the small ones into
+// arrays of a batch each instead of linking them into the lists. A refill then takes a whole array and reads no block under the
+// heap lock; from a list it reads each block for the next one's address, which another core wrote. The blocks are as free as
+// those on the lists: on no registry slot, and counted in __ablaRuntimeHostSmallBytes. All of it is under the heap lock.
+//
+// Per total size (a multiple of 8 up to 512): the array being filled, and after hostReadyFull bytes the full ones.
+private val hostReadyFull: int = 520
+private trusted fun hostReadyArrays(): int = nativeStaticAllocate(1040)
+// An array: 0 the next one, 8 its blocks, 16 their addresses.
+private val hostReadyArrayBytes: int = 16 + hostCacheBatch * 8
+// An array costs 8.5 bytes a block, much for small ones, and a sweep of a large heap can free over 100 MB of them. So no new
+// array is begun once this many blocks wait (0.5 MB of arrays); the rest go to the lists.
+private val hostReadyLimit: int = 65536
+/// Emptied arrays kept for reuse, at most hostReadySpareLimit of them (70 KB).
+var __ablaRuntimeHostCacheReadySpare: int = 0
+private val hostReadySpareLimit: int = 256
+
+/// Whether a sweep should fill batches: threads take blocks from their own.
+@inline @runtimeImplementation trusted fun __ablaRuntimeHostCacheReadyWanted(): bool =
+    ablaRuntimeAtomicLoadI64(__ablaRuntimeHostCacheCohortAddress()) != 0
+
+/// Adds a freed block to the batch being filled for its size; false when it needs an array and may have none. (Out of line: inlined
+/// into the sweep's loop, it cost a server with four threads 12% of its requests.)
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheReadyPut(header: int, total: int): bool {
+    val cell = hostReadyArrays() + total
+    var array = ablaRuntimeLoadI64(cell)
+    if (array == 0) {
+        if (__ablaRuntimeHostReadyBlocks >= hostReadyLimit) return false
+        array = __ablaRuntimeHostCacheReadySpare
+        if (array != 0) {
+            __ablaRuntimeHostCacheReadySpare = ablaRuntimeLoadI64(array)
+            __ablaRuntimeHostReadySpares = __ablaRuntimeHostReadySpares - 1
+        } else array = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(hostReadyArrayBytes))
+        if (array == 0) return false
+        ablaRuntimeStoreI64(array + 8, 0)
+        ablaRuntimeStoreI64(cell, array)
+    }
+    val count = ablaRuntimeLoadI64(array + 8)
+    ablaRuntimeStoreI64(array + 16 + count * 8, header)
+    ablaRuntimeStoreI64(array + 8, count + 1)
+    if (count + 1 == hostCacheBatch) {
+        ablaRuntimeStoreI64(array, ablaRuntimeLoadI64(cell + hostReadyFull))
+        ablaRuntimeStoreI64(cell + hostReadyFull, array)
+        ablaRuntimeStoreI64(cell, 0)
+    }
+    __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes + total
+    __ablaRuntimeHostSmallPushed = __ablaRuntimeHostSmallPushed + total
+    __ablaRuntimeHostReadyBlocks = __ablaRuntimeHostReadyBlocks + 1
+    true
+}
+
+private @inline @runtimeImplementation trusted fun hostReadyGive(array: int): void {
+    if (__ablaRuntimeHostReadySpares >= hostReadySpareLimit) {
+        __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(array))
+        return
+    }
+    __ablaRuntimeHostReadySpares = __ablaRuntimeHostReadySpares + 1
+    ablaRuntimeStoreI64(array, __ablaRuntimeHostCacheReadySpare)
+    __ablaRuntimeHostCacheReadySpare = array
+}
+
+/// Moves the blocks of one batch of `total`-byte blocks, full or not, to the shared list; false when there is none.
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheReadySpill(total: int): bool {
+    val cell = hostReadyArrays() + total
+    var array = ablaRuntimeLoadI64(cell + hostReadyFull)
+    if (array != 0) ablaRuntimeStoreI64(cell + hostReadyFull, ablaRuntimeLoadI64(array))
+    else {
+        array = ablaRuntimeLoadI64(cell)
+        if (array == 0) return false
+        ablaRuntimeStoreI64(cell, 0)
+    }
+    val list = __ablaRuntimeHostSmallLists() + total
+    val count = ablaRuntimeLoadI64(array + 8)
+    var index = 0
+    while (index < count) {
+        val header = ablaRuntimeLoadI64(array + 16 + index * 8)
+        ablaRuntimeStoreI64(header, ablaRuntimeLoadI64(list))
+        ablaRuntimeStoreI64(list, header)
+        index = index + 1
+    }
+    __ablaRuntimeHostReadyBlocks = __ablaRuntimeHostReadyBlocks - count
+    hostReadyGive(array)
+    true
+}
+
+/// In a forked child that can't trust them: drops the batches and the spare arrays.
+@noinline @runtimeImplementation trusted fun __ablaRuntimeHostCacheReadyForget(): void {
+    __ablaRuntimeHostHeapZero(hostReadyArrays(), 1040)
+    __ablaRuntimeHostCacheReadySpare = 0
+    __ablaRuntimeHostReadySpares = 0
+    __ablaRuntimeHostReadyBlocks = 0
+}
+
+// Fills `bank` from a full batch of `total`-byte blocks, sweeping for one while a lazy sweep runs and the list is empty too.
+private @runtimeImplementation trusted fun hostReadyTake(bank: int, total: int, width: int): bool {
+    val cell = hostReadyArrays() + total + hostReadyFull
+    val list = __ablaRuntimeHostSmallLists() + total
+    while (ablaRuntimeLoadI64(cell) == 0 && ablaRuntimeLoadI64(list) == 0 && __ablaRuntimeHostLazyEnd != 0 &&
+        !__ablaRuntimeHostLazyExplicit) __ablaRuntimeHostLazyStep(16384)
+    val array = ablaRuntimeLoadI64(cell)
+    if (array == 0) return false
+    ablaRuntimeStoreI64(cell, ablaRuntimeLoadI64(array))
+    var index = 0
+    while (index < hostCacheBatch) {
+        ablaRuntimeStoreI64(hostCacheSlot(bank, index), ablaRuntimeLoadI64(array + 16 + index * 8) + width)
+        index = index + 1
+    }
+    __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total * hostCacheBatch
+    __ablaRuntimeHostReadyBlocks = __ablaRuntimeHostReadyBlocks - hostCacheBatch
+    hostReadyGive(array)
+    true
+}
+
 // A failed speculative refill returns the blocks already taken. The
 // regular allocation path can then report exhaustion in its usual place.
 @runtimeImplementation trusted fun __ablaRuntimeHostCacheTryBlock(size: int, width: int): int {
@@ -298,6 +423,9 @@ private @inline @runtimeImplementation trusted fun hostCacheTake(bank: int): int
         ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(free))
         __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
         return free
+    }
+    if (__ablaRuntimeHostReadyBlocks != 0 && __ablaRuntimeHostCacheReadySpill(total)) {
+        return __ablaRuntimeHostSmallPop(list, total)
     }
     if (__ablaRuntimeHostLazyEnd != 0) {
         val swept = __ablaRuntimeHostLazyRefill(list, total)
@@ -357,7 +485,9 @@ private @inline @runtimeImplementation trusted fun hostCacheTake(bank: int): int
         __ablaRuntimeHostHeapUnlock(mutex)
         return 0
     }
+    val total = (size + width + 7) & -8
     var index = start
+    if (count == hostCacheBatch && total <= 512 && hostReadyTake(bank, total, width)) index = hostCacheBatch
     while (index < hostCacheBatch) {
         val header = __ablaRuntimeHostCacheTryBlock(size, width)
         if (header == 0) {
@@ -372,17 +502,24 @@ private @inline @runtimeImplementation trusted fun hostCacheTake(bank: int): int
             return 0
         }
         val payload = header + width
-        ablaRuntimeStoreI64(payload - 16, size)
-        ablaRuntimeStoreI64(payload - 8, hostCacheTag(payload) | layout)
         ablaRuntimeStoreI64(hostCacheSlot(bank, index), payload)
         index = index + 1
     }
     __ablaRuntimeHostRegistryCapacity = __ablaRuntimeHostRegistryCapacity - count
     __ablaRuntimeHostCacheRegistryHeld = __ablaRuntimeHostCacheRegistryHeld + count
-    ablaRuntimeStoreI64(bank + 8, 1)
-    ablaRuntimeAtomicStoreI64(bank, start + 1)
-    val result = ablaRuntimeLoadI64(hostCacheSlot(bank, start))
     __ablaRuntimeHostHeapUnlock(mutex)
+    // The headers need no lock. The batch is not open yet, so whoever seals this thread's batches meanwhile passes over it and
+    // leaves the grant that it was filled from.
+    index = start
+    while (index < hostCacheBatch) {
+        val payload = ablaRuntimeLoadI64(hostCacheSlot(bank, index))
+        ablaRuntimeStoreI64(payload - 16, size)
+        ablaRuntimeStoreI64(payload - 8, hostCacheTag(payload) | layout)
+        index = index + 1
+    }
+    val result = ablaRuntimeLoadI64(hostCacheSlot(bank, start))
+    ablaRuntimeAtomicStoreI64(bank, start + 1)
+    ablaRuntimeAtomicStoreI64(bank + 8, 1)
     result
 }
 

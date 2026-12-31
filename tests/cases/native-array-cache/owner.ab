@@ -325,6 +325,84 @@ private trusted fun grant(): int {
     42
 }
 
+private trusted fun registered(address: int): bool {
+    for (slot in 0 until __ablaRuntimeHostRegistrySlots) {
+        if ((ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16) == address) return true
+    }
+    false
+}
+
+// Sweeps `count` dead 104-byte blocks into batches; returns the address of the first.
+private trusted fun parkGarbage(count: int): int {
+    val first = __ablaRuntimePlatformAllocateLayout(104, 1)
+    for (i in 1 until count) __ablaRuntimePlatformAllocateLayout(104, 1)
+    memoryCollectLazily()
+    while (memorySweepStep(4096) != 0) {}
+    first
+}
+
+// What a lazy sweep frees waits in batches, off the lists and off the registry even while its address is still at hand. A
+// refill takes a whole batch, other allocations take one apart, and a trim gives all of them back.
+private trusted fun ready(): int {
+    val total = 136
+    val list = __ablaRuntimeHostSmallLists() + total
+    __ablaRuntimePlatformMemoryReleaseFree()
+    val waiting = __ablaRuntimeHostSmallBytes
+    val dead = parkGarbage(320)
+    if (ablaRuntimeLoadI64(list) != 0) return 85
+    // The collector may take a few for live: their addresses can still be in a register or on the stack.
+    val parked = __ablaRuntimeHostSmallBytes - waiting
+    if (parked < 300 * total) return 86
+    // A child forked in the middle of a change to the batches does without them.
+    val status = nativeStackAllocate(8)
+    ablaRuntimeStoreI64(status, 0)
+    val forkMutex = __ablaRuntimeHostHeapLock()
+    val pid = linuxSyscall0(57)
+    if (pid == 0) {
+        val block = __ablaRuntimePlatformAllocateLayout(104, 10)
+        val clean = __ablaRuntimeHostReadyBlocks == 0 && __ablaRuntimeHostForkNoCollect
+        linuxSyscall1(231, if (clean && !detached(block) && ablaRuntimeLoadI64(block - 16) == 104) 0 else 35)
+    }
+    __ablaRuntimeHostHeapUnlock(forkMutex)
+    if (pid < 0 || linuxSyscall4(61, pid, status, 0, 0) != pid || ablaRuntimeLoadI64(status) != 0) return 92
+    if (__ablaRuntimeHostReadyBlocks < 300) return 93
+
+    // The address is on this thread's stack at the next collection, and still names nothing.
+    val holder = nativeStackAllocate(8)
+    ablaRuntimeStoreI64(holder, dead)
+    memoryCollect()
+    if (registered(ablaRuntimeLoadI64(holder))) return 87
+
+    val before = __ablaRuntimeHostSmallBytes
+    val seen = array<int>()
+    for (i in 0 until 32) {
+        val block = __ablaRuntimePlatformAllocateLayout(104, 10)
+        if (!detached(block) || ablaRuntimeLoadI64(block - 16) != 104 || seen.contains(block)) return 88
+        seen.append(block)
+    }
+    if (before - __ablaRuntimeHostSmallBytes < 32 * total || ablaRuntimeLoadI64(list) != 0) return 89
+
+    val mutex = __ablaRuntimeHostHeapLock()
+    val held = __ablaRuntimeHostSmallBytes
+    val single = __ablaRuntimeHostBlockAllocate(104, 32)
+    val apart = held - __ablaRuntimeHostSmallBytes == total && ablaRuntimeLoadI64(list) != 0
+    __ablaRuntimeHostBlockFree(single, 104, 32)
+    __ablaRuntimeHostHeapUnlock(mutex)
+    if (!apart) return 90
+
+    for (block in seen) __ablaRuntimePlatformFree(block)
+    __ablaRuntimePlatformMemoryReleaseFree()
+    if (__ablaRuntimeHostSmallBytes != 0 || ablaRuntimeLoadI64(list) != 0) return 91
+
+    // A large sweep fills batches up to a limit and puts the rest on the lists. The emptied arrays are not all kept.
+    parkGarbage(80000)
+    if (__ablaRuntimeHostReadyBlocks < 60000 || __ablaRuntimeHostReadyBlocks > 65536 + 65 * 32) return 94
+    if (__ablaRuntimeHostSmallBytes < 79000 * total || ablaRuntimeLoadI64(list) == 0) return 95
+    __ablaRuntimePlatformMemoryReleaseFree()
+    if (__ablaRuntimeHostReadyBlocks != 0 || __ablaRuntimeHostReadySpares > 256) return 96
+    42
+}
+
 // Trap: a second free of an unpublished block, and a free of an address inside one.
 private trusted fun invalidFree(inside: bool): int {
     val block = __ablaRuntimePlatformAllocateLayout(64, 10)
@@ -356,6 +434,7 @@ private fun modeOf(name: string): int {
     if (name == "inside-free") return 10
     if (name == "grant") return 11
     if (name == "main") return 12
+    if (name == "ready") return 13
     0
 }
 
@@ -369,6 +448,7 @@ private trusted fun runCase(mode: int): int {
     if (mode == 9) return invalidFree(false)
     if (mode == 10) return invalidFree(true)
     if (mode == 11) return grant()
+    if (mode == 13) return ready()
     2
 }
 

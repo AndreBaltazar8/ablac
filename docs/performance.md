@@ -114,6 +114,30 @@ default build.
 
 ## Measurement log
 
+## Threads allocate from their own blocks (2026-12-31)
+
+On Linux x86-64, once a program runs at least two threads besides the main one, each thread takes small blocks (up to 2 KB)
+from batches of its own and needs the heap's lock about once per 32 blocks. The sweep prepares batches too, so a refill takes
+one without reading its blocks. A program that starts no thread runs the same instructions as without any of this.
+
+A server that parses and answers JSON, thousand requests a second:
+
+| | 4 threads before | 4 threads now | 1 thread |
+|---|---:|---:|---:|
+| Four E-cores | 54 | 85 | 69 |
+| Four P-cores | 49 | 99 | 121 |
+
+One process per core is still faster: four processes answered 236 (E) and 385 (P) with the runtime before.
+
+What it costs in memory:
+
+- A thread holds at most 256 KB of blocks that it hasn't handed out. A collection, the thread's end and a memory limit take
+  them back.
+- Each thread has a table of 36 KB for its batches, made when it first allocates.
+- Peak memory of threads that churn small blocks: 9.0 to 10.1 MB with 4 threads and 13.2 to 15.3 MB with 64.
+- The sweep stops starting batches once 65,536 free blocks wait in them (about 0.5 MB of arrays). Four threads replacing lists
+  in a large heap peak at 407 MB, against 404 MB without prepared batches and 419 to 427 MB without this limit.
+
 ## Regions for transient data
 
 Use a checked allocation region when temporary objects share a lifetime.

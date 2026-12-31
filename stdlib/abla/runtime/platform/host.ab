@@ -726,6 +726,8 @@ trusted fun __ablaRuntimeHostForkRepair(): void {
     var held = ablaRuntimeAtomicLoadI64(lock) != 0
     if (mutexWord != 0 && ablaRuntimeAtomicLoadI64(mutexWord) != 0) held = true
     if (held) __ablaRuntimeHostForkNoCollect = true
+    // Perhaps in the middle of a change to the ready batches: their memory leaks.
+    if (held && __ablaRuntimeHostCachePlatform()) __ablaRuntimeHostCacheReadyForget()
     val dirtyCache = __ablaRuntimeHostCachePlatform() &&
         ((__ablaRuntimeHostCacheForkPage != 0 && ablaRuntimeLoadI64(__ablaRuntimeHostCacheForkPage) == 0) ||
             ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress()) != 0)
@@ -748,6 +750,7 @@ trusted fun __ablaRuntimeHostForkRepair(): void {
         ablaRuntimeAtomicStoreI64(poll, 0)
         ablaRuntimeAtomicStoreI64(poll + 8, 0)
         ablaRuntimeAtomicStoreI64(poll + 24, 0)
+        __ablaRuntimeHostCacheReadyForget()
         __ablaRuntimeHostHeapZero(__ablaRuntimeHostSmallLists(), 520)
         __ablaRuntimeHostSmallBytes = 0
     }
@@ -2809,6 +2812,14 @@ var __ablaRuntimeHostCacheCreditSlots: int = 0
 // code observe the same accounting. Its address is initialized statically.
 private @inline trusted fun hostCacheCreditGrossAddress(): int = __ablaRuntimeHostPollBlock + 144
 
+// What the shared heap may allocate up to: the limit without the outstanding credit, or -1 when that leaves nothing (0 would
+// mean no limit).
+@inline
+trusted fun __ablaRuntimeHostCacheAdmit(): void {
+    val admission = __ablaRuntimePlatformMemoryLimit() - __ablaRuntimeHostCacheCreditPayload
+    __ablaRuntimeHostLimit = if (admission <= 0) -1 else admission
+}
+
 /// Reserves unpublished payload, registry slots and gross traffic under the heap lock.
 trusted fun __ablaRuntimeHostCacheReserveCredit(payload: int, slots: int, gross: int): bool {
     if (!__ablaRuntimeHostCachePlatform() || !__ablaRuntimeHostCacheForkEnabled) return false
@@ -2825,8 +2836,7 @@ trusted fun __ablaRuntimeHostCacheReserveCredit(payload: int, slots: int, gross:
     // an interrupted grant before any cache access can use it.
     ablaRuntimeAtomicStoreI64(hostCacheCreditGrossAddress(), outstanding + gross)
     __ablaRuntimeHostCacheCreditPayload = __ablaRuntimeHostCacheCreditPayload + payload
-    val admission = remaining + __ablaRuntimeHostLiveBytes - payload
-    __ablaRuntimeHostLimit = if (admission == 0) -1 else admission
+    __ablaRuntimeHostCacheAdmit()
     __ablaRuntimeHostCacheCreditSlots = __ablaRuntimeHostCacheCreditSlots + slots
     __ablaRuntimeHostPollChangeEnd()
     true
@@ -2842,21 +2852,19 @@ trusted fun __ablaRuntimeHostCacheReturnCredit(payload: int, slots: int, gross: 
     __ablaRuntimeHostPollChangeBegin()
     __ablaRuntimeHostCountAllocated(spent)
     __ablaRuntimeHostCacheCreditPayload = __ablaRuntimeHostCacheCreditPayload - payload
-    val admission = if (__ablaRuntimeHostLimit < 0) 0 else __ablaRuntimeHostLimit
-    __ablaRuntimeHostLimit = admission + payload
+    __ablaRuntimeHostCacheAdmit()
     __ablaRuntimeHostCacheCreditSlots = __ablaRuntimeHostCacheCreditSlots - slots
     ablaRuntimeAtomicStoreI64(hostCacheCreditGrossAddress(), outstanding - gross)
     __ablaRuntimeHostPollChangeEnd()
 }
 
-/// Takes blocks that have just been counted live out of the credit that stood for them. The caller holds the heap lock since
-/// before they were counted: live bytes and credit together, and so the room a pressure check finds, stay what they were.
+/// Takes blocks that have just been counted live out of the credit that stood for them, or credit that nothing will use. The
+/// caller holds the heap lock since before the blocks were counted, so the room a pressure check finds never shrinks.
 trusted fun __ablaRuntimeHostCacheSpendCredit(payload: int, slots: int): void {
     if (payload < 0 || slots < 0 || payload > __ablaRuntimeHostCacheCreditPayload ||
         slots > __ablaRuntimeHostCacheCreditSlots) ablaRuntimeTrap()
     __ablaRuntimeHostCacheCreditPayload = __ablaRuntimeHostCacheCreditPayload - payload
-    val admission = if (__ablaRuntimeHostLimit < 0) 0 else __ablaRuntimeHostLimit
-    if (payload != 0) __ablaRuntimeHostLimit = admission + payload
+    __ablaRuntimeHostCacheAdmit()
     __ablaRuntimeHostCacheCreditSlots = __ablaRuntimeHostCacheCreditSlots - slots
 }
 
@@ -3511,6 +3519,10 @@ trusted fun __ablaRuntimeHostRegionAllocate(size: int): int {
 // (__ablaRuntimeHostSmallListsSettle). They are taken and given back under the heap lock. A
 // block's first word links it while free.
 var __ablaRuntimeHostSmallBytes: int = 0
+/// Freed small blocks that wait in the threads' ready batches (thread-blocks.ab) rather than on the lists; SmallBytes has both.
+var __ablaRuntimeHostReadyBlocks: int = 0
+/// Emptied arrays of ready batches that are kept for reuse.
+var __ablaRuntimeHostReadySpares: int = 0
 /// Holds the byte limit for tracked small-block free lists.
 var __ablaRuntimeHostSmallLimit: int = 134217728
 
@@ -3552,6 +3564,15 @@ trusted fun __ablaRuntimeHostSmallListsSettle(): void {
     __ablaRuntimeHostSmallPushed = 0
 }
 
+/// Takes the first block of a small-block list that has one.
+@inline
+trusted fun __ablaRuntimeHostSmallPop(list: int, total: int): int {
+    val free = ablaRuntimeLoadI64(list)
+    ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(free))
+    __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
+    free
+}
+
 /// Allocates a tracked block and returns its header address, reporting exhaustion if allocation fails.
 @inline
 trusted fun __ablaRuntimeHostBlockAllocate(size: int, width: int): int {
@@ -3565,6 +3586,10 @@ trusted fun __ablaRuntimeHostBlockAllocate(size: int, width: int): int {
             __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
             if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeader(free, width)
             return free
+        }
+        // An empty list while blocks of this size wait in batches for the threads' banks: take one batch apart.
+        if (__ablaRuntimeHostReadyBlocks != 0 && __ablaRuntimeHostCacheReadySpill(total)) {
+            return __ablaRuntimeHostSmallPop(list, total)
         }
         // An empty list while a lazy sweep runs: garbage of this size may wait in the registry; sweep for it first.
         if (__ablaRuntimeHostLazyEnd != 0) {
@@ -3637,7 +3662,9 @@ trusted fun __ablaRuntimeHostTrackedAllocate(size: int, layout: int): int {
 private @noinline @runtimeImplementation trusted fun __ablaRuntimeHostRecallForAllocation(size: int, mutex: int): void {
     if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheCreditPayload != 0) __ablaRuntimeHostCacheSealAll()
     __ablaRuntimeHostLazyFinish()
-    val limit = __ablaRuntimePlatformMemoryLimit()
+    // Without the credit of batches that threads are filling right now, at most 4 KB each.
+    val filling = if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostCacheCreditPayload else 0
+    val limit = __ablaRuntimePlatformMemoryLimit() - filling
     if (size > limit - __ablaRuntimeHostLiveBytes) {
         // Unlocked first: a checked export recovers from this panic.
         __ablaRuntimeHostHeapUnlock(mutex)
@@ -4105,7 +4132,11 @@ trusted fun __ablaRuntimePlatformMemorySetLimit(limit: int): void {
         ablaRuntimeTrap()
     }
     __ablaRuntimeHostLimit = limit
-    if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostConfiguredLimit = limit
+    if (__ablaRuntimeHostCachePlatform()) {
+        __ablaRuntimeHostConfiguredLimit = limit
+        // A thread that is filling a batch keeps the credit for it.
+        if (__ablaRuntimeHostCacheCreditPayload != 0) __ablaRuntimeHostCacheAdmit()
+    }
     __ablaRuntimeHostCollectionEnabled = true
     val latest = limit - limit / 4
     if (__ablaRuntimeHostCollectionThreshold > latest) {
@@ -5884,6 +5915,9 @@ trusted fun __ablaRuntimeHostTrimKeeping(keep: int): void {
     var total = 512
     while (total > 0 && __ablaRuntimeHostSmallBytes > keep) {
         val list = lists + total
+        if (__ablaRuntimeHostCachePlatform()) {
+            while (__ablaRuntimeHostCacheReadySpill(total)) {}
+        }
         var block = ablaRuntimeLoadI64(list)
         while (block != 0 && __ablaRuntimeHostSmallBytes > keep) {
             val next = ablaRuntimeLoadI64(block)
@@ -6822,7 +6856,10 @@ val __ablaRuntimeHostLazyWindow: int = 16777216
 /// ends first. The caller holds the heap lock.
 @noinline
 trusted fun __ablaRuntimeHostLazyRefill(list: int, total: int): int {
-    while (__ablaRuntimeHostLazyEnd != 0 && !__ablaRuntimeHostLazyExplicit && ablaRuntimeLoadI64(list) == 0) __ablaRuntimeHostLazyStep(16384)
+    while (__ablaRuntimeHostLazyEnd != 0 && !__ablaRuntimeHostLazyExplicit && ablaRuntimeLoadI64(list) == 0) {
+        __ablaRuntimeHostLazyStep(16384)
+        if (__ablaRuntimeHostReadyBlocks != 0 && ablaRuntimeLoadI64(list) == 0) __ablaRuntimeHostCacheReadySpill(total)
+    }
     val free = ablaRuntimeLoadI64(list)
     if (free == 0) return 0
     ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(free))
@@ -6866,14 +6903,27 @@ trusted fun __ablaRuntimeHostPrefetch(address: int): void {
 /// range's end. The caller holds the heap lock, or no other thread exists.
 @noinline
 trusted fun __ablaRuntimeHostLazyStep(count: int): void {
-    val end = __ablaRuntimeHostLazyEnd
-    if (end == 0) return
+    if (__ablaRuntimeHostLazyEnd == 0) return
     // A forked child that found a runtime lock held does not trust the registry (a thread that is gone may have been
     // changing it): it leaves the garbage where it is, as it never collects.
     if (__ablaRuntimeHostForkNoCollect) {
         __ablaRuntimeHostLazyEnd = 0
         return
     }
+    if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheReadyWanted()) __ablaRuntimeHostLazyStepBatches(count)
+    else __ablaRuntimeHostLazyStepBody(count, false)
+}
+
+/// The same, with the small blocks put into batches for the threads' banks.
+@noinline
+trusted fun __ablaRuntimeHostLazyStepBatches(count: int): void {
+    __ablaRuntimeHostLazyStepBody(count, true)
+}
+
+// Inlined into each of the two, so that the loop without batches costs nothing more for them.
+@inline
+trusted fun __ablaRuntimeHostLazyStepBody(count: int, batches: bool): void {
+    val end = __ablaRuntimeHostLazyEnd
     val bits = __ablaRuntimeHostLazyBits
     val registry = __ablaRuntimeHostRegistry
     val poison = __ablaRuntimeHostGcPoison
@@ -6899,7 +6949,10 @@ trusted fun __ablaRuntimeHostLazyStep(count: int): void {
                     if (poison) __ablaRuntimeHostHeapPoison(payload, size)
                     if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindFreed(payload)
                     // Outside the pause already: freed here, not handed to the helper.
-                    __ablaRuntimeHostBlockFree(payload - width, size, width)
+                    if (!batches || !__ablaRuntimeHostBlockKept(size) ||
+                        !__ablaRuntimeHostCacheReadyPut(payload - width, (size + width + 7) & -8)) {
+                        __ablaRuntimeHostBlockFree(payload - width, size, width)
+                    }
                 } else {
                     if (kept != slot) {
                         ablaRuntimeStoreI64(payload - 8, (kept << 6) | (state & 15))
