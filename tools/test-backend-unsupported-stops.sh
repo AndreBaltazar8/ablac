@@ -146,16 +146,7 @@ fun table(): int {
 }
 fun main: int = if (table() != 0) 0 else 1
 AB
-    for mode in fast build; do
-        options=()
-        if [[ $mode == fast ]]; then options+=(--fast); fi
-        if "$compiler" build "$output_directory/reject.ab" ${options[@]+"${options[@]}"} -o "$output_directory/reject" >"$err" 2>&1 ||
-            ! grep -Fq 'error[E_LLVM_STATIC_INITIALIZER]' "$err"; then
-            echo "expected rejection of $value ($mode)" >&2
-            cat "$err" >&2
-            exit 1
-        fi
-    done
+    storage_refused "$output_directory/reject.ab" E_LLVM_STATIC_INITIALIZER 8:30 'A static word cannot depend on runtime data.'
 done
 
 # The retained template sees a parameter, but each called copy has its
@@ -201,6 +192,13 @@ AB
         "$output_directory/sizes"
     done
 fi
+
+# A read from a runtime string must be diagnosed at the argument even
+# through a numeric conversion, for words, sizes and alignments alike.
+operand 'nativeStaticU32s([' 'int(s[0])])' E_LLVM_STATIC_INITIALIZER 'A static word'
+operand 'nativeStaticAllocate(' 'int(s[0]))' E_STATIC_CAPACITY 'Static storage needs'
+operand 'nativeInternalSectionBytes("x", "cell", ".data.test", ' 'int(s[0]))' E_LLVM_INSTRUCTION_UNSUPPORTED 'Use a constant alignment'
+operand 'nativeLinkedStaticAllocate(' 'int(s[0]), "sharedCell")' E_LLVM_INSTRUCTION_UNSUPPORTED 'Static storage needs'
 
 # Keep constant expressions and a sum of literal byte strings.
 cat >"$output_directory/constants.ab" <<'AB'
