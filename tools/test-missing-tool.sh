@@ -27,3 +27,11 @@ tool=$(sed -n "s#^error\[E_NATIVE_TOOLCHAIN\]: native toolchain failed with stat
 grep -qF "help: this compiler runs \`$tool\`; run it inside \`nix-shell\`" "$output_directory/log" ||
     { echo "missing tool: no help for \`$tool\`:" >&2; cat "$output_directory/log" >&2; exit 1; }
 echo "missing tool: the missing \`$tool\` is named with the PATH searched and a way out"
+
+# env exists but the compiler driver it should start does not.
+ln -s "$(command -v env)" "$output_directory/empty-path/env"
+status=0
+env PATH="$output_directory/empty-path" ABLA_LINK_INPROCESS=0 ABLA_LINK_DIRECT=0 "$compiler" build --fast \
+    "$output_directory/hello.ab" -o "$output_directory/hello" --no-cache >"$output_directory/log" 2>&1 || status=$?
+[[ $status == 1 ]] && grep -F '127: `clang` was not found' "$output_directory/log" &&
+    grep -F 'install `clang`' "$output_directory/log" || { cat "$output_directory/log" >&2; exit 1; }
