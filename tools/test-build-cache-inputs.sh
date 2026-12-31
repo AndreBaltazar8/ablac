@@ -266,7 +266,7 @@ exit 33
 SH
                     chmod +x "$directory/tools/opt"
                     after_env=("${before_env[@]}" "PATH=$directory/tools:$PATH")
-                    expected=33; diagnostic='cache-inputs: changed optimizer' ;;
+                    expected=1; diagnostic='native toolchain failed with status 33' ;;
             esac ;;
         host-tools)
             before_flags=(--sidecar); after_flags=(--sidecar)
