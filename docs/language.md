@@ -731,7 +731,7 @@ anything types it is `map.untyped` (write `Map<string, int>()`), other key types
 ### Nullable types
 
 `T?` holds a `T` or `null`. A nullable value can't be used as a `T` until
-the compiler can see it isn't `null`. Checking a `val` or a parameter
+the compiler can see it isn't `null`. Checking a local variable or parameter
 narrows it on the path where the check holds, and after an `if` whose
 branch leaves the block (`return`, `break`, `continue`, or a call of type
 `never` such as `panic(…)`, alone or ending the branch's block):
@@ -750,11 +750,8 @@ fun sum(start: Node?): int {
     var total = 0
     var current = start
     while (current != null) {
-        val node = current           // a `val` copy can be narrowed
-        if (node != null) {
-            total += node.value
-            current = node.next
-        }
+        total += current.value
+        current = current.next       // the loop tests the new value again
     }
     total
 }
@@ -774,12 +771,19 @@ fun main {
 - `x != null` and `null != x` narrow the true branch; `==` narrows the false
   branch. `!`, and the guaranteed paths of `&&` and `||`, carry the facts
   through.
-- Only `val` locals and parameters are narrowed. A `var` and a field read
-  through an object are not, because an assignment could invalidate the
-  check: copy them into a `val`, as `sum` does.
+- A checked local `var` still accepts `null`. After assigning a
+  possibly null value, moving the value or passing it as a `var` argument,
+  check again. Assigning a non-null value establishes the same fact as a check.
+  A loop must establish it on every trip. Only paths that reach the read count.
+- An existing use that accepts the nullable type keeps it (including overload
+  selection and the inferred type of `val row = r`), but a copy of a checked
+  value can itself be read as non-null where required.
+- If a closure or worker can reassign the variable, or you read a field or
+  global, copy it into a `val` first and check the copy. For a resource or
+  another value with a single owner, use the ownership rules below.
 - Using a nullable value as non-null is an error that names the type, such
   as `member:nullable:Node.value` or `arithmetic.type@..:nullable:i64:i64`.
-- In a `when` whose subject is a nullable `val` or parameter, the arms after
+- In a `when` whose subject is a nullable local or parameter, the arms after
   a `null ->` arm see the non-null type. An `is T ->` arm sees it as `T`
   wherever it stands, and an arm shared by `is` patterns only
   (`is A, is B -> ...`) sees the non-null type.

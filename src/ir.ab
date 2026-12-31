@@ -391,13 +391,22 @@ var bootstrapIrLiveReload: bool = false
 // Where the analysis of the program being lowered narrowed a value's type (BootstrapSemanticResult.refinementSites): lowering
 // narrows it there and nowhere else, so a call there is lowered as the analysis typed it.
 var bootstrapIrRefinementSites: BootstrapStringSet = bootstrapStringSet()
+var bootstrapIrHasVarReads: bool = false
+
+private fun bootstrapIrVarRead(x: BootstrapExpression, type: string): string =
+    if (bootstrapIrHasVarReads && bootstrapIsNullableType(bootstrapBorrowElementType(type)) &&
+        bootstrapIrRefinementSites.contains(bootstrapVarReadSite(bootstrapIrSourceIdentity, x)))
+        bootstrapPresentReadType(type) else type
+
 // The class the analysis found a value to be where its sealed interface has one left (bootstrapRemainingRefinementSite), by site.
 var bootstrapIrRemainingTypes: Map<string, string> = Map()
 
 /** The `<site>=<class>` entries among the analysis's refinement sites (bootstrapRemainingRefinementSite), as a map. */
 fun bootstrapIrRemainingTypesOf(sites: array<string>): Map<string, string> {
     var types: Map<string, string> = Map()
+    bootstrapIrHasVarReads = false
     for (site in sites) {
+        if (site.startsWith("read:")) bootstrapIrHasVarReads = true
         if (!site.startsWith("rest:")) continue
         val mark = site.indexOf("=")
         if (mark > 0) types.set(site.slice(0, mark), site.slice(mark + 1, site.size))
@@ -7120,7 +7129,8 @@ class BootstrapLowerer(
                 val refined = this.lowerRefinedType(storage)
                 result = if (bootstrapIsDelegatedType(metadata))
                     bootstrapDelegatedExposedType(metadata)
-                    else if (refined != "unknown") refined else metadata
+                    else if (refined != "unknown") refined
+                    else if (bootstrapIrHasVarReads) bootstrapIrVarRead(expression, metadata) else metadata
             } else if (this.isGlobal(name)) {
                 result = this.lowerGlobalValueType(name)
                 if (!this.isField(name)) {
@@ -7187,14 +7197,14 @@ class BootstrapLowerer(
                 result = bootstrapNormalizeType(expression.children[0].text)
             }
             else if (this.isParameter(expression.text) && this.callsLocal(expression.text,
-                expression.children.size)) {
+                expression.children.size, expression)) {
                 result = bootstrapFunctionResultType(
-                    this.lowerParameterType(expression.text)
+                    bootstrapIrVarRead(expression, this.lowerParameterType(expression.text))
                 )
             } else if (this.isLocal(expression.text) && this.callsLocal(expression.text,
-                expression.children.size)) {
+                expression.children.size, expression)) {
                 result = bootstrapFunctionResultType(
-                    this.lowerLocalType(expression.text)
+                    bootstrapIrVarRead(expression, this.lowerLocalType(expression.text))
                 )
             } else if (this.isGlobal(expression.text)) {
                 result = bootstrapFunctionResultType(
@@ -7563,11 +7573,11 @@ class BootstrapLowerer(
         if (expression.kind == "call") {
             if (this.isParameter(expression.text)) {
                 diverges = bootstrapFunctionResultType(
-                    this.lowerParameterType(expression.text)
+                    bootstrapIrVarRead(expression, this.lowerParameterType(expression.text))
                 ) == "never"
             } else if (this.isLocal(expression.text)) {
                 diverges = bootstrapFunctionResultType(
-                    this.lowerLocalType(expression.text)
+                    bootstrapIrVarRead(expression, this.lowerLocalType(expression.text))
                 ) == "never"
             } else {
                 diverges = bootstrapAffineNamesContain(
@@ -7848,10 +7858,10 @@ class BootstrapLowerer(
             !this.nameIsBound(bound, expression.text)) {
             var type = "unknown"
             if (this.isLocal(expression.text)) {
-                type = this.lowerLocalType(expression.text)
+                type = bootstrapIrVarRead(expression, this.lowerLocalType(expression.text))
             }
             if (this.isParameter(expression.text)) {
-                type = this.lowerParameterType(expression.text)
+                type = bootstrapIrVarRead(expression, this.lowerParameterType(expression.text))
             }
             if (bootstrapIsMutableFunctionType(type)) mutates = true
         }
@@ -7984,11 +7994,11 @@ class BootstrapLowerer(
 
     /** Whether a call `name(...)` calls a local or parameter: one of function
      *  type (as analysis decides, sema.ab callsLocal). */
-    fun callsLocal(name: string, arguments: int): bool {
+    fun callsLocal(name: string, arguments: int, read: BootstrapExpression): bool {
         val type = if (this.isParameter(name)) this.lowerParameterType(name)
             else if (this.isLocal(name)) this.lowerLocalType(name)
             else return false
-        val core = bootstrapBorrowElementType(type)
+        val core = bootstrapBorrowElementType(bootstrapIrVarRead(read, type))
         core == "unknown" || (bootstrapIsFunctionType(core) &&
             (bootstrapFunctionParameterCount(core) < 0 ||
              bootstrapFunctionParameterCount(core) == arguments))
@@ -8243,10 +8253,10 @@ class BootstrapLowerer(
             if (source == "") {
                 var functionType = "unknown"
                 if (this.isParameter(expression.text)) {
-                    functionType = this.lowerParameterType(expression.text)
+                    functionType = bootstrapIrVarRead(expression, this.lowerParameterType(expression.text))
                 }
                 if (this.isLocal(expression.text)) {
-                    functionType = this.lowerLocalType(expression.text)
+                    functionType = bootstrapIrVarRead(expression, this.lowerLocalType(expression.text))
                 }
                 if (this.isGlobal(expression.text)) {
                     functionType = this.lowerGlobalFunctionType(
@@ -11369,8 +11379,8 @@ fun bootstrapLowerIdentifier(
          else local < lowerer.localTypes.size && !bootstrapIsCaptureCellType(lowerer.localTypes[local]))) {
         val storage = if (local >= 0) lowerer.localStorage[local] else name
         val refined = lowerer.lowerRefinedType(storage)
-        if (refined == bootstrapNullableElementType(metadata)) {
-            result = bootstrapLowerScalarResult(lowerer, result, lowerer.lowerRuntimeType(refined))
+        if (refined == bootstrapNullableElementType(metadata) || bootstrapIrVarRead(expression, metadata) != metadata) {
+            result = bootstrapLowerScalarResult(lowerer, result, lowerer.lowerRuntimeType(bootstrapNullableElementType(metadata)))
         }
     }
     if (lowerer.isImplicitResult(expression) ||
@@ -12563,15 +12573,15 @@ fun bootstrapLowerCall(
     val temporaryMark = lowerer.locals.size
     var callableType = "unknown"
     if (lowerer.isParameter(expression.text)) callableType =
-        lowerer.lowerParameterType(expression.text)
-    if (lowerer.isLocal(expression.text)) callableType = lowerer.lowerLocalType(expression.text)
+        bootstrapIrVarRead(expression, lowerer.lowerParameterType(expression.text))
+    if (lowerer.isLocal(expression.text)) callableType = bootstrapIrVarRead(expression, lowerer.lowerLocalType(expression.text))
     if (lowerer.isGlobal(expression.text)) callableType =
         lowerer.lowerGlobalFunctionType(expression.text)
     val signature =
         if (bootstrapIsFunctionType(callableType)) callableType else lowerer
         .lowerFunctionType(expression.text)
     // A local function value can shadow a constructor of the same name.
-    val localCallable = lowerer.callsLocal(expression.text, expression.children.size)
+    val localCallable = lowerer.callsLocal(expression.text, expression.children.size, expression)
     if (bootstrapIrTestCallSites && bootstrapIrSourceFile >= 0 && !localCallable &&
         bootstrapTestCallName(expression.text) && !lowerer.isGlobal(expression.text)) {
         val index = lowerer.functionDeclarations.find(expression.text)
@@ -14785,12 +14795,14 @@ fun bootstrapIrCheckBodies(
     val fields = bootstrapIrAffineExtensionFields
     val sites = bootstrapIrRefinementSites
     val remaining = bootstrapIrRemainingTypes
+    val reads = bootstrapIrHasVarReads
     val tests = bootstrapIrTestCallSites
     defer {
         bootstrapIrSourceFiles = files
         bootstrapIrAffineExtensionFields = fields
         bootstrapIrRefinementSites = sites
         bootstrapIrRemainingTypes = remaining
+        bootstrapIrHasVarReads = reads
         bootstrapIrTestCallSites = tests
     }
     bootstrapIrSourceFiles = []
@@ -14916,6 +14928,7 @@ fun bootstrapLowerParsedCached(
         // (Restored after: compile-time code is lowered for an analysis of its own while another program is.)
         val outerSites = bootstrapIrRefinementSites
         val outerRemaining = bootstrapIrRemainingTypes
+        val outerReads = bootstrapIrHasVarReads
         bootstrapIrRefinementSites = bootstrapStringSetOf(analyzed.refinementSites)
         bootstrapIrRemainingTypes = bootstrapIrRemainingTypesOf(analyzed.refinementSites)
         // The context hash is nonnegative. Keep the two sets of snapshots disjoint.
@@ -14923,6 +14936,7 @@ fun bootstrapLowerParsedCached(
             contextSecond, cache, pruneUnused, analyzed.storageSites)
         bootstrapIrRefinementSites = outerSites
         bootstrapIrRemainingTypes = outerRemaining
+        bootstrapIrHasVarReads = outerReads
         program
     }
     bootstrapAssertIrEmptyArrays()

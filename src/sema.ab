@@ -4593,6 +4593,209 @@ class BootstrapSymbol(
     val identity: string
 )
 
+// A nullable var's slot never changes type. Follow one binding at a time, only
+// when it has a nullable read. Facts are for individual AST nodes, not names.
+// A later typed store or mutable argument invalidates the cached walk.
+fun bootstrapVarReadSite(source: string, read: BootstrapExpression): string =
+    "read:${bootstrapSourceKey(source)}:${read.begin}:${read.end}:${read.kind}:${read.text}"
+
+fun bootstrapPresentReadType(type: string): string =
+    if (bootstrapIsBorrowType(type)) "borrow:${bootstrapNullableElementType(bootstrapBorrowElementType(type))}"
+    else bootstrapNullableElementType(type)
+
+private class BootstrapPresence(val yes: int, val no: int)
+
+private fun bootstrapPresenceJoin(a: int, b: int): int =
+    if (a == 2) b else if (b == 2 || a == b) a else if (a == 3 || b == 3) 3 else 0
+
+private fun bootstrapDelayedRead(k: string): bool =
+    k == "lambda" || k == "lambda.move" || k == "lambda.generator" || k == "thread" ||
+    k == "task" || k == "defer" || k == "generator"
+
+private class BootstrapVarFlow(
+    val binding: BootstrapSymbol, val body: BootstrapExpression, val declared: int,
+    val stores: array<BootstrapExpression> = [], val lent: array<BootstrapExpression> = [],
+    val reads: array<BootstrapExpression> = [], val snapshots: array<BootstrapExpression> = [],
+    val barriers: array<BootstrapExpression> = [], val results: array<BootstrapExpression> = [],
+    val stops: array<BootstrapExpression> = [], val invalid: array<BootstrapExpression> = [],
+    var captured: bool = false, var stable: bool = false, var ready: bool = false
+) {
+    // A loop may come back through a call whose arguments haven't been
+    // checked yet. Count a possible loan unless the callee and mode are
+    // unambiguous. Writing a field doesn't replace the receiver's slot.
+    fun writes(x: BootstrapExpression, declarations: array<BootstrapDeclaration>,
+        index: BootstrapFunctionDeclarationIndex, overloads: BootstrapOverloadTable, delayed: bool): bool {
+        val k = x.kind
+        val later = delayed || bootstrapDelayedRead(k)
+        var changed = k == "assign" && x.text == this.binding.name
+        for (i in 0 until x.children.size) {
+            val c = x.children[i]
+            if ((k == "call" || (k == "member.call" && i > 0)) &&
+                c.kind == "identifier" && c.text == this.binding.name) {
+                val at = index.find(x.text)
+                if (k != "call" || at < 0 || overloads.has(x.text, false) || x.text == "move") changed = true
+                else {
+                    val kinds = declarations[at].parameterKinds
+                    if (i >= kinds.size || kinds[i] == "var" || kinds[i] == "own") changed = true
+                }
+            }
+            if (this.writes(c, declarations, index, overloads, later)) {
+                // A match expression runs after the subject was saved. Its
+                // writes can separate that snapshot from the current slot.
+                if (k == "when" && i % 2 == 1) this.barriers.append(x)
+                changed = true
+            }
+        }
+        if (changed && later) this.captured = true
+        if (changed && (k == "while" || k == "for" || k == "do.while" || k == "atomic")) this.barriers.append(x)
+        changed
+    }
+
+    fun stopsHere(x: BootstrapExpression): bool {
+        for (s in this.stops) if (s == x) return true
+        false
+    }
+
+    fun condition(x: BootstrapExpression, prior: int): BootstrapPresence {
+        if (x.kind == "unary!" && x.children.size == 1) {
+            val p = this.condition(x.children[0], prior)
+            return BootstrapPresence(p.no, p.yes)
+        }
+        if ((x.kind == "&&" || x.kind == "||") && x.children.size == 2) {
+            val l = this.condition(x.children[0], prior)
+            val both = x.kind == "&&"
+            val r = this.condition(x.children[1], if (both) l.yes else l.no)
+            if (both) return BootstrapPresence(r.yes, bootstrapPresenceJoin(l.no, r.no))
+            return BootstrapPresence(bootstrapPresenceJoin(l.yes, r.yes), r.no)
+        }
+        if (prior != -1 && bootstrapNullableRefinementName(x) == this.binding.name) {
+            if (x.kind == "!=") return BootstrapPresence(1, 0)
+            return BootstrapPresence(0, 1)
+        }
+        val state = this.walk(x, prior)
+        BootstrapPresence(state, state)
+    }
+
+    // -1 outside the declaration, 0 unknown, 1 present, 2 no fallthrough,
+    // 3 invalidated (same as unknown for checking, retained for diagnostics).
+    // A bare read that supplies an inferred local (1) or result (2)
+    // keeps the nullable type. Pass the context only through result arms.
+    fun walk(x: BootstrapExpression, prior: int, context: int = 0): int {
+        val k = x.kind
+        val cs = x.children
+        val name = this.binding.name
+        if (k == "block") {
+            var state = prior
+            for (c in cs) {
+                if (state != -1 && (c.kind == "local.val" || c.kind == "local.var") && c.text == name) {
+                    return this.walk(c.children[0], state)
+                }
+                state = this.walk(c, state, if (c == cs[cs.size - 1]) context else 0)
+            }
+            if (x.text == "??" && cs.size == 2 && cs[0].kind == "local.val" && cs[0].children.size > 0 &&
+                cs[0].children[0].kind == "identifier" && cs[0].children[0].text == name &&
+                cs[1].kind == "if" && cs[1].children.size == 3 &&
+                (bootstrapStatementLeaves(cs[1].children[2]) || this.stopsHere(cs[1].children[2])) &&
+                prior != -1) return 1
+            if (prior == -1) return -1
+            return state
+        }
+        if ((k == "local.var" || k == "local.val") && x.text == name && x.begin == this.declared)
+            return if (k == "local.val") 1 else 0
+        if (bootstrapDelayedRead(k)) {
+            for (c in cs) this.walk(c, if (prior == 1 && !this.stable) 3 else prior, 2)
+            return prior
+        }
+        if (k == "if" && cs.size == 3) {
+            val p = this.condition(cs[0], prior)
+            val a = this.walk(cs[1], p.yes, context)
+            val b = this.walk(cs[2], p.no, context)
+            return bootstrapPresenceJoin(if (this.stopsHere(cs[1])) 2 else a, if (this.stopsHere(cs[2])) 2 else b)
+        }
+        if ((k == "&&" || k == "||") && cs.size == 2) {
+            val p = this.condition(x, prior)
+            return bootstrapPresenceJoin(p.yes, p.no)
+        }
+        if (k == "while" || k == "for" || k == "do.while" || k == "atomic") {
+            var head = prior
+            if (prior != -1) {
+                for (loop in this.barriers) if (loop == x) head = 3
+            }
+            if (k == "while" && cs.size == 2) {
+                val p = this.condition(cs[0], head)
+                this.walk(cs[1], p.yes)
+            } else for (c in cs) this.walk(c, head)
+            return head
+        }
+        if (k == "when" && cs.size > 0) {
+            var subject = prior != -1 && cs[0].kind == "identifier" && cs[0].text == name
+            for (barrier in this.barriers) if (barrier == x) subject = false
+            var state = this.walk(cs[0], prior, 1)
+            val from = if (subject) bootstrapWhenNotNullFrom(x) else -1
+            var out = 2
+            var i = 1
+            while (i + 1 < cs.size) {
+                if (i == from) state = 1
+                state = this.walk(cs[i], state)
+                val tested = subject && cs[i].kind == "is" &&
+                    (!bootstrapWhenArmShared(x, i) || bootstrapWhenSharedIsGroup(x, i))
+                out = bootstrapPresenceJoin(out, this.walk(cs[i + 1], if (tested) 1 else state, context))
+                i += 2
+            }
+            return if (cs.size > 2 && cs[cs.size - 2].kind == "missing") out else bootstrapPresenceJoin(state, out)
+        }
+        // Keep nullable comparisons and parser-created snapshots as reads
+        // of the declared type, even inside another guard.
+        if (bootstrapNullableRefinementName(x) == name) return prior
+        if ((k == "local.val" || k == "local.var") && cs.size >= 2 &&
+            (cs[1].text == "inferred" || bootstrapIsNullableType(bootstrapNormalizeType(cs[1].text)))) {
+            if (prior == 1 && k == "local.val" && cs[0].kind == "identifier" && cs[0].text == name &&
+                !x.text.startsWith("__abla_")) this.snapshots.append(x)
+            return this.walk(cs[0], prior, 1)
+        }
+        if ((k == "identifier" || k == "call") && x.text == name) {
+            if (prior == 1 && (context != 1 || k == "call")) this.reads.append(x)
+            if (context == 2 && k == "identifier") this.results.append(x)
+            if (prior == 3) this.invalid.append(x)
+        }
+        var state = prior
+        for (c in cs) {
+            if ((k == "==" || k == "!=" || k == "array") && c.kind == "identifier" && c.text == name) continue
+            state = this.walk(c, state, if (k == "return") 2 else 0)
+        }
+        if (prior == -1) return -1
+        if (k == "return" || k == "break" || k == "continue") return 2
+        if (k == "assign" && x.text == name) {
+            for (s in this.stores) if (s == x) return 1
+            return 3
+        }
+        if (k == "call" || k == "member.call") {
+            for (c in cs) {
+                if (k == "call" && x.text == "move" && c.kind == "identifier" && c.text == name) return 3
+                for (a in this.lent) if (a == c) return 3
+            }
+        }
+        state
+    }
+
+    fun accepts(read: BootstrapExpression, declarations: array<BootstrapDeclaration>,
+        index: BootstrapFunctionDeclarationIndex, overloads: BootstrapOverloadTable): bool {
+        if (!this.ready) {
+            this.reads.truncate(0)
+            this.snapshots.truncate(0)
+            this.invalid.truncate(0)
+            this.results.truncate(0)
+            val root = this.body
+            this.barriers.truncate(0)
+            this.stable = !this.writes(root, declarations, index, overloads, false)
+            if (!this.captured) this.walk(root, if (this.binding.kind == "mutable.parameter") 0 else -1, 2)
+            this.ready = true
+        }
+        for (r in this.reads) if (r == read) return true
+        false
+    }
+}
+
 // Only for the stable program prefix of generic discovery. Each analyzer
 // publishes into fresh slots. Replacing a type in that array cannot change
 // the immutable, pre-inference symbol kept here.
@@ -12397,6 +12600,9 @@ class BootstrapAnalyzer(
     var reportedSignatureTypes: BootstrapStringSet? = null,
     // The next effect denial can name a user call in a different file from its compile site.
     var pendingLocation: string = "",
+    var hasVarFlows: bool = false,
+    val varFlows: array<BootstrapVarFlow> = [],
+    var nullableArgument: BootstrapExpression? = null,
     // Only the retained template has const parameters. Its emitted copies contain literals.
     var currentConstTemplate: BootstrapDeclaration? = null
 ) {
@@ -13858,10 +14064,59 @@ class BootstrapAnalyzer(
         (base.kind == "identifier" || base.kind == "call") && this.failedLocal(this.visibleLocalIndex(base.text))
     }
 
-    fun findType(name: string): string {
+    fun varFlow(name: string): int = this.varFlowAt(this.visibleLocalIndex(name))
+
+    fun varFlowAt(index: int): int {
+        if (index < 0) return -1
+        val binding = this.locals[index]
+        for (i in 0 until this.varFlows.size) if (this.varFlows[i].binding == binding) return i
+        -1
+    }
+
+    fun noteNullableLocal(x: BootstrapExpression, type: string) {
+        if (x.kind == "local.val") {
+            val init = x.children[0]
+            if (init.kind != "identifier" || !this.hasVarFlows) return
+            val origin = this.varFlow(init.text)
+            if (origin < 0) return
+            var snapshot = false
+            for (site in this.varFlows[origin].snapshots) if (site == x) snapshot = true
+            if (!snapshot) return
+        }
+        if (this.typeIsAffine(bootstrapBorrowElementType(type))) return
+        this.hasVarFlows = true
+        val body = this.currentBody
+        val root = if (body.kind.startsWith("lambda")) body.children[body.children.size - 1] else body
+        this.varFlows.append(BootstrapVarFlow(this.locals[this.locals.size - 1], root, x.begin))
+    }
+
+    // Keep an already compatible argument (including a borrowed snapshot)
+    // exactly as it was typed before narrowing was available.
+    fun inferArgument(x: BootstrapExpression, expected: string): string {
+        if (x.kind != "identifier" ||
+            (!bootstrapIsNullableType(expected) && expected != "any")) return this.infer(x)
+        this.nullableArgument = x
+        val type = this.infer(x)
+        this.nullableArgument = null
+        type
+    }
+
+    fun varRead(x: BootstrapExpression, type: string, local: int): string {
+        if (this.nullableArgument == x) return type
+        val i = this.varFlowAt(local)
+        if (i < 0 || !this.varFlows[i].accepts(x, this.declarations, this.functionDeclarations, this.overloads)) return type
+        if (this.currentResultType == "inferred" || bootstrapIsNullableType(this.currentResultType)) {
+            for (r in this.varFlows[i].results) if (r == x) return type
+        }
+        this.refinementSites.add(bootstrapVarReadSite(this.currentSourceIdentity, x))
+        bootstrapPresentReadType(type)
+    }
+
+    fun findType(name: string): string = this.findTypeAt(name, this.visibleLocalIndex(name))
+
+    fun findTypeAt(name: string, local: int): string {
         var result = "unknown"
         var binding = ""
-        val local = this.visibleLocalIndex(name)
         if (local >= 0) {
             result = this.locals[local].type
             // Even without a contextual type, a parameter shadows fields and globals.
@@ -13981,9 +14236,10 @@ class BootstrapAnalyzer(
         }
     }
 
-    fun findStorageType(name: string): string {
+    fun findStorageType(name: string): string = this.findStorageTypeAt(name, this.visibleLocalIndex(name))
+
+    fun findStorageTypeAt(name: string, local: int): string {
         var result = "unknown"
-        val local = this.visibleLocalIndex(name)
         if (local >= 0) result = this.locals[local].type
         // A field is stored as itself (a delegated property as its delegate),
         // whatever a top-level delegate of its name stores.
@@ -16465,8 +16721,28 @@ class BootstrapAnalyzer(
         key: string,
         argumentTypes: array<string>,
         operatorOnly: bool,
-        failedArgument: bool = false
+        failedArgument: bool = false,
+        declaredOnly: bool = false
     ): string {
+        // Preserve the overload selected before mutable narrowing. Try the
+        // declared types first, without reporting a failure on a miss.
+        if (!declaredOnly && this.hasVarFlows && at.children.size >= argumentTypes.size) {
+            val original: array<string> = []
+            var changed = false
+            for (i in 0 until argumentTypes.size) {
+                val child = at.children[at.children.size - argumentTypes.size + i]
+                var type = argumentTypes[i]
+                if (child.kind == "identifier" && this.refinementSites.contains(bootstrapVarReadSite(this.currentSourceIdentity, child))) {
+                    type = this.findType(child.text)
+                    changed = true
+                }
+                original.append(type)
+            }
+            if (changed) {
+                val prior = this.chooseOverload(at, owner, key, original, operatorOnly, failedArgument, true)
+                if (prior != "") return prior
+            }
+        }
         val importChoice = if (owner == "") bootstrapImportedOverloadOf(key) else null
         var best = ""
         var bestExact = -2
@@ -16576,6 +16852,7 @@ class BootstrapAnalyzer(
             }
             candidate = candidate + 1
         }
+        if (declaredOnly && (if (anyHidden) visibleBest == "" || visibleAmbiguous else best == "" || ambiguous)) return ""
         if (anyHidden) {
             if (visibleBest != "" || visibleAmbiguous) {
                 best = visibleBest
@@ -18068,6 +18345,13 @@ class BootstrapAnalyzer(
         reportedBorrow: bool = false
     ): void {
         this.validateArrayElementLoan(expression, context)
+        if (this.hasVarFlows && expression.kind == "identifier" && !context.startsWith("receiver.")) {
+            val i = this.varFlow(expression.text)
+            if (i >= 0) {
+                this.varFlows[i].lent.append(expression)
+                this.varFlows[i].ready = false
+            }
+        }
         // Lent to be changed: inside a transaction, it must be its own. (A lambda written here is, and the callee
         // runs it in the transaction: what it changes is checked too, by bootstrapCheckStm.)
         if (expression.kind != "lambda") this.stmCheckMutation(expression, expression.begin, "")
@@ -21158,6 +21442,10 @@ class BootstrapAnalyzer(
                 (this.overloads.keys.size == 0 || this.overloads.probes(declaration)) &&
                 (!this.generics.probing || this.generics.probes(declaration))
             ) {
+                if (this.hasVarFlows) {
+                    this.varFlows.truncate(0)
+                    this.hasVarFlows = false
+                }
                 val functionLocals: array<BootstrapSymbol> = []
                 if (declaration.extensionOwner != "") {
                     var receiverKind = "parameter"
@@ -21220,6 +21508,11 @@ class BootstrapAnalyzer(
                         "",
                         "abla:${bootstrapSourceKey(declaration.sourceIdentity)}:${declaration.begin}:parameter:$parameter:${declaration.parameters[parameter]}"
                     ))
+                    if (parameterKind == "mutable.parameter" && bootstrapIsNullableType(parameterType) &&
+                        !this.typeIsAffine(parameterType)) {
+                        this.hasVarFlows = true
+                        this.varFlows.append(BootstrapVarFlow(functionLocals[functionLocals.size - 1], declaration.expression, -1))
+                    }
                     this.noteParameterDeclared(declaration, false, false, parameter)
                     parameter = parameter + 1
                 }
@@ -21408,6 +21701,10 @@ class BootstrapAnalyzer(
                     methodIndex = methodIndex + 1
                     continue
                 }
+                if (this.hasVarFlows) {
+                    this.varFlows.truncate(0)
+                    this.hasVarFlows = false
+                }
                 val methodLocals: array<BootstrapSymbol> = []
                 var receiverKind = "parameter"
                 if (this.methodReceiverKind(owner.name, method.name) == "var") {
@@ -21455,6 +21752,11 @@ class BootstrapAnalyzer(
                         "",
                         "abla:${bootstrapSourceKey(method.sourceIdentity)}:${method.begin}:parameter:$parameter:${method.parameters[parameter]}"
                     ))
+                    if (parameterKind == "mutable.parameter" && bootstrapIsNullableType(parameterType) &&
+                        !this.typeIsAffine(parameterType)) {
+                        this.hasVarFlows = true
+                        this.varFlows.append(BootstrapVarFlow(methodLocals[methodLocals.size - 1], method.expression, -1))
+                    }
                     this.noteParameterDeclared(method, true, owner.conformances.size > 0 || owner.kind == "interface", parameter)
                     parameter = parameter + 1
                 }
@@ -22593,11 +22895,13 @@ fun bootstrapInferIdentifier(
     initial: string
 ): string {
     var result = initial
-    result = analyzer.findType(expression.text)
+    val local = analyzer.visibleLocalIndex(expression.text)
+    result = analyzer.findTypeAt(expression.text, local)
     val kind = analyzer.findKind(expression.text)
+    if (analyzer.hasVarFlows && bootstrapIsNullableType(bootstrapBorrowElementType(result))) result = analyzer.varRead(expression, result, local)
     // Enum variants and fromValue are handled before their receiver is
     // inferred. A bare type name has no runtime value to lower.
-    if ((kind == "class" || kind == "type" || kind == "interface") && !analyzer.localVisible(expression.text)) {
+    if ((kind == "class" || kind == "type" || kind == "interface") && local < 0) {
         val category = if (kind == "type" && analyzer.enumTypeIndex(expression.text) >= 0) "enum" else kind
         if (analyzer.currentSourceIdentity != "" && expression.end > expression.begin)
             analyzer.pendingLocation = "source[semantic]:${analyzer.currentSourceIdentity}:${expression.begin}:${expression.end}\n"
@@ -22618,12 +22922,12 @@ fun bootstrapInferIdentifier(
     // A region lambda taken as a value may be called with anything: its stores of its parameters taint their targets (X8).
     if (analyzer.regionDepth > 0) analyzer.regionApplyLambdaTaints(expression.text, [], false)
     // A trusted-only standard-library function taken as a value (#1226), which a call through the value would get around.
-    if ((analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested) && (kind == "fun" || kind == "extern") && analyzer.visibleLocalIndex(expression.text) < 0) {
+    if ((analyzer.trustedDepth == 0 || bootstrapUnusedTrustedRequested) && (kind == "fun" || kind == "extern") && local < 0) {
         val trustedOnly = analyzer.trustedOnlySpec(expression.text)
         if (trustedOnly != "") analyzer.reportTrustedOnly(expression.text, trustedOnly, expression.begin, expression.end)
     }
     // An intrinsic is written out where it is called: there is no function whose address a value could hold.
-    if (kind == "extern" && analyzer.visibleLocalIndex(expression.text) < 0 &&
+    if (kind == "extern" && local < 0 &&
         analyzer.functionExternalLibrary(expression.text) == "intrinsic") {
         bootstrapPendingTypedHelp = "call it here, or pass a lambda that calls it, `{ x -> ${expression.text}(x) }`"
         analyzer.failAtOffset("`${expression.text}` is a compiler intrinsic, which can be called but is no function value", expression.begin)
@@ -22637,8 +22941,8 @@ fun bootstrapInferIdentifier(
     // `#(n * 2)` in run-time code: `n` is computed when the program runs, after
     // the compile-time expression was evaluated.
     if (analyzer.compileDepth > 0 && analyzer.compileLocalBarrier >= 0 &&
-        analyzer.visibleLocalIndex(expression.text) >= 0 &&
-        analyzer.visibleLocalIndex(expression.text) < analyzer.compileLocalBarrier) {
+        local >= 0 &&
+        local < analyzer.compileLocalBarrier) {
         analyzer.fail("compile.runtime-local:${expression.text}@${expression.begin}")
     }
     // `retry`, where nothing else has the name: a transaction's (never
@@ -22647,7 +22951,7 @@ fun bootstrapInferIdentifier(
         return bootstrapInferRetry(analyzer, expression)
     }
     if (result == "unknown") {
-        if (analyzer.failedLocal(analyzer.visibleLocalIndex(expression.text))) return "unknown"
+        if (analyzer.failedLocal(local)) return "unknown"
         val before = analyzer.errors
         val privateModule = analyzer.privateModuleOf(expression.text)
         val fallback = bootstrapPendingTypedHelp == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)
@@ -22682,23 +22986,23 @@ fun bootstrapInferIdentifier(
     }
     // A runtime-internal function taken as a value is called later, anywhere.
     if (bootstrapRuntimeInternalFunction(expression.text) &&
-        analyzer.visibleLocalIndex(expression.text) < 0 &&
+        local < 0 &&
         !bootstrapRuntimeInternalCaller(analyzer.currentSourceIdentity)) {
         analyzer.fail("native.runtime-internal:${expression.text}")
     }
     // A local named like a global (of this module or another): remembered as
     // the local, for checks that run once its scope is gone (namesGlobal).
-    if (result != "unknown" && analyzer.shadowsGlobal(expression.text)) {
+    if (result != "unknown" && (local >= 0 || analyzer.shadowsGlobal(expression.text))) {
         analyzer.recordShadowed(expression)
     }
-    if (result != "unknown") analyzer.validateGlobalVisible(expression)
+    if (local < 0 && result != "unknown") analyzer.validateGlobalVisible(expression)
     // W_UNUSED_PARAMETER: a function named as a value has a signature its user fixed.
     if (bootstrapUnusedParametersRequested && result.indexOf("function:(") >= 0 &&
-        analyzer.visibleLocalIndex(expression.text) < 0) {
+        local < 0) {
         bootstrapFunctionValueUses.set(expression.text, true)
     }
     if (result != "unknown" &&
-        analyzer.nameIsDelegated(expression.text)) {
+        bootstrapIsDelegatedType(analyzer.findStorageTypeAt(expression.text, local))) {
         analyzer.validateDelegatedRead(expression, expression.text)
         if (analyzer.isTransactionalType(analyzer.delegateType(expression.text))) {
             analyzer.stmNote("access", -3, expression.begin, expression.text)
@@ -23170,7 +23474,7 @@ fun bootstrapInferCallValue(
             bootstrapFunctionParameterType(calleeType, argument - 1) else "unknown"
         analyzer.contextualizeLambdaParameters(expression.children[argument], expected)
         analyzer.contextualizeArrayLiteral(expression.children[argument], expected)
-        val actual = analyzer.infer(expression.children[argument])
+        val actual = if (analyzer.hasVarFlows) analyzer.inferArgument(expression.children[argument], expected) else analyzer.infer(expression.children[argument])
         if (!analyzer.typesOrUpcast(expected, actual)) {
             bootstrapPendingTypedHelp = bootstrapArgumentHelp("value", expected, actual)
             analyzer.argumentSentence(expression.children[argument], "value", argument, expected, actual, true)
@@ -23411,7 +23715,16 @@ fun bootstrapInferCall(
     var result = initial
     // A local or parameter of function type is called as itself: no
     // top-level declaration of the same name describes it.
-    val localCallable = analyzer.callsLocal(expression.text, expression.children.size)
+    var localCallable = analyzer.callsLocal(expression.text, expression.children.size)
+    var callback = ""
+    if (!localCallable && analyzer.hasVarFlows && analyzer.hasVisibleLocal(expression.text) && analyzer.functionIndexOf(expression.text) < 0 && !analyzer.overloads.has(expression.text, false)) {
+        val type = analyzer.findType(expression.text)
+        if (bootstrapIsNullableFunctionType(type) &&
+            bootstrapFunctionParameterCount(bootstrapNullableElementType(type)) == expression.children.size) {
+            callback = analyzer.varRead(expression, type, analyzer.visibleLocalIndex(expression.text))
+            localCallable = bootstrapIsFunctionType(callback)
+        }
+    }
     // A region lambda's stores of its parameters, with this call's arguments (X8).
     if (localCallable && analyzer.regionDepth > 0) analyzer.regionApplyLambdaTaints(expression.text, expression.children, true)
     if (localCallable) analyzer.recordShadowed(expression)
@@ -23478,7 +23791,7 @@ fun bootstrapInferCall(
     }
     // A call no local takes goes to the top-level declaration of its name,
     // past a local or field of the same name that isn't a function.
-    val functionType = if (localCallable) analyzer.findType(expression.text)
+    val functionType = if (callback != "") callback else if (localCallable) analyzer.findType(expression.text)
         else analyzer.findTopLevelType(expression.text)
     // The callee is the local (`f(4)`, `handler()`): the name is a use of it, as a read of it is.
     if (localCallable && functionType != "unknown") analyzer.recordResolvedName(expression, functionType)
@@ -23674,7 +23987,7 @@ fun bootstrapInferCall(
             expression.children[argument], calleeIsGeneric)
         if (missingTarget) bootstrapMissingLambdaContext(analyzer, expression.children[argument], false)
         resolvedArgumentTypes.append(
-            analyzer.infer(expression.children[argument])
+            if (analyzer.hasVarFlows) analyzer.inferArgument(expression.children[argument], expectedArgument) else analyzer.infer(expression.children[argument])
         )
         argument = argument + 1
     }
@@ -25206,7 +25519,7 @@ fun bootstrapInferMemberCall(
                     expression.children[argument], false)
             }
             if (parameterCount < 0) bootstrapMissingLambdaContext(analyzer, expression.children[argument], false)
-            val actual = analyzer.infer(expression.children[argument])
+            val actual = if (analyzer.hasVarFlows) analyzer.inferArgument(expression.children[argument], expected) else analyzer.infer(expression.children[argument])
             if (bootstrapImplicitIntegerNarrowing(
                 expected, analyzer.scalarValueType(actual),
                 expression.children[argument]
@@ -27037,11 +27350,19 @@ private fun bootstrapCheckedNullableHelp(var analyzer: BootstrapAnalyzer, expr: 
     val local = analyzer.hasVisibleLocal(root)
     if (!field && local && analyzer.visibleLocalKind(root) != "var") return null
     val declared = bootstrapLocalDeclarationBefore(analyzer.currentBody, root, expr.begin)
-    if (!bootstrapInsideNullCheck(analyzer.currentBody, expr.begin, declared, path)) return null
+    val flow = if (local && !field) analyzer.varFlow(root) else -1
+    if (!bootstrapInsideNullCheck(analyzer.currentBody, expr.begin, declared, path)) {
+        var changed = false
+        if (flow >= 0) {
+            for (use in analyzer.varFlows[flow].invalid) if (use == expr) changed = true
+        }
+        if (!changed) return null
+    }
     val why = if (field || (!local && analyzer.currentOwner != "" && analyzer.fieldType(analyzer.currentOwner, root) != "unknown"))
             "A field can change after the check."
         else if (!local) "A global is read again after the check."
-        else "`$path` is a `var`, so a check doesn't stay valid."
+        else if (flow >= 0 && analyzer.varFlows[flow].captured) "A closure can change `$path` after the check."
+        else "An assignment or mutable use can change `$path` after the check."
     var name = "snapshot"
     while (analyzer.hasVisibleLocal(name) || name == root) name = "${name}Value"
     "$why Copy it first: `val $name = $path`, then check `$name`."
@@ -28492,6 +28813,8 @@ fun bootstrapInferLocal(
             borrowSource,
             "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:local:${expression.text}"
         ))
+        if ((kind == "var" || analyzer.hasVarFlows) &&
+            bootstrapIsNullableType(bootstrapBorrowElementType(type))) analyzer.noteNullableLocal(expression, type)
         if (analyzer.stmEnabled && hasInitializer) {
             analyzer.stmNoteHeld(analyzer.locals[analyzer.locals.size - 1].identity, type, expression.children[0])
         }
@@ -28528,6 +28851,13 @@ fun bootstrapInferAssign(
     )
     analyzer.contextualizeArrayLiteral(expression.children[0], target)
     val value = analyzer.infer(expression.children[0])
+    if (analyzer.hasVarFlows && bootstrapIsNullableType(target) && value == bootstrapNullableElementType(target)) {
+        val i = analyzer.varFlow(expression.text)
+        if (i >= 0) {
+            analyzer.varFlows[i].stores.append(expression)
+            analyzer.varFlows[i].ready = false
+        }
+    }
     if (target != "unknown") {
         analyzer.recordResolvedName(expression, target)
     }
@@ -29053,6 +29383,13 @@ fun bootstrapInferIf(
     val key = bootstrapNeverIfKey(analyzer.currentSourceIdentity, expression)
     if (thenNever) analyzer.thenNeverIfs.add(key)
     if (elseNever) analyzer.elseNeverIfs.add(key)
+    if (analyzer.hasVarFlows && (thenNever || elseNever)) {
+        for (flow in analyzer.varFlows) {
+            if (thenNever) flow.stops.append(expression.children[1])
+            if (elseNever) flow.stops.append(expression.children[2])
+            flow.ready = false
+        }
+    }
     result
 }
 
