@@ -315,9 +315,10 @@ async function check(index) {
     }
     // Legacy includes the call through f even when its initializer failed.
     // In the default CLI and the editor only the initializer errors remain.
-    // Likewise the operand of && that has no type because its name is unknown.
+    // Likewise the operand of && or a comparison that has no type because its name is unknown.
     const followOn = name === 'result-coalesce-used' || name === 'result-coalesce-unused' ? 'call.target:f'
-        : name === 'lambda-two' ? 'logical.type' : '';
+        : name === 'lambda-two' ? 'logical.type'
+        : name === 'lambda-sum' || name === 'lambda-independent' ? 'comparison.type:opaque:unknown' : '';
     if (followOn) {
         const follow = errors.indexOf(`error[E_SEMANTIC]: ${followOn}`);
         assert.notEqual(follow, -1, name);
