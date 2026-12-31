@@ -50,6 +50,7 @@ import "parser.ab"
 import "module_paths.ab"
 import "eval.ab"
 import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
 import "backend/llvm/debug.ab"
 import "backend/llvm/bindings.ab"
 import "codegen_units.ab"
@@ -1731,6 +1732,34 @@ var bootstrapWasmSimd128Requested = false
 private val BOOTSTRAP_WASM_DEFAULT_OPT_LEVEL = "1"
 var bootstrapWasmOptLevel = BOOTSTRAP_WASM_DEFAULT_OPT_LEVEL
 
+private noescape extern:"c" fun LLVMContextSetDiagnosticHandler(context: i64*, handler: int, state: i64*): void
+private noescape extern:"c" fun LLVMGetDiagInfoSeverity(info: i64*): i32
+private noescape extern:"c" fun LLVMGetDiagInfoDescription(info: i64*): i64*
+
+// LLVM can report a bad assembly line through the context and still
+// return success from the object writer. Keep the error until it returns.
+private trusted fun bootstrapObjectDiagnostic(info: i64, state: i64): void {
+    val diagnostic = nativePointerFromAddress(info)
+    val severity = LLVMGetDiagInfoSeverity(diagnostic)
+    if (severity == 2) return
+    if (severity == 0) ablaUnsafeStoreI64(nativePointerFromAddress(state), 1)
+    val message = LLVMGetDiagInfoDescription(diagnostic)
+    val prefix = if (severity == 0) "error" else if (severity == 1) "warning" else "note"
+    linuxPrintStandardError("$prefix: ${nativeCString(message)}\n")
+    LLVMDisposeMessage(message)
+}
+
+private trusted fun bootstrapCheckedEmit(machine: i64*, module: i64*, path: string, kind: i32, message: i64*): i32 {
+    val context = LLVMGetModuleContext(module)
+    val failed = nativeI64Cell(0)
+    LLVMContextSetDiagnosticHandler(context, nativeFunctionAddress(bootstrapObjectDiagnostic), failed.address)
+    val status = LLVMTargetMachineEmitToFile(machine, module, path, kind, message)
+    LLVMContextSetDiagnosticHandler(context, 0, nativeNullPointer())
+    val error = failed.load()
+    failed.close()
+    if (error != 0) i32(1) else status
+}
+
 // Optimizes the module the backend kept (bootstrapLlvmHoldModule) with a fast build's
 // passes and writes its WebAssembly object, as opt and llc -O0 would: the target
 // machine's data layout (which opt gives a module without one), static relocations
@@ -1798,7 +1827,7 @@ trusted fun bootstrapEmitHeldWasmObject(
     // that of a separate opt and llc.
     if (status == 0 && !units) status = bootstrapRebuildHeldModule()
     val emitted = bootstrapLlvmHeldModule
-    if (status == 0 && !units && LLVMTargetMachineEmitToFile(
+    if (status == 0 && !units && bootstrapCheckedEmit(
         machine, emitted, objectPath, 1, message.address
     ) != 0) status = 168
     if (status != 0 && !pointerIsNull(message.load())) {
@@ -1902,7 +1931,7 @@ trusted fun bootstrapEmitHeldBalancedObject(objectPath: string): int {
         status = llvmConsumeError(LLVMRunPasses(module, llvmPassesBalanced(), machine, options),
             134)
     }
-    if (status == 0 && LLVMTargetMachineEmitToFile(machine, module, objectPath, 1,
+    if (status == 0 && bootstrapCheckedEmit(machine, module, objectPath, 1,
         message.address) != 0) status = 135
     if (!pointerIsNull(options)) LLVMDisposePassBuilderOptions(options)
     if (!pointerIsNull(layout)) LLVMDisposeTargetData(layout)
@@ -2012,7 +2041,7 @@ trusted fun bootstrapEmitHeldNativeObject(
     // the allocation reset for other builds, including debug information.
     if (status == 0 && !units && !direct) status = bootstrapRebuildHeldModule()
     val emitted = bootstrapLlvmHeldModule
-    if (status == 0 && !units && LLVMTargetMachineEmitToFile(
+    if (status == 0 && !units && bootstrapCheckedEmit(
         machine, emitted, objectPath, 1, message.address
     ) != 0) status = 168
     if (status != 0 && !pointerIsNull(message.load())) {
@@ -2419,7 +2448,7 @@ trusted fun bootstrapEmitCodegenUnit(
                 bootstrapCodegenMaterializeHit(entry, objectPath)
         }
     }
-    if (status == 0 && !reused && LLVMTargetMachineEmitToFile(
+    if (status == 0 && !reused && bootstrapCheckedEmit(
         machine, module, objectPath, 1, message.address
     ) != 0) status = 168
     // Cache publication is optional; a complete private part is sufficient.

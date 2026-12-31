@@ -234,4 +234,38 @@ for mode in "" "--fast"; do
         exit 1
     fi
 done
+# A bad instruction can still produce an object. Never publish or run it.
+cat >"$output_directory/invalid-asm.ab" <<'AB'
+import "abla/io"
+trusted noescape extern:"inline-assembly" fun op(template: string, constraints: string): void
+trusted fun main {
+    println("executed")
+    op("no_such_operation", "")
+}
+AB
+for mode in run cached fast build; do
+    args=(run "$output_directory/invalid-asm.ab")
+    if [[ $mode == fast || $mode == build ]]; then
+        args=(build "$output_directory/invalid-asm.ab" -o "$output_directory/invalid-asm")
+        if [[ $mode == fast ]]; then args+=(--fast); fi
+    fi
+    status=0
+    "$compiler" "${args[@]}" >"$output_directory/out" 2>"$err" || status=$?
+    if [[ $status == 0 || ( $status -ge 128 && $status -lt 160 ) ||
+        -s $output_directory/out || -e $output_directory/invalid-asm || -e $output_directory/invalid-asm.abi.json ]] ||
+        ! grep -Fq 'no_such_operation' "$err"; then
+        echo "invalid assembly ($mode): status $status" >&2
+        cat "$err" >&2
+        exit 1
+    fi
+done
+
+# A warning must remain visible, and must not prevent execution.
+sed 's/no_such_operation/.warning \\"assembly warning\\"/' "$output_directory/invalid-asm.ab" >"$output_directory/warn.ab"
+"$compiler" run "$output_directory/warn.ab" >"$output_directory/out" 2>"$err"
+if ! grep -Fxq executed "$output_directory/out" || ! grep -Fq 'assembly warning' "$err"; then
+    echo "expected an assembly warning and a running program" >&2
+    cat "$err" >&2
+    exit 1
+fi
 echo "backend unsupported stops: ok"

@@ -508,7 +508,7 @@ trusted fun LlvmOrcSession.addBuffer(
     var threadModule = nullPointer
     var tracker = nullPointer
     if (status == 0) {
-        threadContext = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(
+        threadContext = llvmOrcWrapContext(
             context
         )
         contextTransferred = true
@@ -575,7 +575,7 @@ trusted fun LlvmOrcSession.addModule(
     var tracker = nullPointer
     if (status == 0) {
         val threadContext =
-            LLVMOrcCreateNewThreadSafeContextFromLLVMContext(context)
+            llvmOrcWrapContext(context)
         val threadModule = LLVMOrcCreateNewThreadSafeModule(
             module,
             threadContext
@@ -656,7 +656,7 @@ trusted fun LlvmOrcSession.addObjectFilesWith(paths: array<string>, context: i64
     }
     if (!pointerIsNull(module)) {
         if (status == 0) {
-            val threadContext = LLVMOrcCreateNewThreadSafeContextFromLLVMContext(context)
+            val threadContext = llvmOrcWrapContext(context)
             val threadModule = LLVMOrcCreateNewThreadSafeModule(module, threadContext)
             // (Consumes the thread-safe module even on failure.)
             val error = LLVMOrcLLJITAddLLVMIRModuleWithRT(this.jit, tracker, threadModule)
@@ -718,6 +718,31 @@ trusted fun LlvmOrcSession.addObjectFile(path: string): LlvmOrcGeneration {
     else llvmOrcGenerationMade(nullPointer, status, true, nullPointer)
 }
 
+private noescape extern:"c" fun LLVMContextSetDiagnosticHandler(context: i64*, handler: int, state: i64*): void
+private noescape extern:"c" fun LLVMGetDiagInfoSeverity(info: i64*): i32
+private noescape extern:"c" fun LLVMGetDiagInfoDescription(info: i64*): i64*
+private noescape extern:"c" fun LLVMCreateStringError(reason: cstring): i64*
+
+// ORC compiles synchronously on the lookup thread. A diagnostic can
+// accompany a partial object even when LLVM reports success.
+private trusted fun llvmOrcEmissionFlag(): i64* =
+    nativePointerFromAddress(nativeThreadLocalBytes("\x00"))
+
+private trusted fun llvmOrcDiagnostic(info: i64, state: i64): void {
+    val diagnostic = nativePointerFromAddress(info)
+    val severity = LLVMGetDiagInfoSeverity(diagnostic)
+    if (severity == 2) return
+    if (severity == 0) ablaUnsafeStoreU8(llvmOrcEmissionFlag(), 1)
+    val message = llvmTakeMessage(LLVMGetDiagInfoDescription(diagnostic))
+    val prefix = if (severity == 0) "error" else if (severity == 1) "warning" else "note"
+    linuxWriteAll(2, "$prefix: $message\n")
+}
+
+private trusted fun llvmOrcWrapContext(context: i64*): i64* {
+    LLVMContextSetDiagnosticHandler(context, nativeFunctionAddress(llvmOrcDiagnostic), nativeNullPointer())
+    LLVMOrcCreateNewThreadSafeContextFromLLVMContext(context)
+}
+
 // Objects the JIT generated while a capture was armed (`lookupCapturing`), as
 // their bytes. Every session's object layer passes what it links through
 // llvmOrcCaptureObject, so a capture sees exactly the code LLJIT generated.
@@ -729,9 +754,15 @@ private var llvmOrcMeasuring: bool = false
 private var llvmOrcMeasuredBytes = 0
 
 // The transform's C signature, `LLVMErrorRef (void *, LLVMMemoryBufferRef *)`, as
-// addresses (nativeFunctionAddress takes scalar signatures): no error, ever.
+// addresses (nativeFunctionAddress takes scalar signatures).
 @__abla_trusted_only("error: abla/llvm/orc compiles and runs native code: call it from a trusted fun (decision #192)")
 trusted fun llvmOrcCaptureObject(context: i64, objectInOut: i64): i64 {
+    if (ablaUnsafeLoadU8(llvmOrcEmissionFlag()) != 0) {
+        val cell = NativePointerCell(nativePointerFromAddress(objectInOut), false, false)
+        LLVMDisposeMemoryBuffer(cell.load())
+        cell.store(nativeNullPointer())
+        return nativePointerAddress(LLVMCreateStringError("object generation failed"))
+    }
     if (llvmOrcMeasuring) {
         llvmOrcMeasuredBytes = llvmOrcMeasuredBytes + LLVMGetBufferSize(NativePointerCell(nativePointerFromAddress(objectInOut),
             false, false).load())
@@ -802,6 +833,7 @@ trusted fun LlvmOrcSession.lookup(name: string): LlvmOrcLookup {
     val address = nativeI64Cell(0)
     var status: int = 128
     if (!this.closed && this.status == 0) {
+        ablaUnsafeStoreU8(llvmOrcEmissionFlag(), 0)
         status = llvmConsumeError(
             LLVMOrcLLJITLookup(this.jit, address.address, name),
             125
