@@ -45,3 +45,21 @@ hidden null-default-unknown-call
 check safe-call-unknown-receiver 1 "identifier:missingText"
 hidden safe-call-unknown-receiver
 echo "diagnostic noise: one error per mistake"
+
+# Recovery attaches to the failed operand, in either position. A real
+# comparison error in the same function must still be diagnosed.
+cat >"$output_directory/deadline.ab" <<'ABLA'
+class Job(val timeout: int?)
+fun late(job: Job): bool {
+    val end = 2 + job.timeout
+    val left = end <= 6
+    val right = 5 >= end
+    val direct = 5 >= (2 + job.timeout)
+    5 >= true
+}
+fun main {}
+ABLA
+if "$compiler" check "$output_directory/deadline.ab" >"$output_directory/deadline.log" 2>&1; then exit 1; fi
+[[ $(grep -c '^error\[' "$output_directory/deadline.log") == 3 ]]
+[[ $(grep -c '^detail: arithmetic.type' "$output_directory/deadline.log") == 2 ]]
+grep -Fq 'comparison.type:i64:bool' "$output_directory/deadline.log"
