@@ -23,7 +23,8 @@ private val hostCacheFixed: int = 4 * hostCacheWords
 // Banks that take any other size and layout: each holds the key it serves now.
 private val hostCacheKeyed: int = 64
 private val hostCacheKinds: int = hostCacheFixed + hostCacheKeyed
-// A bank: 0 the cursor, 8 whether its batch is open, 16 the size and layout it serves (hostCacheKey), 24 the blocks.
+// A bank: 0 the cursor, 8 what it has open (0 nothing, 1 a batch of these, 2 a batch of a run, below), 16 the size and layout it
+// serves (hostCacheKey), 24 the blocks.
 private val hostCacheBankBytes: int = 24 + hostCacheBatch * 8
 // The most bytes a thread's open batches hold.
 private val hostCacheHeldLimit: int = 262144
@@ -115,6 +116,10 @@ private @inline @runtimeImplementation trusted fun hostCacheHolds(payload: int, 
 /// Frees (`free`) or retags (to `layout`) a block that is not published yet, without the
 /// heap lock. False when it is published: the caller takes the locked path.
 @inline @runtimeImplementation trusted fun __ablaRuntimeHostCacheRelabel(payload: int, free: bool, layout: int): bool {
+    if (__ablaRuntimeHostRunIn(payload)) {
+        if (free) __ablaRuntimeHostRunFree(payload) else hostRunLayout(payload, layout)
+        return true
+    }
     var packed = ablaRuntimeAtomicLoadI64(payload - 8)
     while (hostCacheHolds(payload, packed)) {
         val next = (packed & -64) | (if (free) 32 | (packed & 15) else layout)
@@ -154,7 +159,7 @@ private @inline @runtimeImplementation trusted fun hostCacheHolds(payload: int, 
 // With the heap locked, either an owner wins its next claim or we seal
 // first. A winning claim is kept even if the owner has not returned yet.
 private @runtimeImplementation trusted fun hostCacheSeal(owner: int, bank: int): void {
-    if (ablaRuntimeLoadI64(bank + 8) == 0) return
+    if (ablaRuntimeLoadI64(bank + 8) != 1) return
     val key = ablaRuntimeLoadI64(bank + 16)
     val size = hostCacheKeySize(key)
     val width = hostCacheKeyWidth(key)
@@ -267,6 +272,11 @@ private @runtimeImplementation trusted fun hostCacheSealOwner(owner: int): void 
     val owner = ablaRuntimeLoadI64(cell)
     if (owner == 0) return
     val mutex = __ablaRuntimeHostHeapLock()
+    var each = 0
+    while (each < hostCacheKinds) {
+        hostRunClose(hostCacheBank(owner, each))
+        each = each + 1
+    }
     hostCacheSealOwner(owner)
     var before = 0
     var current = __ablaRuntimeHostCacheOwners
@@ -477,8 +487,14 @@ private @runtimeImplementation trusted fun hostReadyTake(bank: int, total: int, 
     val count = hostCacheKeyCount(key)
     val start = hostCacheBatch - count
     val bank = hostCacheBank(owner, if (fixed >= 0) fixed else hostCacheFind(owner, key))
+    hostRunClose(bank)
     hostCacheSeal(owner, bank)
     ablaRuntimeStoreI64(bank + 16, key)
+    if (size <= hostRunLargest && hostRunsOn() && hostRunRoom(hostRunStride(size))) {
+        val opened = hostRunOpen(owner, bank, hostRunStride(size), layout)
+        __ablaRuntimeHostHeapUnlock(mutex)
+        return if (opened) hostRunTake(bank, size, layout) else 0
+    }
     __ablaRuntimeHostCacheReserveRegistry(count)
     val bytes = size * count
     if (ablaRuntimeLoadI64(owner + 8) + bytes > hostCacheHeldLimit || !hostCacheDraw(owner, bytes, count)) {
@@ -533,7 +549,8 @@ private @noinline @runtimeImplementation trusted fun hostCacheAllocate(fixed: in
     if (owner != 0) {
         val bank = hostCacheBank(owner, if (fixed >= 0) fixed else hostCacheFind(owner, key))
         if (fixed >= 0 || ablaRuntimeLoadI64(bank + 16) == key) {
-            val result = hostCacheTake(bank)
+            val result = if (ablaRuntimeLoadI64(bank + 8) == 2) hostRunTake(bank, hostCacheKeySize(key), layout)
+                else hostCacheTake(bank)
             if (result != 0) return result
         }
     }
@@ -548,4 +565,452 @@ private @noinline @runtimeImplementation trusted fun hostCacheAllocate(fixed: in
     // Layouts 0, 1, 2, 4, 5, 8 and 10.
     if (kind < 0 && (size < 0 || size > 2048 || layout > 10 || ((1 << layout) & 1335) == 0)) return 0
     hostCacheAllocate(kind, size, layout)
+}
+
+// Runs: threads own whole batches of places for a block, so taking one needs neither a lock nor an atomic operation, freeing one is
+// a single atomic subtraction, and the collector keeps their state in a table beside the blocks instead of a registry slot each.
+//
+// A run is 64 KB of places of one stride: a 16-byte header and the block, in whole 16s. 32 places are a batch, with a record of 64
+// bytes in the table: 0 the live places, 8 the marked, 16 the pinned, 24 the next batch of its stride with room, 32 its first
+// payload, 40 the bank it is open in (0: none), 48 the places that LiveBytes counts, 56 the places it has, each as a mask.
+//
+// A batch opens in one bank at a time, and all its free places are live from then on. Those the bank has not issued yet are taken out
+// while a collection marks, and when the bank closes the batch. A free clears the live bit; the place is taken again after the
+// batch next opens. A freed pinned place keeps its pinned bit until someone with the heap lock charges it (hostRunNative).
+//
+// A bank with a batch of a run open has a 2 at 8, and 24 its unissued places from the next one on, 32 that one's payload,
+// 40 the stride, 48 the record. Only its thread changes those, or a collection while that thread is stopped.
+private val hostRunLargest: int = 512
+private val hostRunLimit: int = 16384
+// The header word of a block of a run, without its layout: the slot it names is beyond any registry's.
+private val hostRunWord: int = 70368744177664
+// Per stride (a multiple of 16 up to 528, at half of it): the batches with room.
+private trusted fun hostRunLists(): int = nativeStaticAllocate(320)
+/// The batches' records, 64 for each run; 0 until the first run.
+var __ablaRuntimeHostRunTable: int = 0
+/// Per run, 32 bytes: 0 its stride, 8 its reciprocal (2^32 / stride, rounded up), 16 its places.
+var __ablaRuntimeHostRunInfo: int = 0
+/// Whether small blocks come from runs: 0 not known yet, 1 yes, 2 no.
+var __ablaRuntimeHostRunSwitch: int = 0
+
+// ABLA_GC_RUNS=1 in the environment turns runs on. The caller holds the heap lock.
+private @runtimeImplementation trusted fun hostRunsOn(): bool {
+    if (__ablaRuntimeHostRunSwitch == 0) {
+        val value = ablaRuntimePointerAddress(__ablaRuntimeHostGetenv(ablaRuntimePointerFromAddress(
+            __ablaRuntimeWord0("ABLA_GC_RUNS")
+        )))
+        __ablaRuntimeHostRunSwitch = if (value != 0 && ablaRuntimeLoadU8(value) == 49 && ablaRuntimeLoadU8(value + 1) == 0) 1 else 2
+    }
+    __ablaRuntimeHostRunSwitch == 1
+}
+
+private @inline fun hostRunStride(size: int): int = ((size + 15) & -16) + 16
+
+private @inline trusted fun hostRunRecord(run: int, batch: int): int = __ablaRuntimeHostRunTable + run * 4096 + batch * 64
+
+// The set bits of a mask of 32.
+private @inline fun hostRunCount(bits: int): int {
+    val a = bits - ((bits >>> 1) & 1431655765)
+    val b = (a & 858993459) + ((a >>> 2) & 858993459)
+    (((b + (b >>> 4)) & 252645135) * 16843009 >>> 24) & 63
+}
+
+private @inline trusted fun hostRunTake(bank: int, size: int, layout: int): int {
+    var mask = ablaRuntimeLoadI64(bank + 24)
+    if (mask == 0) return 0
+    var payload = ablaRuntimeLoadI64(bank + 32)
+    val stride = ablaRuntimeLoadI64(bank + 40)
+    while ((mask & 1) == 0) {
+        mask = mask >>> 1
+        payload = payload + stride
+    }
+    ablaRuntimeStoreI64(bank + 24, mask >>> 1)
+    ablaRuntimeStoreI64(bank + 32, payload + stride)
+    ablaRuntimeStoreI64(payload - 16, size)
+    ablaRuntimeStoreI64(payload - 8, hostRunWord | layout)
+    payload
+}
+
+// The bank's unissued places as bits of its batch.
+private trusted fun hostRunUnissued(bank: int, record: int): int {
+    val mask = ablaRuntimeLoadI64(bank + 24)
+    if (mask == 0) return 0
+    mask << ((ablaRuntimeLoadI64(bank + 32) - ablaRuntimeLoadI64(record + 32)) / ablaRuntimeLoadI64(bank + 40))
+}
+
+// The record of the batch open in `bank`, or 0.
+private @inline trusted fun hostRunBank(bank: int): int =
+    if (ablaRuntimeLoadI64(bank + 8) == 2) ablaRuntimeLoadI64(bank + 48) else 0
+
+// Freed native buffers are charged when their place is next looked at under the lock.
+private trusted fun hostRunNative(record: int, capacity: int): void {
+    val pinned = ablaRuntimeAtomicLoadI64(record + 16)
+    val lost = pinned & ~ablaRuntimeAtomicLoadI64(record)
+    if (lost == 0) return
+    ablaRuntimeAtomicFetchAddI64(record + 16, -lost)
+    __ablaRuntimeHostPollChangeBegin()
+    ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostNativePressure(), hostRunCount(lost) * capacity)
+    __ablaRuntimeHostPollChangeEnd()
+}
+
+// Puts a batch on the list of those with room.
+private trusted fun hostRunPush(record: int, stride: int): void {
+    val list = hostRunLists() + (stride >>> 1)
+    ablaRuntimeStoreI64(record + 24, ablaRuntimeLoadI64(list))
+    ablaRuntimeStoreI64(list, record)
+}
+
+// Closes the batch of a run that `bank` has open, if any: the places it has not issued are free again. By its own thread, with the
+// heap lock.
+private trusted fun hostRunClose(bank: int): void {
+    val record = hostRunBank(bank)
+    if (record == 0) return
+    val stride = ablaRuntimeLoadI64(bank + 40)
+    val unissued = hostRunUnissued(bank, record)
+    if (unissued != 0) {
+        ablaRuntimeAtomicFetchAddI64(record, -unissued)
+        if (hostCacheKeyLayout(ablaRuntimeLoadI64(bank + 16)) == 10) ablaRuntimeAtomicFetchAddI64(record + 16, -unissued)
+        ablaRuntimeStoreI64(record + 48, ablaRuntimeLoadI64(record + 48) & ~unissued)
+        __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - hostRunCount(unissued) * (stride - 16)
+        __ablaRuntimeHostRunLive = __ablaRuntimeHostRunLive - hostRunCount(unissued)
+    }
+    ablaRuntimeStoreI64(record + 40, 0)
+    ablaRuntimeStoreI64(bank + 8, 0)
+    // Fewer are not worth a refill: the next sweep lists it when it has more.
+    if (hostRunCount(ablaRuntimeLoadI64(record + 56) & ~ablaRuntimeAtomicLoadI64(record)) >= 8) hostRunPush(record, stride)
+}
+
+// Begins a run of `stride`; false when there is no room for one.
+private trusted fun hostRunNew(stride: int): bool {
+    if (__ablaRuntimeHostRunTable == 0) {
+        // Address space, of which only what is written takes memory.
+        val table = __ablaRuntimeOsMap(hostRunLimit * 4128)
+        if (table <= 0) {
+            __ablaRuntimeHostRunSwitch = 2
+            return false
+        }
+        val area = __ablaRuntimeOsMap(1073741824 + 65536)
+        if (area <= 0) {
+            __ablaRuntimeHostHeapUnmap(table, hostRunLimit * 4128)
+            __ablaRuntimeHostRunSwitch = 2
+            return false
+        }
+        __ablaRuntimeHostRunInfo = table + hostRunLimit * 4096
+        __ablaRuntimeHostRunBase = (area + 65535) & -65536
+        __ablaRuntimeHostRunTable = table
+    }
+    val run = __ablaRuntimeHostRunCount
+    if (run == hostRunLimit) return false
+    val places = 65536 / stride
+    val info = __ablaRuntimeHostRunInfo + run * 32
+    ablaRuntimeStoreI64(info, stride)
+    ablaRuntimeStoreI64(info + 8, 4294967296 / stride + 1)
+    ablaRuntimeStoreI64(info + 16, places)
+    var batch = (places + 31) / 32
+    while (batch > 0) {
+        batch = batch - 1
+        val record = hostRunRecord(run, batch)
+        val here = places - batch * 32
+        ablaRuntimeStoreI64(record + 56, if (here >= 32) 4294967295 else (1 << here) - 1)
+        ablaRuntimeStoreI64(record + 32, __ablaRuntimeHostRunBase + run * 65536 + 16 + batch * 32 * stride)
+        hostRunPush(record, stride)
+    }
+    __ablaRuntimeHostRunCount = run + 1
+    __ablaRuntimeHostRunPlaces = __ablaRuntimeHostRunPlaces + places
+    true
+}
+
+// Whether a batch of `stride` has room, beginning a run if none has.
+private trusted fun hostRunRoom(stride: int): bool =
+    ablaRuntimeLoadI64(hostRunLists() + (stride >>> 1)) != 0 || hostRunNew(stride)
+
+// Opens a batch with room (hostRunRoom) in `bank`; false when the memory limit or the pressure has none for it.
+private trusted fun hostRunOpen(owner: int, bank: int, stride: int, layout: int): bool {
+    val capacity = stride - 16
+    val list = hostRunLists() + (stride >>> 1)
+    if (!hostCacheDraw(owner, capacity * 32, 32)) return false
+    val record = ablaRuntimeLoadI64(list)
+    ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(record + 24))
+    hostRunNative(record, capacity)
+    if (__ablaRuntimeHostRunPlanted != 0) {
+        __ablaRuntimeHostRunFree(__ablaRuntimeHostRunPlanted)
+        __ablaRuntimeHostRunPlanted = 0
+    }
+    // Frees take no lock. A native buffer freed since the line above still has its pinned bit: its place waits until that is charged,
+    // the next time the batch opens or is swept. So there may be no free place at all, and the next refill closes the batch again.
+    val live = ablaRuntimeAtomicLoadI64(record)
+    val free = ablaRuntimeLoadI64(record + 56) & ~live & ~ablaRuntimeAtomicLoadI64(record + 16)
+    ablaRuntimeAtomicFetchAddI64(record, free)
+    if (layout == 10) ablaRuntimeAtomicFetchAddI64(record + 16, free)
+    val counted = ablaRuntimeLoadI64(record + 48)
+    ablaRuntimeStoreI64(record + 48, counted | free)
+    ablaRuntimeStoreI64(record + 40, bank)
+    ablaRuntimeStoreI64(bank + 24, free)
+    ablaRuntimeStoreI64(bank + 32, ablaRuntimeLoadI64(record + 32))
+    ablaRuntimeStoreI64(bank + 40, stride)
+    ablaRuntimeStoreI64(bank + 48, record)
+    ablaRuntimeStoreI64(bank + 8, 2)
+    // The whole batch counts as live now, and leaves the grant.
+    __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + hostRunCount(free & ~counted) * capacity
+    __ablaRuntimeHostRunLive = __ablaRuntimeHostRunLive + hostRunCount(free & ~counted)
+    __ablaRuntimeHostCacheSpendCredit(capacity * 32, 32)
+    ablaRuntimeStoreI64(owner + 24, ablaRuntimeLoadI64(owner + 24) - capacity * 32)
+    ablaRuntimeStoreI64(owner + 56, ablaRuntimeLoadI64(owner + 56) - 32)
+    ablaRuntimeStoreI64(owner + 48, ablaRuntimeLoadI64(owner + 48) + hostRunCount(free) * capacity)
+    ablaRuntimeStoreI64(owner + 8, ablaRuntimeLoadI64(owner + 8) - capacity * 32)
+    ablaRuntimeStoreI64(owner + 16, ablaRuntimeLoadI64(owner + 16) - 32)
+    true
+}
+
+/// Frees a block of a run, without the lock.
+@noinline trusted fun __ablaRuntimeHostRunFree(address: int): void {
+    val run = (address - __ablaRuntimeHostRunBase) >>> 16
+    val info = __ablaRuntimeHostRunInfo + run * 32
+    val place = (((address & 65535) - 16) * ablaRuntimeLoadI64(info + 8)) >>> 32
+    val bit = 1 << (place & 31)
+    if ((ablaRuntimeAtomicFetchAddI64(hostRunRecord(run, place >>> 5), -bit) & bit) == 0) ablaRuntimeTrap()
+}
+
+// Retags a block of a run.
+private trusted fun hostRunLayout(address: int, layout: int): void {
+    val before = ablaRuntimeLoadI64(address - 8) & 15
+    if ((before == 10 || before == 12) != (layout == 10 || layout == 12)) {
+        val run = (address - __ablaRuntimeHostRunBase) >>> 16
+        val place = (((address & 65535) - 16) * ablaRuntimeLoadI64(__ablaRuntimeHostRunInfo + run * 32 + 8)) >>> 32
+        val bit = 1 << (place & 31)
+        ablaRuntimeAtomicFetchAddI64(hostRunRecord(run, place >>> 5) + 16, if (before == 10 || before == 12) -bit else bit)
+    }
+    ablaRuntimeStoreI64(address - 8, hostRunWord | layout)
+}
+
+// The live block of a run that `candidate` points into: its run, its place there and how far inside it, or -1.
+private @inline trusted fun hostRunLocate(candidate: int): int {
+    val run = (candidate - __ablaRuntimeHostRunBase) >>> 16
+    val offset = (candidate & 65535) - 16
+    if (offset < 0 || run >= __ablaRuntimeHostRunCount) return -1
+    val info = __ablaRuntimeHostRunInfo + run * 32
+    val place = (offset * ablaRuntimeLoadI64(info + 8)) >>> 32
+    if (place >= ablaRuntimeLoadI64(info + 16)) return -1
+    if (((ablaRuntimeLoadI64(hostRunRecord(run, place >>> 5)) >>> (place & 31)) & 1) == 0) return -1
+    val inside = offset - place * ablaRuntimeLoadI64(info)
+    if (inside >= ablaRuntimeLoadI64(candidate - inside - 16)) return -1
+    (run << 32) | (place << 16) | inside
+}
+
+/// Marks the block of a run that `candidate` points into, if one is there. The world is stopped.
+trusted fun __ablaRuntimeHostRunMark(candidate: int): bool {
+    val found = hostRunLocate(candidate)
+    if (found < 0) return false
+    val place = (found >>> 16) & 65535
+    val record = hostRunRecord(found >>> 32, place >>> 5)
+    val bit = 1 << (place & 31)
+    val marks = ablaRuntimeLoadI64(record + 8)
+    if ((marks & bit) != 0) return false
+    ablaRuntimeStoreI64(record + 8, marks | bit)
+    val work = __ablaRuntimeHostCollectionWorklistCount
+    if (work >= __ablaRuntimeHostCollectionCount) ablaRuntimeTrap()
+    ablaRuntimeStoreI64(__ablaRuntimeHostCollectionWorklist + work * 8, candidate - (found & 65535))
+    __ablaRuntimeHostCollectionWorklistCount = work + 1
+    true
+}
+
+/// The same for a thread of the parallel mark: the block's payload if this call marked it first, or 0.
+trusted fun __ablaRuntimeHostRunClaim(candidate: int): int {
+    val found = hostRunLocate(candidate)
+    if (found < 0) return 0
+    val place = (found >>> 16) & 65535
+    val word = hostRunRecord(found >>> 32, place >>> 5) + 8
+    val bit = 1 << (place & 31)
+    var marks = ablaRuntimeAtomicLoadI64(word)
+    while ((marks & bit) == 0) {
+        val seen = ablaRuntimeAtomicCompareExchangeI64(word, marks, marks | bit)
+        if (seen == marks) return candidate - (found & 65535)
+        marks = seen
+    }
+    0
+}
+
+/// Before the mark, with the world stopped: places a bank has not issued hold no block.
+trusted fun __ablaRuntimeHostRunsSettle(): void {
+    var owner = __ablaRuntimeHostCacheOwners
+    while (owner != 0) {
+        var kind = 0
+        while (kind < hostCacheKinds) {
+            val bank = hostCacheBank(owner, kind)
+            val record = hostRunBank(bank)
+            if (record != 0) {
+                val unissued = hostRunUnissued(bank, record)
+                ablaRuntimeStoreI64(record, ablaRuntimeLoadI64(record) & ~unissued)
+                ablaRuntimeStoreI64(record + 16, ablaRuntimeLoadI64(record + 16) & ~unissued)
+            }
+            kind = kind + 1
+        }
+        owner = ablaRuntimeLoadI64(owner)
+    }
+    if (__ablaRuntimeHostGcStress) hostRunsCheck()
+}
+
+/// After the mark, with the world stopped: what is neither marked nor pinned is free. An open batch stays with its bank.
+trusted fun __ablaRuntimeHostRunsSweep(): void {
+    val lists = hostRunLists()
+    var clear = 0
+    while (clear < 320) {
+        ablaRuntimeStoreI64(lists + clear, 0)
+        clear = clear + 8
+    }
+    var kept = 0
+    var keptPlaces = 0
+    var marked = 0
+    var markedPlaces = 0
+    var change = 0
+    var run = __ablaRuntimeHostRunCount
+    while (run > 0) {
+        run = run - 1
+        val info = __ablaRuntimeHostRunInfo + run * 32
+        val stride = ablaRuntimeLoadI64(info)
+        val capacity = stride - 16
+        var batch = (ablaRuntimeLoadI64(info + 16) + 31) / 32
+        while (batch > 0) {
+            batch = batch - 1
+            val record = hostRunRecord(run, batch)
+            val counted = ablaRuntimeLoadI64(record + 48)
+            if (counted == 0) {
+                hostRunPush(record, stride)
+                continue
+            }
+            hostRunNative(record, capacity)
+            val valid = ablaRuntimeLoadI64(record + 56)
+            var live = ablaRuntimeLoadI64(record) & (ablaRuntimeLoadI64(record + 8) | ablaRuntimeLoadI64(record + 16))
+            if (__ablaRuntimeHostGcPoison) {
+                val dead = counted & ~live
+                var place = 0
+                while (place < 32) {
+                    if (((dead >>> place) & 1) != 0) {
+                        __ablaRuntimeHostHeapPoison(ablaRuntimeLoadI64(record + 32) + place * stride, capacity)
+                    }
+                    place = place + 1
+                }
+            }
+            val bank = ablaRuntimeLoadI64(record + 40)
+            if (bank != 0) {
+                val free = valid & ~live
+                ablaRuntimeStoreI64(bank + 24, free)
+                ablaRuntimeStoreI64(bank + 32, ablaRuntimeLoadI64(record + 32))
+                if (hostCacheKeyLayout(ablaRuntimeLoadI64(bank + 16)) == 10) {
+                    ablaRuntimeStoreI64(record + 16, ablaRuntimeLoadI64(record + 16) | free)
+                }
+                live = valid
+            } else if (hostRunCount(valid & ~live) >= 8) hostRunPush(record, stride)
+            // What the mark counted: the pinned ones it did not.
+            val reached = hostRunCount(ablaRuntimeLoadI64(record + 8) & ~ablaRuntimeLoadI64(record + 16))
+            marked = marked + reached * capacity
+            markedPlaces = markedPlaces + reached
+            ablaRuntimeStoreI64(record, live)
+            ablaRuntimeStoreI64(record + 8, 0)
+            ablaRuntimeStoreI64(record + 48, live)
+            val places = hostRunCount(live)
+            change = change + (places - hostRunCount(counted)) * capacity
+            kept = kept + places * capacity
+            keptPlaces = keptPlaces + places
+        }
+    }
+    __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + change
+    // Lazy garbage is what the registry's blocks still hold: the runs have none left.
+    __ablaRuntimeHostRunLive = keptPlaces
+    __ablaRuntimeHostMarkedBytes = __ablaRuntimeHostMarkedBytes + kept - marked
+    __ablaRuntimeHostMarkedCount = __ablaRuntimeHostMarkedCount + keptPlaces - markedPlaces
+    if (__ablaRuntimeHostGcStress) hostRunsCheck()
+}
+
+private @inline trusted fun hostRunsRequire(holds: bool, rule: int): void {
+    if (holds) return
+    __ablaRuntimeHostGcTrace = true
+    __ablaRuntimeHostStwTrace("gc runs: broken rule ", 21, rule, "\n", 1)
+    ablaRuntimeTrap()
+}
+
+// Under stress, at every stop, before the mark and after the sweep: the table, the banks, the lists and the blocks' headers agree.
+private @noinline @runtimeImplementation trusted fun hostRunsCheck(): void {
+    // The banks with a batch of a run open, each named by that batch, so that no two have the same one.
+    var open = 0
+    var owner = __ablaRuntimeHostCacheOwners
+    while (owner != 0) {
+        var kind = 0
+        while (kind < hostCacheKinds) {
+            val bank = hostCacheBank(owner, kind)
+            val record = hostRunBank(bank)
+            if (record != 0) {
+                hostRunsRequire(ablaRuntimeLoadI64(record + 40) == bank, 1)
+                hostRunsRequire(ablaRuntimeAtomicLoadI64(bank) == hostCacheBatch, 2)
+                open = open + 1
+            }
+            kind = kind + 1
+        }
+        owner = ablaRuntimeLoadI64(owner)
+    }
+    // The lists: a listed batch is of the list's stride, open in no bank and listed once (a bit above its counted places says so).
+    var stride = 32
+    while (stride <= hostRunLargest + 16) {
+        var record = ablaRuntimeLoadI64(hostRunLists() + (stride >>> 1))
+        while (record != 0) {
+            val run = (record - __ablaRuntimeHostRunTable) / 4096
+            hostRunsRequire(run >= 0 && run < __ablaRuntimeHostRunCount, 3)
+            hostRunsRequire(ablaRuntimeLoadI64(__ablaRuntimeHostRunInfo + run * 32) == stride, 4)
+            hostRunsRequire(ablaRuntimeLoadI64(record + 40) == 0, 5)
+            val counted = ablaRuntimeLoadI64(record + 48)
+            hostRunsRequire((counted >>> 32) == 0, 6)
+            ablaRuntimeStoreI64(record + 48, counted | 4294967296)
+            record = ablaRuntimeLoadI64(record + 24)
+        }
+        stride = stride + 16
+    }
+    var places = 0
+    var bytes = 0
+    var run = 0
+    while (run < __ablaRuntimeHostRunCount) {
+        val info = __ablaRuntimeHostRunInfo + run * 32
+        val step = ablaRuntimeLoadI64(info)
+        val batches = (ablaRuntimeLoadI64(info + 16) + 31) / 32
+        var batch = 0
+        while (batch < batches) {
+            val record = hostRunRecord(run, batch)
+            val counted = ablaRuntimeLoadI64(record + 48) & 4294967295
+            ablaRuntimeStoreI64(record + 48, counted)
+            val live = ablaRuntimeLoadI64(record)
+            val pinned = ablaRuntimeLoadI64(record + 16)
+            hostRunsRequire((counted & ~ablaRuntimeLoadI64(record + 56)) == 0, 7)
+            hostRunsRequire((live & ~counted) == 0 && (pinned & ~counted) == 0, 8)
+            hostRunsRequire(ablaRuntimeLoadI64(record + 8) == 0, 9)
+            val bank = ablaRuntimeLoadI64(record + 40)
+            var unissued = 0
+            if (bank != 0) {
+                hostRunsRequire(hostRunBank(bank) == record, 10)
+                unissued = hostRunUnissued(bank, record)
+                open = open - 1
+            }
+            var place = 0
+            while (place < 32) {
+                if ((((live & ~unissued) >>> place) & 1) != 0) {
+                    val payload = ablaRuntimeLoadI64(record + 32) + place * step
+                    val packed = ablaRuntimeLoadI64(payload - 8)
+                    hostRunsRequire((packed & -16) == hostRunWord, 11)
+                    hostRunsRequire(hostRunStride(ablaRuntimeLoadI64(payload - 16)) == step, 12)
+                    hostRunsRequire(__ablaRuntimeHostLayoutPinned(packed & 15) == (((pinned >>> place) & 1) != 0), 13)
+                }
+                place = place + 1
+            }
+            places = places + hostRunCount(counted)
+            bytes = bytes + hostRunCount(counted) * (step - 16)
+            batch = batch + 1
+        }
+        run = run + 1
+    }
+    hostRunsRequire(open == 0, 14)
+    hostRunsRequire(places == __ablaRuntimeHostRunLive && bytes <= __ablaRuntimeHostLiveBytes, 15)
+    // A block of a run has no registry slot: nothing else may own its place.
+    var slot = 0
+    while (slot < __ablaRuntimeHostRegistrySlots) {
+        hostRunsRequire(!__ablaRuntimeHostRunIn(ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8)), 16)
+        slot = slot + 1
+    }
 }

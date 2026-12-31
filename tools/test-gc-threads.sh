@@ -80,6 +80,31 @@ for mode in release fast; do
         done
     done
 done
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    "$compiler" build tests/cases/gc-threads/runs-open.ab -o "$output_directory/runs-open" --stdlib-internals --no-cache \
+        2> "$output_directory/runs-open.log" || { cat "$output_directory/runs-open.log" >&2; fail "runs-open did not build"; }
+    for layout in 1 10; do
+        status=0
+        ( export ABLA_GC_RUNS=1; limited "$output_directory/runs-open" "$layout" ) > "$output_directory/runs-open.out" 2>&1 < /dev/null || status=$?
+        [[ $status -eq 42 ]] || { cat "$output_directory/runs-open.out" >&2; fail "runs-open $layout: status $status"; }
+    done
+fi
+# Random work against a model, with threads that own whole batches of blocks (ABLA_GC_RUNS=1, for now off by default) and without.
+"$compiler" build tests/cases/gc-threads/runs.ab -o "$output_directory/runs" --stdlib-internals --no-cache \
+    2> "$output_directory/runs.log" || { cat "$output_directory/runs.log" >&2; fail "runs did not build"; }
+for runs in 1 0; do
+    for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1" "ABLA_GC_WORKERS=4"; do
+        for seed in 1 2 3; do
+            status=0
+            ( export "$setting" ABLA_GC_RUNS=$runs; limited "$output_directory/runs" "$seed" 4 400 3 ) \
+                > "$output_directory/runs.out" 2>&1 < /dev/null || status=$?
+            [[ $status -eq 42 ]] || { cat "$output_directory/runs.out" >&2; fail "runs $runs, seed $seed under $setting: status $status"; }
+            # Batches exist only on Linux x86-64: there the switch must have made some, and none without it.
+            [[ $(uname -sm) != "Linux x86_64" ]] || grep -q " runs $([[ $runs == 1 ]] && echo '[1-9]' || echo '0 ')" "$output_directory/runs.out" \
+                || { cat "$output_directory/runs.out" >&2; fail "runs $runs, seed $seed: the switch had no effect"; }
+        done
+    done
+done
 if [[ $(uname -s) == Linux ]]; then
     "$compiler" build tests/cases/gc-threads/census-fork.ab -o "$output_directory/census-fork" --fast --no-cache \
         || fail "census-fork did not build"

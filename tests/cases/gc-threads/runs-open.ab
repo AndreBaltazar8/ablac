@@ -1,0 +1,48 @@
+// A native buffer freed by another thread just as its batch of a run opens again (--stdlib-internals, for raw blocks and to plant the
+// free at that very point): its place is not handed out until the free is charged, or the new block would look like a native buffer
+// and never be collected. The argument is the layout of the new blocks: 1, or 10 for native buffers.
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+
+private trusted fun word(index: int): int = nativeStaticAllocate(512) + index * 8
+
+private trusted fun waiter(): int {
+    ablaRuntimeAtomicFetchAddI64(word(1), 1)
+    while (ablaRuntimeAtomicLoadI64(word(0)) == 0) usleep(i32(500))
+    0
+}
+
+trusted fun main: int {
+    val layout = processArgument(0).parseInt() ?? 1
+    // Two threads must run for this one to take whole batches.
+    val first = thread { waiter() }
+    val second = thread { waiter() }
+    while (ablaRuntimeAtomicLoadI64(word(1)) < 2) usleep(i32(100))
+    // The first batch of its size is full, and the next one is open when half of the first is freed.
+    for (index in 0 until 33) ablaRuntimeStoreI64(word(8 + index), __ablaRuntimePlatformAllocateLayout(208, 10))
+    for (index in 0 until 16) __ablaRuntimePlatformFree(ablaRuntimeLoadI64(word(8 + index * 2)))
+    // The sweep lists the first batch, as it has room again.
+    memoryCollect()
+    val planted = ablaRuntimeLoadI64(word(9))
+    __ablaRuntimeHostRunPlanted = planted
+    // Another size of the same places, so that no batch is open for it yet.
+    var again = 0
+    var near = 0
+    for (index in 0 until 16) {
+        val made = __ablaRuntimePlatformAllocateLayout(200, layout)
+        if (made == planted) again += 1
+        if (made - planted < 32 * 224 && planted - made < 32 * 224) near += 1
+    }
+    val freed = __ablaRuntimeHostRunPlanted == 0
+    ablaRuntimeAtomicStoreI64(word(0), 1)
+    await first
+    await second
+    println("runs-open layout $layout planted $freed again $again near $near")
+    if (freed && again == 0 && near >= 15) 42 else 1
+}

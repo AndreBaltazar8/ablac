@@ -1,0 +1,199 @@
+// Random work on small blocks by several threads, checked against a model (--stdlib-internals, for native buffers and the raw
+// counts). Everything a thread keeps is made from a number, and the model is that number: what the block must hold is made again
+// from it and compared, when the thing is replaced and at the end. The work covers
+//   - text, arrays of numbers and nested arrays from 1 word to over 512 bytes, dropped in any order;
+//   - slices whose text is dropped: only an address inside the block keeps it;
+//   - native buffers that one thread fills and another checks and frees;
+//   - threads that end with batches open and hand what they kept to the thread that waits for them;
+//   - a memory limit set and lifted, and free memory given back, while all of them run.
+// Arguments: the seed, the threads at once, the rounds of each, and how many times each is replaced by a new thread.
+import "abla/integer"
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+private val slotCount: int = 48
+private val exchangeCount: int = 64
+
+private trusted fun exchange(index: int): int = nativeStaticAllocate(512) + index * 8
+
+private class Kept(
+    val texts: array<string> = [],
+    val textSeeds: array<int> = [],
+    val slices: array<string> = [],
+    val sliceSeeds: array<int> = [],
+    val numbers: array<array<int>> = [],
+    val numberSeeds: array<int> = [],
+    val nested: array<array<array<int>>> = [],
+    val nestedSeeds: array<int> = [],
+    var state: int = 0,
+    var bad: int = 0
+) {
+    fun next(bound: int): int {
+        state = (state * 6364136223846793005 + 1442695040888963407)
+        (state >>> 33) % bound
+    }
+}
+
+private fun textOf(seed: int): string {
+    var text = "t$seed"
+    for (index in 0 until seed % 23) text = "$text-${seed * (index + 3)}"
+    text
+}
+
+private fun sliceOf(seed: int): string {
+    val whole = textOf(seed * 23 + 22)
+    whole.slice(5, whole.size - 3)
+}
+
+private fun numbersOf(seed: int): array<int> {
+    val made: array<int> = []
+    for (index in 0 until 1 + seed % 70) made.append(seed * 31 + index)
+    made
+}
+
+private fun numbersHold(made: array<int>, seed: int): bool {
+    if (made.size != 1 + seed % 70) return false
+    for (index in 0 until made.size) if (made[index] != seed * 31 + index) return false
+    true
+}
+
+private fun nestedOf(seed: int): array<array<int>> {
+    val made: array<array<int>> = []
+    for (index in 0 until 1 + seed % 5) made.append(numbersOf(seed + index))
+    made
+}
+
+private fun nestedHold(made: array<array<int>>, seed: int): bool {
+    if (made.size != 1 + seed % 5) return false
+    for (index in 0 until made.size) if (!numbersHold(made[index], seed + index)) return false
+    true
+}
+
+// A native buffer of `words` words: how many, a seed, and numbers made from it.
+private trusted fun bufferMake(words: int, seed: int): int {
+    val address = __ablaRuntimePlatformAllocateLayout(words * 8, 10)
+    ablaRuntimeStoreI64(address, words)
+    ablaRuntimeStoreI64(address + 8, seed)
+    for (index in 2 until words) ablaRuntimeStoreI64(address + index * 8, seed * 17 + index)
+    address
+}
+
+// Checks a buffer, whoever made it, and frees it.
+private trusted fun bufferEnd(address: int): int {
+    val words = ablaRuntimeLoadI64(address)
+    val seed = ablaRuntimeLoadI64(address + 8)
+    var bad = if (words < 2 || words > 66) 1 else 0
+    if (bad == 0) for (index in 2 until words) if (ablaRuntimeLoadI64(address + index * 8) != seed * 17 + index) bad = 1
+    __ablaRuntimePlatformFree(address)
+    bad
+}
+
+// Puts `address` (0: nothing) in a place all threads share and takes what was there.
+private trusted fun swap(index: int, address: int): int {
+    var seen = ablaRuntimeAtomicLoadI64(exchange(index))
+    while (true) {
+        val before = ablaRuntimeAtomicCompareExchangeI64(exchange(index), seen, address)
+        if (before == seen) return seen
+        seen = before
+    }
+    0
+}
+
+// How many of the things kept do not hold what they must.
+private fun check(kept: Kept): int {
+    var bad = 0
+    for (index in 0 until slotCount) {
+        if (kept.texts[index] != textOf(kept.textSeeds[index])) bad += 1
+        if (kept.slices[index] != sliceOf(kept.sliceSeeds[index])) bad += 1
+        if (!numbersHold(kept.numbers[index], kept.numberSeeds[index])) bad += 1
+        if (!nestedHold(kept.nested[index], kept.nestedSeeds[index])) bad += 1
+    }
+    bad
+}
+
+private trusted fun work(seed: int, rounds: int): Kept {
+    val kept = Kept()
+    kept.state = seed
+    for (index in 0 until slotCount) {
+        val first = kept.next(100000)
+        kept.texts.append(textOf(first))
+        kept.textSeeds.append(first)
+        kept.slices.append(sliceOf(first))
+        kept.sliceSeeds.append(first)
+        kept.numbers.append(numbersOf(first))
+        kept.numberSeeds.append(first)
+        kept.nested.append(nestedOf(first))
+        kept.nestedSeeds.append(first)
+    }
+    for (round in 0 until rounds) {
+        val slot = kept.next(slotCount)
+        val fresh = kept.next(100000)
+        val kind = kept.next(5)
+        if (kind == 0) {
+            if (kept.texts[slot] != textOf(kept.textSeeds[slot])) kept.bad += 1
+            kept.texts[slot] = textOf(fresh)
+            kept.textSeeds[slot] = fresh
+        } else if (kind == 1) {
+            if (kept.slices[slot] != sliceOf(kept.sliceSeeds[slot])) kept.bad += 1
+            kept.slices[slot] = sliceOf(fresh)
+            kept.sliceSeeds[slot] = fresh
+        } else if (kind == 2) {
+            if (!numbersHold(kept.numbers[slot], kept.numberSeeds[slot])) kept.bad += 1
+            kept.numbers[slot] = numbersOf(fresh)
+            kept.numberSeeds[slot] = fresh
+        } else if (kind == 3) {
+            if (!nestedHold(kept.nested[slot], kept.nestedSeeds[slot])) kept.bad += 1
+            kept.nested[slot] = nestedOf(fresh)
+            kept.nestedSeeds[slot] = fresh
+        } else {
+            val taken = swap(kept.next(exchangeCount), if (fresh % 4 == 0) 0 else bufferMake(2 + fresh % 65, fresh))
+            if (taken != 0) kept.bad += bufferEnd(taken)
+        }
+    }
+    kept
+}
+
+// One place's threads, each begun when the one before it ended, whose blocks are checked after that.
+private trusted fun line(seed: int, rounds: int, turns: int): int {
+    var bad = 0
+    for (turn in 0 until turns) {
+        val start = seed * 1000 + turn
+        val count = rounds
+        val worker = thread { work(start, count) }
+        val kept = await worker
+        bad += kept.bad + check(kept)
+    }
+    bad
+}
+
+trusted fun main: int {
+    val seed = processArgument(0).parseInt() ?? 1
+    val threads = processArgument(1).parseInt() ?? 4
+    val rounds = processArgument(2).parseInt() ?? 2000
+    val turns = processArgument(3).parseInt() ?? 4
+    val limit = memoryLimit()
+    val lines = array<Thread<int>>()
+    for (index in 0 until threads) lines.append(thread { line(seed * 100 + index, rounds, turns) })
+    val mine = work(seed * 100 + 99, rounds)
+    var bad = 0
+    for (step in 0 until 20) {
+        memorySetLimit(memoryLiveBytes() + 268435456)
+        val more = work(seed * 100 + step, rounds / 20)
+        bad += more.bad + check(more)
+        memorySetLimit(limit)
+        memoryReleaseFree()
+        if (step % 5 == 0) memoryCollect()
+    }
+    bad += mine.bad + check(mine)
+    for (other in move(lines)) bad += await other
+    for (index in 0 until exchangeCount) {
+        val left = swap(index, 0)
+        if (left != 0) bad += bufferEnd(left)
+    }
+    println("seed $seed bad $bad runs ${__ablaRuntimeHostRunCount} collections ${memoryHeapStat(14)} abandoned ${memoryHeapStat(8)}")
+    if (bad == 0) 42 else 1
+}
