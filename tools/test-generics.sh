@@ -39,6 +39,14 @@ output=$(run "$compiler" run "$cases/main.ab")
 [[ $output == $'generics: 0 failed\nstatus 42' ]] ||
     { echo "generics (ablac run): $output" >&2; exit 1; }
 
+# These user functions overload transitive imports. The generic probe
+# must type their calls as the later overload resolution does.
+"$compiler" check "$cases/own-result.ab"
+"$compiler" build "$cases/own-result.ab" -o "$output_directory/own-result" --fast
+output=$(run "$output_directory/own-result")
+[[ $output == "status 0" ]] ||
+    { echo "generics, own result: $output" >&2; exit 1; }
+
 # A private generic stays its module's (another module's public generic of
 # the same name is another generic), and is private there; a strict-imports
 # package's generic sees its own module's imports wherever it is used.
