@@ -35,3 +35,8 @@ rejected('defaults', 'fun read(n: int, fallback: int = 0): int = n\nfun runRead(
 
 rejected('arm', 'fun describe(b: bool): int =\n    when (b) {\n        true -> 1\n    }',
     ['when.non-exhaustive:bool', 'refactor-arm.ab:2:5']);
+
+// The extension is already loaded via a sibling, but missing here.
+writeFileSync(dir + '/refactor-sibling.ab', 'import "abla/array"\nfun other(xs: array<string>): string? = xs.getOrNull(1)\n');
+rejected('array-import', 'import "./refactor-sibling.ab"\nfun first(xs: array<string>): string? = xs.getOrNull(0)',
+    ['`array<string>.getOrNull`', 'import "abla/array"'], ['array:string']);
