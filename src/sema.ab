@@ -19470,11 +19470,11 @@ class BootstrapAnalyzer(
      *  Nothing can change the value or the binding, and the closure holds its own copy. A parameter can be assigned to. */
     fun threadCaptureIsPlain(name: string, type: string): bool {
         val index = this.visibleLocalIndex(name)
-        index >= 0 && this.locals[index].kind == "val" && !this.nameIsDelegated(name) && this.threadCaptureCanCopy(type)
+        index >= 0 && this.locals[index].kind == "val" && !this.nameIsDelegated(name) && this.typeIsCopyableScalar(type)
     }
 
     /** A number, bool, string or enum: its value never changes, so a copy is as good. */
-    fun threadCaptureCanCopy(type: string): bool {
+    fun typeIsCopyableScalar(type: string): bool {
         val normalized = bootstrapNormalizeType(type)
         if (normalized == "string" || bootstrapScalarTypeUnderlyingValid(normalized)) return true
         val declared = this.typeDeclarations.find(normalized)
@@ -19506,7 +19506,7 @@ class BootstrapAnalyzer(
     fun threadSharedExample(name: string, type: string): string {
         if (type == "LineReader" && bootstrapCliTypeFrom(this, type, "io/lines"))
             return "Keep the reader on the main thread and send each line to workers through a `Channel<string>`."
-        if (this.threadCaptureCanCopy(type)) {
+        if (this.typeIsCopyableScalar(type)) {
             val copy = "Copy it first, as in `val copy = $name`, and use `copy` in the thread."
             if (!this.localIsMutable(name)) return copy
             return "$copy If the thread must see later changes, declare `$name` with `by TVar(...)`."
@@ -19559,7 +19559,7 @@ class BootstrapAnalyzer(
                 }
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapThreadCaptureHelp(name, captureType)
                 val display = bootstrapCollectSentences || this.display != null
-                if (display && this.threadCaptureCanCopy(captureType) && !this.nameIsDelegated(name))
+                if (display && this.typeIsCopyableScalar(captureType) && !this.nameIsDelegated(name))
                     this.headline("A thread cannot use `$name` directly, because ${if (this.localIsMutable(name)) "a `var`" else
                         "a parameter"} can still be assigned to.",
                         bootstrapThreadCaptureHelp(name, captureType), this.threadSharedExample(name, captureType))
@@ -20046,6 +20046,21 @@ class BootstrapAnalyzer(
         if (!bootstrapIsBorrowType(result) ||
             this.typeIsAffine(bootstrapBorrowElementType(result))) return result
         val contract = this.borrowCallResultSource(owner, call.text)
+        // Like Map.get, return the optional value itself when it is a
+        // copyable scalar. An array still lends objects and nested arrays.
+        if (contract == "this" && bootstrapIsArrayType(owner)) {
+            val optional = bootstrapBorrowElementType(result)
+            if (bootstrapIsNullableType(optional)) {
+                val value = bootstrapNullableElementType(optional)
+                if (this.typeIsCopyableScalar(value)) return bootstrapNullableOf(value)
+                // As for a map key, defer the type parameter to each concrete
+                // instance. Only the synthetic parameter has an empty span.
+                if (bootstrapIsGenericParameterClass(value)) {
+                    val index = this.typeDeclarations.find(value)
+                    if (index >= 0 && this.declarations[index].begin == this.declarations[index].end) return optional
+                }
+            }
+        }
         if (contract == "") return result
         var index = 0
         if (contract != "this") {
@@ -20616,8 +20631,7 @@ class BootstrapAnalyzer(
                 this.validateRegionStore(expression.children[0], expression.children[2], "map.set")
                 this.validateRegionStore(expression.children[0], expression.children[1], "map.set.key")
             }
-            val nullable = if (bootstrapIsNullableType(value)) value
-                else "nullable:$value"
+            val nullable = bootstrapNullableOf(value)
             // Like an array's elements, a map's affine values stay the
             // map's: `get` and `values` lend them, `take` moves one out.
             val lent = if (this.typeIsAffine(value)) "borrow:" else ""
@@ -25368,7 +25382,11 @@ fun bootstrapInferMemberCall(
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
                     bootstrapAppendValueHelp(bootstrapArrayElementType(receiver), value)
                 val element = bootstrapArrayElementType(receiver)
-                if (!bootstrapDiagnosticTypeUnavailable(element) && !bootstrapDiagnosticTypeUnavailable(value))
+                if (bootstrapIsNullableType(value) && bootstrapNormalizeType(bootstrapNullableElementType(value)) == bootstrapNormalizeType(element))
+                    analyzer.headline("This value may be null, but `append` expects `${bootstrapShownCodeType(element)}`.",
+                        bootstrapAppendValueHelp(element, value),
+                        "Check for null or give the value a default with `??` before appending it.")
+                else if (!bootstrapDiagnosticTypeUnavailable(element) && !bootstrapDiagnosticTypeUnavailable(value))
                     analyzer.headline("This array holds `${bootstrapShownCodeType(element)}` values, but the value passed to `append` is `${bootstrapShownCodeType(value)}`.",
                         bootstrapAppendValueHelp(element, value), bootstrapConversionRepair(analyzer, expression.children[1], element, value))
                 analyzer.fail("append.value")

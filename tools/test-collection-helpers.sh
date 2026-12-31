@@ -53,4 +53,5 @@ for entry in "${refused[@]}"; do
     grep -Fq "$code" "$log" || { cat "$log" >&2; echo "$name: no $code" >&2; exit 1; }
     if [[ -n $help ]]; then grep -Fq "$help" "$log" || { cat "$log" >&2; echo "$name: help lacks '$help'" >&2; exit 1; }; fi
 done
+node tools/test-optional-reads.mjs "$compiler"
 echo 'collection helpers: every profile and GC stress, resources only looked at, refused uses explained'
