@@ -2505,6 +2505,32 @@ fun main {
 // 9
 ```
 
+A bound tells you which methods exist. If an implementation changes the
+element, the loop also needs [write access](ownership.md#parameters-borrow-var-and-own).
+Put `var` on the array parameter even when the error points at the loop variable.
+
+```abla
+import "abla/io"
+
+interface Actor { fun step(): int }
+
+class Ball(var x: int) : Actor {
+    fun step(): int { this.x += 1; this.x }
+}
+
+fun <T : Actor> advance(var actors: array<T>) {
+    for (actor in actors) actor.step()
+}
+
+fun main {
+    val team = [Ball(2)]
+    advance(team)
+    println(team[0].x)
+}
+// output:
+// 3
+```
+
 A type argument that doesn't satisfy a bound is
 `generic.bound:<f>:<T>:<type>:<interface>` (`totalArea([1, 2])`, or
 `Gallery<string>` written as a type), and a bound that names no interface
