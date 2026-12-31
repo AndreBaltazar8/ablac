@@ -1,5 +1,5 @@
 // Linux x86-64. Generate one independent oracle per line. A zero exit or
-// agreement across modes alone would miss a mistake shared by all five.
+// agreement across modes alone would miss a mistake shared by all modes. The optional checks also need wasmtime.
 // node tools/fuzz/everyday.mjs COMPILER NEW_WORK_DIR SEED [--control]
 // --control changes one operation in each check, leaving its oracle intact.
 // Use a fresh directory for each invocation. For example, after a seed works,
@@ -253,6 +253,65 @@ fun ${name}(): int {
 }
 group("optional", optional, equality);
 
+// Literal null and ?? take different lowering paths from comparing two
+// optionals. In particular keep xs.last() directly on the left of ??.
+let reads = `
+import "abla/array"
+
+class Token(val id: int)
+`;
+const readChecks = {};
+for (const [type, value, fallback] of [
+    ["int", String(head), "-1"], ["f64", head + ".25", "1.5"],
+    ["bool", "false", "true"], ["string", literal("item" + head), '""'],
+    ["Token", `Token(${head})`, `Token(${head})`]
+]) {
+    const name = "read" + type;
+    const sites = equalitySites[name] = [];
+    const checks = [];
+    const check = (test, expected) => {
+        checks.push(`    if ((${test}) ${choose("!=", "==")} ${expected}) failures += ${2 ** sites.length}`);
+        sites.push(test);
+    };
+    for (const x of ["xs.last()", "xs.first()", "items[0]", "pops.removeLastOrNull()",
+                     "m.get(1)", "box.value", `given${type}(lent)`, "lent"]) {
+        check(`${x} ?? ${type === "Token" ? "other" : fallback}`, "expected");
+        check(`${x} == null`, "absent");
+        check(`null == ${x}`, "absent");
+        check(`${x} != null`, "present");
+        check(`null != ${x}`, "present");
+    }
+    reads += `
+class Box${type}(val value: ${type}?)
+fun given${type}(x: ${type}?): ${type}? = x
+fun probe${type}(lent: ${type}?, value: ${type}, other: ${type}, present: bool): int {
+    val absent = !present
+    val expected = if (present) value else other
+    val box = Box${type}(lent)
+    val items: array<${type}?> = [lent]
+    val xs: array<${type}> = []
+    val pops: array<${type}> = []
+    val m = Map<int, ${type}>()
+    if (present) {
+        xs.append(value)
+        // Each of the five checks consumes a separate copy.
+        for (i in 0 until 5) pops.append(value)
+        m.set(1, value)
+    }
+    var failures = 0
+${checks.join("\n")}
+    failures
+}
+fun ${name}(): int {
+    val value = ${value}
+    val other = ${fallback}
+    probe${type}(value, value, other, true) | probe${type}(null, value, other, false)
+}
+`;
+    readChecks[name] = 0;
+}
+group("reads", reads, readChecks);
+
 fs.mkdirSync(work);
 process.chdir(work);
 let failed = false;
@@ -263,7 +322,9 @@ for (const {name, declarations, checks} of groups) {
     const names = Object.keys(checks);
     const expected = byExit ? "" : Object.values(checks).join("\n")+"\n";
     fs.writeFileSync(path.join(dir,"expected"),byExit ? "exit " + checks.partition : expected);
-    for (const mode of ["interp","jit","run","fast","release"]) {
+    const modes = ["interp","jit","run","fast","release"];
+    if (name === "optional" || name === "reads") modes.push("run-fast", "wasm");
+    for (const mode of modes) {
         const ct = mode === "interp" || mode === "jit" ? "#" : "";
         // Keep the absent symbol outside #. Compile-time effect checking
         // rejects an extern even in an unreachable arm.
@@ -298,8 +359,9 @@ for (const {name, declarations, checks} of groups) {
         };
         let r;
         if (mode === "run") r = invoke(compiler,["run",file]);
+        else if (mode === "run-fast") r = invoke(compiler,["run","--fast",file]);
         else {
-            const flags = mode === "release" ? [] : ["--fast"];
+            const flags = mode === "wasm" ? ["--target","wasm32-wasi"] : mode === "release" ? [] : ["--fast"];
             if (!byExit || mode !== "fast") flags.push("--no-cache");
             r = invoke(compiler, ["build", ...flags, file, "-o", mode]);
             if (r.status !== 0) {
@@ -323,7 +385,7 @@ for (const {name, declarations, checks} of groups) {
                     failed = true;
                 }
             }
-            r = invoke("./"+mode,[]);
+            r = mode === "wasm" ? invoke("wasmtime",[mode]) : invoke("./"+mode,[]);
         }
         fs.writeFileSync(path.join(dir,mode+".out"),r.stdout);
         const lines = r.stdout.toString().split("\n");
@@ -333,8 +395,11 @@ for (const {name, declarations, checks} of groups) {
             r.status === 0 && mismatches === names.length && lines.length === names.length + 1 && lines.at(-1) === "";
         const matches = r.status === (byExit ? checks.partition : 0) && r.stdout.equals(Buffer.from(expected));
         if (!(control ? planted : matches)) {
-            if (name === "optional") names.forEach((key, i) => {
-                const sites = equalitySites[key].filter((_, bit) => Number(lines[i]) & (1 << bit));
+            if (name === "optional" || name === "reads") names.forEach((key, i) => {
+                // Eight sources with five checks each need more than JS's 32-bit bitwise operators.
+                if (!/^\d+$/.test(lines[i])) return;
+                const mask = BigInt(lines[i]);
+                const sites = equalitySites[key].filter((_, bit) => mask & (1n << BigInt(bit)));
                 if (sites.length) console.error("COMPARISON", start, mode, key, sites.join(", "));
             });
             console.error("DIFF",start,name,mode,r.status,JSON.stringify(r.stdout.toString()),"want",JSON.stringify(checks));
