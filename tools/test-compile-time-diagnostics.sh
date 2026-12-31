@@ -237,4 +237,29 @@ compile fun twice(n: int): int = n + n
 fun main { if (1) return }
 ABLA
 
+# A move error comes from lowering, even in check where LLVM never runs.
+cat >"$output/moved.ab" <<'AB'
+class Job(var work: int)
+resource class Queue(val jobs: array<Job>)
+fun main {
+    val job = Job(4)
+    val q = Mutex(Queue([move(job)]))
+    job.work = 7
+    q.with { var state -> state.jobs.size }
+}
+AB
+for mode in check build; do
+    for format in human legacy; do
+        log=$output/moved-$mode-$format.log
+        prefix='LLVM compilation'
+        if [[ $format == human ]]; then
+            if [[ $mode == check ]]; then prefix=Check; else prefix=Build; fi
+        fi
+        status=0
+        (cd "$output" && "$compiler" "--diagnostic-format=$format" "$mode" moved.ab --offline) >"$log" 2>&1 || status=$?
+        [[ $status == 1 ]] && grep -Fq 'ownership.use-after-move:job' "$log" &&
+            grep -Fxq "$prefix failed: 0 parser, 0 extension, 0 semantic, 1 IR, 1 total error(s)" "$log" ||
+            fail "$mode: ownership summary ($format)" "$log"
+    done
+done
 echo "compile-time diagnostics: located, counted, no code-generation noise"
