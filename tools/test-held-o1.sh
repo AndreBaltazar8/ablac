@@ -47,7 +47,7 @@ lowered cold || fail 'the cold build did not lower'
 run 42
 cp "$output" "$work/cold.bin"
 # (Under strict imports, the default, the profile reads inprocess-o1-strict.)
-members=("$cache"/native-*-inprocess-o1*-held-o1-single-v1-*.o)
+members=("$cache"/native-*-inprocess-o1*-held-o1-*.o)
 [[ ${#members[@]} -eq 1 && -e ${members[0]} ]] || fail "expected one held object, found ${#members[@]}"
 printf 'held-o1-cache-marker\n' > "$(text)"
 build warm
