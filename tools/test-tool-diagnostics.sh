@@ -681,3 +681,20 @@ class Path(val name: string)
 fun main { Path("notes").isFile() }
 AB
 if grep -F '.info()' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+class Runner(val seconds: int)
+fun main { val times = [Runner(42)].sortedBy { r -> r.seconds } }
+AB
+has 'import "abla/array/sort" and use `sortedByKey`'
+has 'expected a lambda with 2 parameters, but this one declares 1'
+accept <<'AB'
+import "abla/array/sort"
+class Runner(val seconds: int)
+fun main { val times = [Runner(42)].sortedByKey { r -> r.seconds } }
+AB
+reject 1 <<'AB'
+class Runner(val seconds: int)
+fun main { val times = [Runner(42)].sortedBy { a, b -> a.seconds - b.seconds } }
+AB
+has 'a comparison that returns `bool`'
