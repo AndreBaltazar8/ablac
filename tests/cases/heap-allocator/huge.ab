@@ -4,7 +4,7 @@ import "abla/runtime/scalar"
 import "abla/runtime/self"
 
 // A large heap (host.ab, __ablaRuntimeHostHeapHugeTake): past 64 MiB its chunks are 2 MiB, aligned, and in huge pages where the
-// kernel gives them. Freed ones go back whole, half-free ones keep what is in use, and discarding part of one ends its huge page.
+// kernel gives them. A mapping of its own has them from 128 MiB on. Freed ones go back whole, half-free ones keep what is in use, and discarding part of one ends its huge page.
 
 // 1,285 blocks of 816 bytes (808 and a header) fill exactly the lower half of a huge chunk, as many bytes as a whole ordinary chunk.
 val size = 808
@@ -56,6 +56,18 @@ trusted fun split(): bool {
     true
 }
 
+// One word in each small page of a block that is a mapping of its own.
+trusted fun mapping(asked: bool): string {
+    val bytes = 134217728
+    var block = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(bytes))
+    for (page in 0 until bytes / 4096) ablaRuntimeStoreI64(block + page * 4096, page)
+    if (asked && occurs("/proc/self/smaps_rollup", "AnonHugePages:", " 0 kB")) return "none in a large mapping"
+    block = ablaRuntimePointerAddress(__ablaRuntimeHostRealloc(ablaRuntimePointerFromAddress(block), bytes + 1000000))
+    for (page in 0 until bytes / 4096) if (ablaRuntimeLoadI64(block + page * 4096) != page) return "a grown mapping lost its contents"
+    __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(block))
+    ""
+}
+
 trusted fun main: int {
     if (!split()) return fail("a split mapping did not grow")
     val linux = Path("/proc/self/smaps_rollup").exists()
@@ -63,6 +75,8 @@ trusted fun main: int {
     val asked = (occurs("/sys/kernel/mm/transparent_hugepage/enabled", "", "[madvise]") ||
         occurs("/sys/kernel/mm/transparent_hugepage/enabled", "", "[always]")) &&
         !occurs("/proc/self/status", "THP_enabled:", "0")
+    val mapped = mapping(asked)
+    if (mapped.size > 0) return fail(mapped)
     var blocks: array<int> = []
     fill(blocks, 80000)
     // The heap was small so far: these stay where they are.

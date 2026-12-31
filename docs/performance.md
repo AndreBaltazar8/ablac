@@ -1363,6 +1363,39 @@ end ran 0.2% fewer instructions, and its code grew by 1 KB.
 `tools/test-object-layout.sh` makes objects of every field kind over memory filled
 with two patterns and compares every byte.
 
+## Huge pages for large heaps (2026-12-31)
+
+A program that reads a large heap all over spends much of its time on address
+translation. On Linux the native heap now asks for huge pages once it holds
+72 MiB: its chunks are 2 MiB instead of 1 MiB, each one huge page, cut from
+8 MiB regions. An allocation of 128 MiB or more asks for them too. Where the
+system has none, or turns them off, the heap works as before.
+
+| Program | Time |
+|---|---|
+| Building a 730 MiB tree and walking it five times | 17.7% ± 4.1 less |
+| The same with 188 MiB, five rounds | 7.6% ± 2.4 less |
+| Requests beside a live heap, 290 MiB at its peak | 8.1% ± 3.8 less |
+| The statically linked compiler building itself | 5.1% ± 3.1 less |
+| 20 million scattered reads of a 256 MiB array | about 40% less |
+
+(User and system time for the first three, measured with a 64 MiB threshold;
+elapsed time for the others.) A compiler that loads LLVM as a shared library
+gains nothing measurable: LLVM then has an allocator of its own.
+
+- **Memory:** the newest huge page counts whole before it is used, so a peak is
+  about 2 MiB higher. That sets the threshold: from 72 MiB on it is under 3%.
+  With a 16 MiB threshold, a 24 MiB program grew by 8.7%.
+- **Giving memory back:** discarding part of a huge page leaves all of it
+  allocated until the system runs short, which the resident size does not show
+  and a control group's charge does. The kernel also fills such holes again
+  later. A chunk that gives part back first returns to small pages.
+- **Forks:** a fork copies one entry for a huge page instead of 512. Forking a
+  300 MB process took 1 ms instead of 6.6 ms.
+
+`tests/cases/heap-allocator/huge.ab` checks the chunks, what goes back and what
+stays.
+
 ## Typed instance layout (2026-10-27)
 
 A class instance held each declared field as a 32-byte slot (the field's
