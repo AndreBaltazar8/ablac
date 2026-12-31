@@ -6569,6 +6569,14 @@ class BootstrapLowerer(
         return
     }
 
+    /** In the `else` arm of a `when` over `subject`: the one class its `is` arms leave, where the analysis found one. */
+    fun addElseArmRefinement(subject: BootstrapExpression, body: BootstrapExpression): void {
+        if (subject.kind != "identifier" || bootstrapIrRemainingTypes.size == 0) return
+        val type = bootstrapIrRemainingTypes.get(bootstrapElseArmRefinementSite(bootstrapIrSourceIdentity, subject, body)) ?? ""
+        if (type != "") this.addTypeRefinement(subject, type)
+        return
+    }
+
     /** In an `is` arm: the subject (a local or parameter) has the type tested, where the analysis gave it that type (not a `var`,
      *  which may change after the test): the members and extensions a call selects are then the ones the analysis checked. */
     fun addTypeRefinement(expression: BootstrapExpression, type: string): void {
@@ -7476,7 +7484,9 @@ class BootstrapLowerer(
                 val tested = expression.children[branch - 1].kind == "is" &&
                     !bootstrapWhenArmShared(expression, branch - 1)
                 val sharedIs = !tested && bootstrapWhenSharedIsGroup(expression, branch - 1)
-                val previousScope = if (tested || sharedIs) this.enterLocalScope() else 0
+                val rest = expression.children[branch - 1].kind == "missing"
+                val previousScope = if (tested || sharedIs || rest) this.enterLocalScope() else 0
+                if (rest) this.addElseArmRefinement(expression.children[0], expression.children[branch])
                 if (tested) {
                     this.addTypeRefinement(
                         expression.children[0],
@@ -7490,7 +7500,7 @@ class BootstrapLowerer(
                     this.declarations,
                     this.typeDeclarations
                 )
-                if (tested || sharedIs) this.leaveLocalScope(previousScope)
+                if (tested || sharedIs || rest) this.leaveLocalScope(previousScope)
                 branch = branch + 2
             }
             if (notNullScope >= 0) this.leaveLocalScope(notNullScope)
@@ -14496,11 +14506,14 @@ fun bootstrapLowerWhen(
         val body = expression.children[branch + 1]
         if (match.kind == "missing") {
             hasElse = true
+            val previousScope = lowerer.enterLocalScope()
+            lowerer.addElseArmRefinement(expression.children[0], body)
             val armMark = lowerer.locals.size
             val bodyValue = lowerer.lowerExpression(body, joinValue, eraseResult)
             if (!joinValue) lowerer.dropDiscarded(bodyValue, body)
             if (joinValue) lowerer.promoteTemporaries(armMark, enclosingScope)
             else lowerer.dropTemporaries(armMark)
+            lowerer.leaveLocalScope(previousScope)
             if (joinValue) lowerer.emitControl(
                 "local.set",
                 bodyValue,

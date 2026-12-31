@@ -1784,7 +1784,9 @@ interface extending it, is declared in its own module
 (`interface.sealed-foreign` otherwise), so its classes are all known. A
 `when` over an interface value tests the class with `is`, and in an arm with
 one `is`, a subject that is a local or parameter (not a `var`) has the type
-tested. A `when` over a sealed interface with an `is` arm for each of its
+tested. In the `else` after `is` arms it is the class they leave, when only one
+is left (after a `null` arm too): `is Circle -> …` and `else -> shape.side`.
+A `when` over a sealed interface with an `is` arm for each of its
 classes (an interface arm covers the classes conforming to it, and a
 nullable subject also needs `null ->`) needs no `else`. Over any other
 interface, more classes may come from other modules, so it needs one.

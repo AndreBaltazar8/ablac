@@ -3237,6 +3237,11 @@ fun bootstrapTypeRefinementSite(source: string, expression: BootstrapExpression,
 fun bootstrapRemainingRefinementSite(source: string, expression: BootstrapExpression): string =
     "rest:${bootstrapSourceKey(source)}:${expression.begin}:${expression.text}"
 
+/** The same for the `else` arm (its `body`) of a `when` over `subject`: a site of its own, as what an `is` arm that leaves
+ *  excludes after the `when` is another set of classes. */
+fun bootstrapElseArmRefinementSite(source: string, subject: BootstrapExpression, body: BootstrapExpression): string =
+    "rest:${bootstrapSourceKey(source)}:${body.begin}:else ${subject.text}"
+
 /** The key of a refinement by a test of null: the condition where it is written in `source`, and whether it holds there. */
 fun bootstrapNullableRefinementSite(source: string, expression: BootstrapExpression, conditionIsTrue: bool): string =
     "null:${bootstrapSourceKey(source)}:${expression.begin}:${expression.end}:${expression.kind}:$conditionIsTrue"
@@ -14488,7 +14493,7 @@ class BootstrapAnalyzer(
 
     /** Where a value of a sealed interface (a local or parameter that isn't `var`, not nullable) is none of `excluded`, and one class of the
      *  interface is left: it has that class's type (`if (r is Err) return`, a `when` whose `is Err` arm returns, leave an `Ok`). */
-    fun addRemainingRefinement(expression: BootstrapExpression, excluded: array<string>): void {
+    fun addRemainingRefinement(expression: BootstrapExpression, excluded: array<string>, elseBody: BootstrapExpression? = null): void {
         if (expression.kind != "identifier" || !this.hasVisibleLocal(expression.text)) return
         val type = bootstrapBorrowElementType(this.findType(expression.text))
         if (bootstrapIsNullableType(type)) return
@@ -14512,7 +14517,9 @@ class BootstrapAnalyzer(
         if (remaining.size == 1) {
             this.addTypeRefinement(expression, remaining[0])
             if (this.refinementSites.contains(bootstrapTypeRefinementSite(this.currentSourceIdentity, expression, remaining[0]))) {
-                this.refinementSites.add("${bootstrapRemainingRefinementSite(this.currentSourceIdentity, expression)}=${remaining[0]}")
+                val site = if (elseBody == null) bootstrapRemainingRefinementSite(this.currentSourceIdentity, expression)
+                    else bootstrapElseArmRefinementSite(this.currentSourceIdentity, expression, elseBody)
+                this.refinementSites.add("$site=${remaining[0]}")
             }
         }
         return
@@ -30072,16 +30079,19 @@ fun bootstrapInferWhen(
         val tested = match.kind == "is" && !bootstrapWhenArmShared(expression, branch)
         // A shared arm of `is` matches only: the subject is not null there.
         val sharedIs = !tested && bootstrapWhenSharedIsGroup(expression, branch)
-        val previousScope = if (tested || sharedIs) analyzer.enterScope() else 0
+        // In the `else` after `is` arms it is the one class they leave of its sealed interface, as in the `else` of an `if`.
+        val rest = match.kind == "missing" && isTargets.size > 0 && !armRefused
+        val previousScope = if (tested || sharedIs || rest) analyzer.enterScope() else 0
         if (tested) {
             analyzer.addTypeRefinement(
                 expression.children[0], bootstrapNormalizeType(armType)
             )
         }
+        if (rest) analyzer.addRemainingRefinement(expression.children[0], isTargets, expression.children[branch + 1])
         if (sharedIs) analyzer.addNullableRefinement(bootstrapWhenNotNullCondition(expression), true)
         bootstrapGenericExpect(analyzer, expected, expression.children[branch + 1])
         val found = analyzer.infer(expression.children[branch + 1])
-        if (tested || sharedIs) analyzer.leaveScope(previousScope)
+        if (tested || sharedIs || rest) analyzer.leaveScope(previousScope)
         // (An arm that leaves, `return`, adds nothing; until one that doesn't, the `when` is what that one is.)
         branchType = if (firstArm || branchType == "never") found else if (found == "never") branchType else bootstrapJoinTypesWith(
             branchType, found, analyzer.declarations, analyzer.typeDeclarations
