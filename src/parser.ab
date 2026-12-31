@@ -1548,7 +1548,11 @@ class BootstrapParser(
     // The type a `Result<R>` function's body returns (`R`), "" in any other function, in a lambda and outside a function: `x ?? return` is a
     // propagation of a Result's failure there (parseNullDefault).
     var resultPayload: string = "",
-    var missingMember: bool = false
+    var missingMember: bool = false,
+    // Recovery only. Locals use the binding stack, but globals and fields
+    // have no entry there. Remember the reserved spellings already rejected.
+    var rejectedGlobals: int = 0,
+    var rejectedFields: int = 0
 ) {
     fun declareBinding(name: string, stable: bool) {
         this.bindingNames.append(name)
@@ -2421,7 +2425,7 @@ class BootstrapParser(
         }
     }
 
-    fun parseParameters(): BootstrapParameters {
+    fun parseParameters(fields: bool = false): BootstrapParameters {
         val parameters: array<string> = []
         val types: array<string> = []
         val defaults: array<BootstrapExpression> = []
@@ -2465,6 +2469,8 @@ class BootstrapParser(
                 val counts = badNames ?? bootstrapParameterNameCounts()
                 badNames = counts
                 val found = name.kind()
+                if (fields && bootstrapReservedSuspendingWord(found))
+                    this.rejectedFields = this.rejectedFields | (1 << found)
                 val count = (counts.get(found) ?? 0) + 1
                 counts.set(found, count)
                 if (count <= BOOTSTRAP_PARAMETER_ERROR_LIMIT) bootstrapParserFailExpected(this, BOOTSTRAP_TOKEN_IDENTIFIER, found)
@@ -2617,7 +2623,8 @@ class BootstrapParser(
      *  without `var` here (its `->` would read as the local's type). */
     fun atLambdaVarParameter(): bool {
         if (!this.at(BOOTSTRAP_TOKEN_VAR) || this.position + 1 >= this.tokens.size ||
-            this.tokens[this.position + 1].kind() != BOOTSTRAP_TOKEN_IDENTIFIER) return false
+            (this.tokens[this.position + 1].kind() != BOOTSTRAP_TOKEN_IDENTIFIER &&
+             !bootstrapReservedSuspendingWord(this.tokens[this.position + 1].kind()))) return false
         var ahead = this.position + 2
         while (ahead < this.tokens.size) {
             val kind = this.tokens[ahead].kind()
@@ -2629,6 +2636,12 @@ class BootstrapParser(
             ahead = ahead + 1
         }
         false
+    }
+
+    fun atReservedLambdaParameter(): bool {
+        if (this.position + 1 >= this.tokens.size || !bootstrapReservedSuspendingWord(this.tokens[this.position].kind())) return false
+        val next = this.tokens[this.position + 1].kind()
+        next == BOOTSTRAP_TOKEN_ARROW || next == BOOTSTRAP_TOKEN_COMMA || next == BOOTSTRAP_TOKEN_COLON
     }
 
     fun parseLambda(): BootstrapExpression {
@@ -2653,7 +2666,7 @@ class BootstrapParser(
 
         if (this.consume(BOOTSTRAP_TOKEN_ARROW)) {
             hasArrow = true
-        } else if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.atLambdaVarParameter()) {
+        } else if (this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.atLambdaVarParameter() || this.atReservedLambdaParameter()) {
             var parsingParameters = true
             while (parsingParameters) {
                 // `{ var c: Counter -> … }`: a parameter the lambda may change, lent like a function's `var` parameter.
@@ -3114,7 +3127,19 @@ class BootstrapParser(
         val start = this.tokens[this.position]
         val kind = bootstrapTokenKindName(start.kind())
         this.position = this.position + 1
+        val afterWord = this.position
         this.skipSeparators()
+        // A real block still parses as a block, including after a newline.
+        // Otherwise recover a use of the rejected name as an identifier.
+        if (this.errors > 0 && !this.at(BOOTSTRAP_TOKEN_LBRACE)) {
+            var i = this.bindingNames.size
+            while (i > this.bindingFloor && this.bindingNames[i - 1] != kind) i -= 1
+            if (i > this.bindingFloor || (this.rejectedGlobals & (1 << start.kind())) != 0) {
+                this.position = afterWord
+                this.kindPosition = -1
+                return BootstrapExpression("identifier", kind, start.begin(), start.end(), [])
+            }
+        }
         if (kind == "thread" && (bootstrapCollectSentences || bootstrapEditorRecovery) &&
             this.atContextualKeyword("move", BOOTSTRAP_TOKEN_LBRACE)) {
             this.fail("SUSPENDING_BODY", "A thread block already moves the handles it captures.",
@@ -4506,7 +4531,7 @@ class BootstrapParser(
                         if (member.kind() == BOOTSTRAP_TOKEN_LPAREN || member.kind() == BOOTSTRAP_TOKEN_LBRACKET) continue
                         return expression
                     }
-                    this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+                    this.expectMemberName(member.kind())
                 }
                 expression = BootstrapExpression(
                     "member",
@@ -4834,6 +4859,12 @@ class BootstrapParser(
         this.nullGuard("??", left, name, mark, bootstrapNullSubjectUse(name, mark), right)
     }
 
+    fun expectMemberName(kind: int) {
+        if (bootstrapReservedSuspendingWord(kind) && (this.rejectedFields & (1 << kind)) != 0)
+            this.position += 1
+        else this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+    }
+
     // `receiver?.name…`: the rest of the chain (members, calls, indexing,
     // further `?.`) runs on the receiver only when it is not null, and the
     // whole chain is null otherwise, so the arguments of a skipped call are
@@ -4844,7 +4875,7 @@ class BootstrapParser(
         val member = this.tokens[this.position]
         if (!this.consume(BOOTSTRAP_TOKEN_IDENTIFIER)) {
             if (this.atMissingMemberBoundary(member.kind())) return this.unfinishedMember(receiver, member.kind())
-            this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+            this.expectMemberName(member.kind())
         }
         val name = this.nullSubjectName(receiver, mark)
         val rest = this.parsePostfixOn(BootstrapExpression(
@@ -5139,7 +5170,10 @@ class BootstrapParser(
         val mutable = this.at(BOOTSTRAP_TOKEN_VAR)
         this.position = this.position + 1
         val nameToken = this.tokens[this.position]
-        if (!this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.tokens[this.position + 1].kind() != BOOTSTRAP_TOKEN_COLON) {
+        if (bootstrapReservedSuspendingWord(nameToken.kind()) && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_COLON) {
+            bootstrapParserFailExpected(this, BOOTSTRAP_TOKEN_IDENTIFIER, nameToken.kind())
+            this.rejectedFields = this.rejectedFields | (1 << nameToken.kind())
+        } else if (!this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.tokens[this.position + 1].kind() != BOOTSTRAP_TOKEN_COLON) {
             this.failAt("CLASS_MEMBER", shape, begin, nameToken.end())
             this.skipToDeclarationEnd()
             return
@@ -5230,6 +5264,9 @@ class BootstrapParser(
             nameToken = this.tokens[this.position - 1]
             scopeName = "abla destructure"
         } else this.expect(BOOTSTRAP_TOKEN_IDENTIFIER)
+        if (this.errors > errorsAtStart && (kind == "val" || kind == "var") &&
+            bootstrapReservedSuspendingWord(nameToken.kind()))
+            this.rejectedGlobals = this.rejectedGlobals | (1 << nameToken.kind())
         var declarationName = if (scopeName != "") scopeName else bootstrapTokenText(this.source, nameToken)
         var extensionOwner = ""
         // `fun array<int>.total()`, `fun string?.orEmpty()`: the receiver is
@@ -5374,7 +5411,7 @@ class BootstrapParser(
             // `class Box<T>`, `interface Source<T>`: a generic class or interface.
             if (this.at(BOOTSTRAP_TOKEN_LESS)) typeParameters = this.parseTypeParameters()
             if (this.at(BOOTSTRAP_TOKEN_LPAREN)) {
-                val parsedParameters = this.parseParameters()
+                val parsedParameters = this.parseParameters(true)
                 parameters = parsedParameters.names
                 parameterTypes = parsedParameters.types
                 parameterDefaults = parsedParameters.defaults

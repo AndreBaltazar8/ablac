@@ -117,3 +117,22 @@ fun main {
     console.log("ok")
     val n = Some(len("x")) + "x".parse()
 }`)
+
+// A rejected name is still a binding for recovery. A later use is
+// not an attempt to start a task, thread or generator.
+for (const word of ['task', 'thread', 'generator']) {
+  for (const source of [
+    main(`for (${word} in [1]) { if (${word} == 1) println(${word}) }`),
+    main(`val ${word} = 1; println(${word})`),
+    `fun f(${word}: int): int = ${word} + 1\nfun main {}`,
+    main(`val a = [1].mapped { ${word} -> ${word} + 1 }`),
+    `class R(val ${word}: int)\nfun main { val r = R(1); println(r.${word}) }`
+  ]) check(source, '`' + word + '` is a reserved word', 1)
+}
+check(main('val task = 1; println(task); val thread = 2; println(thread)'), 'reserved word', 2)
+check(main('for (task in [1]) { println(task) }; task'), 'expected a block after', 2)
+check(main('val task = 1; val pending = task { task + 2 }'), 'reserved word', 1)
+check('val thread = 1\nfun main { println(thread) }', 'reserved word', 1)
+check(main('val a = [1].mapped { task: int -> task + 1 }'), 'reserved word', 1)
+check('class R(val task: int)\nfun f(r: R?): int? = r?.task\nfun main {}', 'reserved word', 1)
+check('class R { val task: int by lazy { 1 } }\nfun main { println(R().task) }', 'reserved word', 1)
