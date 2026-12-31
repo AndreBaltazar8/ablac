@@ -4858,6 +4858,8 @@ fun bootstrapCompileExternalEffect(
 // (reader, read), at most once per pair: bootstrapBuildCompileEffectSummary
 // walks again only the readers of an entry whose effects grew.
 var bootstrapCompileEffectReading: int = -1
+// True only if every recorded read contributes unconditionally to the mask.
+var bootstrapCompileEffectCanReplay = false
 var bootstrapCompileEffectLastReader: array<int> = []
 var bootstrapCompileEffectEdgeReaders: array<int> = []
 var bootstrapCompileEffectEdgeReads: array<int> = []
@@ -4930,6 +4932,7 @@ fun bootstrapCompileEffectReceiverLookup(
 ): int {
     val exact = "$receiver.$name"
     var general = 0
+    var readGeneral = false
     var hasExact = false
     val slots = summary.methodSlots
     if (slots.size == 0) return 0
@@ -4942,12 +4945,16 @@ fun bootstrapCompileEffectReceiverLookup(
             val owner = bootstrapEffectNormalizeType(entry.slice(0, entry.size - name.size - 1))
             if (owner == receiver) hasExact = true
             else if (bootstrapEffectOwnerAdmits(typeMap, owner, receiver)) {
+                readGeneral = true
                 general = bootstrapCompileEffectMerge(general, summary.masks[index])
                 bootstrapCompileEffectRecordRead(index)
             }
         }
         index = summary.methodNext[index]
     }
+    // An exact match discards general candidates even if we recorded their
+    // dependencies (including a candidate whose mask is still zero).
+    if (hasExact && readGeneral) bootstrapCompileEffectCanReplay = false
     if (hasExact) bootstrapCompileEffectLookup(summary, exact, false) else general
 }
 
@@ -5515,11 +5522,13 @@ fun bootstrapDelegatedCompileEffectsIn(
                 bootstrapCompileBuiltinEffect(expression.text),
                 bootstrapCompileEffectInterfaceLookup(summary, typeMap, target, expression.text)
             ))
-        } else mask = bootstrapCompileEffectMerge(mask, bootstrapCompileEffectLookup(
-            summary,
-            expression.text,
-            true
-        ))
+        } else {
+            // Keep the walk for an unresolved receiver.
+            bootstrapCompileEffectCanReplay = false
+            mask = bootstrapCompileEffectMerge(mask, bootstrapCompileEffectLookup(
+                summary, expression.text, true
+            ))
+        }
     }
     var begin = 0
     var end = bootstrapCompileTimeChildEnd(expression)
@@ -5817,6 +5826,10 @@ fun bootstrapBuildCompileEffectSummary(
     // are walked again. A walk only merges what it reads, so this reaches the
     // fixed point that walking every body until a pass changes nothing does.
     val entries = masks.size
+    val transferStarts: array<int> = [0]
+    val replayable: array<bool> = []
+    val transferMode = linuxEnvironment("ABLA_COMPILE_EFFECT_CHECK").value
+    val compareTransfers = transferMode == "1"
     bootstrapCompileEffectLastReader = []
     bootstrapCompileEffectEdgeReaders = []
     bootstrapCompileEffectEdgeReads = []
@@ -5839,27 +5852,50 @@ fun bootstrapBuildCompileEffectSummary(
         queued[entry] = false
         var grew = false
         if (entryWalked[entry]) {
-            bootstrapCompileEffectReading = if (head <= entries) entry else -1
-            // (The native arm of `if (ablaCompileTimeNativeHost())` is left out in the standard library's code only:
-            // bootstrapCompileTimeChildSkipped.)
-            bootstrapCompileEffectsInLibrary = entryClasses[entry] != 0
-            val expression = entryExpressions[entry]
-            val inferred = bootstrapExpressionDelegatedCompileEffects(
-                expression,
-                summary,
-                entryDelegatedNames[entry],
-                typeMap,
-                entryScopeNames[entry],
-                entryScopeTypes[entry],
-                entryOwners[entry],
-                entryParameters[entry]
-            )
-            val merged = bootstrapCompileContainEffects(
-                bootstrapCompileEffectMerge(masks[entry], inferred),
-                entryClasses[entry]
-            )
+            val first = head <= entries
+            val replay = !first && replayable[entry] && transferMode != "walk"
+            var merged = masks[entry]
+            if (replay) {
+                // Fixed effects are already present from the first walk. The
+                // only changing inputs are masks, combined by OR. Reapply the
+                // original source-class boundary after merging, on every visit.
+                var read = transferStarts[entry]
+                while (read < transferStarts[entry + 1]) {
+                    merged = bootstrapCompileEffectMerge(merged, masks[bootstrapCompileEffectEdgeReads[read]])
+                    read = read + 1
+                }
+                merged = bootstrapCompileContainEffects(merged, entryClasses[entry])
+            }
+            if (!replay || compareTransfers) {
+                bootstrapCompileEffectReading = if (first) entry else -1
+                bootstrapCompileEffectCanReplay = first
+                // (The native arm of `if (ablaCompileTimeNativeHost())` is left out in the standard library's code only:
+                // bootstrapCompileTimeChildSkipped.)
+                bootstrapCompileEffectsInLibrary = entryClasses[entry] != 0
+                val expression = entryExpressions[entry]
+                val inferred = bootstrapExpressionDelegatedCompileEffects(
+                    expression,
+                    summary,
+                    entryDelegatedNames[entry],
+                    typeMap,
+                    entryScopeNames[entry],
+                    entryScopeTypes[entry],
+                    entryOwners[entry],
+                    entryParameters[entry]
+                )
+                val walked = bootstrapCompileContainEffects(
+                    bootstrapCompileEffectMerge(masks[entry], inferred),
+                    entryClasses[entry]
+                )
+                if (replay && walked != merged) panic("compile effect mismatch at $entry: $merged vs $walked")
+                merged = walked
+            }
             grew = merged != masks[entry]
             masks[entry] = merged
+        }
+        if (head <= entries) {
+            transferStarts.append(bootstrapCompileEffectEdgeReads.size)
+            replayable.append(entryWalked[entry] && bootstrapCompileEffectCanReplay)
         }
         if (grew && head <= entries) grewFirst.append(entry)
         else if (grew) {
