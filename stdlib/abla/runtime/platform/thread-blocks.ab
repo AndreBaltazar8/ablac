@@ -848,6 +848,47 @@ private @inline trusted fun hostRunLocate(candidate: int): int {
     (run << 32) | (place << 16) | inside
 }
 
+/// The block of a run that `candidate` points into, or 0. The world is stopped, and places that a bank has not issued hold none.
+@noinline trusted fun __ablaRuntimeHostRunLocate(candidate: int): int {
+    val found = hostRunLocate(candidate)
+    if (found < 0) return 0
+    val place = (found >>> 16) & 65535
+    val record = hostRunRecord(found >>> 32, place >>> 5)
+    val bank = ablaRuntimeLoadI64(record + 40)
+    if (bank != 0 && ((hostRunUnissued(bank, record) >>> (place & 31)) & 1) != 0) return 0
+    candidate - (found & 65535)
+}
+
+/// Counts the blocks of runs for a census, with the bytes that LiveBytes counts for them. The caller holds the heap lock.
+///
+/// `contents`: the world is stopped, so a bank says which places it has not issued, and the objects' fields are read too. Otherwise a
+/// place open in a bank counts by its header, which can be that of the block it held before.
+@noinline trusted fun __ablaRuntimeHostRunsCensus(census: int, contents: bool): void {
+    var run = 0
+    while (run < __ablaRuntimeHostRunCount) {
+        val info = __ablaRuntimeHostRunInfo + run * 32
+        val stride = ablaRuntimeLoadI64(info)
+        var batch = (ablaRuntimeLoadI64(info + 16) + 31) / 32
+        while (batch > 0) {
+            batch = batch - 1
+            val record = hostRunRecord(run, batch)
+            var live = ablaRuntimeAtomicLoadI64(record)
+            val bank = ablaRuntimeLoadI64(record + 40)
+            if (contents && bank != 0) live = live & ~hostRunUnissued(bank, record)
+            var payload = ablaRuntimeLoadI64(record + 32)
+            while (live != 0) {
+                val packed = ablaRuntimeLoadI64(payload - 8)
+                if ((live & 1) != 0 && (packed & -16) == hostRunWord) {
+                    __ablaRuntimeMemoryCensusCount(census, if (contents) payload else 0, stride - 16, packed & 15, 16)
+                }
+                live = live >>> 1
+                payload = payload + stride
+            }
+        }
+        run = run + 1
+    }
+}
+
 /// Marks the block of a run that `candidate` points into, if one is there. The world is stopped.
 trusted fun __ablaRuntimeHostRunMark(candidate: int): bool {
     val found = hostRunLocate(candidate)

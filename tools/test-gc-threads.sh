@@ -88,6 +88,18 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
         ( export ABLA_GC_RUNS=1; limited "$output_directory/runs-open" "$layout" ) > "$output_directory/runs-open.out" 2>&1 < /dev/null || status=$?
         [[ $status -eq 42 ]] || { cat "$output_directory/runs-open.out" >&2; fail "runs-open $layout: status $status"; }
     done
+    "$compiler" build tests/cases/gc-threads/runs-walk.ab -o "$output_directory/runs-walk" --stdlib-internals --no-cache \
+        2> "$output_directory/runs-walk.log" || { cat "$output_directory/runs-walk.log" >&2; fail "runs-walk did not build"; }
+    for runs in 1 0; do
+        for case in census locate forked freeze; do
+            for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do
+                status=0
+                ( export "$setting" ABLA_GC_RUNS=$runs; limited "$output_directory/runs-walk" "$case" ) \
+                    > "$output_directory/runs-walk.out" 2>&1 < /dev/null || status=$?
+                [[ $status -eq 42 ]] || { cat "$output_directory/runs-walk.out" >&2; fail "runs-walk $case, runs $runs, under $setting: status $status"; }
+            done
+        done
+    done
     "$compiler" build tests/cases/gc-threads/runs-checkpoint.ab -o "$output_directory/runs-checkpoint" --stdlib-internals --no-cache \
         2> "$output_directory/runs-checkpoint.log" || { cat "$output_directory/runs-checkpoint.log" >&2; fail "runs-checkpoint did not build"; }
     for runs in 1 0; do

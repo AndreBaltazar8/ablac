@@ -1,0 +1,166 @@
+// The heap census and a freeze while blocks come from runs (--stdlib-internals, for the count of runs). Two threads wait meanwhile, so
+// that this one takes whole batches. The argument says what is checked:
+//   census  counts each object in a run once, and no place that only held one before.
+//   locate  an address in a block finds it; one past its bytes, or in a place that is free or not handed out yet, finds nothing.
+//   forked  a child, which has its parent's open batches, counts what they handed out and nothing of their other places.
+//   freeze  a graph from runs is copied whole, and the copy outlives the objects it was made of.
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/memory"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+trusted noescape extern:"c" fun fork(): i32
+trusted noescape extern:"c" fun waitpid(pid: i32, status: i64*, options: i32): i32
+trusted noescape extern:"c" fun alarm(seconds: i32): i32
+trusted noescape extern:"c" fun _exit(status: int): void
+
+private trusted fun word(index: int): int = nativeStaticAllocate(64) + index * 8
+
+private trusted fun waiter(): int {
+    ablaRuntimeAtomicFetchAddI64(word(1), 1)
+    while (ablaRuntimeAtomicLoadI64(word(0)) == 0) usleep(i32(500))
+    0
+}
+
+class Marker(var x: f64, var label: string, var seen: bool)
+
+private fun markers(count: int): array<Marker> {
+    val made: array<Marker> = []
+    for (index in 0 until count) made.append(Marker(1.0, "marker number $index", false))
+    made
+}
+
+// Half of the markers that share batches are dropped: what is left in them counts, and nothing else.
+private fun everyOther(count: int): array<Marker> {
+    val kept: array<Marker> = []
+    val made = markers(count * 2)
+    for (index in 0 until count) kept.append(made[index * 2])
+    kept
+}
+
+private fun halved(): int {
+    memoryCollect()
+    val before = memoryCensus()
+    val kept = everyOther(1000)
+    memoryCollect()
+    memoryCollect()
+    val instances = memoryCensus().counts[5] - before.counts[5]
+    println("halved instances $instances of ${kept.size}")
+    if (instances == 1001 && kept.size == 1000) 0 else 1
+}
+
+private trusted fun locate(): int {
+    // Two blocks of a new batch, next to each other.
+    val first = __ablaRuntimePlatformAllocateLayout(456, 10)
+    val second = __ablaRuntimePlatformAllocateLayout(456, 10)
+    var bad = 0
+    if (__ablaRuntimeHostRunIn(first)) {
+        if (second != first + 480) bad += 1
+        if (__ablaRuntimeHostRunBlock(first) != first || __ablaRuntimeHostRunBlock(second + 455) != second) bad += 2
+        if (__ablaRuntimeHostRunBlock(second + 460) != 0 || __ablaRuntimeHostRunBlock(second - 8) != 0) bad += 4
+        // The next places have not been handed out.
+        ablaRuntimeStoreI64(second + 480 - 16, 456)
+        if (__ablaRuntimeHostRunBlock(second + 480) != 0 || __ablaRuntimeHostRunBlock(second + 960) != 0) bad += 8
+        ablaRuntimeStoreI64(second + 480 - 16, 0)
+        __ablaRuntimePlatformFree(first)
+        if (__ablaRuntimeHostRunBlock(first) != 0 || __ablaRuntimeHostRunBlock(second) != second) bad += 16
+    }
+    println("locate bad $bad")
+    bad
+}
+
+private trusted fun forked(): int {
+    // A batch that never held anything, with one block handed out.
+    __ablaRuntimePlatformAllocateLayout(456, 10)
+    val before = memoryCensus()
+    val status = nativeStaticAllocate(8)
+    val process = int(fork())
+    if (process == 0) {
+        alarm(i32(20))
+        val inside = memoryCensus()
+        val boxed = inside.counts[0] - before.counts[0]
+        val native = inside.counts[10] - before.counts[10]
+        println("forked boxed $boxed native $native")
+        _exit(if (boxed == 0 && native == 0) 0 else 1)
+    }
+    ablaRuntimeStoreI64(status, 0)
+    val waited = int(waitpid(i32(process), nativePointerFromAddress(status), i32(0)))
+    if (process > 0 && waited == process && (ablaRuntimeLoadI64(status) & 4294967295) == 0) 0 else 1
+}
+
+private fun census(): int {
+    // Places that held a marker, all free again, with more than are used below.
+    if (markers(3000).size != 3000) return 1
+    memoryCollect()
+    val before = memoryCensus()
+    val made = markers(1007)
+    val after = memoryCensus()
+    val instances = after.counts[5] - before.counts[5]
+    val floats = after.fieldTags[2] - before.fieldTags[2]
+    val flags = after.fieldTags[3] - before.fieldTags[3]
+    var total = 0
+    for (bytes in after.bytes) total += bytes
+    // What batches hold open counts as live, at most 256 KB, and is no block.
+    val open = memoryLiveBytes() - total
+    println("census instances $instances floats $floats flags $flags open $open")
+    // The first census is an object too, with a number (counted with the floats) and no flag.
+    if (instances == 1008 && floats == 1008 && flags == 1007 && open >= 0 && open <= 262144 && made.size == 1007) 0 else 1
+}
+
+class Node(val number: int, val name: string, val part: string, val next: Node?)
+
+private fun chain(size: int): Node {
+    var node: Node? = null
+    for (index in 0 until size) {
+        val name = "node number $index"
+        // A part of a string points into its bytes.
+        node = Node(index, name, name.slice(5, name.size), node)
+    }
+    node ?? Node(-1, "", "", null)
+}
+
+private fun check(first: Node, size: int): int {
+    var bad = 0
+    var at: Node? = first
+    var number = size - 1
+    while (at != null) {
+        val node = at
+        if (node.number != number || node.name != "node number $number" || node.part != "number $number") bad += 1
+        number -= 1
+        at = node.next
+    }
+    if (number != -1) bad += 1
+    bad
+}
+
+private fun freeze(): int {
+    var bad = 0
+    for (round in 0 until 5) {
+        val frozen = Frozen(chain(500))
+        if (memoryHeapStat(12) != 0 || memoryHeapStat(11) == 0) bad += 1
+        for (again in 0 until 3) {
+            memoryCollect()
+            if (chain(700).number != 699 || markers(500).size != 500) bad += 1
+        }
+        bad += check(frozen.get(), 500)
+        println("freeze state ${memoryHeapStat(12)} bytes ${memoryHeapStat(11)} bad $bad")
+    }
+    bad
+}
+
+trusted fun main: int {
+    val what = processArgument(0)
+    val first = thread { waiter() }
+    val second = thread { waiter() }
+    while (ablaRuntimeAtomicLoadI64(word(1)) < 2) usleep(i32(100))
+    var bad = if (what == "census") census() + halved() else if (what == "locate") locate() else if (what == "forked") forked() else freeze()
+    ablaRuntimeAtomicStoreI64(word(0), 1)
+    bad += await first
+    bad += await second
+    println("runs-walk $what bad $bad runs ${__ablaRuntimeHostRunCount}")
+    if (bad == 0) 42 else 1
+}
