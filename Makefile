@@ -652,6 +652,7 @@ test-serial: ablac
 	tools/test-backend-unsupported-stops.sh $(COMPILER)
 	tools/test-map-growth.sh $(COMPILER)
 	tools/test-map-inferred.sh $(COMPILER)
+	tools/test-map-add-to.sh $(COMPILER)
 	tools/test-array-inferred.sh $(COMPILER)
 	tools/test-fix.sh $(COMPILER)
 	tools/test-string-equal.sh $(COMPILER)
