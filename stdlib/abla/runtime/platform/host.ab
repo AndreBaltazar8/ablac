@@ -2686,6 +2686,9 @@ var __ablaRuntimeHostLimit: int = 4611686018427387903
 private var __ablaRuntimeHostConfiguredLimit: int = 4611686018427387903
 /// The regions that have had room reserved for blocks placed without the heap lock (__ablaRuntimeHostRegionReserve), linked through 48 and 56.
 var __ablaRuntimeHostRegionReserved: int = 0
+/// The bytes reserved, and so counted as allocated, that were taken back unused. The allocated count itself never falls: an open
+/// window of the safe points would last that much longer (__ablaRuntimeHostPoll). Written under the heap lock.
+var __ablaRuntimeHostRegionReturned: int = 0
 /// Set in a forked child: its regions reserve nothing, so every block of theirs takes the lock.
 var __ablaRuntimeHostRegionReserveOff: bool = false
 /// Holds the free list of cached region descriptors.
@@ -2718,7 +2721,7 @@ trusted fun __ablaRuntimeHostNativePressure(): int = nativeStaticAllocate(8)
 /// pressure check (__ablaRuntimeMemoryPressure; below zero: closed); 8 the audit's shadow of it (ABLA_GC_POLL_AUDIT=1);
 /// 16 counts changes begun and ended (__ablaRuntimeHostPollChangeBegin and End); 24 counts the changes under way; 32 hands
 /// out the closed values, each written once; 40 the allocated count: tracked payload bytes ever counted live, which only
-/// grows (__ablaRuntimeHostCountAllocated); 144 tracks outstanding cache traffic credit; 224 enables owner allocations
+/// grows, also when a region gives back room it reserved (__ablaRuntimeHostCountAllocated); 144 tracks outstanding cache traffic credit; 224 enables owner allocations
 /// while the cohort has at least two child workers (each away from the words that every allocation writes). All words are atomic.
 ///
 /// A global holds the block: static storage is per module (a --fast build's runtime object has its own), and a global is
@@ -2991,8 +2994,8 @@ trusted fun __ablaRuntimeHostPollMargin(live: int, threshold: int): int {
 ///     and allocated bytes, so it grows the tracked bytes by size + 48 <= 49 * size: by at most 49 times what it adds
 ///     to the allocated bytes. Live bytes counted without a slot (regions, frozen groups) grow them by their size only.
 ///     So while fewer than m / 49 bytes are allocated, the tracked bytes grow by less than m;
-///   - frees, sweeps and region ends only lower the live bytes and slots, and never lower the allocated bytes, so
-///     they cannot widen the window;
+///   - frees, sweeps and region ends, and a region's reserve taken back, only lower the live bytes and slots, and never
+///     lower the allocated bytes, so they cannot widen the window;
 ///   - a native charge raises the third term, and a threshold change (a stop request sets zero) moves the target or the
 ///     test itself. Each is a change (__ablaRuntimeHostPollChangeBegin), which closes the window before it can be seen,
 ///     and no window opens while one is under way: the poll first claims the window word with a closed value of its
@@ -3697,7 +3700,7 @@ trusted fun __ablaRuntimeHostRegionTakeBack(region: int): void {
     while (left != 0) {
         val seen = ablaRuntimeAtomicCompareExchangeI64(region + 24, left, 0)
         if (seen == left) {
-            __ablaRuntimeHostCountAllocated(-left)
+            __ablaRuntimeHostRegionReturned = __ablaRuntimeHostRegionReturned + left
             __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes - left
             __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes - left
             return
@@ -4332,7 +4335,7 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
             }
         }
         val result = if (which == 141) __ablaRuntimeHostLiveBytes
-            else if (which == 142) ablaRuntimeAtomicLoadI64(__ablaRuntimeHostPollBlock + 40)
+            else if (which == 142) ablaRuntimeAtomicLoadI64(__ablaRuntimeHostPollBlock + 40) - __ablaRuntimeHostRegionReturned
             else if (which == 143) __ablaRuntimeHostLazyDrains
             else __ablaRuntimeHostLazyDrainedEntries
         __ablaRuntimeHostHeapUnlock(mutex)

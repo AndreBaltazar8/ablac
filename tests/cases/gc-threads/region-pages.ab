@@ -17,6 +17,8 @@
 //   many   more threads than keep a region: none is kept.
 //   pace   regions that also make garbage on the heap: collections come, and the heap stays small.
 //   calls  threads that go from a region they keep into a C call and back, while another collects, freezes and stops them.
+//   window a region ends that had room reserved when the safe points' window opened: the window still closes before the heap reaches
+//          its target.
 // The second argument is how many threads run at once.
 import "abla/integer"
 import "abla/io"
@@ -119,6 +121,36 @@ private trusted fun churn(threads: int): int {
     dropKept()
     println("churn bad $bad reserved ${__ablaRuntimeHostRegionReserved} region bytes ${__ablaRuntimeHostRegionLiveBytes}")
     if (bad == 0 && __ablaRuntimeHostRegionReserved == 0 && __ablaRuntimeHostRegionLiveBytes == 0) 42 else 1
+}
+
+// Blocks of one byte, the most registry slots for their size, until the heap is past its target.
+private trusted fun window(): int {
+    // One thread that has ended makes the heap shared, so that a region reserves.
+    await thread { 0 }
+    __ablaRuntimeHostCollectionEnabled = false
+    val region = __ablaRuntimePlatformRegionBegin()
+    ablaRuntimeStoreI64(__ablaRuntimePlatformAllocateLayout(64, 1), 1)
+    val reserved = __ablaRuntimeHostRegionReserved != 0
+    val native = ablaRuntimeAtomicLoadI64(__ablaRuntimeHostNativePressure())
+    val target = -(__ablaRuntimeHostTrackedPressure() + native + 20000)
+    __ablaRuntimeHostSetThreshold(target)
+    __ablaRuntimeMemoryPressure()
+    __ablaRuntimePlatformRegionEnd(region)
+    dropKept()
+    val poll = __ablaRuntimeHostPollBlock
+    var late = 0
+    var past = 0
+    while (past < 100) {
+        __ablaRuntimePlatformAllocateLayout(1, 1)
+        if (__ablaRuntimeHostPollMargin(__ablaRuntimeHostLiveBytes, target) == 0) {
+            past += 1
+            // (ABLA_GC_POLL_AUDIT=1 opens the second word instead of the first.)
+            val count = ablaRuntimeAtomicLoadI64(poll + 40)
+            if (count < ablaRuntimeAtomicLoadI64(poll) || count < ablaRuntimeAtomicLoadI64(poll + 8)) late += 1
+        }
+    }
+    println("window reserved $reserved late $late of $past")
+    if (reserved && late == 0) 42 else 1
 }
 
 // Holds a region open: a block of 64 bytes, and once the limit is set another.
@@ -663,5 +695,5 @@ trusted fun main: int {
     val what = processArgument(0)
     val threads = processArgument(1).parseInt() ?? 4
     if (what == "limit") limit(threads) else if (what == "leave") leave() else if (what == "race") race() else if (what == "ends") ends(threads) else if (what == "keep") keep()
-        else if (what == "own") own() else if (what == "idle") idle(threads) else if (what == "many") many() else if (what == "calls") calls(threads) else if (what == "pace") pace(threads) else if (what == "fork") forks(threads) else churn(threads)
+        else if (what == "own") own() else if (what == "idle") idle(threads) else if (what == "many") many() else if (what == "calls") calls(threads) else if (what == "pace") pace(threads) else if (what == "fork") forks(threads) else if (what == "window") window() else churn(threads)
 }
