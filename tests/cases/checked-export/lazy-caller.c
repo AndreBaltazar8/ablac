@@ -8,6 +8,7 @@
 #include <string.h>
 
 int32_t abla_read_broken(int64_t value, int64_t *result, char *message, uint64_t capacity, uint64_t *length);
+int32_t abla_collections(int64_t value, int64_t *result, char *message, uint64_t capacity, uint64_t *length);
 int32_t abla_plain(int64_t value, int64_t *result, char *message, uint64_t capacity, uint64_t *length);
 
 static int failures = 0;
@@ -41,6 +42,8 @@ int main(void) {
     expect(abla_read_broken(1, &result, message, sizeof message, &length) == 1, "a read after the panic panics too");
     expect(has(message, length, "a `by lazy` value was read while its body was computing it"),
            "a read after the panic reports the value as still computing");
+    expect(abla_collections(0, &result, message, sizeof message, &length) == 0 && result == 2,
+           "the heap is collected again after the panic");
     for (int round = 0; round < 3; round++) {
         expect(abla_plain(500, &result, message, sizeof message, &length) == 0 && result == 1890 && length == 0,
                "a region of the export's own works after the panic");

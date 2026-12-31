@@ -2110,7 +2110,7 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                 if (!isParked && state == -1) {
                     isParked = ablaRuntimeAtomicCompareExchangeI64(other + 24, -1, -2 - token) == -1
                 }
-                if (ablaRuntimeLoadI64(ablaRuntimeLoadI64(other + 8) + 8) != 0) {
+                if (__ablaRuntimeHostRegionOpen(ablaRuntimeLoadI64(other + 8))) {
                     // A thread does not park inside a region. Most are short: it has a moment to leave.
                     blocker = other
                     reason = 2
@@ -2570,17 +2570,19 @@ trusted fun __ablaRuntimePlatformAbandon(slot: int): never {
     while (true) ablaRuntimeTrap()
 }
 
-// The thread's root frames and region, saved before an attempt and restored when it
-// is abandoned: what its body pushed is left with its stack.
+// The thread's root frames, region and count of suspended regions, saved (3 words) before an attempt and restored when
+// it is abandoned: what its body pushed is left with its stack.
 trusted fun __ablaRuntimePlatformUnwindSave(at: int): void {
     ablaRuntimeStoreI64(at, __ablaRuntimeHostRootFrameLoad())
     ablaRuntimeStoreI64(at + 8, __ablaRuntimeHostRegionLoad())
+    ablaRuntimeStoreI64(at + 16, __ablaRuntimeHostRegionsSuspended())
 }
 
 /// Restores the calling thread's root frame chain and active region after an unwind.
 trusted fun __ablaRuntimePlatformUnwindRestore(at: int): void {
     __ablaRuntimeHostRootFrameStore(ablaRuntimeLoadI64(at))
     __ablaRuntimeHostRegionStore(ablaRuntimeLoadI64(at + 8))
+    __ablaRuntimeHostRegionsSuspendedStore(ablaRuntimeLoadI64(at + 16))
 }
 
 /// Counts occupied and vacant registry slots in use.
@@ -3113,11 +3115,11 @@ val __ablaRuntimeHostRegionCachedPages: int = 32
 // between workers lets their push/pop sequences interleave and makes a valid
 // pop look corrupt. Resolve this address at each use so LLVM's local-exec TLS
 // model selects the calling thread's independent head cell. The thread's
-// region follows it, then its innermost recovery frame (a checked export's).
+// region follows it, then its innermost recovery frame (a checked export's), then how many regions it has suspended.
 @inline
 trusted fun __ablaRuntimeHostRootFrameAddress(): int =
     nativeThreadLocalBytes(
-        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     )
 
 /// Returns the current thread's root frame chain head.
@@ -3147,6 +3149,23 @@ trusted fun __ablaRuntimeHostRegionStore(regionAddress: int): void {
     ablaRuntimeStoreI64(__ablaRuntimeHostRegionAddress(), regionAddress)
 }
 
+/// Returns how many regions the calling thread has suspended (__ablaRuntimePlatformRegionSuspend).
+@inline
+trusted fun __ablaRuntimeHostRegionsSuspended(): int =
+    ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress() + 24)
+
+/// Sets how many regions the calling thread has suspended.
+@inline
+trusted fun __ablaRuntimeHostRegionsSuspendedStore(count: int): void {
+    ablaRuntimeStoreI64(__ablaRuntimeHostRootFrameAddress() + 24, count)
+}
+
+// Whether the thread whose root cell is at `cell` has a region open, active or suspended. A collection never looks into
+// region pages, so one that ran would free what only a region holds: it waits until this is false for every thread.
+@inline
+trusted fun __ablaRuntimeHostRegionOpen(cell: int): bool =
+    ablaRuntimeLoadI64(cell + 8) != 0 || ablaRuntimeLoadI64(cell + 24) != 0
+
 /// Returns the address of the calling thread's recovery-state slot.
 @inline
 trusted fun __ablaRuntimeHostRecoveryAddress(): int =
@@ -3157,7 +3176,8 @@ trusted fun __ablaRuntimeHostRecoveryAddress(): int =
 // instead of ending the program. The frame, on the export's stack:
 //   0 the enclosing frame   8 the root frame head   16 the region
 //   24 the message buffer   32 its capacity         40 where the length goes
-//   48 the jmp_buf (the backend's abla_checked_invoke sizes it).
+//   48 the jmp_buf (the backend's abla_checked_invoke sizes it: 512 bytes, of which no system uses the end)
+//   552 the regions suspended (the last word of those).
 trusted fun __ablaRuntimeRecoveryEnter(
     frame: int,
     errorData: int,
@@ -3167,6 +3187,7 @@ trusted fun __ablaRuntimeRecoveryEnter(
     ablaRuntimeStoreI64(frame, ablaRuntimeLoadI64(__ablaRuntimeHostRecoveryAddress()))
     ablaRuntimeStoreI64(frame + 8, __ablaRuntimeHostRootFrameLoad())
     ablaRuntimeStoreI64(frame + 16, __ablaRuntimeHostRegionLoad())
+    ablaRuntimeStoreI64(frame + 552, __ablaRuntimeHostRegionsSuspended())
     ablaRuntimeStoreI64(frame + 24, errorData)
     ablaRuntimeStoreI64(frame + 32, errorCapacity)
     ablaRuntimeStoreI64(frame + 40, errorLength)
@@ -3259,6 +3280,7 @@ trusted fun __ablaRuntimeRecoveryRestore(frame: int): int {
     __ablaRuntimeHostOutOfMemorySeen = 0
     __ablaRuntimeHostRootFrameStore(ablaRuntimeLoadI64(frame + 8))
     __ablaRuntimeHostRegionStore(ablaRuntimeLoadI64(frame + 16))
+    __ablaRuntimeHostRegionsSuspendedStore(ablaRuntimeLoadI64(frame + 552))
     ablaRuntimeStoreI64(__ablaRuntimeHostRecoveryAddress(), ablaRuntimeLoadI64(frame))
     0
 }
@@ -6015,11 +6037,11 @@ trusted fun __ablaRuntimePlatformMemoryCollectLazily(): int = __ablaRuntimePlatf
 @noinline
 trusted fun __ablaRuntimePlatformMemoryCollectMode(mode: int): int {
     // Region pages are reclaimed as a unit and may contain references into
-    // the persistent heap. Defer collection until the outermost region ends,
+    // the persistent heap. Defer collection until the outermost region ends (a suspended one is still open),
     // when compiler-published stack/global roots are sufficient.
     __ablaRuntimeHostStwHoldPoint()
     if (__ablaRuntimeHostForkChildFirstCollect()) return 0
-    if (__ablaRuntimeHostRegionLoad() != 0 || __ablaRuntimeHostForkNoCollect) return 0
+    if (__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress()) || __ablaRuntimeHostForkNoCollect) return 0
     val stopped = __ablaRuntimeHostStwStop()
     if (stopped == 0) return 0
     val mutex = __ablaRuntimeHostHeapLock()
@@ -6199,11 +6221,11 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollect(): int = __ablaRuntimeHostB
 /// Collects in the requested mode with the optional native background collector.
 trusted fun __ablaRuntimeHostBackgroundMemoryCollectMode(mode: int): int {
     // Region pages are reclaimed as a unit and may contain references into
-    // the persistent heap. Defer collection until the outermost region ends,
+    // the persistent heap. Defer collection until the outermost region ends (a suspended one is still open),
     // when compiler-published stack/global roots are sufficient.
     __ablaRuntimeHostStwHoldPoint()
     if (__ablaRuntimeHostForkChildFirstCollect()) return 0
-    if (__ablaRuntimeHostRegionLoad() != 0 || __ablaRuntimeHostForkNoCollect) return 0
+    if (__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress()) || __ablaRuntimeHostForkNoCollect) return 0
     val stopped = __ablaRuntimeHostStwStop()
     if (stopped == 0) return 0
     val mutex = __ablaRuntimeHostHeapLock()
@@ -7184,7 +7206,7 @@ trusted fun __ablaRuntimeHostPressureCheck(live: int, threshold: int): int {
     if (threshold < 0 && __ablaRuntimeHostPollMargin(live, threshold) > 0) {
         if (!__ablaRuntimeHostCachePlatform() || ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress()) == 0) return 0
     }
-    if (__ablaRuntimeHostRegionLoad() != 0) return 0
+    if (__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress())) return 0
     // Stress with a stride (memorySetStressStride): only every n-th safe point collects, unless a stop is under way.
     if (threshold == 0 && __ablaRuntimeHostGcStressStride > 1 && __ablaRuntimeHostGcStress &&
         (ablaRuntimeAtomicLoadI64(__ablaRuntimeHostStwAddress()) & 1) == 0) {
@@ -7344,16 +7366,23 @@ trusted fun __ablaRuntimePlatformRegionShrink(address: int, keep: int): bool {
 
 /// Leaves the current thread's allocation region for a while (a `by lazy` value's first computation, which must outlive
 /// the region it was first read in): allocations go to the ordinary heap until __ablaRuntimePlatformRegionResume(saved)
-/// with the value this returns (0 when no region was active).
+/// with the value this returns (0 when no region was active). The region stays open: nothing collects until it is
+/// resumed and ends.
 trusted fun __ablaRuntimePlatformRegionSuspend(): int {
     val saved = __ablaRuntimeHostRegionLoad()
-    if (saved != 0) __ablaRuntimeHostRegionStore(0)
+    if (saved != 0) {
+        __ablaRuntimeHostRegionsSuspendedStore(__ablaRuntimeHostRegionsSuspended() + 1)
+        __ablaRuntimeHostRegionStore(0)
+    }
     saved
 }
 
-/// Re-enters the region __ablaRuntimePlatformRegionSuspend left.
+/// Re-enters the region __ablaRuntimePlatformRegionSuspend or __ablaRuntimePlatformRegionLeaveFor left.
 trusted fun __ablaRuntimePlatformRegionResume(saved: int): void {
-    if (saved != 0) __ablaRuntimeHostRegionStore(saved)
+    if (saved != 0) {
+        __ablaRuntimeHostRegionStore(saved)
+        __ablaRuntimeHostRegionsSuspendedStore(__ablaRuntimeHostRegionsSuspended() - 1)
+    }
     return
 }
 
@@ -7698,6 +7727,7 @@ trusted fun __ablaRuntimePlatformAllocateOwned(requested: int, layout: int, owne
     if (region != 0 && (ablaRuntimeLoadI64(owner - 8) & 63) == 63 && ablaRuntimeLoadI64(owner - 24) == region) {
         return __ablaRuntimePlatformAllocateLayout(requested, layout)
     }
+    // One allocation, which never collects: the region is not counted as suspended.
     if (region != 0) __ablaRuntimeHostRegionStore(0)
     val result = __ablaRuntimePlatformAllocateLayout(requested, layout)
     if (region != 0) __ablaRuntimeHostRegionStore(region)
@@ -7716,7 +7746,6 @@ trusted fun __ablaRuntimePlatformAllocateOwned(requested: int, layout: int, owne
 trusted fun __ablaRuntimePlatformRegionLeaveFor(owner: int): int {
     val region = __ablaRuntimeHostRegionLoad()
     if (region == 0 || ((ablaRuntimeLoadI64(owner - 8) & 63) == 63 && ablaRuntimeLoadI64(owner - 24) == region)) return 0
-    __ablaRuntimeHostRegionStore(0)
-    region
+    __ablaRuntimePlatformRegionSuspend()
 }
 

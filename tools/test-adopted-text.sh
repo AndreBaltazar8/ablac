@@ -84,12 +84,10 @@ changed unpinned unsafe/memory/entry.ab 1 's/__ablaRuntimeAllocateLayout(size, 1
 ABLA_STDLIB="$out/unpinned/stdlib" build stress "$out/stress-unpinned"
 ! held 'adopted text: every byte held' "$out/stress-unpinned" || fail 'the stress program does not notice blocks that are not pinned'
 # The runtime asks at the safe point and again in the collection (the host has two collectors).
-changed region-host runtime/platform/host.ab 3 's/__ablaRuntimeHostRegionLoad() != 0 || __ablaRuntimeHostForkNoCollect/__ablaRuntimeHostForkNoCollect/
-/^    if (__ablaRuntimeHostRegionLoad() != 0) return 0$/d'
+changed region-host runtime/platform/host.ab 3 's/__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress())/false/'
 ABLA_STDLIB="$out/region-host/stdlib" build region "$out/region-collecting"
 ! held 'promoted text: every byte held' "$out/region-collecting" || fail 'the region program does not notice a collection in a region'
-changed region-wasm runtime/platform/wasm.ab 2 's/__ablaRuntimeWasmRegion != 0 ||/false ||/
-/^    if (__ablaRuntimeWasmRegion != 0) return 0$/d'
+changed region-wasm runtime/platform/wasm.ab 2 's/__ablaRuntimeWasmRegion != 0 || __ablaRuntimeWasmRegionsSuspended != 0/false/'
 ABLA_STDLIB="$out/region-wasm/stdlib" build region "$out/region-collecting.wasm" --target wasm32-wasi
 [[ $(timeout 120 wasmtime "$out/region-collecting.wasm" 2>&1) != 'promoted text: every byte held' ]] || fail 'the region program does not notice a collection in a region on Wasm'
 echo 'adopted text: loops of adopted strings stay in 100 MB however they repeat, and blocks and promoted strings keep their bytes at every safe point'

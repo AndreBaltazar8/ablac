@@ -1,0 +1,45 @@
+// A handler of an event HTTP server that keeps nothing of its request runs in a region of its own. It reads a `by lazy` value for
+// the first time, whose body collects, while it holds texts that other threads made on the ordinary heap.
+import "abla/bytes"
+import "abla/http"
+import "abla/http/event"
+import "abla/io"
+import "abla/memory"
+import "abla/net"
+import "abla/text"
+
+@noinline fun made(seed: int): string = "heap-$seed-${"abcd".repeat(12 + seed % 3)}"
+@noinline fun fetch(seed: int): string {
+    val number = seed
+    val worker = thread { made(number) }
+    await worker
+}
+val table: int by lazy {
+    memoryCollect()
+    var total = 0
+    for (index in 0 until 4000) total += made(index).size
+    memoryCollect()
+    if (total > 0) 7 else 0
+}
+
+fun answer(request: HttpRequest): HttpResponse {
+    val list: array<string> = []
+    for (index in 0 until 50) list.append(fetch(index))
+    val seven = table
+    var wrong = 7 - seven
+    for (index in 0 until 50) if (list[index] != made(index)) wrong += 1
+    httpText("wrong $wrong")
+}
+
+fun main: int {
+    val server = httpEventServerNoEscapeHandler(answer, ipv4Loopback(0))
+    val client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    for (round in 0 until 2) {
+        client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        for (step in 0 until 5) server.step(20)
+        val reply = client.read(4096)
+        if (!reply.contains("wrong 0")) { println("FAIL round $round: $reply"); return 1 }
+    }
+    println("region suspended ok")
+    0
+}

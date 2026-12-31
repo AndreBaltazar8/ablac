@@ -2227,7 +2227,10 @@ fun main {
   compiler sees it (`global.initialization-cycle`) and panics where it
   doesn't (through a function value), rather than looping.
 - **Regions.** The body runs outside any `region { }` the first read is in,
-  so the value outlives the region.
+  so the value outlives the region. The region stays open meanwhile, and
+  nothing in the program collects while a region is open, also at the memory
+  limit, where the program panics. Read a value that takes long to compute
+  once at startup, not first in a request.
 - **Copies.** `value.copy(...)` works on a class with lazy properties: the
   copy computes its own at its first read, and naming one in the call is
   `E_AUTO_COPY`.

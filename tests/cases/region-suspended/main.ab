@@ -1,0 +1,150 @@
+// A region is suspended while the body of a `by lazy` value first read inside it runs (the value must outlive the region) and while
+// a map from outside the region grows. The region's pages are still what keeps the texts its lists name, which other threads made on
+// the ordinary heap, and a collection never looks into region pages: none may run until the region is over, whoever starts it.
+import "abla/io"
+import "abla/memory"
+import "abla/process/time"
+import "abla/stm"
+import "abla/text"
+
+val ROWS = 50
+
+@noinline fun made(seed: int): string = "heap-$seed-${"abcd".repeat(12 + seed % 3)}"
+
+/** A text on the ordinary heap that nothing else names: a thread made it. */
+@noinline fun fetch(seed: int): string {
+    val number = seed
+    val worker = thread { made(number) }
+    await worker
+}
+
+/** Collects, then takes over what a collection freed. */
+fun collecting(): int {
+    memoryCollect()
+    var total = 0
+    for (index in 0 until 4000) total += made(index).size
+    memoryCollect()
+    if (total > 0) 7 else 0
+}
+
+/** Allocates until a collection is due by itself. */
+fun allocating(): int {
+    var total = 0
+    for (round in 0 until 60) {
+        val rows: array<string> = []
+        for (index in 0 until 5000) rows.append(made(index))
+        total += rows.size
+    }
+    if (total > 0) 7 else 0
+}
+
+fun sleeping(): int { sleepNanoseconds(300000000); 7 }
+
+val byHand: int by lazy { collecting() }
+val byPressure: int by lazy { allocating() }
+val slow: int by lazy { sleeping() }
+val inner: int by lazy { collecting() }
+/** A body with a region of its own, which reads another lazy value: two regions are suspended at once. */
+val outer: int by lazy {
+    val rows = region {
+        val list: array<string> = []
+        for (index in 0 until ROWS) list.append(fetch(index))
+        val seven = inner
+        var wrong = 7 - seven
+        for (index in 0 until ROWS) if (list[index] != made(index)) wrong += 1
+        wrong
+    }
+    memoryCollect()
+    7 + rows + collecting() - 7
+}
+
+class Holder(val seed: int) {
+    val total: int by lazy { collecting() + seed - seed }
+}
+
+/** Reads the lazy value of a kind, each of which gives 7. */
+fun read(kind: int, holder: Holder): int =
+    if (kind == 0) byHand else if (kind == 1) byPressure else if (kind ==
+        2) holder.total else if (kind == 3) outer else slow
+
+/** How many of a region's texts were lost across a read, or 1000 more when it did not give 7. */
+fun across(kind: int, holder: Holder): int = region {
+    val list: array<string> = []
+    for (index in 0 until ROWS) list.append(fetch(index))
+    val seven = read(kind, holder)
+    var wrong = if (seven == 7) 0 else 1000
+    for (index in 0 until ROWS) if (list[index] != made(index)) wrong += 1
+    wrong
+}
+
+/** Whether collections run again once every region is over: the count of suspended ones came back to 0. (After a stop that
+ *  was given up, none starts for a while.) */
+fun collects(): bool {
+    val before = memoryHeapStat(14)
+    for (attempt in 0 until 100) {
+        memoryCollect()
+        if (memoryHeapStat(14) > before) return true
+        sleepNanoseconds(20000000)
+    }
+    false
+}
+
+/** A map from outside the region grows inside it while another thread collects all the time. */
+fun growing(): int {
+    val words: Map<int, int> = Map()
+    var done: int by TVar(0)
+    val other = thread {
+        var rounds = 0
+        while (atomic { done } == 0) { memoryCollect(); for (index in 0 until 200) rounds +=
+                made(index).size }
+        rounds
+    }
+    var wrong = 0
+    for (round in 0 until 20) {
+        wrong += region {
+            val list: array<string> = []
+            for (index in 0 until 10) list.append(fetch(index))
+            for (index in 0 until 2000) words.set(round * 2000 + index, index)
+            var lost = 0
+            for (index in 0 until 10) if (list[index] != made(index)) lost += 1
+            lost
+        }
+    }
+    atomic { done = 1 }
+    await other
+    for (index in 0 until 40000) if ((words.get(index) ?? -1) != index % 2000) wrong += 1
+    wrong
+}
+
+/** Another thread collects while the lazy body sleeps, where a stop may claim this thread. */
+fun fromOutside(holder: Holder): int {
+    val other = thread {
+        sleepNanoseconds(50000000)
+        var kept = 0
+        for (round in 0 until 12) { memoryCollect(); for (index in 0 until 2000) kept +=
+                made(index).size; sleepNanoseconds(10000000) }
+        kept
+    }
+    val wrong = across(4, holder)
+    await other
+    wrong
+}
+
+fun report(name: string, wrong: int): int {
+    val again = collects()
+    if (wrong != 0 || !again) println("FAIL $name: wrong $wrong, collects afterwards $again")
+    if (wrong == 0 && again) 0 else 1
+}
+
+fun main: int {
+    val holder = Holder(3)
+    var failed = 0
+    failed += report("a body that collects", across(0, holder))
+    failed += report("a body that allocates", across(1, holder))
+    failed += report("a lazy property", across(2, holder))
+    failed += report("a lazy value in a lazy body", across(3, holder))
+    failed += report("another thread's collection", fromOutside(holder))
+    failed += report("a map that grows", growing())
+    if (failed == 0) println("region suspended ok")
+    failed
+}

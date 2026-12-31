@@ -258,12 +258,14 @@ trusted fun __ablaRuntimePlatformUnwindingAbandon(slot: int): never {
 trusted fun __ablaRuntimePlatformUnwindingSave(at: int): void {
     ablaRuntimeStoreI64(at, __ablaRuntimeWasmRootFrame)
     ablaRuntimeStoreI64(at + 8, __ablaRuntimeWasmRegion)
+    ablaRuntimeStoreI64(at + 16, __ablaRuntimeWasmRegionsSuspended)
 }
 
 /// Restores the guest root-frame chain and active region from a saved attempt.
 trusted fun __ablaRuntimePlatformUnwindingRestore(at: int): void {
     __ablaRuntimeWasmRootFrame = ablaRuntimeLoadI64(at)
     __ablaRuntimeWasmRegion = ablaRuntimeLoadI64(at + 8)
+    __ablaRuntimeWasmRegionsSuspended = ablaRuntimeLoadI64(at + 16)
 }
 
 // --- linear-memory block allocator -----------------------------------------
@@ -1137,6 +1139,8 @@ var __ablaRuntimeWasmCollectionScratchBytes: int = 0
 var __ablaRuntimeWasmRootFrame: int = 0
 /// Holds the active guest allocation-region descriptor or zero outside one.
 var __ablaRuntimeWasmRegion: int = 0
+/// Counts the regions left by __ablaRuntimePlatformRegionSuspend: still open, so nothing collects (host.ab says why).
+var __ablaRuntimeWasmRegionsSuspended: int = 0
 
 /// Caps the number of freed region descriptors kept in the cache.
 val __ablaRuntimeWasmRegionCachedDescriptors: int = 64
@@ -1916,7 +1920,7 @@ trusted fun __ablaRuntimePlatformMemoryCollect(): int = __ablaRuntimeWasmMemoryC
 
 /// Marks the tracked heap now and leaves sweeping to explicit steps.
 trusted fun __ablaRuntimePlatformMemoryCollectLazily(): int {
-    if (__ablaRuntimeWasmLazySweepSupported() && __ablaRuntimeWasmRegion == 0) {
+    if (__ablaRuntimeWasmLazySweepSupported() && __ablaRuntimeWasmRegion == 0 && __ablaRuntimeWasmRegionsSuspended == 0) {
         __ablaRuntimeWasmLazyStarted = true
     }
     __ablaRuntimeWasmMemoryCollectMode(2)
@@ -1936,7 +1940,7 @@ trusted fun __ablaRuntimePlatformMemorySweepStep(entries: int): int {
 trusted fun __ablaRuntimeWasmMemoryCollectMode(mode: int): int {
     // Region pages are reclaimed as a unit and may hold references into the
     // tracked heap, so collection waits for the outermost region to end.
-    if (__ablaRuntimeWasmRegion != 0) return 0
+    if (__ablaRuntimeWasmRegion != 0 || __ablaRuntimeWasmRegionsSuspended != 0) return 0
     // The last collection's lazy sweep ends before this one reads the table.
     __ablaRuntimeWasmLazyFinish()
     __ablaRuntimeWasmCollections = __ablaRuntimeWasmCollections + 1
@@ -2065,7 +2069,7 @@ trusted fun __ablaRuntimeMemoryPressureLoop(): int = __ablaRuntimeMemoryPressure
 /// Collects at a safe point if guest allocation pressure exceeds the threshold and returns zero.
 trusted fun __ablaRuntimeMemoryPressure(): int {
     if (!__ablaRuntimeWasmCollectionEnabled ||
-        __ablaRuntimeWasmRegion != 0 ||
+        __ablaRuntimeWasmRegion != 0 || __ablaRuntimeWasmRegionsSuspended != 0 ||
         __ablaRuntimeWasmLiveBytes <
             __ablaRuntimeWasmCollectionThreshold) return 0
     // A lazy sweep under way: a step, and the next one within the window, until the collection's own threshold.
@@ -2166,13 +2170,17 @@ trusted fun __ablaRuntimePlatformRegionShrink(address: int, keep: int): bool = f
 /// Leaves the current allocation region until __ablaRuntimePlatformRegionResume (host.ab says why): 0 when none was active.
 trusted fun __ablaRuntimePlatformRegionSuspend(): int {
     val saved = __ablaRuntimeWasmRegion
+    if (saved != 0) __ablaRuntimeWasmRegionsSuspended = __ablaRuntimeWasmRegionsSuspended + 1
     __ablaRuntimeWasmRegion = 0
     saved
 }
 
 /// Re-enters the region __ablaRuntimePlatformRegionSuspend left.
 trusted fun __ablaRuntimePlatformRegionResume(saved: int): void {
-    if (saved != 0) __ablaRuntimeWasmRegion = saved
+    if (saved != 0) {
+        __ablaRuntimeWasmRegion = saved
+        __ablaRuntimeWasmRegionsSuspended = __ablaRuntimeWasmRegionsSuspended - 1
+    }
     return
 }
 
@@ -2330,8 +2338,7 @@ trusted fun __ablaRuntimePlatformAllocateOwned(requested: int, layout: int, owne
 trusted fun __ablaRuntimePlatformRegionLeaveFor(owner: int): int {
     val region = __ablaRuntimeWasmRegion
     if (region == 0 || ablaRuntimeLoadI64(owner - 8) == region) return 0
-    __ablaRuntimeWasmRegion = 0
-    region
+    __ablaRuntimePlatformRegionSuspend()
 }
 
 
