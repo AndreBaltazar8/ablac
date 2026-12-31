@@ -2960,7 +2960,7 @@ fun bootstrapTemporaryOwner(name: string, start: int): int {
 // of one output never read, replace or remove one another's. The files keep their names (`prog.o`, `prog.ll`): LLVM and
 // the linkers record the base name, and a build must give the same bytes whatever its directory is called. `lock` is held
 // on the directory's `.lock` file until the build ends, however it ends. `directory` is "" when none could be made.
-class BootstrapBuildScratch(val directory: string, val lock: FileLock)
+class BootstrapBuildScratch(val directory: string, val lock: FileLock, val owner: int = 0)
 
 // The file that says the directory's build is running: never one of the build's files (they all start with the output's name).
 val bootstrapScratchPrefix = ".abla-scratch-"
@@ -2993,16 +2993,17 @@ private fun bootstrapToolPath(path: string): string = if (path.startsWith("-")) 
 // Makes the directory. mkdir fails on one that exists, so no two builds share one, even two whose process ids are equal
 // (in different pid namespaces); the next number is tried then, or when a cleanup took it before its lock was held.
 trusted fun bootstrapOpenBuildScratch(outputPath: string): BootstrapBuildScratch {
+    val owner = linuxProcessId()
     var number = 0
     while (number < 1000) {
-        val directory = "$outputPath.tmp.${linuxProcessId()}.$number"
+        val directory = "$outputPath.tmp.$owner.$number"
         val made = linuxSyscall2(83, nativeCStringAddress(directory), 0o777)
         // Only "it exists" (-17) can end with another number.
         if (made != 0 && made != -17) return BootstrapBuildScratch("", FileLock(-1))
         if (made == 0) {
             val path = Path(directory).child(BOOTSTRAP_BUILD_SCRATCH_LOCK)
             val lock = path.fileLock()
-            if (lock.tryHold() && bootstrapLockIsPath(lock, path)) return BootstrapBuildScratch(directory, lock)
+            if (lock.tryHold() && bootstrapLockIsPath(lock, path)) return BootstrapBuildScratch(directory, lock, owner)
             lock.close()
         }
         number = number + 1
@@ -3028,8 +3029,34 @@ private fun bootstrapRemoveBuildScratch(directory: Path, lock: FileLock): void {
     return
 }
 
+// LLVM's file streams may call exit(1) on an I/O failure instead of
+// returning control to the build. Only the owner of the still-locked
+// scratch directory can clean up. A forked child must leave it alone.
+private noescape extern:"c" fun atexit(callback: int): i32
+private var bootstrapExitRegistered = false
+private var bootstrapExitScratch: BootstrapBuildScratch? = null
+private var bootstrapExitOutput = ""
+
+private trusted fun bootstrapBuildExit(): void {
+    val scratch = bootstrapExitScratch
+    if (scratch == null || scratch.owner != linuxProcessId()) return
+    val directory = Path(scratch.directory)
+    if (!bootstrapLockIsPath(scratch.lock, directory.child(BOOTSTRAP_BUILD_SCRATCH_LOCK))) return
+    // Linux statfs.f_bavail is the fifth 64-bit word. Check before
+    // releasing any space, and keep the original LLVM diagnostic.
+    val info = nativeByteBuffer(256)
+    val full = linuxSyscall2(137, nativeCStringAddress(scratch.directory), nativePointerAddress(info.address)) == 0 &&
+        info.loadI64(32) == 0
+    info.close()
+    if (full) linuxPrintStandardError("error[E_BUILD_IO]: the disk is full while building '$bootstrapExitOutput'. Free space or choose another output directory with -o.\n")
+    bootstrapRemoveBuildScratch(directory, scratch.lock)
+    bootstrapClearCompileOutputs()
+    return
+}
+
 // Removes this build's directory.
 fun bootstrapCloseBuildScratch(scratch: BootstrapBuildScratch): void {
+    if (bootstrapExitScratch?.directory == scratch.directory) bootstrapExitScratch = null
     if (scratch.directory != "") bootstrapRemoveBuildScratch(Path(scratch.directory), scratch.lock)
     return
 }
@@ -6297,6 +6324,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         bootstrapFloatBridgeProbe = enclosingFloatProbe
         bootstrapFloatBridgeAvailable = enclosingFloatAvailable
         return BootstrapNativeBuild(145, [], false, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+    if (!checkOnly && !linuxHostIsWindows() && !ablaHostIsMacOS()) {
+        if (!bootstrapExitRegistered) bootstrapExitRegistered = atexit(nativeFunctionAddress(bootstrapBuildExit)) == 0
+        bootstrapExitOutput = outputPath
+        bootstrapExitScratch = scratch
     }
     // (Not beside the collector: where both would apply, the collector's split is the one made.)
     bootstrapReleaseRuntimeLinkObject = ""
