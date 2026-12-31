@@ -59,6 +59,8 @@ cat "$work/record" >>"$work/counts"
 reject 'duplicate name' filter
 
 export profile_work=$work profile_bin=$work
-reject 'O1 fallback' "$dir/use-opt.sh" '-passes=default<O1>,globaldce' \
+reject 'O1 fallback' "$dir/use-opt.sh" -preserve-bc-uselistorder=false '-passes=default<O1>,globaldce' \
+    --discard-value-names test.preopt.bc -o test.prepartition.bc
+reject 'unexpected opt invocation' "$dir/use-opt.sh" '-passes=default<O1>,globaldce' \
     --discard-value-names test.preopt.bc -o test.prepartition.bc
 echo 'compiler profile: canonical text, weight threshold, malformed data, duplicate and fallback checks passed'
