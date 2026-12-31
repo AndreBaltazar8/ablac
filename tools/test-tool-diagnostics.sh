@@ -644,3 +644,18 @@ class Path(val name: string)
 fun main { Path("in").renameTo(Path("out")) }
 AB
 if grep -F '.moveTo' "$tmp/errors"; then exit 1; fi
+
+reject 1 <<'AB'
+import "abla/process/arguments"
+fun main { val name = processArgument(0) ?? "guest" }
+AB
+has 'Check `processArgumentCount()` first'
+accept <<'AB'
+import "abla/process/arguments"
+fun main { val name = if (processArgumentCount() == 0) "guest" else processArgument(0) }
+AB
+reject 1 <<'AB'
+fun processArgument(i: int): string = ""
+fun main { val name = processArgument(0) ?? "guest" }
+AB
+has 'Remove `??` and the fallback.'

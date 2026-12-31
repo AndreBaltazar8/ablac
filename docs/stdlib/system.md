@@ -814,7 +814,7 @@ fun main {
 | Function | Result |
 |---|---|
 | `processArguments()` | a fresh `array<string>` of user arguments in order, empty when none were supplied |
-| `processArgumentCount()`, `processArgument(i)` | the program's arguments, not counting the program itself |
+| `processArgumentCount()`, `processArgument(i)` | the program's arguments, not counting the program itself. At or past the count, `processArgument(i)` gives `""`, just like an explicitly empty argument. Check the count before applying a default |
 | `processExecutable()` | the program's path |
 | `processEnvironment(name)` | `string?`: `null` when unset (from `abla/process/environment`) |
 | `processEnvironmentOr(name, fallback)` | the value, or `fallback` |
