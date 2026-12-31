@@ -22,7 +22,9 @@
 # - `null` is a view of nothing: it can be stored in a class and returned, and
 #   a `var` assigned only `null` or new objects without references is still
 #   the function's own (one assigned a parameter, also inside another object,
-#   is a view of it).
+#   is a view of it);
+# - a `return` in a loop hands over a local built before the loop, which ends
+#   there (not one it names twice, nor from a lambda).
 set -euo pipefail
 
 compiler=${1:-build/ablac.bin}
@@ -88,5 +90,8 @@ rejected null-stored-refused 9 "ownership.borrow-escape:function.assigned" \
     "ownership.stored-reference-provenance:Holder" \
     "ownership.managed-return-borrow-contract:function.branch:nonfresh" \
     "ownership.borrow-escape:return" "ownership.borrow-store:append"
+runs loop-return "34 34"
+rejected loop-return-refused 6 "ownership.stored-reference-multiple:Two" "ownership.borrow-escape:lambda" \
+    "ownership.borrow-escape:function.around"
 
 echo "ownership precision: ok"

@@ -4474,21 +4474,39 @@ fun bootstrapLocalDeclarationBefore(
 }
 
 // A loop or lambda that encloses `call` but starts after `declared`: it can
-// run the call more than once with the same local.
+// run the call more than once with the same local. Without `loops`, a lambda only.
 fun bootstrapRepeatsBetween(
     expression: BootstrapExpression,
     declared: int,
-    call: BootstrapExpression
+    call: BootstrapExpression,
+    loops: bool = true
 ): bool {
-    val repeats = expression.kind == "while" || expression.kind == "do.while" ||
-        expression.kind == "for" || expression.kind == "lambda" ||
+    val repeats = loops && (expression.kind == "while" || expression.kind == "do.while" ||
+        expression.kind == "for") || expression.kind == "lambda" ||
         expression.kind == "lambda.move" || expression.kind == "lambda.generator"
     if (repeats && expression.begin > declared &&
         expression.begin <= call.begin && call.end <= expression.end) return true
     for (child in expression.children) {
-        if (bootstrapRepeatsBetween(child, declared, call)) return true
+        if (bootstrapRepeatsBetween(child, declared, call, loops)) return true
     }
     false
+}
+
+// The `return` under `expression` whose value `call` is part of, if one is.
+fun bootstrapReturnAround(expression: BootstrapExpression, call: BootstrapExpression): BootstrapExpression? {
+    for (child in expression.children) {
+        val inner = bootstrapReturnAround(child, call)
+        if (inner != null) return inner
+    }
+    if (expression.kind == "return" && expression.begin <= call.begin && call.end <= expression.end) expression else null
+}
+
+// Whether `call`, which names the local declared at `declared`, is part of the value of a `return` that runs at most once with it
+// and doesn't name it again after the call: leaving the function ends the loops around it, and what they do with it next never runs.
+fun bootstrapReturnsOnceWith(body: BootstrapExpression, declared: int, call: BootstrapExpression, name: string): bool {
+    val leaving = bootstrapReturnAround(body, call) ?? return false
+    leaving.begin > declared && !bootstrapRepeatsBetween(body, declared, leaving, false) &&
+        !bootstrapRepeatsBetween(leaving, declared, call) && bootstrapNameReferences(leaving, name, call.end) == 0
 }
 
 fun bootstrapExpressionContainsDeferredControl(
@@ -17767,7 +17785,7 @@ class BootstrapAnalyzer(
     // A fresh `val` passed to a constructor moves into it when the body never
     // reads it again: it appears once among the arguments, nothing refers to
     // it after the call, and no loop or lambda between its declaration and
-    // the call could run the call again. `val x = M("x"); Pair(x, y)` then
+    // the call could run the call again, or the call is what a `return` gives. `val x = M("x"); Pair(x, y)` then
     // stores fresh objects instead of borrowing two locals. A `var` does too
     // when every value assigned to it is new and refers to nothing else.
     fun localMovesInto(
@@ -17785,14 +17803,14 @@ class BootstrapAnalyzer(
             (kind != "val" || this.visibleBorrowSource(name) != "managed.fresh")) return false
         if (kind == "var" && !this.assignsOnlySelfContained(this.currentBody, name)) return false
         if (bootstrapNameReferences(call, name, 0) != 1) return false
-        if (bootstrapNameReferences(this.currentBody, name, call.end) > 0) {
-            return false
-        }
         val declared = bootstrapLocalDeclarationBefore(
             this.currentBody, name, call.begin
         )
-        declared >= 0 && (kind == "val" || this.varStartsSelfContained(this.currentBody, name, declared)) &&
-            !bootstrapRepeatsBetween(this.currentBody, declared, call)
+        if (declared < 0) return false
+        if ((bootstrapNameReferences(this.currentBody, name, call.end) > 0 ||
+            bootstrapRepeatsBetween(this.currentBody, declared, call)) &&
+            !bootstrapReturnsOnceWith(this.currentBody, declared, call, name)) return false
+        kind == "val" || this.varStartsSelfContained(this.currentBody, name, declared)
     }
 
     fun constructorStoredBorrowSource(
