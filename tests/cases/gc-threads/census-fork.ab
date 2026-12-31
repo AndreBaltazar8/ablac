@@ -1,0 +1,70 @@
+// memoryCensus() in a forked child: the parent's other thread, making an instance at the fork, is gone, and its instance never
+// got a class word. The census leaves fields out until a collection has freed such instances.
+import "abla/io"
+import "abla/memory"
+import "abla/unsafe/memory/raw"
+import "abla/runtime/scalar"
+
+noescape extern:"c" fun fork(): i32
+noescape extern:"c" fun waitpid(pid: i32, status: i64*, options: i32): i32
+noescape extern:"c" fun alarm(seconds: i32): i32
+noescape extern:"c" fun _exit(status: int): void
+
+class Node(val next: any, val a: int, val text: string)
+
+@noinline
+fun make(i: int): Node = Node(null, i, "x")
+
+trusted fun stopWord(): int = nativeStaticAllocate(8)
+
+trusted fun churn(): int {
+    val stop = stopWord()
+    var sum = 0
+    var i = 0
+    while (ablaRuntimeAtomicLoadI64(stop) == 0) {
+        sum += make(i).a & 7
+        i += 1
+    }
+    sum
+}
+
+fun tags(): int {
+    var total = 0
+    for (tag in memoryCensus().fieldTags) total += tag
+    total
+}
+
+fun child(): int {
+    val kept = make(3)
+    if (tags() != 0) return 1
+    // A child's first collection only repairs what it inherited. One forked while the heap was locked never collects.
+    memoryCollect()
+    memoryCollect()
+    tags()
+    if (kept.a == 3) 0 else 2
+}
+
+trusted fun main: int {
+    val status = nativeStaticAllocate(8)
+    val worker = thread { churn() }
+    var failures = 0
+    for (i in 0 until 300) {
+        val process = fork()
+        if (process == 0) {
+            alarm(20)
+            _exit(child())
+        }
+        if (process < 0) return 4
+        ablaRuntimeStoreI64(status, 0)
+        val waited = waitpid(process, nativePointerFromAddress(status), 0)
+        val code = ablaRuntimeLoadI64(status) & 4294967295
+        if (waited != process || code != 0) {
+            failures += 1
+            println("child $i: waited $waited status $code")
+        }
+    }
+    ablaRuntimeAtomicStoreI64(stopWord(), 1)
+    await worker
+    println("failures $failures")
+    if (failures == 0) 42 else 1
+}

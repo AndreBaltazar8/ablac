@@ -800,6 +800,7 @@ trusted fun __ablaRuntimeHostForkRepair(): void {
     // other thread runs.
     if (mutexWord != 0) ablaRuntimeAtomicStoreI64(mutexWord, 0)
     if (!held) __ablaRuntimeHostActiveThreads = 0
+    __ablaRuntimeHostCensusFrom = __ablaRuntimeHostCollections + 1
     __ablaRuntimeHostStwForkReset()
     return
 }
@@ -3873,10 +3874,49 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
 // taking a census adds nothing to what it counts.
 var __ablaRuntimeHostCensus: int = 0
 
-/// Collects a snapshot of allocation counts, payload sizes and overhead by layout.
+/// How many collections must have run before a census reads objects' contents. A forked child inherits objects that threads which
+/// no longer exist were still making, without even a class word: its first collection frees them.
+var __ablaRuntimeHostCensusFrom: int = 0
+
+/// Stops the other threads for a census as a collection does, with the same results as __ablaRuntimeHostStwStop. When another thread
+/// is stopping them it parks for that one and tries again, and it waits out the pause after an abandoned stop. Gives up (0) when a
+/// thread doesn't stop, or after a second of this.
+private @noinline trusted fun __ablaRuntimeHostCensusStop(): int {
+    if (!__ablaRuntimePlatformThreadsEnabled()) return 2
+    val me = __ablaRuntimeHostStwRecord()
+    if (me == 0) return 0
+    val stw = __ablaRuntimeHostStwAddress()
+    val limit = __ablaRuntimeHostStwMilliseconds() + 1000
+    while (__ablaRuntimeHostStwMilliseconds() < limit) {
+        if ((ablaRuntimeAtomicLoadI64(stw) & 1) == 0 && __ablaRuntimeHostStwMilliseconds() < ablaRuntimeLoadI64(stw + 128)) {
+            __ablaRuntimeHostStwSleep()
+        } else {
+            ablaRuntimeStoreI64(me + 48, 0)
+            val stopped = __ablaRuntimeHostStwStop()
+            // Parked for another thread's stop (+48), it has not tried its own yet.
+            if (stopped != 0 || ablaRuntimeLoadI64(me + 48) == 0) return stopped
+        }
+    }
+    0
+}
+
+/// Collects a snapshot of allocation counts, payload sizes and overhead by layout. Instances' fields are read only while no other
+/// thread runs (one could be between an allocation and its first store); otherwise the field tags stay zero.
 trusted fun __ablaRuntimePlatformMemoryCensusTake(): void {
+    __ablaRuntimeHostCensusPrepare()
+    val stopped = __ablaRuntimeHostCensusStop()
     val mutex = __ablaRuntimeHostHeapLock()
     if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkEnabled) __ablaRuntimeHostCacheSealAll()
+    __ablaRuntimeHostLazyFinish()
+    __ablaRuntimeHostCensusWalk(stopped != 0 && __ablaRuntimeHostCollections >= __ablaRuntimeHostCensusFrom)
+    __ablaRuntimeHostHeapUnlock(mutex)
+    if (stopped == 1) __ablaRuntimeHostStwRelease(true)
+}
+
+/// What a census does before it stops the other threads: a forked child's repairs (the lock's), the end of a lazy sweep, which gives
+/// the threshold back what it frees (a stop would restore the older one), and the census's own memory.
+private trusted fun __ablaRuntimeHostCensusPrepare(): void {
+    val mutex = __ablaRuntimeHostHeapLock()
     __ablaRuntimeHostLazyFinish()
     if (__ablaRuntimeHostCensus == 0) {
         __ablaRuntimeHostCensus = ablaRuntimePointerAddress(
@@ -3884,6 +3924,11 @@ trusted fun __ablaRuntimePlatformMemoryCensusTake(): void {
         )
         if (__ablaRuntimeHostCensus == 0) __ablaRuntimeHostOutOfMemoryLocked()
     }
+    __ablaRuntimeHostHeapUnlock(mutex)
+}
+
+/// Counts the registry's allocations, under the heap lock; `contents`: instances' fields too.
+private trusted fun __ablaRuntimeHostCensusWalk(contents: bool): void {
     __ablaRuntimeMemoryCensusClear(__ablaRuntimeHostCensus)
     var slot = 0
     while (slot < __ablaRuntimeHostRegistrySlots) {
@@ -3892,7 +3937,7 @@ trusted fun __ablaRuntimePlatformMemoryCensusTake(): void {
             // Each allocation's header, and its registry slot.
             val width = __ablaRuntimeHostEntryWidth(entry)
             val payload = entry & -16
-            __ablaRuntimeMemoryCensusCount(__ablaRuntimeHostCensus, payload,
+            __ablaRuntimeMemoryCensusCount(__ablaRuntimeHostCensus, if (contents) payload else 0,
                 ablaRuntimeLoadI64(payload - 16), ablaRuntimeLoadI64(payload - 8) & 63, width + 8)
         }
         slot = slot + 1
@@ -3902,7 +3947,6 @@ trusted fun __ablaRuntimePlatformMemoryCensusTake(): void {
         __ablaRuntimeHostCensus,
         (__ablaRuntimeHostRegistryCapacity - __ablaRuntimeHostRegistrySlots) * 8
     )
-    __ablaRuntimeHostHeapUnlock(mutex)
 }
 
 /// Returns an indexed census word, zero before a census, or traps for an invalid index.

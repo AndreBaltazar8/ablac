@@ -398,7 +398,11 @@ the instances' declared fields by the tag of the value each holds; and what
 the allocations cost past their payloads (their headers, and on Wasm the
 allocator's block headers and size-class rounding). It walks the heap once
 and collects nothing, so call `memoryCollect()` first to count only what is
-reachable.
+reachable. Other threads are stopped for the walk, as for a collection. If one
+doesn't stop in time (a long loop without a safe point), the counts and bytes
+are still right but `fieldTags` is all zeros, since that thread may be filling an
+object. A forked child of a program with threads also gets zeros there until its
+first collection.
 
 Collection has two modes:
 

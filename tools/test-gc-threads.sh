@@ -6,6 +6,9 @@
 # collects twenty times: none may be abandoned. `waiting` does the same with a thread waiting on the runtime's own
 # condition (a transaction's retry) and `lock-wait` with one waiting for a Mutex another holds; both used to count as running.
 # `regions` has threads that are mostly in short regions: collections wait for them instead of giving up.
+# `census` counts the heap (memoryCensus) while other threads make objects, take censuses, sleep and loop; it also runs on one
+# CPU, where a thread is most often interrupted between an object's allocation and its first store. `census-fork` does it in
+# forked children (Linux).
 # `manual-bare` is a manual program with threads and no growth call.
 set -euo pipefail
 
@@ -24,12 +27,12 @@ limited() {
 
 fail() { echo "gc threads: $*" >&2; exit 1; }
 
-for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait hammer echo regions; do
+for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait hammer echo census regions; do
     "$compiler" build "tests/cases/gc-threads/$name.ab" -o "$output_directory/$name" --fast --no-cache \
         || fail "$name did not build"
 done
 
-for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait hammer echo; do
+for name in churn hold stale-claim manual manual-bare blocked waiting lock-wait hammer echo census; do
     # echo raced one run in two before the fix: run it several times.
     repeat=1; [[ $name == echo ]] && repeat=6
     for mode in "ABLA_GC_GROWTH=1048576" "ABLA_GC_STRESS=1"; do
@@ -57,4 +60,14 @@ for growth in "" 1048576; do
     done
     [[ $status -eq 42 ]] || { cat "$output_directory/regions.out" >&2; fail "regions with growth '${growth:-default}': status $status"; }
 done
+if [[ $(uname -s) == Linux ]]; then
+    "$compiler" build tests/cases/gc-threads/census-fork.ab -o "$output_directory/census-fork" --fast --no-cache \
+        || fail "census-fork did not build"
+    cpu=$(awk '/^Cpus_allowed_list:/ { split($2, part, /[-,]/); print part[1] }' /proc/self/status)
+    for name in census census census-fork; do
+        status=0
+        limited taskset -c "$cpu" "$output_directory/$name" > "$output_directory/$name.out" 2>&1 < /dev/null || status=$?
+        [[ $status -eq 42 ]] || { cat "$output_directory/$name.out" >&2; fail "$name on one CPU: status $status"; }
+    done
+fi
 echo "gc threads: threads stop at safe points for a collection, a held thread's roots survive it, under growth and stress"

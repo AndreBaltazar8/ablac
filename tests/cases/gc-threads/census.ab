@@ -1,0 +1,65 @@
+// memoryCensus() while other threads run: it reads instances' fields, so the threads that make instances are stopped for it
+// as for a collection. Without the stop it read an instance that had no class word yet, and crashed.
+import "abla/io"
+import "abla/memory"
+import "abla/process/time"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+class Node(val next: any, val a: int, val text: string)
+
+@noinline
+fun make(i: int): Node = Node(null, i, "x")
+
+trusted fun stopWord(): int = nativeStaticAllocate(8)
+
+// Makes instances until main says stop; true when each held what it was given.
+trusted fun churn(): bool {
+    val stop = stopWord()
+    var right = true
+    var i = 0
+    while (ablaRuntimeAtomicLoadI64(stop) == 0) {
+        if (make(i).a != i) right = false
+        i += 1
+    }
+    right
+}
+
+trusted fun stopChurn(): void = ablaRuntimeAtomicStoreI64(stopWord(), 1)
+
+// Censuses that read fields: every instance has a class word, and main keeps a Node, so a full census counts tags.
+fun full(count: int): int {
+    var read = 0
+    for (i in 0 until count) {
+        var tags = 0
+        for (tag in memoryCensus().fieldTags) tags += tag
+        if (tags > 0) read += 1
+    }
+    read
+}
+
+fun sleeper(): int {
+    sleep(1500)
+    7
+}
+
+fun main: int {
+    val kept = make(5)
+    val churning = thread { churn() }
+    val counting = thread { full(300) }
+    val own = full(300)
+    val other = await counting
+    stopChurn()
+    val right = await churning
+    // A thread blocked in the system counts as stopped.
+    val blocked = thread { sleeper() }
+    sleep(100)
+    val abandoned = memoryHeapStat(8)
+    val before = memoryHeapStat(7)
+    val asleep = full(20)
+    val quiet = memoryHeapStat(8) == abandoned && memoryHeapStat(7) >= before + 20
+    val slept = await blocked
+    println("own=$own other=$other right=$right asleep=$asleep quiet=$quiet")
+    // On a loaded machine a stop can be given up; most are not.
+    if (own >= 200 && other >= 200 && right && asleep == 20 && quiet && slept == 7 && kept.a == 5) 42 else 1
+}
