@@ -424,12 +424,6 @@ first; owner, times, ACLs, extended attributes, hard links and holes are not kep
 destination is the source or inside it, the source is inside the destination, or a file is copied onto itself (or a hard link to it), when the tree is more than 256 directories
 deep, for a pipe, device or socket, and on macOS and Windows for a link unless `followLinks` is set.
 
-A `FileWatch` made by `watchFile` compares each file's modification time, size, inode and
-change time from one stat, so a rewrite inside one clock tick is still seen when it changes
-the size or swaps in a new file, as `writeTextAtomic` does. The modification time alone can
-repeat there: kernels before 6.13 stamp a file nobody has read yet from a clock that ticks every few
-milliseconds.
-
 Both `writeTextAtomic` and `writeTextAtomicResult` create missing parent
 directories. Each call replaces one file. If you save a JSON report, then
 a CSV report, a failure writing the CSV leaves the new JSON in place.
@@ -502,6 +496,37 @@ fun main {
 // no space left on device
 // OS error 12345
 // true
+```
+
+### Checking for file changes
+
+`watchFile` and `watchFiles` record file metadata. Calling `changed()` checks
+against that snapshot without waiting or resetting it. Call `refresh()` to
+start comparing against the current files. A write of the same text can
+still count as a change. Compare the bytes yourself if that matters.
+
+On Linux the watch checks modification time, size, inode and change time.
+Even within one clock tick it can detect a change of size or a replacement
+by `writeTextAtomic`. Modification time alone can repeat within a few milliseconds.
+
+```abla
+import "abla/io"
+import "abla/fs"
+
+fun main {
+    val file = path("watch-example.txt")
+    if (file.exists()) return
+    val watch = watchFile(file)
+    if (!file.writeTextAtomic("on")) return
+    println(watch.changed())
+    println(watch.changed())
+    watch.refresh()
+    println(watch.changed())
+}
+// output:
+// true
+// true
+// false
 ```
 
 ### Copy binary data
