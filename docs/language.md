@@ -736,6 +736,26 @@ A `Map()` with no type takes one from where it goes (`val m: Map<string, int> = 
 anything types it is `map.untyped` (write `Map<string, int>()`), other key types are
 `map.key-type`, and a constructor type that isn't `Map<K, V>` is `map.type`.
 
+For objects with mutable fields, `entries()` would give each object a second
+owner. Read the values one at a time instead.
+
+```abla
+import "abla/io"
+
+class Counter(var hits: int)
+
+fun main {
+    val counts = Map<string, Counter>()
+    counts.set("home", Counter(3))
+    for (page in counts.keys()) {
+        val counter = counts.get(page) ?? continue
+        println("$page ${counter.hits}")
+    }
+}
+// output:
+// home 3
+```
+
 ### Nullable types
 
 `T?` holds a `T` or `null`. A nullable value can't be used as a `T` until

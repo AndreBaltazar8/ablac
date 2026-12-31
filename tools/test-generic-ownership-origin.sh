@@ -79,4 +79,11 @@ build valid
 status=0
 (cd "$out" && ./program) || status=$?
 [[ $status -eq 42 ]] || fail "valid program returned $status"
-echo 'generic ownership: caller first, helper note, shared source order, nested/cyclic origins, other errors unchanged'
+
+build entries
+[[ $build_status -ne 0 ]] || fail 'entries copied mutable values'
+grep -Fq 'error[E_SEMANTIC]: `entries()`' "$out/entries.err" || fail 'entries: missing caller sentence'
+grep -Fq 'Loop over `keys()` and read each value with `get`' "$out/entries.err" || fail 'entries: missing fix'
+grep -Fq 'entries.ab:8:5' "$out/entries.err" || fail 'entries: not at the call'
+grep -Fq 'detail: ownership.borrow-store:append' "$out/entries.err" || fail 'entries: changed detail'
+echo 'generic ownership: caller first, helper note, shared source order, nested/cyclic origins, map entries and other errors unchanged'
