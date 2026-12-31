@@ -1800,7 +1800,7 @@ interfaces and conformances.
 #### Sealed interfaces and `is`
 
 A `sealed interface` is a sum type. Every class conforming to it, and every
-interface extending it, is declared in its own module
+interface extending it, is declared in the same file as the sealed interface
 (`interface.sealed-foreign` otherwise), so its classes are all known. A
 `when` over an interface value tests the class with `is`, and in an arm with
 one `is`, a subject that is a local or parameter (not a `var`) has the type

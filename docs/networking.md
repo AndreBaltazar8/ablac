@@ -1008,8 +1008,9 @@ while (!server.shutdownRequested()) {
     while (index < events.size) {
         val event = events[index]
         if (event.isRequest()) {
-            if (tokenValid(event.query("at"))) server.accept(event.id)
-            else server.reject(event.id, 401, "auth failed")
+            if (tokenValid(event.query("at"))) {
+                if (server.accept(event.id)) registerGuest(event.id)
+            } else server.reject(event.id, 401, "auth failed")
         } else if (event.isMessage()) handleInput(event.id, event.payload)
         else if (event.isClose()) removePlayer(event.id)
         else if (event.isHttp()) server.respond(event.id, httpJson(stats()))
@@ -1025,6 +1026,14 @@ For one chat room, handle a text event with `server.broadcast(event.payload)`
 inside `if (event.isMessage() && !event.binary)`. This queues the text for
 every open peer, including the sender. Call `server.flush()` after the batch.
 Use `broadcastEncoded` only with an already framed message.
+
+The admission policy determines when to register a guest.
+Plain HTTP requests use `http` under either policy.
+
+| `manualAdmission` | First event | When to register | Later events |
+| --- | --- | --- | --- |
+| `false` (default) | `open` | In the `open` branch | Zero or more `message` events, then `close` |
+| `true` | `request` | When `accept(id)` returns true. No `open` follows. | Zero or more `message` events, then `close` |
 
 Manual admission keeps an upgrade pending until `accept` or `reject`, which
 may happen on a later step after asynchronous verification. Each id that was
