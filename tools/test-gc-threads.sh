@@ -67,7 +67,7 @@ for mode in release fast; do
     flags=(); [[ $mode == fast ]] && flags=(--fast)
     "$compiler" build tests/cases/gc-threads/region-pages.ab -o "$output_directory/region-pages-$mode" --stdlib-internals --no-cache \
         ${flags[@]+"${flags[@]}"} 2> "$output_directory/region-pages-$mode.log" || { cat "$output_directory/region-pages-$mode.log" >&2; fail "region-pages did not build"; }
-    for case in "churn 1" "churn 4" "limit 1" "limit 4" "limit 16" "race 3" "fork 4" "ends 4" "leave 1"; do
+    for case in "churn 1" "churn 4" "limit 1" "limit 4" "limit 16" "race 3" "fork 4" "ends 4" "leave 1" "window 1" "churn 2"; do
         # Children of a fork go on only where the kernel says that they are one.
         [[ $case == fork* && $(uname -s) != Linux ]] && continue
         for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do
