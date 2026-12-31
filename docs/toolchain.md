@@ -392,13 +392,17 @@ optimization and code generation about 14% less work for a run time within a per
 or two; `ABLA_FAST_INLINE_THRESHOLD=<n>` sets it.
 
 A large development module (a WebAssembly module, or an executable's object on
-macOS) is optimized whole and then generated as 8 units by child compilers at once,
+Linux or macOS) is optimized whole and then generated as 8 units by child compilers at once,
 whose objects are combined into the build's one file (a WebAssembly object, or an
 archive of the units that the link loads whole); release builds are always one
 whole-module object. `ABLA_CODEGEN_UNITS=<n>` sets the number of units (1 turns
 units off), `ABLA_CODEGEN_JOBS=<n>` how many children run at once (default: the
 cores), `ABLA_CODEGEN_UNITS_MINIMUM=<n>` the fewest IR instructions a module is cut
-at (default 150,000), and `ABLA_CODEGEN_UNITS_TRACE=1` prints the cut. A unit's
+at (default 150,000), and `ABLA_CODEGEN_UNITS_TRACE=1` prints the cut.
+On x86-64 Linux, a native `--fast` executable with 80,000 to 149,999 IR instructions
+uses four units by default when at least two workers can run with one CPU to spare.
+Setting the unit count or minimum explicitly disables this automatic choice.
+A unit's
 object is kept in the code generation cache (`<cache directory>/codegen`) under a
 key of the unit's code, so a unit no edit changed isn't generated again, by any
 build: nothing there can be stale, so `--no-cache` leaves it on;

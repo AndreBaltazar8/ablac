@@ -198,12 +198,15 @@ edit to one function generates its file's units again (and the data's when a
 constant changed), not the rest: its line numbers are part of its code, so the
 functions after it in its file change too, but no other file's.
 
-The number of units is fixed (8 of functions beside the data's;
-`ABLA_CODEGEN_UNITS`, 1 turns units off), not taken from the machine, so the
-plan, and so the object, is the same everywhere; how many children run at once
-is the machine's (`ABLA_CODEGEN_JOBS`, else the cores, at most one a unit). A module under 150,000 instructions
-(`ABLA_CODEGEN_UNITS_MINIMUM`) is one object: a child costs more to start than
-its share of a small module's code generation. Units run only in the compiler's
+By default a module of at least 150,000 instructions uses eight code units
+plus the data unit. On x86-64 Linux, native `--fast` executables in the range
+80,000–149,999 use four code units if the CPU, memory and job limits allow
+at least two workers while leaving one CPU free. Otherwise they use one object.
+These layouts have distinct cache keys. Within a layout, changing the number
+of workers leaves the object bytes unchanged. `ABLA_CODEGEN_JOBS` limits
+concurrency. An explicit `ABLA_CODEGEN_UNITS` or `ABLA_CODEGEN_UNITS_MINIMUM`
+overrides the automatic four-unit choice. One unit disables splitting.
+Units run only in the compiler's
 own driver, whose image is the child; a program that embeds the toolchain
 writes one object. `ABLA_CODEGEN_UNITS_TRACE=1` prints the cut on standard
 error.

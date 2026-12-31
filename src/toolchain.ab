@@ -1974,7 +1974,8 @@ trusted fun bootstrapEmitHeldNativeObject(
     objectPath: string,
     unitsAllowed: bool,
     places: BootstrapCodegenUnitPlaces,
-    direct: bool
+    direct: bool,
+    mediumJobs: int
 ): int {
     val nullPointer = nativeNullPointer()
     var status = if (pointerIsNull(bootstrapLlvmHeldModule)) 165 else 0
@@ -2012,14 +2013,18 @@ trusted fun bootstrapEmitHeldNativeObject(
     // `--fast --backtrace`: the table, before the module is cut into units.
     if (status == 0) bootstrapLlvmDefineBacktraceTable(module, bootstrapLlvmHeldContext)
     // A large module is generated as units, by child compilers at once.
-    val units = status == 0 && unitsAllowed && bootstrapCodegenUnitsFor(module)
+    val size = if (status == 0 && unitsAllowed && bootstrapCodegenUnitsInCompiler &&
+        bootstrapCodegenUnitCount() > 1) bootstrapCodegenModuleSize(module) else -1
+    val large = size >= bootstrapCodegenUnitMinimum()
+    val medium = !large && mediumJobs > 1 && size >= BOOTSTRAP_MEDIUM_MINIMUM
+    val units = large || medium
     if (units) {
         var noReport: BootstrapCtFailure? = null
-        val counts = bootstrapWriteCodegenUnits(module, objectPath, false, noReport)
+        val counts = bootstrapWriteCodegenUnits(module, objectPath, false, noReport, 0, medium)
         bootstrapDisposeHeldModule()
         status = if (counts.size == 0) 145 else bootstrapRunCodegenUnits(
             if (ablaHostIsMacOS()) "native" else "native-elf",
-            nativeCString(triple), objectPath, places, counts
+            nativeCString(triple), objectPath, places, counts, if (medium) mediumJobs else 0
         )
     }
     // Unit workers have their own contexts. For a single Linux object we can
@@ -6581,8 +6586,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // A held object and the text fallback can have different section layouts.
     // Unit count/threshold also select one object versus an archive and its
     // layout, so changing either must not reuse the other configuration.
+    val mediumJobs = if (nativeUnits && target.name == "x86_64-linux" &&
+        bootstrapHostTargetName() == target.name) bootstrapMediumJobs() else 1
+    val mediumKey = if (mediumJobs > 1) "-medium4" else ""
     val unitMode = if (nativeUnits || inProcessCodegen)
-        "-units${bootstrapCodegenUnitCount()}-min${bootstrapCodegenUnitMinimum()}" else "-single"
+        "-units${bootstrapCodegenUnitCount()}-min${bootstrapCodegenUnitMinimum()}$mediumKey" else "-single"
     val nativeMode = if (balancedHeldCandidate) "-held-o1-single-v1" else if (nativeHeld) {
         "-held$unitMode"
     } else if (compilerBitcodeCandidate) "-release-bitcode" else ""
@@ -7105,7 +7113,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                             target.objectFormat == "elf" && (moduleState.watchPrepares ||
                                 (nativeUnits && target.name.endsWith("-linux"))) &&
                             !bootstrapLlvmDebugInfo && !bootstrapLlvmBacktrace &&
-                            !bootstrapLlvmCoverageRequested && !bootstrapLlvmValgrind
+                            !bootstrapLlvmCoverageRequested && !bootstrapLlvmValgrind, mediumJobs
                         )
                 } else if (bitcodeHandoff) {
                     // (The tools cannot count the panic writer's uses: without it.)

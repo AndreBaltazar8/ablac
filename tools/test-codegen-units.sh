@@ -24,6 +24,64 @@ units() { ABLA_CODEGEN_UNITS=8 ABLA_CODEGEN_UNITS_MINIMUM=0 ABLA_CODEGEN_UNITS_T
 # A program's defined external symbols, without the names units give locals.
 symbols() { llvm-nm -g --defined-only "$1" | awk '{print $NF}' | grep -v '__abla_unit\.' | sort; }
 
+# A native HTTP handler with a typed JSON body falls between 80k and
+# 150k IR instructions. Check the single-object and four-unit cache keys
+# against each other, and compare fresh outputs at two worker counts.
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+    (
+        unset ABLA_CODEGEN_UNITS ABLA_CODEGEN_UNITS_MINIMUM
+        export ABLA_CODEGEN_UNITS_TRACE=1
+        cd "$output_directory"
+        compiler_path=$compiler
+        [[ $compiler == /* ]] || compiler_path="$project_root/$compiler"
+        cat > medium.ab <<'AB'
+import "abla/json/records"
+import "abla/result"
+import "abla/http"
+import "abla/http/event"
+import "abla/io"
+import "abla/net"
+
+class Reply(val method: string)
+fun answer(request: HttpRequest): HttpResponse =
+    if (jsonDecodeAs<Reply>(request.body) is Err) httpText("bad", 400) else httpJson(jsonEncodeAs(Reply(request.method)).unwrap())
+
+fun main: int {
+    val router = httpRouter()
+    router.get("/", answer)
+    val server = httpEventServer(router, ipv4Loopback(0))
+    if (server.listenError() != 0) return 1
+    server.stop()
+    println(answer(HttpRequest("GET", "/", "", [], "{\"method\":\"GET\"}", [], [])).body)
+    0
+}
+AB
+        medium_build() {
+            local name=$1
+            shift
+            "$compiler_path" build --fast medium.ab --cache-dir medium-cache -o "$name" "$@" 2>"$name.log" ||
+                { cat "$name.log" >&2; fail "medium $name"; }
+            local got
+            got=$(./"$name") || fail "medium $name exit"
+            [[ $got == '{"method":"GET"}' ]] || fail "medium $name result"
+        }
+        ABLA_CODEGEN_JOBS=1 medium_build single
+        if grep -q 'units and the data' single.log; then fail "medium with one job split"; fi
+        if (( $(nproc) >= 3 && ${ABLA_NATIVE_JOBS:-2} >= 2 && ${ABLA_CODEGEN_JOBS:-2} >= 2 )) &&
+            awk '/^MemAvailable:/{ok=$2>=262144} END{exit !ok}' /proc/meminfo; then
+            ABLA_CODEGEN_JOBS=2 medium_build two
+            grep -q '4 units and the data, .* 2 at once' two.log || fail "medium reused single or missed split"
+            ABLA_NATIVE_JOBS=1 medium_build again-single --no-cache
+            cmp single again-single || fail "medium single changed"
+            medium_build parallel-fresh --no-cache
+            grep -q '4 units and the data' parallel-fresh.log || fail "medium fresh did not split"
+            cmp two parallel-fresh || fail "medium changed with worker count"
+            medium_build debug --no-cache -g
+            grep -q '4 units and the data' debug.log || fail "medium debug did not split"
+        fi
+    )
+fi
+
 # Native units use the module held in process for Linux and Mach-O executables.
 native_cases=()
 if [[ $(uname) == Darwin || $(uname) == Linux ]]; then

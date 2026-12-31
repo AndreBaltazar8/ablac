@@ -22,10 +22,9 @@
 // any program. Nothing in the cache can be stale: a key names the whole input
 // of the code generator.
 //
-// The number of units is fixed (BOOTSTRAP_CODEGEN_UNITS, or ABLA_CODEGEN_UNITS;
-// 1 turns units off), not taken from the machine: the plan, and so the object,
-// is the same on every machine. How many children run at once is the
-// machine's: ABLA_CODEGEN_JOBS, else the cores, at most one a unit.
+// A split has a fixed number of units independent of the worker count.
+// Medium Linux builds can switch between one object and four units. That
+// distinction enters the build cache key. ABLA_CODEGEN_UNITS=1 disables units.
 
 import "abla/sys/linux"
 import "ct_failure.ab"
@@ -129,8 +128,34 @@ fun bootstrapCodegenUnitCount(): int {
 fun bootstrapCodegenUnitMinimum(): int =
     bootstrapCodegenEnvironmentCount("ABLA_CODEGEN_UNITS_MINIMUM", BOOTSTRAP_CODEGEN_UNITS_MINIMUM)
 
-/** The machine's cores (`sysctl hw.ncpu` on macOS, `nproc` elsewhere), at least 1. */
+/** The CPUs this process may run on (sched_getaffinity), at least 1. */
+trusted fun bootstrapLinuxAffinityCpus(): int {
+    val mask = nativeByteBuffer(128)
+    var index = 0
+    while (index < 128) {
+        mask.store(index, 0)
+        index = index + 1
+    }
+    val written = linuxSyscall3(204, 0, 128, nativePointerAddress(mask.address))
+    var cpus = 0
+    if (written > 0) {
+        index = 0
+        while (index < written && index < 128) {
+            var bits = mask.load(index)
+            while (bits != 0) {
+                cpus = cpus + bitAnd(bits, 1)
+                bits = bitShiftRightUnsigned(bits, 1)
+            }
+            index = index + 1
+        }
+    }
+    mask.close()
+    if (cpus < 1) 1 else cpus
+}
+
+/** The process's CPU allowance. Avoid launching nproc on the Linux build-cache path. */
 fun bootstrapCodegenHostCores(): int {
+    if (!ablaHostIsMacOS() && !linuxHostIsWindows()) return bootstrapLinuxAffinityCpus()
     val command = if (ablaHostIsMacOS()) {
         val sysctl = linuxCommand("sysctl")
         sysctl.argument("-n")
@@ -152,6 +177,44 @@ fun bootstrapCodegenJobs(units: int): int {
     if (jobs < 1) jobs = bootstrapCodegenHostCores()
     if (jobs > units) jobs = units
     if (jobs < 1) 1 else jobs
+}
+
+// Keep the same memory headroom for a development build as for run.
+fun bootstrapCodegenMemoryJobs(jobs: int): int {
+    for (line in Path("/proc/meminfo").readText().split("\n")) {
+        if (line.startsWith("MemAvailable:")) {
+            for (word in line.split(" ")) {
+                val kb = bootstrapCodegenDigits(word)
+                if (kb >= 0) {
+                    if (kb < 262144) return 1
+                    if (kb < 524288 && jobs > 2) return 2
+                    return jobs
+                }
+            }
+        }
+    }
+    1
+}
+
+// In the band below the normal split threshold, four code units plus data
+// pay for themselves only with parallel workers. Keep a core for the rest
+// of the system. Explicit partition settings keep their previous meaning.
+val BOOTSTRAP_MEDIUM_MINIMUM = 80000
+val BOOTSTRAP_MEDIUM_UNITS = 4
+
+fun bootstrapMediumJobs(): int {
+    if (!bootstrapCodegenUnitsInCompiler || linuxEnvironment("ABLA_CODEGEN_UNITS_MINIMUM").found ||
+        linuxEnvironment("ABLA_CODEGEN_UNITS").found) return 1
+    var jobs = BOOTSTRAP_MEDIUM_UNITS
+    for (name in ["ABLA_CODEGEN_JOBS", "ABLA_NATIVE_JOBS"]) {
+        val limit = bootstrapCodegenEnvironmentCount(name, 0)
+        if (limit == 1) return 1
+        if (limit > 1 && limit < jobs) jobs = limit
+    }
+    val cores = bootstrapCodegenHostCores()
+    if (cores <= 2) return 1
+    if (cores <= jobs) jobs = cores - 1
+    bootstrapCodegenMemoryJobs(jobs)
 }
 
 /** One step of the hash below: `word` mixed into `hash`. */
@@ -963,8 +1026,8 @@ private trusted fun bootstrapRunUnitPlan(module: i64*, units: int, var local: Ma
  *  (bootstrapCodegenUnitCount() + 1), which no child generates: the caller cuts it out with bootstrapCodegenUnitStrip
  *  (threadLocals 2) and adds it as IR; its count is the last of the counts. */
 trusted fun bootstrapWriteCodegenUnits(module: i64*, objectPath: string, sessionThreadLocals: bool,
-    var failure: BootstrapCtFailure?, runUnits: int = 0): array<int> {
-    val units = if (runUnits > 0) runUnits else bootstrapCodegenUnitCount()
+    var failure: BootstrapCtFailure?, runUnits: int = 0, medium: bool = false): array<int> {
+    val units = if (runUnits > 0) runUnits else if (medium) BOOTSTRAP_MEDIUM_UNITS else bootstrapCodegenUnitCount()
     val assigned = if (runUnits > 0) {
         val local: Map<int, bool> = Map()
         val plan = bootstrapRunUnitPlan(module, units, local)
@@ -1129,10 +1192,11 @@ fun bootstrapRunCodegenUnits(
     triple: string,
     objectPath: string,
     places: BootstrapCodegenUnitPlaces,
-    counts: array<int>
+    counts: array<int>,
+    jobLimit: int = 0
 ): int {
     var noReport: BootstrapCtFailure? = null
-    val generated = bootstrapGenerateCodegenUnits(kind, triple, objectPath, places, counts, noReport)
+    val generated = bootstrapGenerateCodegenUnits(kind, triple, objectPath, places, counts, noReport, jobLimit)
     var status = generated.status
     if (status == 0) status = bootstrapCodegenCombineUnits(kind, generated.parts, objectPath)
     Path("$objectPath.units").removeTree()
@@ -1152,7 +1216,8 @@ fun bootstrapGenerateCodegenUnits(
     objectPath: string,
     places: BootstrapCodegenUnitPlaces,
     counts: array<int>,
-    var failure: BootstrapCtFailure?
+    var failure: BootstrapCtFailure?,
+    jobLimit: int = 0
 ): BootstrapCodegenUnitParts {
     val units = counts.size - 1
     val bitcodePath = "$objectPath.units.bc"
@@ -1181,7 +1246,7 @@ fun bootstrapGenerateCodegenUnits(
     }
     val count = parts.size
     // The run plan already capped its number of parts by the workers available.
-    val jobs = if (kind == "native-run") units else bootstrapCodegenJobs(count)
+    val jobs = if (jobLimit > 0) jobLimit else if (kind == "native-run") units else bootstrapCodegenJobs(count)
     if (status == 0) status = bootstrapCodegenRunUnits(commands, jobs, failure)
     if (status == 0 && cached) status = bootstrapCodegenTestBarrier()
     Path(bitcodePath).remove()
