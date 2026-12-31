@@ -30,7 +30,7 @@ storage_refused() {
         "$compiler" "${args[@]}" >"$output_directory/out" 2>"$err" || status=$?
         if [[ $status != 1 || $(grep -c '^error\[' "$err") != 1 ]] ||
             ! grep -Fq "error[$code]: $phrase" "$err" ||
-            ! grep -Fq "  --> $source:$place" "$err" ||
+            ! grep -Fq "  --> ${5:-$source}:$place" "$err" ||
             ! grep -Fq '1 semantic, 0 IR, 1 total error(s)' "$err"; then
             echo "$mode $source: expected $code at $place (exit $status)" >&2
             cat "$err" >&2
@@ -199,6 +199,39 @@ operand 'nativeStaticU32s([' 'int(s[0])])' E_LLVM_STATIC_INITIALIZER 'A static w
 operand 'nativeStaticAllocate(' 'int(s[0]))' E_STATIC_CAPACITY 'Static storage needs'
 operand 'nativeInternalSectionBytes("x", "cell", ".data.test", ' 'int(s[0]))' E_LLVM_INSTRUCTION_UNSUPPORTED 'Use a constant alignment'
 operand 'nativeLinkedStaticAllocate(' 'int(s[0]), "sharedCell")' E_LLVM_INSTRUCTION_UNSUPPORTED 'Static storage needs'
+
+# A private val resolves in its own module even if the other module is
+# imported first. Remove only the runtime use to exercise the constant.
+cat >"$output_directory/fixed.ab" <<'AB'
+import "abla/unsafe/memory/raw"
+private val amount = 37
+fun fixed(): int = nativeStaticU32s([amount])
+AB
+for order in 'fixed dynamic' 'dynamic fixed'; do
+    for module in $order; do echo "import \"./$module.ab\""; done >"$output_directory/pair.ab"
+    cat >>"$output_directory/pair.ab" <<'AB'
+import "abla/unsafe/memory/raw"
+trusted fun main: int = if (ablaUnsafeLoadU32(nativePointerFromAddress(fixed())) == 37 && dynamic() == 19) 0 else 1
+AB
+    cat >"$output_directory/dynamic.ab" <<'AB'
+import "abla/unsafe/memory/raw"
+fun value(): int = 19
+private val amount = value()
+fun dynamic(): int = nativeStaticU32s([amount])
+AB
+    storage_refused "$output_directory/pair.ab" E_LLVM_STATIC_INITIALIZER 4:40 'A static word' "$output_directory/dynamic.ab"
+    printf '%s\n' 'fun value(): int = 19' 'private val amount = value()' 'fun dynamic(): int = amount' >"$output_directory/dynamic.ab"
+    "$compiler" check "$output_directory/pair.ab"
+    for mode in 'build --fast' build; do
+        "$compiler" $mode "$output_directory/pair.ab" -o "$output_directory/pair"
+        "$output_directory/pair"
+    done
+done
+for table in '[37, 80]' '"%P"'; do
+    printf '%s\n' 'import "abla/unsafe/memory/raw"' "val TABLE = $table" \
+        'fun cell(): int = nativeStaticU32s([TABLE[0]])' 'fun main: int = cell()' >"$output_directory/index.ab"
+    storage_refused "$output_directory/index.ab" E_LLVM_STATIC_INITIALIZER 3:37 'A static word'
+done
 
 # Keep constant expressions and a sum of literal byte strings.
 cat >"$output_directory/constants.ab" <<'AB'
