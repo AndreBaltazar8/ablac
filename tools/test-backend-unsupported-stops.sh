@@ -80,9 +80,31 @@ import "abla/io"
 fun table(unused: int, const amount: int): int = nativeStaticU32s([amount])
 trusted fun word(at: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(at))
 fun main {
+    if (!verifySites()) return
     println("${word(table(0, 5))} ${word(table(0, 9))}")
 }
 AB
+# Direct # values reach the intrinsic after evaluation. Exercise section
+# and linker names on ELF, alongside a table word and a TLS initializer.
+if [[ $(uname -s) == Linux ]]; then
+    cat >>"$output_directory/known.ab" <<'AB'
+fun image(): string = "Z"
+fun symbol(): string = "probe_cell"
+fun section(): string = ".probe_data"
+fun externalName(): string = "environ"
+fun number(): int = 8
+trusted fun verifySites(): bool {
+    val tls = nativeThreadLocalBytes(#image())
+    val data = nativeInternalSectionBytes(#image(), #symbol(), #section(), 8)
+    val address = nativeLinkerSymbolAddress(#externalName())
+    return address != 0 && word(nativeStaticU32s([#number()])) == 8 &&
+        ablaUnsafeLoadU8(nativePointerFromAddress(tls)) == 90 &&
+        ablaUnsafeLoadU8(nativePointerFromAddress(data)) == 90
+}
+AB
+else
+    echo 'fun verifySites(): bool = true' >>"$output_directory/known.ab"
+fi
 "$compiler" check "$output_directory/known.ab"
 for mode in fast build run; do
     if [[ $mode == run ]]; then
