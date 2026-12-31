@@ -1021,6 +1021,11 @@ while (!server.shutdownRequested()) {
 server.drain()
 ```
 
+For one chat room, handle a text event with `server.broadcast(event.payload)`
+inside `if (event.isMessage() && !event.binary)`. This queues the text for
+every open peer, including the sender. Call `server.flush()` after the batch.
+Use `broadcastEncoded` only with an already framed message.
+
 Manual admission keeps an upgrade pending until `accept` or `reject`, which
 may happen on a later step after asynchronous verification. Each id that was
 surfaced receives exactly one close event, whichever side or timer ended it.
