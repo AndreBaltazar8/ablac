@@ -253,7 +253,8 @@ if "$compiler" --emit-llvm "$output_directory/generated.ab" >/dev/null 2>"$outpu
     echo "semantic-help: a generated problem compiled" >&2
     exit 1
 fi
-expect generated 'error[E_SEMANTIC]: call.target:GENERATOR_ERROR__too_large'
+expect generated 'error[E_SEMANTIC]: There is no function called `GENERATOR_ERROR__too_large` here.'
+expect generated 'detail: call.target:GENERATOR_ERROR__too_large'
 grep -qF 'identifier:GENERATOR_ERROR__value' "$output_directory/generated.log" || { cat "$output_directory/generated.log" >&2; exit 1; }
 absent generated 'is visible here. Check its spelling'
 
