@@ -77,10 +77,23 @@ storage_refused "$output_directory/exported.ab" E_LLVM_STATIC_INITIALIZER "3:$((
 cat >"$output_directory/known.ab" <<'AB'
 import "abla/unsafe/memory/raw"
 import "abla/io"
+val unrelated = 31
+val known = 8
+fun nine(): int = 9
+val folded = #nine()
+val combined = known * 2 + folded
 fun table(unused: int, const amount: int): int = nativeStaticU32s([amount])
+fun first(): int = nativeStaticU32s([known])
+fun second(): int {
+    if (unrelated != 31) return 0
+    return nativeStaticMutableU32s([combined, folded, known])
+}
 trusted fun word(at: int): int = ablaUnsafeLoadU32(nativePointerFromAddress(at))
 fun main {
-    if (!verifySites()) return
+    if (!verifySites() || word(first()) != 8) return
+    val data = second()
+    if (data == 0 || word(data) != 25 || word(data + 4) != 9 || word(data + 8) != 8) return
+    if (nativeStaticAllocate(combined) == 0) return
     println("${word(table(0, 5))} ${word(table(0, 9))}")
 }
 AB
@@ -95,9 +108,10 @@ fun externalName(): string = "environ"
 fun number(): int = 8
 trusted fun verifySites(): bool {
     val tls = nativeThreadLocalBytes(#image())
-    val data = nativeInternalSectionBytes(#image(), #symbol(), #section(), 8)
+    val data = nativeInternalSectionBytes(#image(), #symbol(), #section(), known)
     val address = nativeLinkerSymbolAddress(#externalName())
-    return address != 0 && word(nativeStaticU32s([#number()])) == 8 &&
+    val words = nativeInternalSectionU32s([folded], "test_words", ".probe_words")
+    return address != 0 && data % 8 == 0 && word(words) == 9 && word(nativeStaticU32s([#number()])) == 8 &&
         ablaUnsafeLoadU8(nativePointerFromAddress(tls)) == 90 &&
         ablaUnsafeLoadU8(nativePointerFromAddress(data)) == 90
 }
@@ -116,6 +130,32 @@ for mode in fast build run; do
         actual=$("$output_directory/known")
     fi
     [[ $actual == '5 9' ]] || { echo "static const words ($mode): got $actual" >&2; exit 1; }
+done
+
+# No fallback through a local (including one shadowing a val), a var or a runtime initializer.
+for value in shadow mutable computed; do
+    cat >"$output_directory/reject.ab" <<AB
+import "abla/unsafe/memory/raw"
+val shadow = 8
+var mutable = 9
+fun runtime(): int = 10
+val computed = runtime()
+fun table(): int {
+    val shadow = 11
+    return nativeStaticU32s([$value])
+}
+fun main: int = if (table() != 0) 0 else 1
+AB
+    for mode in fast build; do
+        options=()
+        if [[ $mode == fast ]]; then options+=(--fast); fi
+        if "$compiler" build "$output_directory/reject.ab" ${options[@]+"${options[@]}"} -o "$output_directory/reject" >"$err" 2>&1 ||
+            ! grep -Fq 'error[E_LLVM_STATIC_INITIALIZER]' "$err"; then
+            echo "expected rejection of $value ($mode)" >&2
+            cat "$err" >&2
+            exit 1
+        fi
+    done
 done
 
 # Keep constant expressions and a sum of literal byte strings.

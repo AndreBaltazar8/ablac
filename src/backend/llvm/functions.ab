@@ -2100,7 +2100,27 @@ private fun bootstrapLlvmGlobalValueBase(program: BootstrapIrProgram, name: stri
     if (name == "__bootstrap_globals") 0 else -1
 }
 
+// A load of a module val is not itself an LLVM constant. Resolve the
+// producer in this function, then follow the declaration by name in
+// the original initializer graph. This also reuses evaluated # sites.
+private fun bootstrapLlvmStorageInteger(backend: BootstrapLlvmBackend,
+    program: BootstrapIrProgram, function: BootstrapIrFunction,
+    storage: BootstrapLlvmFunctionStorage, value: int): i64* {
+    val native = bootstrapLlvmCoreIntrinsicInteger(backend, storage, value)
+    if (!pointerIsNull(native) && LLVMIsConstant(native) != 0) return native
+    val index = bootstrapLlvmProducerOf(function, value)
+    if (index >= 0) {
+        val producer = function.instructions[index]
+        if (producer.opcode == "global.load" && bootstrapLlvmGlobalScalarType(program, producer.text) == "i64") {
+            val constant = bootstrapLlvmScalarGlobalConstant(backend, program, producer.text)
+            if (!pointerIsNull(constant)) return constant
+        }
+    }
+    native
+}
+
 fun bootstrapLlvmStaticTableWord(
+    function: BootstrapIrFunction,
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
     storage: BootstrapLlvmFunctionStorage,
@@ -2109,7 +2129,9 @@ fun bootstrapLlvmStaticTableWord(
 ): i64* {
     if (globalBase >= 0) return bootstrapLlvmStaticU32OperandConstant(backend, program, globalBase + value, 0, true)
     if (value < 0 || value >= storage.nativeValues.size || value >= storage.valueTypes.size) return nativeNullPointer()
-    val native = storage.nativeValues[value]
+    val native = if (storage.valueTypes[value] == "i64")
+        bootstrapLlvmStorageInteger(backend, program, function, storage, value)
+    else storage.nativeValues[value]
     if (pointerIsNull(native) || LLVMIsConstant(native) == 0) return nativeNullPointer()
     bootstrapLlvmConstantIntegerCast(backend, native, storage.valueTypes[value], "i32")
 }
@@ -4963,6 +4985,7 @@ fun bootstrapLlvmUnsafeExactZeroArgumentCall(name: string): bool =
     name == "ablaUnsafeCallU32Zero" || name == "ablaUnsafeCallI32Zero"
 
 private fun bootstrapLlvmEmitCoreIntrinsic(
+    program: BootstrapIrProgram,
     backend: BootstrapLlvmBackend,
     var storage: BootstrapLlvmFunctionStorage,
     var retainedLinkedData: array<i64*>,
@@ -5730,8 +5753,8 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
     if (name == "nativeStaticAllocate") {
         if (instruction.operands.size != 1) supported = false
         if (instruction.operands.size == 1) {
-            val requested = bootstrapLlvmCoreIntrinsicInteger(
-                backend, storage, instruction.operands[0]
+            val requested = bootstrapLlvmStorageInteger(
+                backend, program, irFunction, storage, instruction.operands[0]
             )
             val constant = LLVMIsAConstantInt(requested)
             if (pointerIsNull(constant)) supported = false
@@ -5770,8 +5793,8 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
             val section = bootstrapLlvmCoreIntrinsicConstantString(
                 irFunction, instruction.operands[2]
             ) ?? return false
-            val requestedAlignment = bootstrapLlvmCoreIntrinsicInteger(
-                backend, storage, instruction.operands[3]
+            val requestedAlignment = bootstrapLlvmStorageInteger(
+                backend, program, irFunction, storage, instruction.operands[3]
             )
             val alignmentConstant = LLVMIsAConstantInt(requestedAlignment)
             if (contents.size < 1 || linkName == "" || section == "" ||
@@ -5864,8 +5887,8 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
         val expectedOperands = if (sectioned) 4 else 2
         if (instruction.operands.size != expectedOperands) supported = false
         if (instruction.operands.size == expectedOperands) {
-            val requested = bootstrapLlvmCoreIntrinsicInteger(
-                backend, storage, instruction.operands[0]
+            val requested = bootstrapLlvmStorageInteger(
+                backend, program, irFunction, storage, instruction.operands[0]
             )
             val constant = LLVMIsAConstantInt(requested)
             val linkName = bootstrapLlvmCoreIntrinsicConstantString(
@@ -5877,8 +5900,8 @@ private fun bootstrapLlvmEmitCoreIntrinsic(
                 ) ?? return false
             else ""
             val requestedAlignment = if (sectioned)
-                bootstrapLlvmCoreIntrinsicInteger(
-                    backend, storage, instruction.operands[3]
+                bootstrapLlvmStorageInteger(
+                    backend, program, irFunction, storage, instruction.operands[3]
                 )
             else LLVMConstInt(backend.i64Type, 8, 0)
             val alignmentConstant = LLVMIsAConstantInt(requestedAlignment)
@@ -10119,7 +10142,7 @@ fun bootstrapLlvmEmitFunction(
             var operand = 0
             while (operand < instruction.operands.size) {
                 val word = bootstrapLlvmStaticTableWord(
-                    backend, program, storage, globalBase,
+                    function, backend, program, storage, globalBase,
                     instruction.operands[operand]
                 )
                 if (pointerIsNull(word)) {
@@ -10181,7 +10204,7 @@ fun bootstrapLlvmEmitFunction(
             var operand = 0
             while (operand < instruction.operands.size) {
                 val word = bootstrapLlvmStaticTableWord(
-                    backend, program, storage, globalBase,
+                    function, backend, program, storage, globalBase,
                     instruction.operands[operand]
                 )
                 if (pointerIsNull(word)) supported = false
@@ -10617,7 +10640,7 @@ fun bootstrapLlvmEmitFunction(
             if (bootstrapLlvmBaseCoreIntrinsic(instruction.text)) {
                 bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), true)
                 supported = bootstrapLlvmEmitCoreIntrinsic(
-                    backend, storage, retainedLinkedData,
+                    program, backend, storage, retainedLinkedData,
                     function, instruction
                 )
                 bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), false)
