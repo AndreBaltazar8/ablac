@@ -2967,7 +2967,7 @@ fun bootstrapTemporaryOwner(name: string, start: int): int {
 // of one output never read, replace or remove one another's. The files keep their names (`prog.o`, `prog.ll`): LLVM and
 // the linkers record the base name, and a build must give the same bytes whatever its directory is called. `lock` is held
 // on the directory's `.lock` file until the build ends, however it ends. `directory` is "" when none could be made.
-class BootstrapBuildScratch(val directory: string, val lock: FileLock, val owner: int = 0)
+class BootstrapBuildScratch(val directory: string, val lock: FileLock, val owner: int = 0, val error: int = 0)
 
 // The file that says the directory's build is running: never one of the build's files (they all start with the output's name).
 val bootstrapScratchPrefix = ".abla-scratch-"
@@ -3006,10 +3006,14 @@ trusted fun bootstrapOpenBuildScratch(outputPath: string): BootstrapBuildScratch
         val directory = "$outputPath.tmp.$owner.$number"
         val made = linuxSyscall2(83, nativeCStringAddress(directory), 0o777)
         // Only "it exists" (-17) can end with another number.
-        if (made != 0 && made != -17) return BootstrapBuildScratch("", FileLock(-1))
+        if (made != 0 && made != -17) return BootstrapBuildScratch("", FileLock(-1), error = -made)
         if (made == 0) {
             val path = Path(directory).child(BOOTSTRAP_BUILD_SCRATCH_LOCK)
             val lock = path.fileLock()
+            if (lock.descriptor < 0 && lock.descriptor != -2) {
+                Path(directory).remove()
+                return BootstrapBuildScratch("", FileLock(-1), error = -lock.descriptor)
+            }
             if (lock.tryHold() && bootstrapLockIsPath(lock, path)) return BootstrapBuildScratch(directory, lock, owner)
             lock.close()
         }
@@ -6324,7 +6328,12 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     if (!checkOnly) bootstrapRemoveBuildTemporaries(outputPath)
     val scratch = bootstrapOpenBuildScratch(outputPath)
     if (scratch.directory == "") {
-        linuxPrintStandardError("error[E_BUILD_IO]: cannot make and lock a directory for this build beside '$outputPath'\n")
+        if (scratch.error != 0) {
+            val reason = FileWriteResult(false, "mkdir", scratch.error).errorMessage()
+            linuxPrintStandardError("error[E_BUILD_IO]: cannot write '$outputPath': $reason. Choose a writable directory with -o.\n")
+        } else {
+            linuxPrintStandardError("error[E_BUILD_IO]: cannot make and lock a directory for this build beside '$outputPath'\n")
+        }
         bootstrapDiscardCompileOutputs()
         if (fastRuntime.descriptor >= 0) linuxSyscall1(3, fastRuntime.descriptor)
         bootstrapFloatFormattingRequested = enclosingFloatFormatting

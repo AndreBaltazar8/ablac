@@ -90,3 +90,19 @@ if [[ $(uname -s) == Linux ]] && command -v unshare >/dev/null; then
         done
     fi
 fi
+
+echo original >regular
+status=0
+"$compiler" build main.ab -o regular/shop >out 2>err || status=$?
+[[ $status == 1 && $(cat regular) == original ]] || fail "output parent was a file"
+grep -F "regular/shop" err | grep -F 'not a directory' | grep -F -- '-o' || fail "missing output path or reason"
+mkdir locked
+chmod 555 locked
+if [[ ! -w locked ]]; then
+    status=0
+    "$compiler" build main.ab -o locked/shop >out 2>err || status=$?
+    chmod 755 locked
+    [[ $status == 1 && -z $(ls -A locked) ]] || fail "unwritable directory"
+    grep -F "locked/shop" err | grep -F 'permission denied' || fail "missing permission error"
+fi
+chmod 755 locked
