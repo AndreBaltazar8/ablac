@@ -223,7 +223,7 @@ fun main {
 ## Filtering, counting and totals
 
 These are in `abla/array/query`: `import "abla/array/query"` first (a call without it is `method.unknown`, and its help names the import). `any`'s rule for resources holds for the ones that only look: `count`, `firstOrNull`, `indexOfFirst`, `sum`, `sumOf` and the `maxOf`/`minOf` family borrow each element.
-`filter` copies the kept elements into a fresh array, so it needs copyable elements, as `mapped` does (numbers, strings, arrays of those, classes of plain fields; not a resource or a generic class's instance).
+`filter` copies the kept elements into a fresh array, so it needs copyable elements, as `mapped` does (numbers, strings, arrays of those, classes of plain fields or of a generic class; not a resource).
 
 | Call | Result |
 |---|---|
