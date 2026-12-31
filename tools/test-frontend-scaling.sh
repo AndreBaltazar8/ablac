@@ -63,6 +63,15 @@ generate "$output_directory/small" 300
 generate "$output_directory/large" 600
 small=$(cpu "$output_directory/small")
 large=$(cpu "$output_directory/large")
+# Other work on the machine can slow one run down. Over the limit, both run again,
+# at most twice, and the lowest of each counts. Quadratic work is over every time.
+for _ in 1 2; do
+    ((large > 3 * small)) || break
+    again=$(cpu "$output_directory/small")
+    ((again >= small)) || small=$again
+    again=$(cpu "$output_directory/large")
+    ((again >= large)) || large=$again
+done
 if ((large > 3 * small)); then
     printf 'frontend scaling: 600 modules took %d.%02d CPU s, 300 modules %d.%02d (more than 3x)\n' \
         "$((large / 100))" "$((large % 100))" "$((small / 100))" "$((small % 100))" >&2
