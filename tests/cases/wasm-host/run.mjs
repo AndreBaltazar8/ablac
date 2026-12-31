@@ -48,6 +48,11 @@ const { exports } = new WebAssembly.Instance(module, { abla_host });
 memory = exports.memory;
 
 if (exports.startupRoots() !== 42n) fail("globals collected during initialization");
+if (exports.limit) {
+    exports.limit(16777216n);
+    // 64 MiB of short texts under a 16 MiB limit.
+    if (exports.churn(1000000n) !== 10888890n) fail("texts made under a memory limit");
+}
 exports.greet();
 if (written[1] !== "hello from the module\n") fail(`stdout ${JSON.stringify(written[1])}`);
 if (written[2] !== "and its standard error\n") fail(`stderr ${JSON.stringify(written[2])}`);
