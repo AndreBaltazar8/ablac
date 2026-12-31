@@ -172,8 +172,8 @@ done
         local expected=$1 usage=$2 rc=0
         shift 2
         "$compiler" build "$@" > build.log 2>&1 || rc=$?
-        # Usage goes with exit 2, a failed build with 1.
-        [[ $rc == $((usage + 1)) ]] && grep -Fq "$expected" build.log || fail "build $* expected $expected" build.log
+        # A mistake in the command line is exit 2, a failed build 1.
+        [[ $rc == "${misuse:-$((usage + 1))}" ]] && grep -Fq "$expected" build.log || fail "build $* expected $expected" build.log
         [[ $(grep -c '^usage:' build.log || true) == "$usage" ]] || fail "build $* unexpected usage count" build.log
     }
     build_error 'missing package manifest' 0
@@ -200,8 +200,8 @@ done
     build_error 'usage:' 1 main.ab --offline --project .
     build_error 'usage:' 1 --project "" main.ab --offline
     build_error 'usage:' 1 --offline -- main.ab
-    build_error 'already optimized' 0 --release main.ab --offline
-    build_error 'already optimized' 0 main.ab --release --offline
+    misuse=2 build_error 'already optimized' 0 --release main.ab --offline
+    misuse=2 build_error 'already optimized' 0 main.ab --release --offline
     build_error 'usage:' 1 --no-such-option main.ab --offline
     build_error 'usage:' 1 main.ab --no-such-option --offline
     [[ ! -d $ABLA_PACKAGE_CACHE/git ]] || fail 'offline build filled the cache'
@@ -229,7 +229,7 @@ run_case() {
     rm -rf "$app/.abla"
     (cd "$app" && ABLA_PACKAGE_CACHE="$test_root/$cache" "$compiler" run "$@") > "$log" 2>&1 || rc=$?
     if [ "$expected" = miss ]; then
-        [ "$rc" = 2 ] && grep -q E_PACKAGE_OFFLINE_MISS "$log" || fail "run $* did not report an offline miss" "$log"
+        [ "$rc" = 1 ] && grep -q E_PACKAGE_OFFLINE_MISS "$log" || fail "run $* did not report an offline miss" "$log"
         if grep -q '^usage:' "$log"; then fail "run $* added usage after an offline miss" "$log"; fi
         [ -z "$(ls -A "$test_root/$cache" 2>/dev/null)" ] || fail "run $* filled an offline cache"
     else
