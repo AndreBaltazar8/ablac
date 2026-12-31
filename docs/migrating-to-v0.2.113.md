@@ -71,7 +71,31 @@ fun main {
 // took 2, left 0
 ```
 
-Elements can also be taken one at a time with `takeAt` or, from a map, `take`.
+**One job at a time.** A `Mutex.with` callback cannot return a `Job` directly.
+Give each worker its own holder and move the job into it with `takeAt`
+(or `take` for a map). Indexing with `q.jobs[0]` would leave the job in the
+queue too. Process the job after the lock is released.
+
+```abla
+import "abla/io"
+
+class Job(var cost: int)
+resource class Queue(val jobs: array<Job>)
+class Batch(var job: Job? = null)
+
+fun main {
+    val queue = Mutex(Queue([Job(3)]))
+    val batch = Batch()
+    queue.with { var q ->
+        if (q.jobs.size > 0) batch.job = q.jobs.takeAt(0)
+        0
+    }
+    val job = batch.job
+    if (job != null) println(job.cost)
+}
+// output:
+// 3
+```
 
 **A counter that a payload changes in its `drop`.** Give the payload a clone
 of a `Mutex` that holds the counter.
