@@ -50,14 +50,17 @@ fun bootstrapLlvmNativeFunctionAdapterSymbol(name: string): string =
 // Sectioned hardware entries and closed freestanding programs can expose that
 // direct address without duplicating the body in a native adapter. Hosted
 // programs retain the adapter's lazy-module initialization boundary. A naked
-// body is entered as it is: a call from an adapter would move its stack. Managed
+// body is entered as it is: a call from an adapter would move its stack. Where
+// the thread counts as stopped in C (`checksIn`), only a naked one is: the
+// others have to leave that state first (bootstrapLlvmChecksIn). Managed
 // values, bool's distinct foreign representation, and variadic direct ABIs
 // continue to use the adapter automatically.
 fun bootstrapLlvmNativeFunctionAddressUsesDirect(
     function: BootstrapIrFunction,
-    closedProgram: bool = false
+    closedProgram: bool = false,
+    checksIn: bool = false
 ): bool {
-    var exact = (function.section != "" || closedProgram || function.naked) &&
+    var exact = (function.section != "" && !checksIn || closedProgram || function.naked) &&
         !bootstrapLlvmDirectNeedsArgumentCount(function) &&
         (bootstrapLlvmDirectResultIsVoid(function) ||
          bootstrapLlvmDirectResultIsScalar(function)) &&
@@ -77,9 +80,10 @@ fun bootstrapLlvmNativeFunctionAddressUsesDirect(
 fun bootstrapLlvmNativeFunctionAddressSymbol(
     function: BootstrapIrFunction,
     symbol: string,
-    closedProgram: bool = false
+    closedProgram: bool = false,
+    checksIn: bool = false
 ): string = if (bootstrapLlvmNativeFunctionAddressUsesDirect(
-    function, closedProgram
+    function, closedProgram, checksIn
 ))
     bootstrapLlvmDirectFunctionSymbol(symbol)
 else bootstrapLlvmNativeFunctionAdapterSymbol(symbol)
@@ -414,6 +418,10 @@ class BootstrapLlvmFunctionStorage(
     // (bootstrapLlvmCStringCopies), and how many; null and 0 for the others.
     val copies: array<i64*>,
     val copyCounts: array<int>,
+    // The rooted slots a C call's address-sized arguments are kept in during the call (bootstrapLlvmHoldCallArgument), two to a slot,
+    // for the call with the most; null and 0 in a function without one.
+    val callArguments: i64*,
+    val callArgumentSlots: int,
     val rootValues: array<bool>,
     // Which locals (by declaring instruction) the frame holds.
     val rootLocals: array<bool>,
@@ -1263,6 +1271,7 @@ fun bootstrapLlvmCreateFunctionStorage(
     val copies: array<i64*> = []
     val copyCounts: array<int> = []
     var copyRoots = 0
+    var heldArguments = 0
     val labels: array<int> = []
     val blocks: array<i64*> = []
     val nullPointer = nativeNullPointer()
@@ -1426,6 +1435,10 @@ fun bootstrapLlvmCreateFunctionStorage(
         }
         copies.append(copy)
         copyCounts.append(copyCount)
+        if (collecting && backend.pressureSafePoints) {
+            val held = bootstrapLlvmHeldCallArguments(program, nativeIndex, instruction)
+            if (held > heldArguments) heldArguments = held
+        }
         if (instruction.opcode == "label") {
             labels.append(instruction.target)
             blocks.append(LLVMAppendBasicBlockInContext(
@@ -1529,7 +1542,19 @@ fun bootstrapLlvmCreateFunctionStorage(
         }
         index = index + 1
     }
-    var rootCount = closureRoots + copyRoots
+    val callArgumentSlots = (heldArguments + 1) / 2
+    var callArguments: i64* = nullPointer
+    if (callArgumentSlots > 0) {
+        val type = LLVMArrayType2(backend.valueType, callArgumentSlots)
+        callArguments = LLVMBuildAlloca(backend.builder, type, "call.arguments")
+        LLVMSetAlignment(callArguments, 8)
+        // A string's two words are both addresses to the collector, wherever in a block they point.
+        for (slot in 0 until callArgumentSlots) bootstrapLlvmStoreValueWords(
+            backend, bootstrapLlvmArrayElement(backend, type, callArguments, slot, "call.argument"), 4,
+            LLVMConstInt(backend.i64Type, 0, 0), LLVMConstInt(backend.i64Type, 0, 0)
+        )
+    }
+    var rootCount = closureRoots + copyRoots + callArgumentSlots
     if (collecting) {
         index = 0
         while (index < parameters.size) {
@@ -1581,7 +1606,7 @@ fun bootstrapLlvmCreateFunctionStorage(
     BootstrapLlvmFunctionStorage(
         values, nativeValues, scalarPlan.valueTypes,
         locals, nativeLocals, scalarPlan.localTypes,
-        parameters, scratch, scratchTypes, auxiliary, copies, copyCounts,
+        parameters, scratch, scratchTypes, auxiliary, copies, copyCounts, callArguments, callArgumentSlots,
         rootValues, rootLocals, rootParameters,
         denseWords, localIndex,
         labels, blocks, blockIndices, gcFrame, gcRoots, gcRootsType, rootCount, rootBlock, rootBlockCount
@@ -1788,6 +1813,41 @@ fun bootstrapLlvmCStringCopies(
     count
 }
 
+// How many arguments of a C call may be addresses, at most. While the thread is in the call another one may collect, and the program may
+// hold no reference to the block an address points into (a helper handed it back, or the text's last use was before the call).
+fun bootstrapLlvmHeldCallArguments(
+    program: BootstrapIrProgram, nativeIndex: BootstrapLlvmNameIndex, instruction: BootstrapInstruction
+): int {
+    if (bootstrapLlvmCallsThroughAddress(instruction)) return instruction.operands.size - 1
+    if (instruction.opcode != "extern.c" || !bootstrapLlvmNativeCallStops(instruction)) return 0
+    var count = 0
+    for (operand in 0 until instruction.operands.size) {
+        val type = bootstrapLlvmNativeParameterType(program, nativeIndex, bootstrapLlvmNativeKey(instruction), operand)
+        val native = bootstrapLlvmNativeType(type)
+        if (native == "ptr" || native == "i64") count = count + 1
+    }
+    count
+}
+
+// Keeps what an argument points into until the call after it holds others or the function returns: the next free place.
+private fun bootstrapLlvmHoldCallArgument(
+    backend: BootstrapLlvmBackend, storage: BootstrapLlvmFunctionStorage, place: int, argument: i64*
+): int {
+    if (place >= storage.callArgumentSlots * 2 || pointerIsNull(argument) || LLVMIsConstant(argument) != 0) return place
+    val pointer = LLVMTypeOf(argument) == backend.pointerType
+    if (!pointer && LLVMTypeOf(argument) != backend.i64Type) return place
+    val address = if (pointer) LLVMBuildPtrToInt(backend.builder, argument, backend.i64Type, "call.argument.address") else argument
+    val slot = bootstrapLlvmArrayElement(
+        backend, LLVMArrayType2(backend.valueType, storage.callArgumentSlots), storage.callArguments, place / 2, "call.argument"
+    )
+    val payload = LLVMBuildStructGEP2(backend.builder, backend.valueType, slot, 2, "call.argument.payload")
+    LLVMBuildStore(
+        backend.builder, address,
+        LLVMBuildStructGEP2(backend.builder, backend.payloadType, payload, i32(place % 2), "call.argument.word")
+    )
+    place + 1
+}
+
 fun bootstrapLlvmCStringCopySlot(
     backend: BootstrapLlvmBackend,
     storage: BootstrapLlvmFunctionStorage,
@@ -1908,6 +1968,16 @@ fun bootstrapLlvmPushRoots(
                 )
                 root = root + 1
             }
+        }
+        for (slot in 0 until storage.callArgumentSlots) {
+            LLVMBuildStore(
+                backend.builder,
+                bootstrapLlvmArrayElement(
+                    backend, LLVMArrayType2(backend.valueType, storage.callArgumentSlots), storage.callArguments, slot, "call.argument"
+                ),
+                bootstrapLlvmArrayElement(backend, storage.gcRootsType, storage.gcRoots, root, "gc.root")
+            )
+            root = root + 1
         }
         if (!storage.gcLazy) bootstrapLlvmEmitRootsPush(backend, storage)
     }
@@ -3976,7 +4046,13 @@ fun bootstrapLlvmEmitNativeCall(
         val compact = runtime && bootstrapLlvmRuntimeKernelIo(instruction.text) &&
             (bootstrapLlvmStackGuardKernel(backend) || bootstrapLlvmAarch64OwnLibrary(backend))
         // Only the call itself: the arguments' C-string copies are allocated before the thread counts as stopped.
-        bootstrapLlvmNativeBracket(backend, instruction, runtime, true)
+        var held = 0
+        for (index in 0 until arguments.size) {
+            if (parameterTypes[index] == backend.pointerType || parameterTypes[index] == backend.i64Type) {
+                held = bootstrapLlvmHoldCallArgument(backend, storage, held, arguments[index])
+            }
+        }
+        val entered = bootstrapLlvmNativeCallBegin(backend, instruction, runtime)
         if (compact) {
             result = bootstrapLlvmLinuxX64Syscall(
                 backend, if (instruction.text == "write") 1 else 231, arguments
@@ -4010,7 +4086,7 @@ fun bootstrapLlvmEmitNativeCall(
                 native, arguments, if (resultType == "void") "" else "native.result"
             )
         }
-        bootstrapLlvmNativeBracket(backend, instruction, runtime, false)
+        bootstrapLlvmNativeCallEnd(backend, entered)
         if (instruction.result >= 0 &&
             instruction.result < storage.valueTypes.size &&
             storage.valueTypes[instruction.result] != "") {
@@ -10181,7 +10257,7 @@ fun bootstrapLlvmEmitFunction(
                         program.functions[found], identities.symbols[found],
                         bootstrapLlvmTargetHasClosedProgramBoundary(
                             backend.targetTriple
-                        )
+                        ), bootstrapLlvmChecksIn(backend)
                     )
                 )
                 if (pointerIsNull(addressFunction)) supported = false
@@ -10751,12 +10827,22 @@ fun bootstrapLlvmEmitFunction(
         if (reachable && (opcodeHead == 101 && opcode == "extern.intrinsic")) {
             matched = true
             if (bootstrapLlvmBaseCoreIntrinsic(instruction.text)) {
-                bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), true)
+                if (bootstrapLlvmCallsThroughAddress(instruction)) {
+                    var held = 0
+                    for (operand in 1 until instruction.operands.size) {
+                        val value = instruction.operands[operand]
+                        val type = if (value >= 0 && value < storage.valueTypes.size) storage.valueTypes[value] else ""
+                        if (type == "ptr" || bootstrapLlvmNativeType(type) == "i64") held = bootstrapLlvmHoldCallArgument(
+                            backend, storage, held, bootstrapLlvmNativeValue(backend, storage, value)
+                        )
+                    }
+                }
+                val entered = bootstrapLlvmNativeCallBegin(backend, instruction, bootstrapLlvmRuntimeFunction(function))
                 supported = bootstrapLlvmEmitCoreIntrinsic(
                     program, backend, storage, retainedLinkedData,
                     function, instruction
                 )
-                bootstrapLlvmNativeBracket(backend, instruction, bootstrapLlvmRuntimeFunction(function), false)
+                bootstrapLlvmNativeCallEnd(backend, entered)
                 if (supported && storage.copyCounts[instructionIndex] > 0) bootstrapLlvmRootCStringCopy(
                     backend, storage, instructionIndex, 0,
                     bootstrapLlvmCoreIntrinsicInteger(backend, storage, instruction.result)
@@ -11368,19 +11454,26 @@ fun bootstrapLlvmLiveHostValue(backend: BootstrapLlvmBackend): i64* {
     load
 }
 
-// Around a blocking native call of a program function (#811): the thread counts as stopped while it is in the call.
-fun bootstrapLlvmNativeBracket(
-    backend: BootstrapLlvmBackend,
-    instruction: BootstrapInstruction,
-    runtimeImplementation: bool,
-    entering: bool
-): void {
-    // A threaded Wasm host import can re-enter guest code or mutate its heap.
-    // Only the audited runtime waits publish a blocked registry slot on this target.
-    if (runtimeImplementation || !backend.pressureSafePoints ||
-        !bootstrapLlvmBlockingNative(instruction) || bootstrapLlvmWasmThreads) return
-    bootstrapLlvmCallNamed(
-        backend, if (entering) "abla_runtime_native_enter" else "abla_runtime_native_leave", [], "", false, []
+// Whether this native call of a program function is bracketed: the thread counts as stopped while it is in the call. A threaded Wasm host
+// import can re-enter guest code or mutate its heap: only the audited runtime waits publish a blocked registry slot there.
+private fun bootstrapLlvmNativeCallBracketed(
+    backend: BootstrapLlvmBackend, instruction: BootstrapInstruction, runtimeImplementation: bool
+): bool =
+    !runtimeImplementation && backend.pressureSafePoints && !bootstrapLlvmWasmThreads &&
+        (if (bootstrapTextContains(backend.targetTriple, "wasm")) bootstrapLlvmBlockingNative(instruction)
+         else bootstrapLlvmNativeCallStops(instruction))
+
+// Before the call itself, with its arguments ready: what bootstrapLlvmNativeCallEnd takes, null for a call without a bracket.
+fun bootstrapLlvmNativeCallBegin(
+    backend: BootstrapLlvmBackend, instruction: BootstrapInstruction, runtimeImplementation: bool
+): i64* =
+    if (bootstrapLlvmNativeCallBracketed(backend, instruction, runtimeImplementation))
+        bootstrapLlvmCallNamed(backend, "abla_runtime_native_call_enter", [], "native.call", false, [])
+    else nativeNullPointer()
+
+fun bootstrapLlvmNativeCallEnd(backend: BootstrapLlvmBackend, entered: i64*): void {
+    if (!pointerIsNull(entered)) bootstrapLlvmCallNamed(
+        backend, "abla_runtime_native_call_leave", [entered], "", false, [false]
     )
     return
 }

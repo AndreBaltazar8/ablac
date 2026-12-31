@@ -211,7 +211,8 @@ fun bootstrapLlvmEmitDirectScalarExport(
     request: BootstrapExportRequest,
     function: i64*,
     direct: i64*,
-    sourceFunction: BootstrapIrFunction
+    sourceFunction: BootstrapIrFunction,
+    checksIn: bool = false
 ): void {
     val arguments: array<i64*> = []
     if (bootstrapLlvmDirectNeedsArgumentCount(sourceFunction)) {
@@ -247,11 +248,15 @@ fun bootstrapLlvmEmitDirectScalarExport(
         parameter = parameter + 1
     }
     val returnsVoid = request.resultType == "void"
+    val entered = if (checksIn) bootstrapLlvmCallNamed(
+        backend, "abla_runtime_callback_enter", [], "callback.entered", false, []
+    ) else nativeNullPointer()
     var result = bootstrapLlvmCall(
         backend, direct, arguments,
         if (returnsVoid) "" else "export.direct.scalar",
         false, bootstrapLlvmFalseFlags(arguments.size)
     )
+    if (checksIn) bootstrapLlvmCallNamed(backend, "abla_runtime_callback_leave", [entered], "", false, [false])
     if (returnsVoid) LLVMBuildRetVoid(backend.builder)
     else {
         if (request.resultType == "bool" &&
@@ -887,7 +892,7 @@ fun bootstrapLlvmDeclareNativeFunctionAdapters(
                 program.functions[index],
                 bootstrapLlvmTargetHasClosedProgramBoundary(
                     backend.targetTriple
-                )
+                ), bootstrapLlvmChecksIn(backend)
             )) {
             val request = bootstrapLlvmNativeFunctionRequest(
                 program.functions[index]
@@ -1023,7 +1028,7 @@ fun bootstrapLlvmEmitNativeFunctionAdapters(
                 program.functions[index],
                 bootstrapLlvmTargetHasClosedProgramBoundary(
                     backend.targetTriple
-                )
+                ), bootstrapLlvmChecksIn(backend)
             )) {
             val request = bootstrapLlvmNativeFunctionRequest(
                 program.functions[index]
@@ -1053,7 +1058,9 @@ fun bootstrapLlvmEmitNativeFunctionAdapters(
                     bootstrapLlvmDirectFunctionSymbol(
                         identities.symbols[index]
                     )
-                ), program.functions[index]
+                ), program.functions[index],
+                // Called back from C, where the thread counts as stopped.
+                bootstrapLlvmChecksIn(backend) && !bootstrapLlvmRuntimeFunction(program.functions[index])
             )
         }
         index = index + 1
@@ -1404,8 +1411,7 @@ fun bootstrapLlvmEmitStaticGlobalRoots(
         )
         bootstrapLlvmCall(
             backend, push,
-            [frame, rootsGlobal,
-             LLVMConstInt(backend.i64Type, roots.size, 0)],
+            [frame, rootsGlobal, bootstrapLlvmPermanentRootCount(backend, roots.size)],
             "", false, [false, false, false]
         )
     }
@@ -1530,12 +1536,16 @@ fun bootstrapLlvmEmitExportInitializer(
 // consults) and leaves it after the body, and the globals' one-time initialization is guarded the same way
 // (abla_export_ensure_initialized, below). Calls from one thread nest. A library under overlapping callers does not
 // collect while they overlap (stdlib/abla/runtime/platform/host.ab, __ablaRuntimeExportEnter).
+// `checksIn`: the exports of an executable instead, which C the program calls may call back (bootstrapLlvmChecksIn).
 fun bootstrapLlvmEnterLibraryExports(
     backend: BootstrapLlvmBackend,
-    names: array<string>
+    names: array<string>,
+    checksIn: bool = false
 ): void {
     for (name in names) {
-        val inner = LLVMGetNamedFunction(backend.module, name)
+        // An alias of the function (a scalar export, which the program's own calls bypass) becomes the thunk's target.
+        var inner = LLVMGetNamedFunction(backend.module, name)
+        if (pointerIsNull(inner)) inner = LLVMGetNamedGlobalAlias(backend.module, name, name.size)
         if (pointerIsNull(inner)) continue
         val type = LLVMGlobalGetValueType(inner)
         val innerName = "$name.unlocked"
@@ -1545,7 +1555,9 @@ fun bootstrapLlvmEnterLibraryExports(
         LLVMPositionBuilderAtEnd(
             backend.builder, LLVMAppendBasicBlockInContext(backend.context, outer, "entry")
         )
-        bootstrapLlvmCallNamed(backend, "abla_runtime_export_enter", [], "", false, [])
+        val entered = if (checksIn) bootstrapLlvmCallNamed(
+            backend, "abla_runtime_callback_enter", [], "callback.entered", false, []
+        ) else bootstrapLlvmCallNamed(backend, "abla_runtime_export_enter", [], "", false, [])
         val arguments: array<i64*> = []
         val count = LLVMCountParams(outer)
         var parameter = 0
@@ -1557,7 +1569,8 @@ fun bootstrapLlvmEnterLibraryExports(
         val result = bootstrapLlvmCallTyped(
             backend, type, inner, arguments, if (returnsVoid) "" else "export.entered"
         )
-        bootstrapLlvmCallNamed(backend, "abla_runtime_export_leave", [], "", false, [])
+        if (checksIn) bootstrapLlvmCallNamed(backend, "abla_runtime_callback_leave", [entered], "", false, [false])
+        else bootstrapLlvmCallNamed(backend, "abla_runtime_export_leave", [], "", false, [])
         if (returnsVoid) LLVMBuildRetVoid(backend.builder) else LLVMBuildRet(backend.builder, result)
     }
     return
@@ -1577,7 +1590,9 @@ trusted fun bootstrapLlvmEmitExports(
     var errors = 0
     val retained: array<i64*> = []
     val lockedExports: array<string> = []
-    val lockExports = bootstrapIrExportRuntime
+    // A library's exports enter the runtime; an executable's, which its own C code calls, only check in.
+    val checksIn = !bootstrapIrExportRuntime && !bootstrapLlvmExportsAreEntries && bootstrapLlvmChecksIn(backend)
+    val lockExports = bootstrapIrExportRuntime || checksIn
     var retainedData = 0
     while (retainedData < retainedLinkedData.size) {
         if (!pointerIsNull(retainedLinkedData[retainedData])) {
@@ -1631,7 +1646,7 @@ trusted fun bootstrapLlvmEmitExports(
             // An export that cannot reach a collection point needs no enter/leave:
             // keep its direct alias (scalar-only exports cost nothing extra).
             val canCollect = source < mayCollect.size && mayCollect[source]
-            val directAlias = !(lockExports && canCollect) && bootstrapLlvmExportCanAliasDirect(
+            val directAlias = !(bootstrapIrExportRuntime && canCollect) && bootstrapLlvmExportCanAliasDirect(
                 request,
                 program.functions[source],
                 source < initializationRequired.size &&
@@ -1730,7 +1745,7 @@ trusted fun bootstrapLlvmEmitExports(
                 if (bootstrapLlvmExportLinksInternal(request)) {
                     LLVMSetLinkage(alias, llvmInternalLinkage())
                     retained.append(alias)
-                }
+                } else if (checksIn && nakedAssembly < 0) lockedExports.append(request.name)
             } else {
                 // Before the adapter takes the builder: the invoke has a body of
                 // its own.
@@ -1888,7 +1903,7 @@ trusted fun bootstrapLlvmEmitExports(
         }
         index = index + 1
     }
-    if (lockExports) bootstrapLlvmEnterLibraryExports(backend, lockedExports)
+    if (lockExports) bootstrapLlvmEnterLibraryExports(backend, lockedExports, checksIn)
     if (retained.size > 0) {
         val values = llvmPointerVector(retained.size)
         var retainedIndex = 0

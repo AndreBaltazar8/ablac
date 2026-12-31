@@ -66,12 +66,17 @@ rejected bad-parameter 'extern.export-mismatch:mockDelay@' ':parameter1:i32:i64:
 rejected bad-count 'extern.export-mismatch:mockDelay@' ':parameters:2:1:' "$cases/bad-count.ab"
 rejected bad-result 'extern.export-mismatch:mockDelay@' ':result:i32:i64:' "$cases/bad-result.ab"
 # The program's own calls of its exported symbol are direct calls to the function, not calls of the exported alias (so they
-# are inlined, and the argument ABI optimized, like any internal call); the C symbol itself is still exported.
+# are inlined, and the argument ABI optimized, like any internal call); the C symbol itself is still exported, as a thunk that
+# takes the thread out of native state for C's calls.
 "$compiler" --emit-llvm "$cases/match.ab" > "$output_directory/match.ll" 2> "$output_directory/match.ll.err" ||
     { echo "extern-export: match.ab did not emit LLVM"; cat "$output_directory/match.ll.err"; exit 1; }
-grep -qE "^@mockDelay = alias" "$output_directory/match.ll" || { echo "extern-export: the exported symbol mockDelay is gone"; exit 1; }
-if grep -qF "@mockDelay(" "$output_directory/match.ll"; then
-    echo "extern-export: a call still goes through the exported alias @mockDelay"; exit 1
+grep -qE "^define [^@]*@mockDelay\(" "$output_directory/match.ll" || { echo "extern-export: the exported symbol mockDelay is gone"; exit 1; }
+if grep -E "call .*@mockDelay(\.unlocked)?\(" "$output_directory/match.ll" | grep -qv '%export.entered = '; then
+    echo "extern-export: a call still goes through the exported thunk @mockDelay"; exit 1
+fi
+# Such a call runs Abla code: the thread must not count as stopped in C meanwhile.
+if grep -B1 -E '%native.result[0-9]* = call i64 @.*\(i64 5\)' "$output_directory/match.ll" | grep -q 'abla_runtime_native_call_enter'; then
+    echo "extern-export: a call of the program's own export is bracketed as a C call"; exit 1
 fi
 # @exportLocal binds only the program's own extern:"c" declarations: the called one runs and is no global symbol, the
 # uncalled one is not in the object at all, a plain @export nobody calls stays global; and an object with the hooks

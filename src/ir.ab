@@ -5127,10 +5127,18 @@ fun bootstrapCollectLoweredInstructionTargets(
             targets, reachable, pending
         )
     }
-    if ((candidate.opcode == "extern.c" && bootstrapIrBlockingNativeSymbol(candidate.text)) ||
-        (candidate.opcode == "extern.intrinsic" && candidate.text == "ablaLinuxSyscall")) {
+    if ((candidate.opcode == "extern.c" &&
+         (bootstrapIrBlockingNativeSymbol(candidate.text) || bootstrapIrProgramNativeSymbol(candidate.text))) ||
+        (candidate.opcode == "extern.intrinsic" &&
+         (candidate.text == "ablaLinuxSyscall" || candidate.text.startsWith("ablaUnsafeCall")))) {
         bootstrapMarkIrRuntimeDeclaration("__ablaRuntimePlatformNativeEnter", targets, reachable, pending)
         bootstrapMarkIrRuntimeDeclaration("__ablaRuntimePlatformNativeLeave", targets, reachable, pending)
+        bootstrapMarkIrRuntimeDeclaration("__ablaRuntimePlatformNativeCallEnter", targets, reachable, pending)
+        bootstrapMarkIrRuntimeDeclaration("__ablaRuntimePlatformNativeCallLeave", targets, reachable, pending)
+    }
+    if (candidate.opcode == "native.function.address") {
+        bootstrapMarkIrRuntimeDeclaration("__ablaRuntimePlatformCallbackEnter", targets, reachable, pending)
+        bootstrapMarkIrRuntimeDeclaration("__ablaRuntimePlatformCallbackLeave", targets, reachable, pending)
     }
     if (candidate.opcode == "extern.intrinsic") {
         bootstrapMarkIrRuntimeDeclaration(
@@ -5501,7 +5509,11 @@ fun bootstrapCollectLoweredFunctionTargets(
             "__ablaRuntimeTaskDrop",
             "__ablaRuntimeThreadDrop",
             "__ablaRuntimePlatformNativeEnter",
-            "__ablaRuntimePlatformNativeLeave"
+            "__ablaRuntimePlatformNativeLeave",
+            "__ablaRuntimePlatformNativeCallEnter",
+            "__ablaRuntimePlatformNativeCallLeave",
+            "__ablaRuntimePlatformCallbackEnter",
+            "__ablaRuntimePlatformCallbackLeave"
         ]
         if (bootstrapIrExportRuntime) {
             implicit.append("__ablaRuntimeExportEnter")
@@ -15362,3 +15374,24 @@ fun bootstrapIrBlockingNativeSymbol(symbol: string): bool =
     symbol == "SSL_accept" || symbol == "SSL_shutdown" ||
     symbol == "LLVMTargetMachineEmitToFile" || symbol == "LLVMRunPasses" ||
     symbol == "LLVMParseIRInContext"
+
+// A C function of the program or a library. Not the runtime's and the compiler's own entry points (`abla_...`, `__abla...`), which run
+// Abla code or hold the runtime's locks; not LLVM's C API beyond the calls above, whose live values are not rooted; not the functions
+// LLVM knows and replaces with instructions, which take no time worth stopping for; and not the calls that do not come back: a
+// thread that ends in one takes its stack along, and a longjmp leaves frames behind that no collection may walk.
+fun bootstrapIrProgramNativeSymbol(symbol: string): bool =
+    !symbol.startsWith("abla_") && !symbol.startsWith("__abla") && !symbol.startsWith("LLVM") && !bootstrapIrPureNativeSymbol(symbol)
+
+private fun bootstrapIrPureNativeSymbol(symbol: string): bool {
+    for (name in bootstrapIrPureNativeSymbols) if (name == symbol) return true
+    false
+}
+
+private val bootstrapIrPureNativeSymbols = [
+    "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strcmp", "strncmp", "strchr", "abs", "labs", "llabs",
+    "sqrt", "sqrtf", "fabs", "fabsf", "floor", "floorf", "ceil", "ceilf", "trunc", "truncf", "round", "roundf", "rint", "rintf",
+    "nearbyint", "nearbyintf", "copysign", "copysignf", "fmin", "fminf", "fmax", "fmaxf", "fma", "fmaf", "fmod", "fmodf",
+    "sin", "sinf", "cos", "cosf", "tan", "tanf", "asin", "asinf", "acos", "acosf", "atan", "atanf", "atan2", "atan2f",
+    "exp", "expf", "exp2", "exp2f", "log", "logf", "log2", "log2f", "log10", "log10f", "pow", "powf",
+    "pthread_exit", "exit", "_exit", "abort", "setjmp", "_setjmp", "longjmp", "_longjmp", "siglongjmp"
+]

@@ -75,6 +75,31 @@ Save the result if you need it twice. For an array of handles use
 of work can return a borrowed view or an affine value. If an await never
 returns, see [My program never finishes](debugging.md#my-program-never-finishes).
 
+### C calls and garbage collection
+
+A garbage collection stops every thread of the program for a moment. A thread
+that is inside a C function counts as stopped, so the others can collect
+while it waits there or computes. This holds for every `extern:"c"` function
+and every call through a C function's address, with no annotation. When the
+call returns during a collection, the thread waits for the collection to end.
+
+- **Callbacks.** An Abla function that C calls back, by address or by an
+  exported name, runs like any other Abla code: it may allocate and collect.
+- **Addresses.** The memory an argument points into is kept until the call
+  returns. An address stored inside a C structure is not seen: keep the value
+  it came from in a variable that is used after the call.
+- **Regions.** While a `region { }` is open on a thread, nothing in the
+  program collects, also during that thread's C calls. Make long C calls
+  outside regions.
+- **Jumps.** C must not `longjmp` past an Abla callback in a program with
+  threads: another thread's collection may still read the skipped frames. It
+  also skips the callback's cleanup.
+- **Exits.** C must not end an Abla thread (`pthread_exit`). On Linux the
+  program goes on without collecting; on macOS it can crash.
+
+Each call costs about 7 ns more in a program that has started a thread, and
+less than 1 ns in one that has not.
+
 ### Getting an error back from a worker
 
 Leaving the scope waits for a worker, but it does not check the worker's

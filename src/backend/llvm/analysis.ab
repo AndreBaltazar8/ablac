@@ -594,8 +594,8 @@ fun bootstrapLlvmInstructionMayCollect(
     if (instruction.opcode == "extern.c" && !bootstrapLlvmIsLlvmCall(instruction)) result = true
     // So may a C function called through its address: a graphics or compute API's entry point runs the callbacks it was given.
     if (bootstrapLlvmCallsThroughAddress(instruction)) result = true
-    // A blocking native call is bracketed so the thread counts as stopped (bootstrapLlvmNativeBracket, the same
-    // predicate): another thread may collect meanwhile, so what is live across it is rooted. The syscall intrinsic is
+    // The thread counts as stopped in a native call (bootstrapLlvmNativeCallBegin): another thread may collect meanwhile, so what is
+    // live across it is rooted. The syscall intrinsic is
     // not an extern.c call and was bracketed without its live values being rooted.
     if (bootstrapLlvmBlockingNative(instruction)) result = true
     // A yield stores the value in the generator and the step returns: it
@@ -706,6 +706,20 @@ fun bootstrapLlvmBlockingNative(instruction: BootstrapInstruction): bool =
     (instruction.opcode == "extern.c" &&
      (bootstrapIrBlockingNativeSymbol(instruction.text) || bootstrapLlvmIsHostImport(instruction.text))) ||
     (instruction.opcode == "extern.intrinsic" && instruction.text == "ablaLinuxSyscall")
+
+// Whether the thread counts as stopped during this call of the program (bootstrapLlvmNativeCallBegin): every C call by name or through
+// an address, and the system calls. Its live values are rooted, C may take any time, and another thread's collection need not wait.
+// Not a function the program itself exports: such a call goes to the Abla function (bootstrapLlvmEmitExports).
+fun bootstrapLlvmNativeCallStops(instruction: BootstrapInstruction): bool {
+    if (instruction.opcode == "extern.c") {
+        for (name in bootstrapLlvmExportedSymbols) if (name == instruction.text) return false
+    }
+    bootstrapLlvmBlockingNative(instruction) || bootstrapLlvmCallsThroughAddress(instruction) ||
+        (instruction.opcode == "extern.c" && bootstrapIrProgramNativeSymbol(instruction.text))
+}
+
+// The symbols the module being emitted exports (bootstrapLlvmEmitProgram).
+var bootstrapLlvmExportedSymbols: array<string> = []
 
 // Poll at a user entry in a recursive direct-call component. Indirect
 // calls and native dispatchers can re-enter user code, so their caller
@@ -3608,7 +3622,7 @@ fun bootstrapLlvmScalarInstructionConstant(
                     bootstrapLlvmFunctionSymbol(program.functions[function]),
                     bootstrapLlvmTargetHasClosedProgramBoundary(
                         backend.targetTriple
-                    )
+                    ), bootstrapLlvmChecksIn(backend)
                 )
             )
             if (!pointerIsNull(addressFunction)) result = LLVMConstPtrToInt(
@@ -4179,6 +4193,10 @@ fun bootstrapLlvmSelfHostedRuntimeSymbol(name: string): string {
     }
     if (name == "__ablaRuntimeExportEnter") symbol = "abla_runtime_export_enter"
     if (name == "__ablaRuntimePlatformNativeEnter") symbol = "abla_runtime_native_enter"
+    if (name == "__ablaRuntimePlatformNativeCallEnter") symbol = "abla_runtime_native_call_enter"
+    if (name == "__ablaRuntimePlatformNativeCallLeave") symbol = "abla_runtime_native_call_leave"
+    if (name == "__ablaRuntimePlatformCallbackEnter") symbol = "abla_runtime_callback_enter"
+    if (name == "__ablaRuntimePlatformCallbackLeave") symbol = "abla_runtime_callback_leave"
     if (name == "__ablaRuntimePlatformNativeLeave") symbol = "abla_runtime_native_leave"
     if (name == "__ablaRuntimeExportLeave") symbol = "abla_runtime_export_leave"
     if (name == "__ablaRuntimeExportInitBegin") symbol = "abla_runtime_export_init_begin"

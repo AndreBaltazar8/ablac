@@ -1889,6 +1889,48 @@ trusted fun __ablaRuntimePlatformNativeLeave(): void {
     return
 }
 
+// Generated code calls these two around every C call of the program (src/backend/llvm/functions.ab, bootstrapLlvmNativeCallBegin): the
+// thread counts as stopped while C runs, so a collection does not wait for it. The result is the thread's root frame head, with bit 0
+// set when this call put the thread in native state; one made while it already is there (inside runtimeNativeEnter) leaves the state
+// alone, since a collector may hold a claim in it.
+/// Marks the calling thread as stopped for a C call and returns what __ablaRuntimePlatformNativeCallLeave takes.
+trusted fun __ablaRuntimePlatformNativeCallEnter(): int {
+    val head = ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress())
+    val record = __ablaRuntimeHostStwRecord()
+    if (record == 0 || ablaRuntimeAtomicLoadI64(record + 24) < 0) return head
+    ablaRuntimeAtomicStoreI64(record + 24, -1)
+    head | 1
+}
+
+/// Ends a C call.
+trusted fun __ablaRuntimePlatformNativeCallLeave(entered: int): void {
+    if ((entered & 1) != 0) __ablaRuntimePlatformNativeLeave()
+    val head = entered & -2
+    if (ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress()) != head) __ablaRuntimeHostNativeCallFrames(head)
+    return
+}
+
+// The call left another frame on the chain. The permanent one of globals that a callback initialized (a library's, a live reload's)
+// stays: bit 31 of its count says so. A longjmp in C past Abla callbacks leaves theirs, whose stack is gone: the head is the caller's.
+private @noinline trusted fun __ablaRuntimeHostNativeCallFrames(head: int): void {
+    val left = ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress())
+    val permanent = left != 0 && ablaRuntimeLoadI64(left + 16) >>> 31 == 1
+    if (!permanent) __ablaRuntimeHostRootFrameStore(head)
+    return
+}
+
+// C runs Abla code: the adapter of a function whose address C has, and a program's exported functions. The thread stops counting as
+// stopped until it returns to C. A thread the program did not start has no record, and nothing changes for it.
+/// Takes the calling thread out of native state for a callback: 1 when it was in it.
+trusted fun __ablaRuntimePlatformCallbackEnter(): int =
+    if (__ablaRuntimePlatformNativeLeaveIfIn()) 1 else 0
+
+/// Ends a callback: the thread is in native state again when __ablaRuntimePlatformCallbackEnter took it out.
+trusted fun __ablaRuntimePlatformCallbackLeave(entered: int): void {
+    if (entered != 0) __ablaRuntimePlatformNativeEnter()
+    return
+}
+
 // The calling thread's own 16 bytes for the clock and the sleep: the block's shared scratch let one thread's clock_gettime
 // overwrite the seconds another thread was about to hand to nanosleep, which then slept for the machine's uptime (#1040).
 private trusted fun __ablaRuntimeHostStwClockScratch(): int =
@@ -1936,8 +1978,17 @@ private trusted fun __ablaRuntimeHostStwAppend(at: int, text: int): int {
     at + length
 }
 
+// Whether the thread with this kernel id has ended (Linux; false elsewhere and for id 0). The process's first thread stays as a zombie,
+// which a signal still finds: its state in /proc says so.
+private trusted fun __ablaRuntimeHostStwEnded(id: int): bool {
+    if (id <= 0) return false
+    val process = __ablaRuntimeOsProcessId()
+    if (id == process) return __ablaRuntimeHostStwProbe(id) == -2
+    __ablaRuntimeOsThreadGone(process, id)
+}
+
 // What /proc/self/task/<id>/stat says of a thread: its processor time (user and system, clock ticks) doubled, plus 1 when its
-// state (field 3) is R, runnable or running; -1 when it cannot be read (no /proc, a thread that ended, another system).
+// state (field 3) is R, runnable or running; -2 for a zombie; -1 when it cannot be read (no /proc, a thread that ended, another system).
 private trusted fun __ablaRuntimeHostStwProbe(id: int): int {
     if (id <= 0) return -1
     val arch = ablaSimdTargetArch()
@@ -1964,6 +2015,7 @@ private trusted fun __ablaRuntimeHostStwProbe(id: int): int {
     var position = got - 1
     while (position >= 0 && ablaRuntimeLoadU8(buffer + position) != 41) position = position - 1
     if (position < 0 || position + 3 >= got) return -1
+    if (ablaRuntimeLoadU8(buffer + position + 2) == 90) return -2
     val runnable = if (ablaRuntimeLoadU8(buffer + position + 2) == 82) 1 else 0
     position = position + 3
     // ppid, pgrp, session, tty, tpgid, flags, minflt, cminflt, majflt, cmajflt lie between the state and utime.
@@ -2112,7 +2164,8 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                 others = others + 1
                 val state = ablaRuntimeAtomicLoadI64(other + 24)
                 var isParked = state == token || state == -2 - token
-                if (!isParked && state == -1) {
+                // A thread that C ended (pthread_exit inside a C call) took the stack with its frames along: never walk them.
+                if (!isParked && state == -1 && !__ablaRuntimeHostStwEnded(ablaRuntimeLoadI64(other + 64))) {
                     isParked = ablaRuntimeAtomicCompareExchangeI64(other + 24, -1, -2 - token) == -1
                 }
                 if (__ablaRuntimeHostRegionOpen(ablaRuntimeLoadI64(other + 8))) {
@@ -2273,6 +2326,8 @@ trusted fun __ablaRuntimeHostStwForkReset(): void {
         ablaRuntimeStoreI64(record, 0)
         ablaRuntimeStoreI64(stw + 16, record)
         ablaRuntimeAtomicStoreI64(record + 24, 0)
+        // The child's thread has an id of its own.
+        ablaRuntimeStoreI64(record + 64, __ablaRuntimeHostStwThreadId())
     }
     ablaRuntimeStoreI64(stw + 48, 0)
     val token = ablaRuntimeAtomicLoadI64(stw)
@@ -5111,7 +5166,8 @@ trusted fun __ablaRuntimeHostMarkRootChain(head: int): void {
     while (frame != 0) {
         val roots = ablaRuntimeLoadI64(frame + 8)
         val packed = ablaRuntimeLoadI64(frame + 16)
-        val count = packed & 4294967295
+        // (Bit 31 marks a permanent frame, __ablaRuntimeHostNativeCallFrames.)
+        val count = packed & 2147483647
         var index: int = 0
         // Past the table's words, the count says how many values its first word's array holds.
         var inBlock = packed >>> 32
