@@ -150,7 +150,7 @@ AB
     grep -F 'abla_missing_probe' err | grep -F "$PWD" > /dev/null || { cat err >&2; exit 1; }
     if [[ $host == Linux ]]; then
         grep -Fq 'unable to find library -labla_missing_probe' err
-        head -1 err | grep -Fq '`abla.toml` names `abla_missing_probe`, but the linker' || { cat err >&2; exit 1; }
+        head -1 err | grep -F '`abla.toml` names `abla_missing_probe`, but the linker' >/dev/null || { cat err >&2; exit 1; }
         grep -Fq 'Install the development library or set LIBRARY_PATH to the directory containing `libabla_missing_probe.so` or `libabla_missing_probe.a`.' err
         # The library exists. An unresolved extern must not suggest installing it.
         cp "$fixture/abla.toml" absent/abla.toml
