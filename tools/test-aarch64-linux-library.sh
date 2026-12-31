@@ -78,7 +78,7 @@ for mode in release fast; do
     "$nm" -D --defined-only "$library" | awk '{ print $NF }' > "$out/exports-$mode.txt"
     grep -xF abla_app_answer "$out/exports-$mode.txt" > /dev/null || fail "$mode shared library does not export abla_app_answer"
     # Hidden routines: the library's memmove, memcpy, memset and jump routines are its own, never exported to the host.
-    for routine in memmove memcpy memset _setjmp _longjmp abla_x64_syscall; do
+    for routine in memmove memcpy memset _setjmp _longjmp abla_setjmp abla_longjmp abla_x64_syscall; do
         ! grep -xF "$routine" "$out/exports-$mode.txt" > /dev/null || fail "$mode shared library exports $routine"
     done
     "$readelf" -r -W "$library" | awk '/R_AARCH64_/ { print $3 }' | sort -u > "$out/relocations-$mode.txt"

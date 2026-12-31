@@ -1037,65 +1037,46 @@ fun bootstrapLlvmMachOExtraAssembly(arm: bool): string {
         "    movq %rsi, %rdx\n    xorl %esi, %esi\n    jmp _memset\n"
 }
 
-// _setjmp and _longjmp, defined the same way (hidden module assembly of an
-// x86-64 Linux executable), in glibc's own jmp_buf format so that a buffer set
-// by one and left by the other still works: the compiler's native code is built
-// with these, but the code ORC JITs in its process resolves the C library's.
-// __jmp_buf is rbx, rbp, r12, r13, r14, r15, rsp, pc (words 0 to 7), with rbp,
-// rsp and pc mangled by the pointer guard (`xor %fs:0x30` then rotate left 17,
-// undone the other way round) and the mask-saved flag at offset 64 left 0: no
-// signal mask is saved or restored. rsp is the caller's stack pointer after the
-// return, pc the return address; _longjmp returns its value, or 1 for 0.
+// The jump routines of a Linux image that defines its own (x86-64, AArch64 and RISC-V assembly). They do not take the C library's names: C
+// code linked into the program would bind its setjmp to ours and its longjmp to the C library's, whose jmp_buf is another. Abla's own C
+// library, which has no other pair, gives C these two under its names (toolchain.ab).
+val bootstrapLlvmOwnSetjmp: string = "abla_setjmp"
+val bootstrapLlvmOwnLongjmp: string = "abla_longjmp"
+
+// The module's _setjmp and _longjmp calls (the runtime's and the backend's) go to the image's own pair: where `routines` define it, and in
+// the prebuilt fast runtime, whose object carries no assembly and is linked into a program that does.
+fun bootstrapLlvmBindJumpRoutines(module: i64*, routines: array<string>): void {
+    var own = bootstrapLlvmFastRuntimeExports.size > 0
+    for (assembly in routines) if (assembly.contains("${bootstrapLlvmOwnSetjmp}:")) own = true
+    if (!own) return
+    val setjmp = LLVMGetNamedFunction(module, "_setjmp")
+    if (!pointerIsNull(setjmp)) LLVMSetValueName2(setjmp, bootstrapLlvmOwnSetjmp, bootstrapLlvmOwnSetjmp.size)
+    val longjmp = LLVMGetNamedFunction(module, "_longjmp")
+    if (!pointerIsNull(longjmp)) LLVMSetValueName2(longjmp, bootstrapLlvmOwnLongjmp, bootstrapLlvmOwnLongjmp.size)
+}
+
+// The pair for x86-64 Linux, hidden module assembly like the memory routines. The buffer is rbx, rbp, r12, r13, r14, r15, rsp and pc
+// (words 0 to 7): rsp is the caller's after the return, pc the return address. No signal mask is saved or restored. The jump returns its
+// value, or 1 for 0.
 fun bootstrapLlvmLinuxJumpRoutinesAssembly(): string {
     ".text\n.p2align 4\n" +
-    bootstrapLlvmAssemblyHiddenFunction("_setjmp") +
-    "_setjmp:\n" +
-    "    movq %rbx, (%rdi)\n" +
-    "    movq %rbp, %rax\n" +
-    "    xorq %fs:0x30, %rax\n" +
-    "    rolq \$0x11, %rax\n" +
-    "    movq %rax, 8(%rdi)\n" +
-    "    movq %r12, 16(%rdi)\n" +
-    "    movq %r13, 24(%rdi)\n" +
-    "    movq %r14, 32(%rdi)\n" +
-    "    movq %r15, 40(%rdi)\n" +
-    "    leaq 8(%rsp), %rdx\n" +
-    "    xorq %fs:0x30, %rdx\n" +
-    "    rolq \$0x11, %rdx\n" +
-    "    movq %rdx, 48(%rdi)\n" +
-    "    movq (%rsp), %rax\n" +
-    "    xorq %fs:0x30, %rax\n" +
-    "    rolq \$0x11, %rax\n" +
-    "    movq %rax, 56(%rdi)\n" +
-    "    movl \$0, 64(%rdi)\n" +
-    "    xorl %eax, %eax\n" +
-    "    ret\n" +
-    ".size _setjmp, .-_setjmp\n" +
+    bootstrapLlvmAssemblyHiddenFunction("abla_setjmp") +
+    "abla_setjmp:\n" +
+    "    movq %rbx, (%rdi)\n    movq %rbp, 8(%rdi)\n    movq %r12, 16(%rdi)\n" +
+    "    movq %r13, 24(%rdi)\n    movq %r14, 32(%rdi)\n    movq %r15, 40(%rdi)\n" +
+    "    leaq 8(%rsp), %rdx\n    movq %rdx, 48(%rdi)\n" +
+    "    movq (%rsp), %rax\n    movq %rax, 56(%rdi)\n" +
+    "    xorl %eax, %eax\n    ret\n" +
+    ".size abla_setjmp, .-abla_setjmp\n" +
     ".p2align 4\n" +
-    bootstrapLlvmAssemblyHiddenFunction("_longjmp") +
-    "_longjmp:\n" +
-    "    movq (%rdi), %rbx\n" +
-    "    movq 8(%rdi), %rbp\n" +
-    "    rorq \$0x11, %rbp\n" +
-    "    xorq %fs:0x30, %rbp\n" +
-    "    movq 16(%rdi), %r12\n" +
-    "    movq 24(%rdi), %r13\n" +
-    "    movq 32(%rdi), %r14\n" +
-    "    movq 40(%rdi), %r15\n" +
-    "    movq 48(%rdi), %rdx\n" +
-    "    rorq \$0x11, %rdx\n" +
-    "    xorq %fs:0x30, %rdx\n" +
-    "    movq 56(%rdi), %rcx\n" +
-    "    rorq \$0x11, %rcx\n" +
-    "    xorq %fs:0x30, %rcx\n" +
-    "    movl %esi, %eax\n" +
-    "    testl %eax, %eax\n" +
-    "    jne .Labla_jump_go\n" +
-    "    incl %eax\n" +
-    ".Labla_jump_go:\n" +
-    "    movq %rdx, %rsp\n" +
-    "    jmp *%rcx\n" +
-    ".size _longjmp, .-_longjmp\n"
+    bootstrapLlvmAssemblyHiddenFunction("abla_longjmp") +
+    "abla_longjmp:\n" +
+    "    movq (%rdi), %rbx\n    movq 8(%rdi), %rbp\n    movq 16(%rdi), %r12\n" +
+    "    movq 24(%rdi), %r13\n    movq 32(%rdi), %r14\n    movq 40(%rdi), %r15\n" +
+    "    movq 48(%rdi), %rdx\n    movq 56(%rdi), %rcx\n" +
+    "    movl %esi, %eax\n    testl %eax, %eax\n    jne .Labla_jump_go\n    incl %eax\n" +
+    ".Labla_jump_go:\n    movq %rdx, %rsp\n    jmp *%rcx\n" +
+    ".size abla_longjmp, .-abla_longjmp\n"
 }
 
 
