@@ -252,7 +252,9 @@ extern "C" int abla_emit_object(const char *bitcode, const char *object, int ver
         llvm::errs() << "abla: the target cannot emit an object file\n";
         return 1;
     }
+    // An inline assembler diagnostic can leave an incomplete object. run() reports changes, not success.
     passes.run(*module);
+    if (context.getDiagHandlerPtr()->HasErrors) return 1;
     out.keep();
     return 0;
 }
@@ -400,6 +402,7 @@ static int abla_llc(const std::vector<std::string> &arguments) {
         return 1;
     }
     passes.run(*module);
+    if (context.getDiagHandlerPtr()->HasErrors) return 1;
     out.keep();
     return 0;
 }
@@ -489,6 +492,7 @@ static int abla_llvm_extract(const std::vector<std::string> &arguments) {
     if (text) passes.addPass(llvm::PrintModulePass(out.os(), "", /*ShouldPreserveUseListOrder=*/false));
     else passes.addPass(llvm::BitcodeWriterPass(out.os(), /*ShouldPreserveUseListOrder=*/true));
     passes.run(*module, modules);
+    if (context.getDiagHandlerPtr()->HasErrors) return 1;
     out.keep();
     return 0;
 }

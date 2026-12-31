@@ -119,6 +119,7 @@ IR
     cmp "$out/parts.1.bc" "$out/parts.8.bc"
     [[ -s $out/parts.8.plan ]] || fail "no plan after the parallel cleanup"
     echo "static artifact: release plan, launch hints and bitcode match"
+    "$root/tools/test-optimized-emission.sh" "$artifact" static
 fi
 
 # 2b. compile-time code that builds LLVM IR (the compiler's own backend, as tests/cases/modules/lowered-ir-cache's `#` side does) runs

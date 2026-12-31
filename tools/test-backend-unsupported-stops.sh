@@ -291,6 +291,8 @@ for mode in run cached fast build; do
     fi
 done
 
+"$project_root/tools/test-optimized-emission.sh" "$compiler"
+
 # A warning must remain visible, and must not prevent execution.
 sed 's/no_such_operation/.warning \\"assembly warning\\"/' "$output_directory/invalid-asm.ab" >"$output_directory/warn.ab"
 "$compiler" run "$output_directory/warn.ab" >"$output_directory/out" 2>"$err"

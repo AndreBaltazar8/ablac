@@ -3,6 +3,8 @@
 import "abla/llvm/orc"
 import "abla/simd/target"
 import "abla/text"
+import "abla/sys/linux/fs"
+import "abla/unsafe/native"
 import "abla/unsafe/memory/raw"
 import "abla/unsafe/memory"
 
@@ -126,6 +128,26 @@ private trusted fun llvmAotEmitObjectFileConfigured(
     status
 }
 
+private noescape extern:"c" fun LLVMGetModuleContext(module: i64*): i64*
+private noescape extern:"c" fun LLVMContextGetDiagnosticHandler(context: i64*): int
+private noescape extern:"c" fun LLVMContextGetDiagnosticContext(context: i64*): i64*
+private noescape extern:"c" fun LLVMContextSetDiagnosticHandler(context: i64*, handler: int, state: i64*): void
+private noescape extern:"c" fun LLVMGetDiagInfoSeverity(info: i64*): i32
+private noescape extern:"c" fun LLVMGetDiagInfoDescription(info: i64*): i64*
+
+// LLVM can report a bad assembly line through the context and still
+// return success from the object writer. Keep the error until it returns.
+private trusted fun llvmAotDiagnostic(info: i64, state: i64): void {
+    val diagnostic = nativePointerFromAddress(info)
+    val severity = LLVMGetDiagInfoSeverity(diagnostic)
+    if (severity == 2) return
+    if (severity == 0) ablaUnsafeStoreI64(nativePointerFromAddress(state), 1)
+    val message = LLVMGetDiagInfoDescription(diagnostic)
+    val prefix = if (severity == 0) "error" else if (severity == 1) "warning" else "note"
+    linuxWriteAll(2, "$prefix: ${nativeCString(message)}\n")
+    LLVMDisposeMessage(message)
+}
+
 private trusted fun llvmAotEmitModuleConfigured(
     module: i64*, objectPath: string, optimizationLevel: int, passes: string
 ): int {
@@ -137,6 +159,11 @@ private trusted fun llvmAotEmitModuleConfigured(
     var machine = nullPointer
     var layout = nullPointer
     var passOptions = nullPointer
+    val context = LLVMGetModuleContext(module)
+    val previous = LLVMContextGetDiagnosticHandler(context)
+    val state = LLVMContextGetDiagnosticContext(context)
+    val failed = nativeI64Cell(0)
+    LLVMContextSetDiagnosticHandler(context, nativeFunctionAddress(llvmAotDiagnostic), failed.address)
     if (status == 0) {
         machine = LLVMCreateTargetMachine(
             target.load(),
@@ -167,6 +194,7 @@ private trusted fun llvmAotEmitModuleConfigured(
                 ),
                 134
             )
+            if (failed.load() != 0) status = 134
         }
     }
     if (status == 0) {
@@ -178,7 +206,14 @@ private trusted fun llvmAotEmitModuleConfigured(
             message.address
         )
         if (status != 0) status = 135
+        if (failed.load() != 0) {
+            // A successful writer may have left an incomplete regular file in a worker.
+            if (status == 0 && Path(objectPath).info().kind == 1) Path(objectPath).remove()
+            status = 1
+        }
     }
+    LLVMContextSetDiagnosticHandler(context, previous, state)
+    failed.close()
     if (!pointerIsNull(passOptions)) {
         LLVMDisposePassBuilderOptions(passOptions)
     }

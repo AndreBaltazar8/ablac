@@ -100,6 +100,7 @@ static bool abla_prepare_run(llvm::Module &module, llvm::TargetMachine *machine,
         return false;
     }
     passes.run(module, modules);
+    if (module.getContext().getDiagHandlerPtr()->HasErrors) { error = "LLVM failed preparing a part"; return false; }
     return true;
 }
 
