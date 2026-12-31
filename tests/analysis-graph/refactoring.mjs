@@ -27,3 +27,8 @@ rejected('own', 'class Result<T>(val data: T)\nfun read(r: Result<int>): bool = 
 for (const [site, expr] of Object.entries({ lower: 'x < 0', upper: '10 >= x' }))
     rejected(site, 'fun invalid(x: int?): bool = ' + expr, ['Check for `null` before comparing']);
 rejected('different', 'fun invalid(x: int?): bool = x < "bad"', ['comparison.type:'], ['Check for `null`']);
+
+rejected('arity', 'fun report(n: int, limit: int): int = n\nfun runReport(): int = report(1)',
+    ['The last parameter of this function is `limit: int`']);
+rejected('defaults', 'fun read(n: int, fallback: int = 0): int = n\nfun runRead(): int = read()',
+    ['function.arity:'], ['The last parameter']);
