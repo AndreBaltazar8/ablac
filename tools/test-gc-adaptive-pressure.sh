@@ -10,6 +10,8 @@
 #     churned 16-byte nodes stay inside what a window allows.
 #   - tests/cases/gc-threads/many.ab (--stdlib-internals, for the raw live count): 1, 4 and 64 threads that churn small blocks
 #     collect about as often as one another and stay near the collector's floor.
+#   - tests/cases/gc-threads/native-grant.ab (--stdlib-internals, for the credit; Linux x86-64): a thread that waits in the
+#     runtime or in a C call with room for blocks taken ahead delays no other thread and leaves every count exact.
 set -euo pipefail
 
 compiler=${1:-build/ablac.bin}
@@ -57,6 +59,18 @@ for mode in release fast; do
         done
     done
     if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+        "$compiler" build "$project_root/tests/cases/gc-threads/native-grant.ab" -o "$output_directory/native-grant-$mode" \
+            --stdlib-internals "${flags[@]}" 2> "$output_directory/native-grant-$mode.log" ||
+            { cat "$output_directory/native-grant-$mode.log" >&2; exit 1; }
+        for wait in wait call; do
+            for audit in 0 1; do
+                status=0
+                output=$(limited env -u ABLA_GC_STRESS -u ABLA_GC_GROWTH ABLA_GC_POLL_AUDIT=$audit \
+                    "$output_directory/native-grant-$mode" "$wait" 2>&1) || status=$?
+                [[ $status -eq 42 ]] ||
+                    { echo "gc adaptive pressure (native-grant $wait, $mode, audit $audit): exited $status: $output" >&2; exit 1; }
+            done
+        done
         "$compiler" build "$project_root/tests/cases/gc-threads/native-cache-credit.ab" \
             -o "$output_directory/native-cache-credit-$mode" --stdlib-internals "${flags[@]}" \
             2> "$output_directory/native-cache-credit-$mode.log" ||
