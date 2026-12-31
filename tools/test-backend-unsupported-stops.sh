@@ -266,4 +266,15 @@ if ! grep -Fxq executed "$output_directory/out" || ! grep -Fq 'assembly warning'
     cat "$err" >&2
     exit 1
 fi
+
+# A function value can be called, but the dispatcher needs the named
+# declaration to emit its interrupt entry point.
+for handler in 'alias' 'globalHandler' 'p' 'if (true) irq else irq2' '{ -> return }'; do
+    prefix='trusted fun address(p: Fn() -> void): u32 { val alias = irq; nativeXtensaInterruptHandlerAddress('
+    printf '%s\n' 'import "abla/unsafe/xtensa"' 'fun irq(): void { return }' 'fun irq2(): void { return }' \
+        'val globalHandler = irq' "$prefix$handler) }" 'fun main: int = 0' >"$output_directory/alias.ab"
+    storage_refused "$output_directory/alias.ab" E_IR_FUNCTION_VERIFICATION "5:$((${#prefix} + 1))" \
+        'Pass the name of a top-level function with no arguments and a void result directly'
+done
+
 echo "backend unsupported stops: ok"
