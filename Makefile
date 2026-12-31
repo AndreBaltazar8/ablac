@@ -809,6 +809,7 @@ test-serial: ablac
 	tools/test-gc-trace-text.sh $(COMPILER)
 	tools/test-gc-callback-roots.sh $(COMPILER)
 	tools/test-gc-pointer-call-roots.sh $(COMPILER)
+	tools/test-array-reserve.sh $(COMPILER)
 	tools/test-gc-blocking-roots.sh $(COMPILER)
 	tools/test-gc-cstring-copies.sh $(COMPILER)
 	tools/test-emutls.sh $(COMPILER)
