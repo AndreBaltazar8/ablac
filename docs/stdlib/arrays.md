@@ -305,6 +305,7 @@ fun main {
 Both return a fresh `Map<K, int>` with keys in order of first occurrence.
 An empty array gives an empty map. `countBy` calls the block once per element
 in array order. For a key that never occurred, `get` returns `null`.
+To keep counting in the same map, use `counts.addTo(key, 1)`.
 
 ## Appending another array
 

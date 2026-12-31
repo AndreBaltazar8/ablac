@@ -6552,6 +6552,14 @@ class BootstrapEvaluator(
         val key = if (expression.children.size > 1) {
             bootstrapEvalUnwrapBorrow(this.evaluate(expression.children[1]))
         } else bootstrapEvalNull()
+        // The delta may itself change this map. Probe only after evaluating both arguments.
+        var delta = 0
+        if (method == "addTo" && expression.children.size == 3) {
+            if (bootstrapEvalLeaves(key)) return key
+            val amount = bootstrapEvalStored(this, expression.children[2])
+            if (bootstrapEvalLeaves(amount)) return amount
+            delta = amount.integer
+        }
         var entry = -2
         if (expression.children.size > 1 && keys.elements.size > 32 && bootstrapEvalMemoAllowed(this.context)) {
             entry = bootstrapEvalMapIndexEntry(keys, key)
@@ -6580,8 +6588,10 @@ class BootstrapEvaluator(
             } else values.elements[entry]
         } else if (method == "has") {
             result = bootstrapEvalBoolean(entry >= 0)
-        } else if (method == "set" && expression.children.size == 3) {
-            val value = bootstrapEvalStored(this, expression.children[2])
+        } else if ((method == "set" || method == "addTo") && expression.children.size == 3) {
+            val value = if (method == "addTo") bootstrapEvalInteger(
+                (if (entry < 0) 0 else values.elements[entry].integer) + delta
+            ) else bootstrapEvalStored(this, expression.children[2])
             if (entry >= 0) {
                 val previous = values.elements[entry]
                 values.elements[entry] = value
@@ -10146,10 +10156,13 @@ fun bootstrapEvaluateMemberCall(
     expression: BootstrapExpression
 ): BootstrapEvalValue {
     var result = bootstrapEvalInvalid()
+    val addToOwner = if (expression.text == "addTo") bootstrapExtensionCallOwner(
+        if (evaluator.storeSource != "") evaluator.storeSource else evaluator.sourceIdentity, expression
+    ) else ""
     // A mutating built-in (an array's append, reserve, truncate and clear; a map's set,
     // remove, clear and take) goes through its receiver as a place.
     val mutates = expression.text == "append" || expression.text == "reserve" || expression.text == "truncate" ||
-        expression.text == "clear" || expression.text == "takeAt" || expression.text == "set" ||
+        expression.text == "clear" || expression.text == "takeAt" || expression.text == "set" || (expression.text == "addTo" && addToOwner == "") ||
         expression.text == "remove" || expression.text == "take"
     val receiverExpression = expression.children[0]
     var loopMapView = false
@@ -10188,7 +10201,7 @@ fun bootstrapEvaluateMemberCall(
         receiver.kind == "weak" || receiver.kind == "tvar") {
         result = bootstrapEvaluateReferenceMethod(evaluator, expression, receiver)
     } else if (receiver.kind == "map" &&
-               bootstrapIsMapBuiltinMethod(expression.text)) {
+               bootstrapIsMapBuiltinMethod(expression.text) && addToOwner == "") {
         result = evaluator.evaluateMapCall(receiver, expression)
     } else if (expression.text == "append" &&
         receiver.kind == "array" &&
@@ -10293,7 +10306,7 @@ fun bootstrapEvaluateMemberCall(
             evaluator.holdTemporary(expression.children[0], rawReceiver)
         }
         // An extension is the one the receiver's type selects, as the analysis found and compiled code calls, not the value's class's.
-        val selected = if (receiver.kind == "object") bootstrapExtensionCallOwner(evaluator.sourceIdentity, expression) else ""
+        val selected = if (receiver.kind == "object") bootstrapExtensionCallOwner(evaluator.sourceIdentity, expression) else addToOwner
         result = if (selected != "" && selected != receiver.owner) evaluator.evaluateMethod(receiver, expression, "", selected)
             else evaluator.evaluateMethod(receiver, expression)
     } else result = result

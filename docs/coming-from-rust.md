@@ -112,7 +112,7 @@ fun main {
 | --- | --- |
 | `Vec<i64>` and `push` | `val xs: array<int> = []` then `xs.append(1)`. The owner can change the array through a `val`. |
 | `pop()` | Import `abla/array` and use `xs.removeLastOrNull()`. |
-| `HashMap` and `entry` for counts | Use `counts.set(w, (counts.get(w) ?? 0) + 1)` on a `Map<string, int>`, or import `abla/array/count` and use `words.frequencies()`. |
+| `HashMap` and `entry` for counts | Use `counts.addTo(w, 1)` on a `Map<string, int>`, or import `abla/array/count` and use `words.frequencies()`. |
 | Stable `sort_by_key` | Import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key) and keep the result of `xs.sortedByKey { x -> x.score }`. |
 | Enum variants with payloads | Use a [sealed interface](language.md#interfaces), a class per variant and `when` with `is` arms. |
 | `Option<T>` and `unwrap_or` | Use `T?` and `value ?? fallback`. |

@@ -94,6 +94,24 @@ fun growth(): string {
     for (x in xs) sum += x.n
     "\${xs.size}:\${sum}:\${xs[0].n}"
 }
+fun totals(): int {
+    val actual = Map<int, int>()
+    val reference = Map<int, int>()
+    for (n in [0, ${values}, ${values}]) {
+        val key = n % 5
+        val delta = if (n == 0) 0 else n - 500
+        actual.addTo(key, ${choose("delta", "delta + 1")})
+        reference.set(key, (reference.get(key) ?? 0) + delta)
+        if (actual.size != reference.size || actual.get(key) != reference.get(key)) return -1
+    }
+    val keys = actual.keys()
+    var i = 0
+    for (key in reference.keys()) {
+        if (keys[i] != key) return -2
+        i += 1
+    }
+    i
+}
 fun dense(): int {
     val numbers: array<int> = [${head}]
     numbers.reserve(${capacity})
@@ -116,6 +134,7 @@ fun delayed(): int {
     total: sum, arm: head, closure: head,
     generic: head, overload: 1, snapshot: head + 1,
     growth: `${count}:${sum}:${head}`,
+    totals: new Set([0, ...values.map(n => n % 5)]).size,
     dense: values.reduce((total, x, i) => total + x * (i + 2), head),
     delayed: head * 2 + 1
 });

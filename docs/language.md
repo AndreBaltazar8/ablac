@@ -722,11 +722,16 @@ fun main {
 // key ada
 ```
 
+For a `Map<K, int>`, `counts.addTo(key, delta)` adds an `int` and returns `void`.
+A missing key starts at zero and is inserted even when `delta` is zero. An
+existing key keeps its place. The sum wraps just like ordinary `int` addition.
+Use `counts.addTo(word, 1)` to count each word as it arrives.
+
 `get` returns `V?`; `isEmpty()` and `isNotEmpty()` need no import; `import "abla/map"` adds
 `getOrDefault(key, fallback)` for values that are integers, floats, `bool` or `string` (`m.get(key) ?? fallback` for others); `remove` returns whether the key was present; `keys()`
 and `values()` return arrays in insertion order; `clear()` empties the map.
 A `Map()` with no type takes one from where it goes (`val m: Map<string, int> = Map()`, an argument, a field) or, for a local
-(`var seen = Map()`), from its first `set`: `seen.set("a", true)` makes it a `Map<string, bool>`. Reading one before
+(`var seen = Map()`), from its first `set` or `addTo`. For example, `seen.set("a", true)` makes it a `Map<string, bool>`. Reading one before
 anything types it is `map.untyped` (write `Map<string, int>()`), other key types are
 `map.key-type`, and a constructor type that isn't `Map<K, V>` is `map.type`.
 

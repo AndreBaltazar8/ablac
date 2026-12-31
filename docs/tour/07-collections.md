@@ -78,9 +78,8 @@ fun main {
 // 2 keys, a is true, c is false
 ```
 
-To update a counter by key, bind the key once and read and write that entry.
-For example, `counts.set(id, (counts.get(id) ?? 0) + delta)` starts at zero
-when the key is absent.
+To count by key in a `Map<string, int>`, write `counts.addTo(id, 1)`. The first
+call for each key starts from zero.
 
 See [arrays](../language.md#arrays), [maps](../language.md#maps), and
 [array operations](../stdlib/arrays.md).

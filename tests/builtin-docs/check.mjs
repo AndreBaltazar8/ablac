@@ -95,7 +95,7 @@ for (const [from, to] of regions) {
 }
 const mapMethods = /fun bootstrapIsMapBuiltinMethod\(name: string\): bool =([^]*?)\n\n/.exec(sema);
 assert.ok(mapMethods, 'sema.ab still lists the map built-ins');
-for (const m of mapMethods[1].matchAll(/"([a-z]+)"/g)) candidates.add(m[1]);
+for (const m of mapMethods[1].matchAll(/"([a-zA-Z]+)"/g)) candidates.add(m[1]);
 // The standard library's extension functions on built-in types resolve without an import (the extension prelude, src/prelude.ab), so a call of one
 // is accepted though no built-in member is declared for it: they are not candidates.
 const preludeSource = fs.readFileSync(path.join(root, 'src/prelude.ab'), 'utf8');

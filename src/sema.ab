@@ -778,7 +778,7 @@ fun bootstrapExpressionMayMutateReceiver(
             "truncate" || expression.text == "reserve" ||
              expression.text == "clear" ||
              (bootstrapIsMapType(receiverType) &&
-              (expression.text == "set" || expression.text == "remove")) ||
+              (expression.text == "set" || (expression.text == "addTo" && bootstrapMapHasAddTo(receiverType)) || expression.text == "remove")) ||
              bootstrapMutableReceiverContains(
                 summary,
                 receiverType,
@@ -1964,7 +1964,8 @@ fun bootstrapIsMapType(type: string): bool =
 fun bootstrapCollectionMethodMutates(type: string, method: string): bool {
     val receiver = bootstrapNormalizeType(type)
     if (bootstrapIsArrayType(receiver)) method == "append" || method == "takeAt" || method == "reserve" || method == "truncate" || method == "clear"
-    else if (bootstrapIsMapType(receiver)) method == "set" || method == "remove" || method == "clear" || method == "take"
+    else if (bootstrapIsMapType(receiver)) method == "set" || (method == "addTo" && bootstrapMapHasAddTo(receiver)) ||
+        method == "remove" || method == "clear" || method == "take"
     else false
 }
 
@@ -2882,7 +2883,7 @@ fun bootstrapLambdaParameterStoredOutside(
         ) >= 0) stored = true
     }
     if (expression.kind == "member.call" &&
-        (expression.text == "append" || expression.text == "set") &&
+        (expression.text == "append" || expression.text == "set" || expression.text == "addTo") &&
         expression.children.size > 1 &&
         !bootstrapAffineNamesContain(
             localNames,
@@ -2980,8 +2981,17 @@ fun bootstrapEndVoidBodyAfterAssignment(resultType: string, var body: BootstrapE
 // The methods a Map has itself; any other name on a map is an extension
 // function (`fun Map<string, int>.bump(...)`), called like any other.
 fun bootstrapIsMapBuiltinMethod(name: string): bool =
-    name == "get" || name == "has" || name == "set" || name == "remove" ||
+    name == "get" || name == "has" || name == "set" || name == "addTo" || name == "remove" ||
     name == "keys" || name == "values" || name == "clear" || name == "take"
+
+// A user extension may still handle addTo on maps with other value types.
+fun bootstrapMapHasAddTo(receiver: string): bool {
+    val value = bootstrapMapValueType(receiver)
+    value == "i64" || value == "unknown"
+}
+
+fun bootstrapMapSelectsBuiltin(receiver: string, method: string): bool =
+    bootstrapIsMapBuiltinMethod(method) && (method != "addTo" || bootstrapMapHasAddTo(receiver))
 
 /** Whether `declaration` is a generic's own declaration, with its type parameters in its types: an instance of it
  *  (named for its type arguments) keeps the list but has the arguments in its types. */
@@ -3169,9 +3179,12 @@ fun bootstrapRuntimeFixtureSource(sourceIdentity: string): bool =
  *  evaluator calls that one, as compiled code does, where it would otherwise select by the value's class. */
 var bootstrapExtensionCallOwners: Map<string, string> = Map()
 
-/** The key of the member call `expression` written in `source` (a generic instance's source is its file's). */
-fun bootstrapExtensionCallKey(source: string, expression: BootstrapExpression): string =
-    "${bootstrapSourceKey(bootstrapGenericSourceFile(source))}:${expression.begin}:${expression.end}:${expression.text}"
+/** Map values erase their type. Keep addTo sites distinct across instances so an
+ *  extension on an empty float map cannot capture a built-in call on an int map. */
+fun bootstrapExtensionCallKey(source: string, expression: BootstrapExpression): string {
+    val file = if (expression.text == "addTo") source else bootstrapGenericSourceFile(source)
+    "${bootstrapSourceKey(file)}:${expression.begin}:${expression.end}:${expression.text}"
+}
 
 /** Records `answer` for `key`, unless the place already has another: then "?", none (two instances of a generic body share
  *  their places, and may select or store differently). */
@@ -8965,7 +8978,7 @@ fun bootstrapRegionExpressionRetainsReceiverWalk(
         bootstrapRegionPlaceRootsAtThis(expression.children[0], owner, summary)) {
         // A map field's set keeps its value too (a method named set is
         // treated the same way: conservative).
-        if (expression.text == "append" || expression.text == "set") {
+        if (expression.text == "append" || expression.text == "set" || expression.text == "addTo") {
             retaining = true
         }
         if (bootstrapRegionReceiverCallIsRetaining(
@@ -9094,7 +9107,7 @@ fun bootstrapRegionExtensionRetainsReceiverWalk(
         bootstrapRegionReceiverPlaceHoldsHeap(expression.children[0], owner, summary)) retaining = true
     if (expression.kind == "member.call" &&
         bootstrapRegionPlaceRootsAtThis(expression.children[0], owner, summary)) {
-        if ((expression.text == "append" || expression.text == "set") &&
+        if ((expression.text == "append" || expression.text == "set" || expression.text == "addTo") &&
             bootstrapRegionReceiverPlaceHoldsHeap(expression.children[0], owner, summary)) retaining = true
         if (bootstrapRegionReceiverCallIsRetaining(summary, owner, expression.text) ||
             (summary.retainingCallees.contains(expression.text) && summary.retainingReceivers.contains("ext:$owner.${expression.text}")) ||
@@ -10994,10 +11007,10 @@ fun bootstrapRegionExpressionStoresModuleValue(
                         values, shadowed, summary)) stores = true
             }
             if (expression.kind == "member.call") {
-                if ((expression.text == "append" || expression.text == "set") &&
+                if ((expression.text == "append" || expression.text == "set" || expression.text == "addTo") &&
                     bootstrapRegionModuleValueKeepsElements(type)) {
                     val builtin = (expression.text == "append" && bootstrapIsArrayType(type)) ||
-                        (expression.text == "set" && bootstrapIsMapType(type))
+                        ((expression.text == "set" || expression.text == "addTo") && bootstrapIsMapType(type))
                     if (!builtin || !bootstrapRegionStoredValuesAreOuter(expression, 1, values, shadowed, summary)) stores = true
                 }
                 methodCalls[0] = methodCalls[0] + 1
@@ -11825,7 +11838,7 @@ fun bootstrapBuiltinMemberKey(receiver: string, name: string): string {
     } else if (receiver == "string") {
         if (name == "size" || name == "slice") return "string.$name"
     } else if (bootstrapIsMapType(receiver)) {
-        if (name == "size" || bootstrapIsMapBuiltinMethod(name)) return "Map.$name"
+        if (name == "size" || bootstrapMapSelectsBuiltin(receiver, name)) return "Map.$name"
     } else if (bootstrapIsCellType(receiver)) {
         if (name == "get" || name == "set") return "Cell.$name"
     } else if (bootstrapIsMutexType(receiver)) {
@@ -14961,6 +14974,11 @@ class BootstrapAnalyzer(
             if (declaration.name == "reserve" && bootstrapIsArrayType(bootstrapNormalizeType(declaration.extensionOwner))) {
                 this.headline("Arrays already have a `reserve` method. Choose another name for this extension.")
                 this.failAtOffset("array.reserve-extension", declaration.begin)
+            }
+            if (declaration.name == "addTo" && bootstrapIsMapType(bootstrapNormalizeType(declaration.extensionOwner)) &&
+                bootstrapMapHasAddTo(bootstrapNormalizeType(declaration.extensionOwner))) {
+                this.headline("Maps already have an `addTo` method for int values. Choose another name for this extension.")
+                this.failAtOffset("map.addTo-extension", declaration.begin)
             }
             this.checkTypeName(declaration.extensionOwner, owner, reported, seen)
         }
@@ -20519,8 +20537,14 @@ class BootstrapAnalyzer(
         var key = bootstrapMapKeyType(receiver)
         var value = bootstrapMapValueType(receiver)
         val method = expression.text
-        // `var m = Map()` and then `m.set(k, v)`: the first `set` gives the map the key's and the value's types.
-        val untypedLocal = if (key == "unknown" && method == "set" && expression.children.size == 3) this.untypedMapLocal(expression.children[0]) else -1
+        // On Map<K, V>, an instance may select a user extension with a different signature.
+        if (method == "addTo" && bootstrapIsGenericParameterClass(value)) {
+            for (i in 1 until expression.children.size) this.infer(expression.children[i])
+            return "unknown"
+        }
+        val writes = method == "set" || method == "addTo"
+        val untypedLocal = if (key == "unknown" && writes && expression.children.size == 3)
+            this.untypedMapLocal(expression.children[0]) else -1
         if (key == "unknown" && untypedLocal < 0) {
             this.headline("The key and value types of this map are not known yet.", "",
                 "Write both types in `Map<Key, Value>()` or set a key and a value first.")
@@ -20532,7 +20556,7 @@ class BootstrapAnalyzer(
                    !bootstrapIsGenericParameterClass(key)) {
             this.failMapKey(expression.children[0], key)
         }
-        if (method == "set" || method == "remove" || method == "clear" ||
+        if (method == "set" || (method == "addTo" && bootstrapMapHasAddTo(receiver)) || method == "remove" || method == "clear" ||
             method == "take") {
             if (bootstrapIsBorrowType(rawReceiver)) {
                 this.failBorrowMutation(expression.children[0], "map.$method")
@@ -20543,7 +20567,7 @@ class BootstrapAnalyzer(
                 "${bootstrapPlaceRootName(expression.children[0])}.$method()"
             )
         }
-        val arity = if (method == "set") 3
+        val arity = if (writes) 3
             else if (method == "get" || method == "has" ||
                 method == "remove" || method == "take") 2
             else 1
@@ -20594,7 +20618,21 @@ class BootstrapAnalyzer(
                     this.fail("map.$method.key:$key:$keyType")
                 }
             }
-            if (method == "set") {
+            if (method == "addTo") {
+                val delta = this.infer(expression.children[2])
+                if (untypedLocal >= 0) {
+                    value = "i64"
+                    this.typeUntypedMap(untypedLocal, "map:$key:i64")
+                }
+                if (value != "i64") {
+                    this.headline("`addTo` requires a map with `int` values. This map holds `${bootstrapShownCodeType(value)}` values.")
+                    this.fail("map.addTo.value:$value")
+                } else if (!bootstrapTypesCompatible("i64", delta)) {
+                    this.headline("The amount passed to `addTo` must be an `int`.")
+                    this.fail("map.addTo.delta:$delta")
+                } else this.noteStoreType(expression.children[2], "i64")
+                this.validateRegionStore(expression.children[0], expression.children[1], "map.addTo.key")
+            } else if (method == "set") {
                 // A lambda takes its parameter types from the value type.
                 if (untypedLocal < 0) {
                     this.contextualizeLambdaParameters(expression.children[2], value)
@@ -21224,7 +21262,7 @@ class BootstrapAnalyzer(
             // Keep earlier reads as inferred at their own source positions.
             if (receiverNameRecord >= 0 && receiverNameRecord < this.resolvedNames.size &&
                 ((receiver == "array:unknown" && expression.text == "append") ||
-                 (receiver == "map:unknown:unknown" && expression.text == "set")) &&
+                 (receiver == "map:unknown:unknown" && (expression.text == "set" || expression.text == "addTo"))) &&
                 expression.children[0].kind == "identifier") {
                 val row = this.resolvedNames[receiverNameRecord]
                 val local = this.visibleLocalIndex(row.name)
@@ -25221,10 +25259,10 @@ fun bootstrapInferMemberCall(
         analyzer.regionTaintCallArguments(methodName, expression.children, 1)
     }
     if (bootstrapIsMapType(receiver) &&
-        (bootstrapIsMapBuiltinMethod(expression.text) ||
+        (bootstrapMapSelectsBuiltin(receiver, expression.text) ||
          analyzer.methodParameterCount(receiver, expression.text) < 0)) {
         result = analyzer.inferMapCall(expression, rawReceiver, receiver)
-        if (bootstrapIsMapBuiltinMethod(expression.text)) resolvedTarget = bootstrapBuiltinOperatorTarget()
+        if (bootstrapMapSelectsBuiltin(receiver, expression.text)) resolvedTarget = bootstrapBuiltinOperatorTarget()
     } else if (bootstrapIsCellType(receiver)) {
         val element = bootstrapCellElementType(receiver)
         if (expression.text == "get") {

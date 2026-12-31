@@ -546,6 +546,40 @@ trusted fun __ablaRuntimeMapBumpLive(map: any, delta: int): void {
     ablaRuntimeStoreI64(cell + 8, ablaRuntimeLoadI64(cell + 8) + delta)
 }
 
+// A miss in either set or addTo. Re-read the arrays after a possible rehash.
+private @inline trusted fun mapInsertAbsent(map: any, key: any, value: any, hash: int): void {
+    val used = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapCell(map, 0))
+    val capacity = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapCell(map, 2)) * 2
+    if ((used + 1) * 2 > capacity) __ablaRuntimeMapRehash(map, 1)
+    val keys = __ablaRuntimeMapCell(map, 0)
+    val added = __ablaRuntimeArrayLengthI64(keys)
+    __ablaRuntimeMapAppend(keys, key)
+    __ablaRuntimeMapAppend(__ablaRuntimeMapCell(map, 1), value)
+    __ablaRuntimeMapPlace(__ablaRuntimeMapCell(map, 2), hash, added)
+    __ablaRuntimeMapBumpLive(map, 1)
+}
+
+// Adds a delta in a Map<K, int>. The dense address is used only between the load and store.
+trusted fun __ablaRuntimeMapAddTo(map: any, key: any, delta: any): any {
+    val hash = __ablaRuntimeMapHash(key)
+    val entry = __ablaRuntimeMapEntryHashed(map, key, hash)
+    if (entry < 0) {
+        mapInsertAbsent(map, key, delta, hash)
+    } else {
+        val values = __ablaRuntimeMapCell(map, 1)
+        val array = __ablaRuntimeArrayAddress(values)
+        val amount = __ablaRuntimeWord0(delta)
+        if (__ablaRuntimeArrayKind(array) == 1) {
+            val slot = ablaRuntimeLoadI64(array + 16) + entry * 8
+            ablaRuntimeStoreI64(slot, ablaRuntimeLoadI64(slot) + amount)
+        } else {
+            val old = __ablaRuntimeArrayGet(values, __ablaRuntimeI64(entry))
+            __ablaRuntimeMapStore(values, entry, __ablaRuntimeI64(__ablaRuntimeWord0(old) + amount))
+        }
+    }
+    __ablaRuntimeVoid()
+}
+
 // Inserts or replaces the value for a key and returns boxed void.
 trusted fun __ablaRuntimeMapSet(map: any, key: any, value: any): any {
     val hash = __ablaRuntimeMapHash(key)
@@ -553,15 +587,7 @@ trusted fun __ablaRuntimeMapSet(map: any, key: any, value: any): any {
     if (entry >= 0) {
         __ablaRuntimeMapStore(__ablaRuntimeMapCell(map, 1), entry, value)
     } else {
-        val used = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapCell(map, 0))
-        val capacity = __ablaRuntimeArrayLengthI64(__ablaRuntimeMapCell(map, 2)) * 2
-        if ((used + 1) * 2 > capacity) __ablaRuntimeMapRehash(map, 1)
-        val keys = __ablaRuntimeMapCell(map, 0)
-        val added = __ablaRuntimeArrayLengthI64(keys)
-        __ablaRuntimeMapAppend(keys, key)
-        __ablaRuntimeMapAppend(__ablaRuntimeMapCell(map, 1), value)
-        __ablaRuntimeMapPlace(__ablaRuntimeMapCell(map, 2), hash, added)
-        __ablaRuntimeMapBumpLive(map, 1)
+        mapInsertAbsent(map, key, value, hash)
     }
     __ablaRuntimeVoid()
 }
