@@ -247,14 +247,29 @@ private @inline trusted fun recordPlain(text: string): bool {
 }
 
 private @noinline trusted fun recordStringField(var out: ByteBuffer, prefix: string, value: string): bool {
-    if (!ablaAtCompileTime() && value.size <= 128 && prefix.size <= 64 && recordPlain(value)) {
-        val length = prefix.size + value.size + 2
+    if (ablaAtCompileTime()) {
+        out.appendText(prefix)
+        return jsonAppendStringPortable(out, value)
+    }
+    val n = value.size
+    val keySize = prefix.size
+    if (recordPlain(value)) {
+        // The plain-string check has already validated UTF-8. Keep long
+        // text as a buffer chunk instead of staging an unbounded copy.
+        if (n > 128 || keySize > 64) {
+            out.appendText(prefix)
+            out.appendText("\"")
+            out.appendText(value)
+            out.appendText("\"")
+            return true
+        }
+        val length = keySize + n + 2
         val dest = out.stageReserve(length)
         val offset = out.staged
         val source = ablaUnsafeStringAddress(value)
-        ablaUnsafeCopyMemory(dest, ablaUnsafeStringAddress(prefix), prefix.size)
-        ablaUnsafeStoreU8(nativePointerFromAddress(dest + prefix.size), 34)
-        if (value.size != 0) ablaUnsafeCopyMemory(dest + prefix.size + 1, source, value.size)
+        ablaUnsafeCopyMemory(dest, ablaUnsafeStringAddress(prefix), keySize)
+        ablaUnsafeStoreU8(nativePointerFromAddress(dest + keySize), 34)
+        if (n != 0) ablaUnsafeCopyMemory(dest + keySize + 1, source, n)
         ablaUnsafeStoreU8(nativePointerFromAddress(dest + length - 1), 34)
         out.staged = offset + length
         out.byteCount += length
@@ -262,6 +277,6 @@ private @noinline trusted fun recordStringField(var out: ByteBuffer, prefix: str
     }
     if (!value.isValidUtf8()) return false
     out.appendText(prefix)
-    ablaJsonWriteValue(out, value)
+    jsonAppendEscapedNative(out, value)
     true
 }
