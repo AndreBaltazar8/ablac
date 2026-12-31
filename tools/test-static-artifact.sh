@@ -100,16 +100,24 @@ define i32 @d() { ret i32 4 }
 IR
     "${runner[@]}" "$artifact" --llvm-tool opt -passes=globaldce "$out/plan.ll" -o "$out/eager.bc"
     "${runner[@]}" "$artifact" --aot-plan "$out/eager.bc" 2 --sizes > "$out/eager.sizes"
-    "${runner[@]}" "$artifact" --llvm-tool opt-plan "$out/live.plan" 2 \
+    "${runner[@]}" "$artifact" --llvm-tool opt-plan "$out/live.plan" 2 "$out/plan.ll" 1 \
         -passes=globaldce,abla-release-plan "$out/plan.ll" -o "$out/live.bc" > "$out/live.sizes"
     cmp "$out/eager.bc" "$out/live.bc"
     cmp "$out/eager.bc.plan" "$out/live.plan"
     cmp "$out/eager.sizes" "$out/live.sizes"
     # No success signal for a failed write, even if opening the file worked.
-    "${runner[@]}" "$artifact" --llvm-tool opt-plan /dev/full 2 \
+    "${runner[@]}" "$artifact" --llvm-tool opt-plan /dev/full 2 "$out/plan.ll" 1 \
         -passes=globaldce,abla-release-plan "$out/plan.ll" -o "$out/retry.bc" > "$out/retry.sizes"
     [[ ! -s "$out/retry.sizes" ]] || fail "published hints after a failed plan write"
     cmp "$out/eager.bc" "$out/retry.bc"
+    # The parallel cleanup in the static compiler's opt: processes of its own C library, and the same bitcode from any number of them.
+    "${runner[@]}" "$artifact" --llvm-tool opt -passes=verify "$out/plan.ll" -o "$out/parts.bc"
+    for jobs in 1 8; do
+        "${runner[@]}" "$artifact" --llvm-tool opt-plan "$out/parts.$jobs.plan" 2 "$out/parts.bc" "$jobs" \
+            -passes=abla-parallel-prepare,abla-release-plan "$out/parts.bc" -o "$out/parts.$jobs.bc" > /dev/null
+    done
+    cmp "$out/parts.1.bc" "$out/parts.8.bc"
+    [[ -s $out/parts.8.plan ]] || fail "no plan after the parallel cleanup"
     echo "static artifact: release plan, launch hints and bitcode match"
 fi
 

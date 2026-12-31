@@ -114,6 +114,22 @@ default build.
 
 ## Measurement log
 
+## opt's first cleanup runs in parallel (2026-12-31)
+
+A release build of a very large program (the compiler itself) splits its code generation, but `opt` before it works on one core
+and was more than half of the build. Now eight processes first clean an eighth of the functions each: stack slots into
+registers, the always-inline helpers into their callers. They start before `opt` has read the module, and the result is the same
+for any number of cores (`runtime/abla_parallel_prepare.h`). Other programs are not split and build as before.
+
+| The compiler on eight P-cores, three builds each | Before | Now |
+|---|---:|---:|
+| Release build | 70.7 s | 60.6 s |
+| CPU time | 180 s | 194 s |
+
+The compiler built this way executes 0.9% more instructions on its own source, with no clear difference in cycles, and writes the
+same module. Linux x86-64 only: the static compiler and the development shell have the step, an LLVM package with an older
+`abla-release-plan.so` works without it.
+
 ## Threads allocate from their own blocks (2026-12-31)
 
 On Linux x86-64, once a program runs at least two threads besides the main one, each thread takes small blocks (up to 2 KB)

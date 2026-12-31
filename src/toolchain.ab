@@ -3582,6 +3582,12 @@ fun bootstrapKeepCompilerBitcode(bitcodePath: string, scratch: BootstrapBuildScr
     exit(if (status == 0) 0 else 1)
 }
 
+// With the two passes of runtime/abla_release_plan.cpp and the static compiler's opt: the first cleanup of the functions in
+// processes of its own (runtime/abla_parallel_prepare.h) before opt's work on the whole program, and the parts' plan after it.
+val BOOTSTRAP_PLANNED_RELEASE_PASSES = "abla-parallel-prepare,${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
+// The order of each value's uses takes opt a second to record for the compiler, and nothing after it needs it.
+val BOOTSTRAP_PLANNED_RELEASE_OPTION = "-preserve-bc-uselistorder=false"
+
 fun bootstrapSplitLlvmCommand(llvmPath: string, preparedPath: string, passes: string): LinuxCommand {
     val prepare = bootstrapLlvmToolCommand("opt")
     bootstrapSplitLlvmArguments(prepare, llvmPath, preparedPath, passes)
@@ -3605,8 +3611,10 @@ fun bootstrapPrepareSplitLlvm(llvmPath: string, preparedPath: string): LinuxProc
         bootstrapHostTargetName() == "x86_64-linux" && llvmPath.endsWith(".bc") && !bootstrapLlvmBacktrace) {
         val prepare = bootstrapOwnToolCommand("opt-plan")
         prepare.argument("$preparedPath.plan").argument("$BOOTSTRAP_NATIVE_PARTS")
+        prepare.argument(llvmPath).argument("${bootstrapNativeParallelism()}")
+        prepare.argument(BOOTSTRAP_PLANNED_RELEASE_OPTION)
         bootstrapSplitLlvmArguments(
-            prepare, llvmPath, preparedPath, "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
+            prepare, llvmPath, preparedPath, BOOTSTRAP_PLANNED_RELEASE_PASSES
         )
         val result = prepare.capture()
         if (result.status == 0) {
@@ -3642,12 +3650,17 @@ fun bootstrapTryPreparedReleasePlan(llvmPath: string, preparedPath: string): boo
     val driver = Path(plugin).parent().child("abla-release-plan-driver").text
     if (!Path(driver).info().isFile()) return false
     val prepare = linuxCommand(driver)
-    prepare.argument("run").argument(opt).argument(plugin)
+    prepare.argument("run").argument(opt).argument(plugin).argument(BOOTSTRAP_PLANNED_RELEASE_OPTION)
     bootstrapSplitLlvmArguments(
-        prepare, llvmPath, preparedPath, "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
+        prepare, llvmPath, preparedPath,
+        // A plugin from before the parallel cleanup (an older LLVM package) only plans.
+        if (Path(plugin).readText().contains("abla-parallel-prepare")) BOOTSTRAP_PLANNED_RELEASE_PASSES
+        else "${BOOTSTRAP_COMPILER_RELEASE_PASSES},abla-release-plan"
     )
     prepare.environment("ABLA_RELEASE_PLAN_FILE", "$preparedPath.plan")
     prepare.environment("ABLA_RELEASE_PLAN_PARTS", "$BOOTSTRAP_NATIVE_PARTS")
+    prepare.environment("ABLA_RELEASE_PLAN_INPUT", llvmPath)
+    prepare.environment("ABLA_RELEASE_PLAN_JOBS", "${bootstrapNativeParallelism()}")
     prepare.environment("ABLA_RELEASE_PLAN_CACHE", bootstrapCacheDirectory())
     bootstrapRunTool(prepare) == 0 && Path("$preparedPath.plan").info().isFile()
 }

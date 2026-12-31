@@ -290,6 +290,7 @@ extern "C" int abla_shim_version() { return 7; }
 
 #include "abla_print_functions.h"
 #if defined(__linux__) && defined(__x86_64__)
+#include "abla_parallel_prepare.h"
 #include "abla_release_plan.h"
 
 namespace {
@@ -303,6 +304,17 @@ struct AblaPlanPass : llvm::PassInfoMixin<AblaPlanPass> {
         std::error_code error;
         if (abla_write_release_plan(module, path, parts, &llvm::outs(), error)) llvm::outs().flush();
         return llvm::PreservedAnalyses::all();
+    }
+};
+
+struct AblaPreparePass : llvm::PassInfoMixin<AblaPreparePass> {
+    std::string input, scratch;
+    AblaPreparePass(std::string input, std::string scratch) : input(std::move(input)), scratch(std::move(scratch)) {}
+    llvm::PreservedAnalyses run(llvm::Module &module, llvm::ModuleAnalysisManager &) {
+        std::string error;
+        if (!abla_parallel_prepare(module, input, scratch, error))
+            module.getContext().emitError("cannot prepare the module in parts: " + llvm::Twine(error));
+        return llvm::PreservedAnalyses::none();
     }
 };
 }
@@ -598,19 +610,29 @@ extern "C" int abla_tool_main(const char *tool, const char *arguments) {
     std::vector<std::function<void(llvm::PassBuilder &)>> callbacks;
 #if defined(__linux__) && defined(__x86_64__)
     if (std::string(tool) == "opt-plan") {
-        unsigned parts = 0;
-        if (lines.size() < 3 || llvm::StringRef(lines[1]).getAsInteger(10, parts) ||
-            !parts || parts > 256) return 2;
-        callbacks.emplace_back([path = lines[0], parts](llvm::PassBuilder &builder) {
+        // PLAN PARTS INPUT JOBS, then opt's own arguments.
+        unsigned parts = 0, jobs = 0;
+        if (lines.size() < 5 || llvm::StringRef(lines[1]).getAsInteger(10, parts) ||
+            !parts || parts > 256 || llvm::StringRef(lines[3]).getAsInteger(10, jobs)) return 2;
+        callbacks.emplace_back([path = lines[0], parts, input = lines[2]](llvm::PassBuilder &builder) {
             builder.registerPipelineParsingCallback(
-                [path, parts](llvm::StringRef name, llvm::ModulePassManager &passes,
+                [path, parts, input](llvm::StringRef name, llvm::ModulePassManager &passes,
                               llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+                    if (name == "abla-parallel-prepare") {
+                        passes.addPass(AblaPreparePass(input, path));
+                        return true;
+                    }
                     if (name != "abla-release-plan") return false;
                     passes.addPass(AblaPlanPass(path, parts));
                     return true;
                 });
         });
-        lines.erase(lines.begin(), lines.begin() + 2);
+        if (std::any_of(lines.begin(), lines.end(), [](const std::string &line) {
+                return line.find("abla-parallel-prepare") != std::string::npos; })) {
+            abla_initialize_targets();
+            abla_parallel_prepare_start(lines[2], lines[0], jobs);
+        }
+        lines.erase(lines.begin(), lines.begin() + 4);
     } else
 #endif
     if (std::string(tool) != "opt") return 127;

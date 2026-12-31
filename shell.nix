@@ -28,11 +28,14 @@ let
     nativeBuildInputs = [ pkgs.stdenv.cc pkgs.glibc.bin ];
   } ''
     mkdir -p "$out/lib"
-    # Nix copies each file to a separate store path. Keep the two planner
+    # The prebuilt LLVM has no headers. Its patches change none, so nixpkgs' LLVM of the same version has them, as for the
+    # static compiler (tools/static-llvm-env.sh).
+    # Nix copies each file to a separate store path. Keep the planner's
     # inputs together without depending on unrelated runtime sources.
     cp ${./runtime/abla_release_plan.h} abla_release_plan.h
+    cp ${./runtime/abla_parallel_prepare.h} abla_parallel_prepare.h
     "$CXX" -std=c++17 -O2 -fno-exceptions -fno-rtti -fPIC -shared \
-      -I. -I${if xtensa then toolchain.llvm.dev else llvm.libllvm.dev}/include ${./runtime/abla_release_plan.cpp} \
+      -I. -I${if xtensa && !prebuiltUsable then toolchain.llvm.dev else llvm.libllvm.dev}/include ${./runtime/abla_release_plan.cpp} \
       -o "$out/lib/abla-release-plan.so"
     cp ${./tools/abla-release-plan-driver} "$out/lib/abla-release-plan-driver"
     chmod +x "$out/lib/abla-release-plan-driver"
@@ -103,7 +106,7 @@ pkgs.mkShell {
       # The development shell's clang wrapper carries its own resource directory.
       export ABLA_COMPILER_RT_BUILTINS="''${ABLA_COMPILER_RT_BUILTINS-${clang}/resource-root/lib/linux/libclang_rt.builtins-x86_64.a}"
     ''}
-    ${pkgs.lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux" && !(xtensa && prebuiltUsable)) ''
+    ${pkgs.lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux") ''
       export ABLA_RELEASE_PLAN_DEFAULT_PLUGIN="${releasePlanPlugin}/lib/abla-release-plan.so"
       export ABLA_RELEASE_PLAN_DEFAULT_OPT="${llvmTools}/bin/opt"
     ''}
