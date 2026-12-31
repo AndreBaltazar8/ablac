@@ -391,6 +391,12 @@ negative values or a value below current live usage, and fails before asking
 the platform allocator for memory. Native resource allocations are pinned
 until explicit ownership drop or region reset.
 
+While other threads run, a `region { }` reserves up to 64 KB of the limit at a
+time for the blocks it places next. `memoryLiveBytes()` leaves out what the
+calling thread's regions have not used yet, but may count that of another
+thread's open region. An allocation that would pass the limit first takes back
+everything reserved and not used, so a program can use its limit to the last byte.
+
 `memoryCensus()` says what the tracked heap holds, for diagnostics: per
 allocation layout (strings' bytes, arrays, class instances, ...) how many
 allocations and their payload bytes, which add up to `memoryLiveBytes()`;
