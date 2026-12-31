@@ -482,7 +482,7 @@ private fun fuzzFmtCheck(runner: FuzzRunner, var r: Prng, tag: string, inputs: a
             // (The helpers `$regex` makes are named from hex of the module path and source offsets, which the IR keeps in an order the offsets decide:
             // a program that has them is compared by whether it builds, as above.)
             if (fuzzReadText("$place/x.ll") != fuzzReadText("$place/y.ll") && !fuzzReadText("$place/x.ll").contains("ablaRegexProject_") &&
-                fuzzFmtIr(fuzzReadText("$place/x.ll")) != fuzzFmtIr(fuzzReadText("$place/y.ll"))) {
+                fuzzFmtIr(fuzzReadText("$place/x.ll"), "$place/x/${names[index]}") != fuzzFmtIr(fuzzReadText("$place/y.ll"), "$place/y/${names[index]}")) {
                 faults.append("$label: the IR differs after formatting (names made from source positions aside), $place")
             }
         } else if (fuzzFmtErrors(fuzzReadText("$place/x.err")) != fuzzFmtErrors(fuzzReadText("$place/y.err"))) {
@@ -646,13 +646,44 @@ fun fuzzFmtSlicePlace(line: string, slices: Map<string, bool>): string {
     line.slice(0, end) + "PLACE" + line.slice(fuzzFmtDigitsEnd(line, end), line.size)
 }
 
+// abla/test adds the call site as a string, e.g. ".../x/main.ab:72".
+// Moving the assertion to line 102 changes the size too. Match only a
+// complete location for this scratch file, and check both actual lengths.
+private fun fuzzFmtTestPlace(line: string, file: string, var lengths: Map<string, int>): string {
+    if (line.startsWith("@abla_string_")) {
+        val split = line.indexOf(" = ")
+        val marker = " x i8] c\"" + file + ":"
+        val at = line.indexOf(marker)
+        if (split < 0 || at < split) return line
+        val number = at + marker.size
+        val end = fuzzFmtDigitsEnd(line, number)
+        if (end <= number || line.slice(end, line.size) != "\\00\", align 1") return line
+        val length = file.size + 1 + end - number
+        val symbol = line.slice(0, split)
+        val prefix = "$symbol = private unnamed_addr constant ["
+        if (!line.startsWith("$prefix${length + 1} x i8]")) return line
+        lengths.set(symbol, length)
+        return prefix + "LOCATION] " + Path(file).name()
+    }
+    if (lengths.size > 0 && line.contains("call void @abla_string_static(")) {
+        val start = line.indexOf("@abla_string_", line.indexOf("("))
+        if (start < 0) return line
+        val end = line.indexOf(",", start)
+        if (end < 0) return line
+        val length = lengths.get(line.slice(start, end))
+        if (length != null && line.slice(end, line.size) == ", i64 $length)") return line.slice(0, end) + ", i64 LENGTH)"
+    }
+    line
+}
+
 /** The IR as it compares across formatting: each line normalised (fuzzFmtIrLine), sorted (functions keyed by such
  *  names may come in another order). */
-fun fuzzFmtIr(text: string): string {
+fun fuzzFmtIr(text: string, file: string): string {
+    val lengths: Map<string, int> = Map()
     val lines: array<string> = []
     val whole = text.split("\n")
     val slices = fuzzFmtSliceFunctions(whole)
-    for (line in whole) lines.append(fuzzFmtIrLine(fuzzFmtSlicePlace(line, slices)))
+    for (line in whole) lines.append(fuzzFmtIrLine(fuzzFmtSlicePlace(fuzzFmtTestPlace(line, file, lengths), slices)))
     textJoin(sortedStrings(lines), "\n")
 }
 
