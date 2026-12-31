@@ -158,6 +158,50 @@ AB
     done
 done
 
+# The retained template sees a parameter, but each called copy has its
+# own literal capacity and alignment. Use distinct ELF names per copy.
+if [[ $(uname -s) == Linux ]]; then
+    cat >"$output_directory/sizes.ab" <<'AB'
+import "abla/unsafe/memory/raw"
+trusted fun verify(at: int, n: int): bool {
+    if (at == 0) return false
+    val last = nativePointerFromAddress(at + n - 1)
+    if (ablaUnsafeLoadU8(last) != 0) return false
+    ablaUnsafeStoreU8(last, n)
+    return ablaUnsafeLoadU8(last) == n
+}
+trusted fun sizes(const n: int): bool {
+    if (!verify(nativeStaticAllocate(n), n)) return false
+    if (n == 8) {
+AB
+    for id in small large; do
+        if [[ $id == large ]]; then echo '    } else {' >>"$output_directory/sizes.ab"; fi
+        cat >>"$output_directory/sizes.ab" <<AB
+        val data = nativeInternalSectionBytes("Z", "image_$id", ".probe_$id", n)
+        val a = nativeSectionLinkedThreadLocalAllocate(n, "tls_$id", ".tbss.a_$id", n)
+        val b = nativeInternalSectionThreadLocalAllocate(n, "local_$id", ".tbss.b_$id", n)
+        return data % n == 0 && ablaUnsafeLoadU8(nativePointerFromAddress(data)) == 90 &&
+            a % n == 0 && b % n == 0 && verify(a, n) && verify(b, n) &&
+            verify(nativeLinkedThreadLocalAllocate(n, "thread_$id"), n) &&
+            verify(nativeLinkedStaticAllocate(n, "linked_$id"), n) &&
+            verify(nativeInternalLinkedStaticAllocate(n, "internal_$id"), n)
+AB
+    done
+    cat >>"$output_directory/sizes.ab" <<'AB'
+    }
+}
+trusted fun main: int = if (sizes(8) && sizes(16)) 0 else 1
+AB
+    "$compiler" check "$output_directory/sizes.ab"
+    "$compiler" run "$output_directory/sizes.ab"
+    for mode in fast build; do
+        options=()
+        if [[ $mode == fast ]]; then options+=(--fast); fi
+        "$compiler" build "$output_directory/sizes.ab" ${options[@]+"${options[@]}"} -o "$output_directory/sizes"
+        "$output_directory/sizes"
+    done
+fi
+
 # Keep constant expressions and a sum of literal byte strings.
 cat >"$output_directory/constants.ab" <<'AB'
 import "abla/unsafe/memory/raw"
