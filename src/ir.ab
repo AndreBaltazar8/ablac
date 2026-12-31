@@ -8485,6 +8485,44 @@ class BootstrapLowerer(
         value
     }
 
+    /** The float an optional float (`f64?`, or a `type` over one) holds, "" for any other type. */
+    fun nullableFloat(type: string): string {
+        val core = bootstrapBorrowElementType(type)
+        if (!bootstrapIsNullableType(core)) return ""
+        val scalar = this.lowerRuntimeType(bootstrapNullableElementType(core))
+        if (scalar == "f32" || scalar == "f64") scalar else ""
+    }
+
+    /** Whether `left` equals `right`, one of which is optional and holds a `scalar` (nullableFloat): both null, or both floats that a
+     *  typed `==` finds equal. The erased `==` also compares the kind that a box carries when it was read from a field, and lacks elsewhere. */
+    fun lowerNullableFloatEqual(left: int, leftType: string, right: int, rightType: string, scalar: string): int {
+        val temporary = "float_equal_${this.allocateLabel()}"
+        val zero = bootstrapIrLocalZeroOpcode("bool")
+        val end = this.allocateLabel()
+        val leftOptional = this.nullableFloat(leftType) != ""
+        val rightOptional = this.nullableFloat(rightType) != ""
+        this.emitControl(zero, -1, -1, -1, temporary)
+        if (leftOptional) {
+            val leftNull = this.allocateLabel()
+            val leftHeld = this.allocateLabel()
+            this.emitControl("branch", this.emit("value.is.null", left, -1, ""), leftNull, leftHeld, "")
+            this.emitControl("label", -1, leftNull, -1, "")
+            if (rightOptional) this.emitControl("local.set", this.emit("value.is.null", right, -1, ""), -1, -1, temporary)
+            this.emitControl("jump", -1, end, -1, "")
+            this.emitControl("label", -1, leftHeld, -1, "")
+        }
+        if (rightOptional) {
+            val rightHeld = this.allocateLabel()
+            this.emitControl("branch", this.emit("value.is.null", right, -1, ""), end, rightHeld, "")
+            this.emitControl("label", -1, rightHeld, -1, "")
+        }
+        this.emitControl("local.set", this.emit("==", this.emit("scalar.cast", left, -1, scalar),
+            this.emit("scalar.cast", right, -1, scalar), ""), -1, -1, temporary)
+        this.emitControl("jump", -1, end, -1, "")
+        this.emitControl("label", -1, end, -1, "")
+        this.emit("scalar.cast", this.emit("local.load", -1, -1, temporary), -1, "bool")
+    }
+
     // The backend types an arithmetic result by its left operand, and a
     // field, an element or a call reaches it boxed: an i32 field times an
     // i32 multiplied as 64 bits and never wrapped, and a closure's f64 plus
@@ -13415,6 +13453,16 @@ fun bootstrapLowerArithmetic(
         lowerer.lowerArithmeticOperand(expression.children[0])
     } else lowerer.lowerExpression(expression.children[0], true, erasedEquality)
     var right = lowerer.lowerExpression(expression.children[1], true, erasedEquality)
+    if ((expression.kind == "==" || expression.kind == "!=") && opcode == expression.kind && !erasedEquality) {
+        val leftType = lowerer.lowerExpressionType(expression.children[0])
+        val rightType = lowerer.lowerExpressionType(expression.children[1])
+        val held = lowerer.nullableFloat(leftType)
+        val scalar = if (held != "") held else lowerer.nullableFloat(rightType)
+        if (scalar != "") {
+            val equal = lowerer.lowerNullableFloatEqual(left, leftType, right, rightType, scalar)
+            return if (expression.kind == "==") equal else lowerer.emit("==", equal, lowerer.emit("const.bool", -1, -1, "false"), "")
+        }
+    }
     if (comparisonType != "") {
         left = lowerer.emit("scalar.cast", left, -1, comparisonType)
         right = lowerer.emit("scalar.cast", right, -1, comparisonType)
@@ -14404,6 +14452,8 @@ fun bootstrapLowerWhen(
     // subject is a distinct inner lifetime, including its own temporaries.
     val suppressed = lowerer.suppressProjectionOwner
     lowerer.suppressProjectionOwner = 0
+    // Before the arm of `null` narrows it: the value stays the optional's.
+    val subjectType = lowerer.lowerExpressionType(expression.children[0])
     val subject = lowerer.lowerAffineProjectionReceiverTracked(expression.children[0], false,
         subjectOwner)
     lowerer.suppressProjectionOwner = suppressed
@@ -14489,7 +14539,10 @@ fun bootstrapLowerWhen(
                     // boxes its answer: a `when` over many strings made that call once an arm.
                     val stringArm = bootstrapBorrowElementType(lowerer.lowerExpressionType(expression.children[0])) ==
                         "string" && bootstrapBorrowElementType(matchType) == "string"
-                    val condition = lowerer.emit(if (stringArm) "string.equal" else "==", subject, matchValue, "")
+                    val optionalFloat = if (matchExpression.kind == "null") "" else lowerer.nullableFloat(subjectType)
+                    val condition = if (optionalFloat != "" && !bootstrapIrIsErasedType(matchType))
+                        lowerer.lowerNullableFloatEqual(subject, subjectType, matchValue, matchType, optionalFloat)
+                    else lowerer.emit(if (stringArm) "string.equal" else "==", subject, matchValue, "")
                     lowerer.dropTemporaries(matchMark)
                     nextLabel = lowerer.allocateLabel()
                     lowerer.emitControl(

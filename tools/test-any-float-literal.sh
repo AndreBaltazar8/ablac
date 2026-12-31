@@ -3,14 +3,15 @@ set -euo pipefail
 # A float compared with an `any` through ==, != and `when` compares erased values, kind included
 # (0 != 0.0, "0" != 0.0, no trap): native fast and release, the compile-time evaluator (the
 # program checks itself under `#`), and a hostless Wasm module.
+# optional.ab: two optional floats compare as the floats do, whether each comes from a field, a local, a call or an array.
 compiler=${1:-build/ablac.bin}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 out="$project_root/build/any-float-literal"
-fixture=tests/cases/any-float-literal/main.ab
 rm -rf "$out"
 mkdir -p "$out"
 cd "$project_root"
 
+for fixture in tests/cases/any-float-literal/main.ab tests/cases/any-float-literal/optional.ab; do
 "$compiler" build "$fixture" -o "$out/release" --no-cache
 "$out/release"
 "$compiler" build "$fixture" -o "$out/fast" --fast --no-cache
@@ -35,4 +36,6 @@ const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes), { ab
 const status = Number(exports.main());
 if (status !== 0) { console.error("Wasm module exited " + status); process.exit(1); }
 ' "$out/main.wasm"
+rm "$out/main.wasm"
+done
 echo "any compared with a float literal keeps the kind in native, compile-time and Wasm code"
