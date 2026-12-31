@@ -97,7 +97,8 @@ when the other two are terminals.
 - Keep results on stdout and prompts on stderr. For interactive progress,
   `eprint("\r\x1b[32mWorking\x1b[0m")` returns to the start of the line
   and prints in green. Pad over any longer previous message. Finish with
-  `eprintln()`. Skip escapes when output is piped, when `NO_COLOR` is set
+  `eprintln()`, including before printing an error if a progress line is
+  still on screen. Skip escapes when output is piped, when `NO_COLOR` is set
   or when `TERM` is missing or `dumb`.
 - For a file, pipe, closed or invalid descriptor, the answers are
   `false` and `null`. Windows and WebAssembly always return those answers.
