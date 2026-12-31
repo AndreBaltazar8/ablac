@@ -7,7 +7,7 @@ export LC_ALL=C
 awk '
 /^@__profn_/ {
     split($0, part, /"/)
-    if (part[2] !~ /^[A-Za-z0-9_;]+$/ || $1 in name) exit 1
+    if (part[2] !~ /^[A-Za-z0-9_.;]+$/ || $1 in name) exit 1
     name[$1] = part[2]
 }
 /call void @llvm.instrprof.increment\(ptr @__profn_/ && /i32 0\)/ {

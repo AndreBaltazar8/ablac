@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 
 const minimumPercent = 95n;
-const namePattern = /^[A-Za-z0-9_;]+$/;
+const namePattern = /^[A-Za-z0-9_.;]+$/;
 const numberPattern = /^(0|[1-9][0-9]{0,19})$/;
 function requireRecord(ok, message) {
     if (!ok) throw new Error(message);
