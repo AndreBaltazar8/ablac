@@ -66,18 +66,35 @@ rejected bad-parameter 'extern.export-mismatch:mockDelay@' ':parameter1:i32:i64:
 rejected bad-count 'extern.export-mismatch:mockDelay@' ':parameters:2:1:' "$cases/bad-count.ab"
 rejected bad-result 'extern.export-mismatch:mockDelay@' ':result:i32:i64:' "$cases/bad-result.ab"
 # The program's own calls of its exported symbol are direct calls to the function, not calls of the exported alias (so they
-# are inlined, and the argument ABI optimized, like any internal call); the C symbol itself is still exported, as a thunk that
-# takes the thread out of native state for C's calls.
+# are inlined, and the argument ABI optimized, like any internal call); the C symbol itself is still exported: an alias
+# in this program, which calls no C.
 "$compiler" --emit-llvm "$cases/match.ab" > "$output_directory/match.ll" 2> "$output_directory/match.ll.err" ||
     { echo "extern-export: match.ab did not emit LLVM"; cat "$output_directory/match.ll.err"; exit 1; }
-grep -qE "^define [^@]*@mockDelay\(" "$output_directory/match.ll" || { echo "extern-export: the exported symbol mockDelay is gone"; exit 1; }
-if grep -E "call .*@mockDelay(\.unlocked)?\(" "$output_directory/match.ll" | grep -v '%export.entered = ' >/dev/null; then
-    echo "extern-export: a call still goes through the exported thunk @mockDelay"; exit 1
+grep -qE "^@mockDelay = alias" "$output_directory/match.ll" || { echo "extern-export: the exported symbol mockDelay is gone"; exit 1; }
+if grep -E "call .*@mockDelay\(" "$output_directory/match.ll" >/dev/null; then
+    echo "extern-export: a call still goes through the exported alias @mockDelay"; exit 1
 fi
 # Such a call runs Abla code: the thread must not count as stopped in C meanwhile.
 if grep -B1 -E '%native.result[0-9]* = call i64 @.*\(i64 5\)' "$output_directory/match.ll" | grep 'abla_runtime_native_call_enter' >/dev/null; then
     echo "extern-export: a call of the program's own export is bracketed as a C call"; exit 1
 fi
+# In a program that calls C, an export and a function whose address C gets take the thread out of native state, unless they and what
+# they call only compute with scalars and raw memory.
+runs check-in 42
+"$compiler" --emit-llvm "$cases/check-in.ab" > "$output_directory/check-in.ll" 2> "$output_directory/check-in.ll.err" ||
+    { echo "extern-export: check-in.ab did not emit LLVM"; cat "$output_directory/check-in.ll.err"; exit 1; }
+for name in quiet_add quiet_store quiet_flag enters_heap enters_divide enters_through_call; do
+    body=$(sed -n "/^define [^@]*@$name(/,/^}/p; /^@$name = alias/p" "$output_directory/check-in.ll")
+    [[ -n $body ]] || { echo "extern-export: $name is not exported"; exit 1; }
+    entered=no
+    if grep 'call .*@abla_runtime_callback_enter' <<< "$body" > /dev/null; then entered=yes; fi
+    [[ $entered == yes && $name == enters_* || $entered == no && $name == quiet_* ]] ||
+        { echo "extern-export: $name leaves native state: $entered"; echo "$body"; exit 1; }
+done
+adapters=$(grep -c '^define .*_native_adapter(' "$output_directory/check-in.ll")
+entered=$(sed -n '/^define .*_native_adapter(/,/^}/p' "$output_directory/check-in.ll" | grep -c 'call .*@abla_runtime_callback_enter') || :
+[[ $adapters == 1 && $entered == 1 ]] ||
+    { echo "extern-export: $adapters callback adapters, of which $entered leave native state, not 1 and 1"; exit 1; }
 # @exportLocal binds only the program's own extern:"c" declarations: the called one runs and is no global symbol, the
 # uncalled one is not in the object at all, a plain @export nobody calls stays global; and an object with the hooks
 # local has less code than the same program with them plain @export. A local export no extern names is an error.

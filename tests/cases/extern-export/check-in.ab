@@ -1,0 +1,54 @@
+import "abla/unsafe/native"
+import "abla/unsafe/memory/raw"
+// C may call these while the thread counts as stopped for a collection. One that touches the managed heap, or may panic, first leaves
+// that state; one that computes with scalars and raw memory has nothing to disturb, and none of the cost.
+extern:"c" fun getenv(name: cstring): i64*
+extern:"c" fun atexit(run: i64*): i32
+
+var words = ["one"]
+
+@noinline
+fun doubled(value: int): int = value * 2
+
+@export("quiet_add")
+fun quietAdd(a: int, b: i32): int = doubled(a) + int(b)
+
+@export("quiet_flag")
+fun quietFlag(a: bool): bool = !a
+
+@export("quiet_store")
+trusted fun quietStore(address: int): int {
+    ablaUnsafeStoreU8(nativePointerFromAddress(address), 1)
+    address
+}
+
+@export("enters_heap")
+fun entersHeap(count: int): int {
+    words = []
+    for (index in 0 until count) words.append("word $index")
+    words.size
+}
+
+@export("enters_divide")
+fun entersDivide(a: int, b: int): int = a / b
+
+@noinline
+fun readWords(): int = words.size
+
+@export("enters_through_call")
+fun entersThroughCall(): int = readWords()
+
+@section(".text.quiet_exit")
+fun quietExit(): i32 = i32(0)
+
+fun entersExit(): i32 {
+    words = ["last"]
+    i32(0)
+}
+
+trusted fun main: int {
+    val missing = pointerIsNull(getenv("ABLA_CHECK_IN_UNSET"))
+    val registered = atexit(nativePointerFromAddress(nativeFunctionAddress(quietExit))) == i32(0) &&
+        atexit(nativePointerFromAddress(nativeFunctionAddress(entersExit))) == i32(0)
+    if (missing && registered && quietAdd(20, i32(2)) == 42 && entersHeap(3) == 3 && entersDivide(9, 3) == 3) 42 else 1
+}

@@ -718,6 +718,83 @@ fun bootstrapLlvmNativeCallStops(instruction: BootstrapInstruction): bool {
         (instruction.opcode == "extern.c" && bootstrapIrProgramNativeSymbol(instruction.text))
 }
 
+// Whether the program's own code enters C where the thread counts as stopped (bootstrapLlvmNativeCallStops). Without such a call no
+// export of an executable is ever entered from that state, so none has to leave it.
+fun bootstrapLlvmProgramCallsC(program: BootstrapIrProgram, emitted: array<bool>): bool {
+    for (index in 0 until program.functions.size) {
+        if (!emitted[index] || bootstrapLlvmRuntimeFunction(program.functions[index])) continue
+        for (instruction in program.functions[index].instructions) {
+            if ((instruction.opcode == "extern.c" || bootstrapLlvmCallsThroughAddress(instruction)) &&
+                bootstrapLlvmNativeCallStops(instruction)) return true
+        }
+    }
+    false
+}
+
+// Functions C may call while the thread still counts as stopped for a collection (bootstrapLlvmChecksIn): they compute with scalars and
+// raw memory only, and so does everything they call. Such a function never touches the managed heap, so another thread's collection
+// cannot be disturbed by it. By name, for the exports and the functions whose address the program takes.
+var bootstrapLlvmQuietFunctions: Map<string, bool> = Map()
+
+fun bootstrapLlvmFindQuietFunctions(program: BootstrapIrProgram, functionIndex: BootstrapLlvmNameIndex, mayCollect: array<bool>,
+    exports: array<BootstrapExportRequest>, addressRoots: array<bool>): void {
+    bootstrapLlvmQuietFunctions = Map()
+    for (request in exports) {
+        val index = functionIndex.find(request.source)
+        if (index >= 0 && bootstrapLlvmQuietFrom(program, index, functionIndex, mayCollect))
+            bootstrapLlvmQuietFunctions.set(request.source, true)
+    }
+    for (index in 0 until program.functions.size) {
+        if (index < addressRoots.size && addressRoots[index] &&
+            bootstrapLlvmQuietFrom(program, index, functionIndex, mayCollect))
+            bootstrapLlvmQuietFunctions.set(program.functions[index].name, true)
+    }
+    return
+}
+
+private fun bootstrapLlvmQuietFrom(program: BootstrapIrProgram, root: int, functionIndex: BootstrapLlvmNameIndex,
+    mayCollect: array<bool>): bool {
+    val seen: Map<string, bool> = Map()
+    val pending = [root]
+    while (pending.size > 0) {
+        val index = pending.removeLast()
+        val function = program.functions[index]
+        if (seen.has(function.name)) continue
+        seen.set(function.name, true)
+        if (index >= mayCollect.size || mayCollect[index] || bootstrapLlvmRuntimeFunction(function)) return false
+        if (function.resultType != "void" && bootstrapLlvmScalarType(function.resultType) == "") return false
+        for (type in function.parameterTypes) if (bootstrapLlvmScalarType(type) == "") return false
+        for (instruction in function.instructions) {
+            if (instruction.opcode == "call") {
+                val called = functionIndex.find(instruction.text)
+                if (called < 0) return false
+                pending.append(called)
+            } else if (!bootstrapLlvmQuietInstruction(program, instruction)) return false
+        }
+    }
+    true
+}
+
+// None of these can make a managed value, so with scalar parameters and results a function of them has none (a local whose type
+// is not recorded included). A division is not one: by zero it panics, which builds a message.
+private fun bootstrapLlvmQuietInstruction(program: BootstrapIrProgram, instruction: BootstrapInstruction): bool {
+    val opcode = instruction.opcode
+    if (opcode == "global.load" || opcode == "global.assign") return bootstrapLlvmGlobalScalarType(program, instruction.text) != ""
+    if (opcode == "extern.intrinsic") {
+        val name = instruction.text
+        return name.startsWith("ablaUnsafeLoad") || name.startsWith("ablaUnsafeStore") || name.startsWith("ablaUnsafeVolatile") ||
+            name.startsWith("ablaCtBits_") || name.startsWith("ablaCtSecret_") || name == "ablaUnsafeNullPointer" ||
+            name == "ablaUnsafePointerOffset"
+    }
+    opcode.startsWith("parameter.") || opcode == "local.load" || opcode == "local.set" || opcode == "local.assign" ||
+        opcode == "local.declare" || opcode == "local.zero" || opcode.startsWith("local.zero.") || opcode == "scalar.cast" ||
+        opcode == "const.i64" || opcode == "const.bool" || opcode == "const.void" || opcode == "const.f64" || opcode == "const.f32" ||
+        opcode == "label" || opcode == "jump" || opcode == "branch" || opcode == "return" || opcode == "+" || opcode == "-" ||
+        opcode == "*" || opcode == "&" || opcode == "|" || opcode == "^" || opcode == "<<" || opcode == ">>" || opcode == ">>>" ||
+        opcode == "==" || opcode == "!=" || opcode == "<" || opcode == "<=" || opcode == ">" || opcode == ">=" || opcode == "not" ||
+        opcode == "neg" || opcode == "bit.not"
+}
+
 // The symbols the module being emitted exports (bootstrapLlvmEmitProgram).
 var bootstrapLlvmExportedSymbols: array<string> = []
 

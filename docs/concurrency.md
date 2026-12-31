@@ -85,6 +85,8 @@ call returns during a collection, the thread waits for the collection to end.
 
 - **Callbacks.** An Abla function that C calls back, by address or by an
   exported name, runs like any other Abla code: it may allocate and collect.
+  Entering it has a small cost, and none when it and what it calls
+  only compute with numbers, `bool`s and raw memory.
 - **Addresses.** The memory an argument points into is kept until the call
   returns. An address stored in a C structure is good until the function that
   took it (`nativeStringDataAddress`, `nativeCStringAddress`) returns, or in

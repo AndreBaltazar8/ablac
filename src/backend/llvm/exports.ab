@@ -1060,7 +1060,8 @@ fun bootstrapLlvmEmitNativeFunctionAdapters(
                     )
                 ), program.functions[index],
                 // Called back from C, where the thread counts as stopped.
-                bootstrapLlvmChecksIn(backend) && !bootstrapLlvmRuntimeFunction(program.functions[index])
+                bootstrapLlvmChecksIn(backend) && !bootstrapLlvmRuntimeFunction(program.functions[index]) &&
+                    !bootstrapLlvmQuietFunctions.has(program.functions[index].name)
             )
         }
         index = index + 1
@@ -1546,7 +1547,8 @@ fun bootstrapLlvmEnterLibraryExports(
         // An alias of the function (a scalar export, which the program's own calls bypass) becomes the thunk's target.
         var inner = LLVMGetNamedFunction(backend.module, name)
         if (pointerIsNull(inner)) inner = LLVMGetNamedGlobalAlias(backend.module, name, name.size)
-        if (pointerIsNull(inner)) continue
+        // (A declaration: the program calls a C function of this name with another type, and the export did not get the name.)
+        if (pointerIsNull(inner) || LLVMIsDeclaration(inner) != 0) continue
         val type = LLVMGlobalGetValueType(inner)
         val innerName = "$name.unlocked"
         LLVMSetValueName2(inner, innerName, innerName.size)
@@ -1585,13 +1587,15 @@ trusted fun bootstrapLlvmEmitExports(
     initializationRequired: array<bool>,
     assemblyOwners: array<bool>,
     retainedLinkedData: array<i64*>,
-    mayCollect: array<bool>
+    mayCollect: array<bool>,
+    programCallsC: bool
 ): int {
     var errors = 0
     val retained: array<i64*> = []
     val lockedExports: array<string> = []
-    // A library's exports enter the runtime; an executable's, which its own C code calls, only check in.
-    val checksIn = !bootstrapIrExportRuntime && !bootstrapLlvmExportsAreEntries && bootstrapLlvmChecksIn(backend)
+    // A library's exports enter the runtime; an executable's, which its own C code calls, only check in, and those that never touch
+    // the heap (bootstrapLlvmQuietFunctions) not even that.
+    val checksIn = !bootstrapIrExportRuntime && !bootstrapLlvmExportsAreEntries && programCallsC && bootstrapLlvmChecksIn(backend)
     val lockExports = bootstrapIrExportRuntime || checksIn
     var retainedData = 0
     while (retainedData < retainedLinkedData.size) {
@@ -1645,6 +1649,8 @@ trusted fun bootstrapLlvmEmitExports(
             }
             // An export that cannot reach a collection point needs no enter/leave:
             // keep its direct alias (scalar-only exports cost nothing extra).
+            val quiet = checksIn && !(source < initializationRequired.size && initializationRequired[source]) &&
+                bootstrapLlvmQuietFunctions.has(request.source)
             val canCollect = source < mayCollect.size && mayCollect[source]
             val directAlias = !(bootstrapIrExportRuntime && canCollect) && bootstrapLlvmExportCanAliasDirect(
                 request,
@@ -1745,7 +1751,7 @@ trusted fun bootstrapLlvmEmitExports(
                 if (bootstrapLlvmExportLinksInternal(request)) {
                     LLVMSetLinkage(alias, llvmInternalLinkage())
                     retained.append(alias)
-                } else if (checksIn && nakedAssembly < 0) lockedExports.append(request.name)
+                } else if (checksIn && !quiet && nakedAssembly < 0) lockedExports.append(request.name)
             } else {
                 // Before the adapter takes the builder: the invoke has a body of
                 // its own.
@@ -1763,7 +1769,7 @@ trusted fun bootstrapLlvmEmitExports(
                 if (bootstrapLlvmExportLinksInternal(request)) {
                     LLVMSetLinkage(function, llvmInternalLinkage())
                     retained.append(function)
-                } else if (lockExports && nakedAssembly < 0) lockedExports.append(request.name)
+                } else if (lockExports && !quiet && nakedAssembly < 0) lockedExports.append(request.name)
                 if (request.name == "xt_unhandled_interrupt" &&
                     bootstrapTextContains(backend.targetTriple, "xtensa")) {
                     LLVMSetSection(function, ".iram1.text")
