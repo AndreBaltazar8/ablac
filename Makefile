@@ -200,6 +200,7 @@ test-serial: ablac
 	tools/test-ct-fallback.sh $(COMPILER)
 	tools/test-ct-nonreproducible.sh $(COMPILER)
 	tools/test-libc-jump-routines.sh $(COMPILER)
+	tools/test-ct-jump-border.sh $(COMPILER)
 	tools/test-version.sh $(COMPILER)
 	tools/test-coverage.sh $(COMPILER)
 	tools/test-analysis-service.sh $(COMPILER)
