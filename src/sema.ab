@@ -4667,7 +4667,8 @@ class BootstrapSemanticResult(
     val shadowedIdentifiers: array<string> = [],
     val methodTargets: BootstrapResolvedMethodTargets = bootstrapResolvedMethodTargets(),
     // Where the analysis narrowed a value's type (BootstrapAnalyzer.refinementSites): the only places lowering does.
-    val refinementSites: array<string> = []
+    val refinementSites: array<string> = [],
+    val storageSites: array<BootstrapStorageSite> = []
 )
 
 // Compile-time effects are deliberately represented as a compact bitset. The
@@ -12059,15 +12060,20 @@ private fun bootstrapReservedProgramName(name: string): bool {
         name.startsWith("__abla_enum_name_") || name.startsWith("__abla_enum_from_")
 }
 
+fun bootstrapReservedForCompiler(name: string, source: string): bool =
+    bootstrapReservedProgramName(name) && !bootstrapStdlibInternals &&
+    !bootstrapCtAnalyzingSlice && !bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(source))
+
 private fun bootstrapCheckReservedName(var analyzer: BootstrapAnalyzer, name: string, source: string, begin: int) {
-    if (!bootstrapReservedProgramName(name) || bootstrapStdlibInternals ||
-        bootstrapCtAnalyzingSlice || bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(source))) return
+    if (!bootstrapReservedForCompiler(name, source)) return
     val saved = analyzer.currentSourceIdentity
     analyzer.currentSourceIdentity = source
     analyzer.headline("This name is reserved for the compiler. Choose another name.")
     analyzer.failAtOffset("symbol.reserved", begin)
     analyzer.currentSourceIdentity = saved
 }
+
+class BootstrapStorageSite(val identity: string, val begin: int, val end: int, val literal: string)
 
 class BootstrapStorageDefinition(val source: string, val begin: int, val end: int)
 
@@ -12304,6 +12310,7 @@ class BootstrapAnalyzer(
     val moduleImports: BootstrapModuleImports = bootstrapModuleImportsNow(),
     val clashesExplained: Map<string, int> = Map(),
     val storageDefinitions: Map<string, BootstrapStorageDefinition> = Map(),
+    val storageSites: array<BootstrapStorageSite> = [],
     // Whether the last `if` inferred ends its then (else) branch in a call
     // of type `never` (bootstrapBranchEndsInCall): code after it narrows as
     // after a `return` there.
@@ -22085,7 +22092,8 @@ class BootstrapAnalyzer(
             this.contextualLiterals,
             this.shadowedIdentifiers.keys,
             this.methodTargets,
-            this.refinementSites.keys
+            this.refinementSites.keys,
+            this.storageSites
         )
     }
 }
@@ -23309,8 +23317,6 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
     for (i in start until end) {
         // Section word tables read names from syntax. Other intrinsics use
         // the evaluated string, checked again during LLVM lowering.
-        // TODO: check computed definitions against reserved and duplicate
-        // link names once the site has a value, without running it twice.
         if (!table && args[i].kind == "compile") continue
         val text = bootstrapStaticString(args[i])
         if (!text.valid || text.text == "") {
@@ -23328,8 +23334,10 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
     }
     // A reference to a linker symbol does not define storage. Inference
     // can revisit a definition, so compare source sites, not visits.
-    if (linkName == "") return
+    if (args.size < 2) return
     val arg = args[1]
+    analyzer.storageSites.append(BootstrapStorageSite(analyzer.currentSourceIdentity, arg.begin, arg.end, linkName))
+    if (linkName == "") return
     val source = bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
     bootstrapCheckReservedName(analyzer, linkName, source, arg.begin)
     val prior = analyzer.storageDefinitions.get(linkName)

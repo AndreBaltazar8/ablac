@@ -10275,7 +10275,8 @@ class BootstrapLowerer(
         contextFirst: int,
         contextSecond: int,
         var cache: BootstrapIrCacheState,
-        pruneUnused: bool
+        pruneUnused: bool,
+        storageSites: array<BootstrapStorageSite>
     ): BootstrapIrProgram {
         val classes: array<BootstrapIrClass> = []
         val natives: array<BootstrapIrNative> = []
@@ -10758,6 +10759,9 @@ class BootstrapLowerer(
             for (candidate in cutGlobalInstructions) moduleInstructions.append(candidate)
             for (candidate in this.instructions) moduleInstructions.append(candidate)
         }
+        if (this.errors == 0 && !bootstrapCtLoweringSlice && !bootstrapStagedEvaluationBlocked) {
+            this.errors = bootstrapCheckStorageSites(storageSites, parsed.declarations)
+        }
         BootstrapIrProgram(
             if (globalChunks.size > 0) moduleInstructions else this.instructions,
             runtimeFunctions,
@@ -10777,6 +10781,50 @@ class BootstrapLowerer(
             bootstrapIrExtensionFieldNames(parsed.declarations)
         )
     }
+}
+
+// A computed link name is known only after lowering. Read the same value
+// as its # site, including the instance identity, without executing it again.
+// A pruned site has no value and defines no storage.
+private fun bootstrapCheckStorageSites(sites: array<BootstrapStorageSite>,
+    declarations: array<BootstrapDeclaration>): int {
+    var computed = false
+    for (site in sites) if (site.literal == "") computed = true
+    if (!computed) return 0
+    val definitions: Map<string, BootstrapStorageDefinition> = Map()
+    val seen: Map<string, bool> = Map()
+    var errors = 0
+    for (site in sites) {
+        val key = bootstrapCompileSiteKeyAt(site.identity, site.begin, site.end)
+        if (seen.get(key) != null) continue
+        seen.set(key, true)
+        val source = bootstrapGenericSourceFile(site.identity)
+        var name = site.literal
+        if (name == "") {
+            val evaluated = bootstrapCompileSiteValue(key, declarations)
+            if (evaluated == null || evaluated.value.kind != "string") continue
+            name = evaluated.value.text
+        }
+        val prior = definitions.get(name)
+        var problem = ""
+        var note = ""
+        if (name == "") {
+            problem = "Pass a nonempty string for a link name."
+        } else if (bootstrapReservedForCompiler(name, source)) {
+            problem = "This name is reserved for the compiler. Choose another name."
+        } else if (prior == null) {
+            definitions.set(name, BootstrapStorageDefinition(source, site.begin, site.end))
+        } else if (prior.source != source || prior.begin != site.begin) {
+            problem = "This link name already defines storage. Choose a different name for the second definition."
+            note = bootstrapRelatedRecord("The first definition is here.", prior.source, prior.begin, prior.end)
+        }
+        if (problem != "") {
+            bootstrapStageDriverDiagnostic("error[E_SEMANTIC]: $problem\nsource[semantic]:$source:${site.begin}:${site.end}\n$note")
+            errors = errors + 1
+        }
+    }
+    if (errors > 0) bootstrapNoteDiagnosedLoweringErrors(errors)
+    errors
 }
 
 fun bootstrapIrExtensionFieldNames(declarations: array<BootstrapDeclaration>): array<string> {
@@ -14839,7 +14887,7 @@ fun bootstrapLowerParsedCached(
         bootstrapIrRemainingTypes = bootstrapIrRemainingTypesOf(analyzed.refinementSites)
         // The context hash is nonnegative. Keep the two sets of snapshots disjoint.
         val program = lowerer.lower(parsed, if (printInteger) -1 - contextFirst else contextFirst,
-            contextSecond, cache, pruneUnused)
+            contextSecond, cache, pruneUnused, analyzed.storageSites)
         bootstrapIrRefinementSites = outerSites
         bootstrapIrRemainingTypes = outerRemaining
         program

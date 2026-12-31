@@ -254,3 +254,61 @@ ABLA
         [[ $("$storage/strlen") == found ]] || exit 1
     done
 fi
+
+# A # name is evaluated once. Its final spelling obeys the same rules as
+# literal definitions even when only one side was computed.
+for pair in computed-first computed-second both reserved; do
+    first='"sharedCell"'
+    second='"sharedCell"'
+    if [[ $pair == both || $pair == computed-first ]]; then first='#firstName()'; fi
+    if [[ $pair == both || $pair == computed-second ]]; then second='#secondName()'; fi
+    if [[ $pair == reserved ]]; then second='#reservedName()'; fi
+    cat > "$storage/first.ab" <<ABLA
+import "abla/unsafe/memory/raw"
+fun firstName(): string = "shared" + "Cell"
+val first = nativeInternalSectionBytes("A", $first, ".a", 1)
+ABLA
+    cat > "$storage/second.ab" <<ABLA
+import "./first.ab"
+import "abla/unsafe/memory/raw"
+fun secondName(): string = "sharedCell"
+fun reservedName(): string = "__bootstrap" + "_globals"
+val other = nativeLinkedStaticAllocate(8, $second)
+fun main: int = if (first == other) 1 else 0
+ABLA
+    for mode in check run 'build --fast' build; do
+        tier=auto
+        if [[ $mode == check ]]; then tier=interp; fi
+        if [[ $mode == run ]]; then tier=jit; fi
+        status=0
+        ABLA_COMPILE_EVAL=$tier "$compiler" $mode "$storage/second.ab" >"$storage/log" 2>&1 || status=$?
+        if [[ $status != 1 ]] || ! grep -Eq '^  --> .*second.ab:5:43$' "$storage/log"; then
+            echo "wrong site or status $status: $pair $mode" >&2
+            cat "$storage/log" >&2
+            exit 1
+        fi
+        if [[ $pair == reserved ]]; then
+            grep -Fq 'This name is reserved for the compiler' "$storage/log" || exit 1
+        else
+            grep -Fq 'This link name already defines storage' "$storage/log" &&
+                grep -Fq 'note: The first definition is here.' "$storage/log" &&
+                grep -Eq '^  --> .*first.ab:3:45$' "$storage/log" || { cat "$storage/log" >&2; exit 1; }
+        fi
+    done
+done
+
+# One spelling from two instances at a single site is still one definition.
+cat > "$storage/first.ab" <<'ABLA'
+import "abla/unsafe/memory/raw"
+fun firstName(): string = "shared" + "Cell"
+trusted fun <T> storageFor(t: T): int = nativeInternalSectionBytes("A", #firstName(), ".a", 1)
+ABLA
+cat > "$storage/second.ab" <<'ABLA'
+import "./first.ab"
+fun main: int = if (storageFor(1) == storageFor("two")) 0 else 1
+ABLA
+"$compiler" check "$storage/second.ab"
+for mode in 'build --fast' build; do
+    "$compiler" $mode "$storage/second.ab" -o "$storage/second"
+    "$storage/second"
+done
