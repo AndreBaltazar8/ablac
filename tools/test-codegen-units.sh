@@ -31,6 +31,8 @@ if [[ $(uname -sm) == 'Linux x86_64' ]]; then
     (
         unset ABLA_CODEGEN_UNITS ABLA_CODEGEN_UNITS_MINIMUM
         export ABLA_CODEGEN_UNITS_TRACE=1
+        # A compiler without the launcher looks for the standard library in the current directory.
+        export ABLA_SYSROOT=${ABLA_SYSROOT:-$project_root}
         cd "$output_directory"
         compiler_path=$compiler
         [[ $compiler == /* ]] || compiler_path="$project_root/$compiler"

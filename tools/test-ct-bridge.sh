@@ -74,6 +74,9 @@ compare_case() {
     # The diagnostic fixture is designed for a one-second deadline, as in
     # test-ct-site-errors.sh; without it, it blocks for a minute and succeeds.
     [[ $source != tests/cases/ct-site-errors/late.ab ]] || limit=1
+    # An endless loop kept up to the default step limit takes 1.8 GB in each tier: the tiers agree as well at fewer steps.
+    local steps=${ABLA_EVAL_STEP_LIMIT:-}
+    [[ $source != tests/cases/ct-site-errors/action-endless.ab ]] || steps=2000000
     # A case long by nature (tests/cases/ct-bridge/long-loopback.txt) gets three times the wall limit in each tier.
     local seconds=$ABLA_MAX_SECONDS
     [[ $long_cases != *" $source "* ]] || seconds=$((ABLA_MAX_SECONDS * 3))
@@ -83,7 +86,7 @@ compare_case() {
     rm -f "$base.mark"
     fresh_work
     # (Neither tier journals actions: ABLA_ACTION_JOURNAL is the interpreter's alone, which would make them differ.)
-    (cd "$work" && env -u ABLA_ACTION_JOURNAL ${limit:+ABLA_COMPILE_EVAL_TIME_LIMIT=$limit} ABLA_MAX_SECONDS=$seconds ABLA_MAX_CPU_SECONDS=$seconds \
+    (cd "$work" && env -u ABLA_ACTION_JOURNAL ${limit:+ABLA_COMPILE_EVAL_TIME_LIMIT=$limit} ${steps:+ABLA_EVAL_STEP_LIMIT=$steps} ABLA_MAX_SECONDS=$seconds ABLA_MAX_CPU_SECONDS=$seconds \
         ABLA_COMPILE_EVAL=bridge ABLA_COMPILE_EVAL_BRIDGE_MARK="$base.mark" \
         "$project_root/tools/run-limited.sh" "$compiler" --emit-llvm "$source" \
         > "$base.bridge.ll" 2> "$base.bridge.err") || bridge_status=$?
@@ -93,7 +96,7 @@ compare_case() {
         return 0
     fi
     fresh_work
-    (cd "$work" && env -u ABLA_ACTION_JOURNAL ${limit:+ABLA_COMPILE_EVAL_TIME_LIMIT=$limit} ABLA_MAX_SECONDS=$seconds ABLA_MAX_CPU_SECONDS=$seconds \
+    (cd "$work" && env -u ABLA_ACTION_JOURNAL ${limit:+ABLA_COMPILE_EVAL_TIME_LIMIT=$limit} ${steps:+ABLA_EVAL_STEP_LIMIT=$steps} ABLA_MAX_SECONDS=$seconds ABLA_MAX_CPU_SECONDS=$seconds \
         ABLA_COMPILE_EVAL=interp "$project_root/tools/run-limited.sh" "$compiler" --emit-llvm "$source" \
         > "$base.interp.ll" 2> "$base.interp.err") || interp_status=$?
     rm -rf "$work"
