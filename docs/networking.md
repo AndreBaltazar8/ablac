@@ -856,7 +856,9 @@ back to a full input queue can block every worker. Each `send` gets its own
 deadline, so allow for both attempts in your time budget. A timed-out
 request can still be running on the server.
 
-Here a local transport simulates two failures. Retry a read on timeout,
+Here a local transport simulates two failures. For a real server, replace
+the `httpClient` call with [`httpIpv4Client`](#request-timeouts) or
+`httpsClient` from `abla/http/tls`. Retry a read on timeout,
 an early close or a 503. Return a 404 immediately. Use this policy only
 for operations that are safe to repeat.
 
