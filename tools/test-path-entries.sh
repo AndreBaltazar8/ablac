@@ -72,6 +72,10 @@ AB
     [[ $(./move a b) == 'move.exists 17 b' && $(cat a) == a && $(cat b) == b ]]
     ln -s missing link
     [[ $(./move a link) == 'move.exists 17 link' && -L link && -f a ]]
+    if [[ $(uname -s) == Linux ]]; then
+        mkdir tree
+        [[ $(./move tree tree/child) == "move.unsupported 22 tree/child" && -d tree && ! -e tree/child ]]
+    fi
     if [[ $(uname -s) == Linux ]] && command -v strace >/dev/null; then
         [[ $(strace -qq -e inject=renameat2:error=ENOSYS -o trace ./move a new) == 'move.unsupported 38 new' ]]
         [[ -f a && ! -e new ]]
