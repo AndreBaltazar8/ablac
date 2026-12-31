@@ -1008,12 +1008,13 @@ fun bootstrapLlvmWasmLoopRendezvous(function: BootstrapIrFunction): bool =
 // (the function's safe points); every analysis that asks whether an instruction may
 // collect counts these.
 fun bootstrapLlvmLoopSafePoints(function: BootstrapIrFunction, pressure: bool,
-    program: BootstrapIrProgram, nativeIndex: BootstrapLlvmNameIndex): array<bool> {
+    program: BootstrapIrProgram, nativeIndex: BootstrapLlvmNameIndex,
+    intervals: BootstrapLlvmValueIntervals?): array<bool> {
     val points: array<bool> = []
     val rendezvous = bootstrapLlvmWasmLoopRendezvous(function)
     if (rendezvous) {
         for (instruction in function.instructions) points.append(false)
-        for (end in bootstrapLlvmLoops(function).ends) points[end] = true
+        for (end in (if (intervals == null) bootstrapLlvmLoops(function) else intervals.loops).ends) points[end] = true
         return points
     }
     val allocations: array<int> = []
@@ -1034,7 +1035,7 @@ fun bootstrapLlvmLoopSafePoints(function: BootstrapIrFunction, pressure: bool,
                 bootstrapLlvmNativeOmitsPressure(instruction, program, nativeIndex))) 1 else 0)
     }
     if (!pressure) return points
-    val loops = bootstrapLlvmLoops(function)
+    val loops = if (intervals == null) bootstrapLlvmLoops(function) else intervals.loops
     var loop = 0
     while (loop < loops.starts.size) {
         val end = loops.ends[loop]
@@ -1375,7 +1376,7 @@ fun bootstrapLlvmLoopSafePoint(loopSafePoints: array<bool>, index: int): bool =
 // Each SSA value's definition and last use, by instruction index (-1 when it has
 // none). A value defined before a loop and used inside it counts as used at the
 // loop's back-edge.
-class BootstrapLlvmValueIntervals(val definitions: array<int>, val lastUses: array<int>)
+class BootstrapLlvmValueIntervals(val definitions: array<int>, val lastUses: array<int>, val loops: BootstrapLlvmLoops)
 
 fun bootstrapLlvmValueIntervals(function: BootstrapIrFunction): BootstrapLlvmValueIntervals {
     var valueCount = 0
@@ -1465,7 +1466,7 @@ fun bootstrapLlvmValueIntervals(function: BootstrapIrFunction): BootstrapLlvmVal
             loop = loop + 1
         }
     }
-    BootstrapLlvmValueIntervals(definitions, lastUses)
+    BootstrapLlvmValueIntervals(definitions, lastUses, loops)
 }
 
 /** Whether the instruction runs code of its operand (the task or thread it awaits, the generator it steps, closes or drops), which may collect
@@ -1484,12 +1485,12 @@ fun bootstrapLlvmWaitsInRuntime(instruction: BootstrapInstruction, functionIndex
 
 fun bootstrapLlvmGcRootPlan(
     function: BootstrapIrFunction,
+    intervals: BootstrapLlvmValueIntervals,
     functionIndex: BootstrapLlvmNameIndex,
     mayCollect: array<bool>,
     loopSafePoints: array<bool>,
     var collectorPrefix: array<int>
 ): array<bool> {
-    val intervals = bootstrapLlvmValueIntervals(function)
     val definitions = intervals.definitions
     val lastUses = intervals.lastUses
     // collectorPrefix[n] counts collection-capable instructions before n.
@@ -1605,6 +1606,7 @@ fun bootstrapLlvmLocalUse(
 // the plan, and every pressure site counts as a collection.
 fun bootstrapLlvmLocalRootPlan(
     function: BootstrapIrFunction,
+    loops: BootstrapLlvmLoops,
     valuePrefix: array<int>,
     pressureSites: array<bool>,
     localIndex: BootstrapLlvmNameIndex,
@@ -1702,7 +1704,6 @@ fun bootstrapLlvmLocalRootPlan(
         if (first[index] >= 0) used.append(index)
         index = index + 1
     }
-    val loops = bootstrapLlvmLoops(function)
     var widened = loops.starts.size > 0 && used.size > 0
     while (widened) {
         widened = false
@@ -2089,11 +2090,11 @@ fun bootstrapLlvmPushedState(must: bool, may: bool): int =
 // instruction, and a word snapshot in the block that loads it.
 fun bootstrapLlvmLazyPressureSafe(
     function: BootstrapIrFunction,
+    intervals: BootstrapLlvmValueIntervals,
     sites: array<bool>,
     rootValues: array<bool>,
     boxed: array<bool>
 ): bool {
-    val intervals = bootstrapLlvmValueIntervals(function)
     // The unrooted boxed values live at each instruction, as a difference array.
     val live: array<int> = filledArray(function.instructions.size + 1, 0)
     var index = function.instructions.size + 1

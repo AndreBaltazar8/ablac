@@ -9467,7 +9467,10 @@ fun bootstrapLlvmEmitFunction(
     val pressure = mayPoll && (allocationPressure || spin)
     val pressureRootSites = mayPoll && (directlyAllocates || spin)
     // A loop that allocates also runs the safe point on its back edge (see there).
-    val loopSafePoints = bootstrapLlvmLoopSafePoints(function, pressure, program, nativeIndex)
+    // The function's instructions stay fixed through emission. Share the
+    // value intervals and the loop bounds computed while widening them.
+    val intervals = if (collecting) bootstrapLlvmValueIntervals(function) else null
+    val loopSafePoints = bootstrapLlvmLoopSafePoints(function, pressure, program, nativeIndex, intervals)
     // `@unroll` loops (#1296): their headers' labels, from the condition branches' text, and the llvm.loop node every
     // branch into a header carries (LLVM reads it from the back edges).
     val unrollHeaders: array<int> = []
@@ -9485,8 +9488,8 @@ fun bootstrapLlvmEmitFunction(
     // emission. Count MayCollect or a loop safe point once per instruction.
     val collectorPrefix: array<int> = []
     var rootValues: array<bool> = []
-    if (collecting) rootValues = bootstrapLlvmGcRootPlan(
-        function, functionIndex, mayCollect, loopSafePoints, collectorPrefix
+    if (intervals != null) rootValues = bootstrapLlvmGcRootPlan(
+        function, intervals, functionIndex, mayCollect, loopSafePoints, collectorPrefix
     )
     // A frame pushed lazily runs its safe point where it pushes (a site no path
     // into pushed it yet): those collect too, for the locals live across them.
@@ -9513,14 +9516,14 @@ fun bootstrapLlvmEmitFunction(
     val localIndex = bootstrapLlvmLocalIndex(function)
     var rootLocals: array<bool> = []
     var rootParameters: array<bool> = filledArray(function.parameters.size, true)
-    if (collecting) {
+    if (intervals != null) {
         // (A debugger shows a variable after its last use as well: with variables described, their roots stay.)
         val exact = !function.keepsRoots && !debug.variables
         val uses = BootstrapLlvmRootUses(filledArray(function.instructions.size, false), filledArray(function.parameters.size, false),
             filledArray(if (exact) function.instructions.size else 0, -1),
             if (pressureSites.size == 0) collectorPrefix else [])
         rootLocals = bootstrapLlvmLocalRootPlan(
-            function, collectorPrefix, pressureSites, localIndex, exact, uses
+            function, intervals.loops, collectorPrefix, pressureSites, localIndex, exact, uses
         )
         if (exact) bootstrapLlvmExactRoots(function, localIndex, uses, pressure || wasmEntryPoll, rootLocals, rootParameters)
     }
@@ -9585,7 +9588,8 @@ fun bootstrapLlvmEmitFunction(
             boxed[slotIndex] = !pointerIsNull(storage.values[slotIndex])
             slotIndex = slotIndex + 1
         }
-        lazy = bootstrapLlvmLazyPressureSafe(function, rootSites, rootValues, boxed)
+        lazy = bootstrapLlvmLazyPressureSafe(function, intervals ?? bootstrapLlvmValueIntervals(function),
+            rootSites, rootValues, boxed)
     }
     // Lazy only when a return can be reached without the push (else every call
     // pushes and entry is as good), and every site and return knows whether its
