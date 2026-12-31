@@ -3,6 +3,7 @@
 //   census  counts each object in a run once, and no place that only held one before.
 //   locate  an address in a block finds it; one past its bytes, or in a place that is free or not handed out yet, finds nothing.
 //   forked  a child, which has its parent's open batches, counts what they handed out and nothing of their other places.
+//   shared  a block that two fields or a cycle reach is copied once.
 //   freeze  a graph from runs is copied whole, and the copy outlives the objects it was made of.
 import "abla/io"
 import "abla/memory"
@@ -137,6 +138,43 @@ private fun check(first: Node, size: int): int {
     bad
 }
 
+class Ring(val number: int, var next: Ring?)
+class Pair(val left: Ring, val right: Ring)
+
+private fun frozenBytes(pair: Pair): int {
+    val before = memoryHeapStat(11)
+    val frozen = Frozen(pair)
+    if (frozen.get().left.number != 1 || memoryHeapStat(12) != 0) return -1
+    memoryHeapStat(11) - before
+}
+
+// How many of the next `steps` rings from `ring` don't have the number they should; number 40 is its own next.
+private fun around(ring: Ring, number: int, steps: int): int {
+    val wrong = if (ring.number == number) 0 else 1
+    if (steps == 0) return wrong
+    val next = ring.next
+    if (next == null) return steps
+    wrong + around(next, if (number == 40) 40 else (number + 1) % 40, steps - 1)
+}
+
+private fun shared(): int {
+    val one = Ring(1, null)
+    val once = frozenBytes(Pair(one, one))
+    val twice = frozenBytes(Pair(Ring(1, null), Ring(1, null)))
+    // A ring of 40, and one that is its own next.
+    val rings: array<Ring> = []
+    for (index in 0 until 41) rings.append(Ring(index, null))
+    for (index in 0 until 40) rings[index].next = rings[(index + 1) % 40]
+    rings[40].next = rings[40]
+    val ring = Frozen(rings[0])
+    val self = Frozen(rings[40])
+    memoryCollect()
+    if (markers(500).size != 500) return 1
+    val bad = around(ring.get(), 0, 80) + around(self.get(), 40, 1)
+    println("shared once $once twice $twice state ${memoryHeapStat(12)} bad $bad")
+    if (bad == 0 && once > 0 && twice > once && memoryHeapStat(12) == 0) 0 else 1
+}
+
 private fun freeze(): int {
     var bad = 0
     for (round in 0 until 5) {
@@ -157,7 +195,8 @@ trusted fun main: int {
     val first = thread { waiter() }
     val second = thread { waiter() }
     while (ablaRuntimeAtomicLoadI64(word(1)) < 2) usleep(i32(100))
-    var bad = if (what == "census") census() + halved() else if (what == "locate") locate() else if (what == "forked") forked() else freeze()
+    var bad = if (what == "census") census() + halved() else if (what == "locate") locate() else if (what == "forked") forked()
+        else if (what == "shared") shared() else freeze()
     ablaRuntimeAtomicStoreI64(word(0), 1)
     bad += await first
     bad += await second
