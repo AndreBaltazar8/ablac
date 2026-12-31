@@ -3051,7 +3051,7 @@ private fun bootstrapRemoveBuildScratch(directory: Path, lock: FileLock): void {
 // LLVM's file streams may call exit(1) on an I/O failure instead of
 // returning control to the build. Only the owner of the still-locked
 // scratch directory can clean up. A forked child must leave it alone.
-private noescape extern:"c" fun atexit(callback: int): i32
+private noescape extern:"c" fun LLVMInstallFatalErrorHandler(callback: int): void
 private var bootstrapExitRegistered = false
 private var bootstrapExitScratch: BootstrapBuildScratch? = null
 private var bootstrapExitOutput = ""
@@ -3059,13 +3059,18 @@ private var bootstrapExitOutput = ""
 private trusted fun bootstrapArmBuildExit(scratch: BootstrapBuildScratch, outputPath: string): void {
     if (ablaHostIsMacOS()) return
     if (linuxHostIsWindows()) return
-    if (!bootstrapExitRegistered) bootstrapExitRegistered = atexit(nativeFunctionAddress(bootstrapBuildExit)) == 0
+    if (!bootstrapExitRegistered) {
+        LLVMInstallFatalErrorHandler(nativeFunctionAddress(bootstrapBuildExit))
+        bootstrapExitRegistered = true
+    }
     bootstrapExitOutput = outputPath
     bootstrapExitScratch = scratch
     return
 }
 
-private trusted fun bootstrapBuildExit(): void {
+private trusted fun bootstrapBuildExit(reason: i64): void {
+    // Installing a handler replaces LLVM's diagnostic. LLVM still exits after it returns.
+    linuxPrintStandardError("LLVM ERROR: ${nativeCString(nativePointerFromAddress(reason))}\n")
     val scratch = bootstrapExitScratch
     if (scratch == null || scratch.owner != linuxProcessId()) return
     val directory = Path(scratch.directory)
