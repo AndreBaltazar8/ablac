@@ -1,0 +1,79 @@
+import "abla/sys/linux"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/io"
+import "abla/sys/linux/process"
+import "abla/unsafe/memory"
+
+// Only diagnose lookup failures. A tool we successfully started can itself return 126 or 127.
+private trusted fun bootstrapToolLookupError(program: string): string {
+    val explicit = program.contains("/")
+    if (explicit) {
+        // linuxExecutablePath passes paths containing a slash through without checking them.
+        val info = Path(program).info()
+        if (info.exists()) {
+            if (info.isFile() && linuxSyscall2(21, nativeCStringAddress(program), 1) == 0) return ""
+            return ": `$program` is not executable\nhelp: check the file and its execute permissions\n"
+        }
+    } else if (linuxExecutablePath(program) != "") return ""
+
+    if (explicit) {
+        val override = linuxEnvironment("ABLA_LLVM_TOOLS")
+        val setting = if (program == linuxEnvironment("ABLA_MACOS_CLANG").value) "ABLA_MACOS_CLANG"
+            else if (override.found && override.value != "" && program.startsWith("${override.value}/")) "ABLA_LLVM_TOOLS"
+            else "the configured tool path"
+        return ": `$program` was not found\nhelp: check $setting or install the missing tool\n"
+    }
+    val configured = linuxEnvironment("PATH")
+    val search = if (configured.found) configured.value else "/usr/local/bin:/usr/bin:/bin"
+    for (directory in search.split(":")) {
+        val path = "$directory/$program"
+        if (directory.startsWith("/") && Path(path).info().exists()) {
+            return ": `$program` is not executable at `$path`\nhelp: check the file and its execute permissions\n"
+        }
+    }
+    val where = if (configured.found) "PATH is `${configured.value}`" else "PATH is not set, so $search were searched"
+    val llvm = program == "opt" || program == "llc" || program == "ld.lld" || program == "wasm-ld" || program == "lld-link" ||
+        program.startsWith("llvm-")
+    val remedy = if (llvm) "run it inside `nix-shell` (which provides LLVM and lld), or install LLVM and lld and put `$program` on PATH"
+        else "run it inside `nix-shell`, or install `$program` and put it on PATH"
+    ": `$program` was not found ($where)\nhelp: this compiler runs `$program`; $remedy\n"
+}
+
+private fun bootstrapToolFailure(command: LinuxCommand, status: int): string {
+    if (status != 126 && status != 127) return ""
+    val args = command.arguments
+    if (args.size == 0) return ""
+    // Windows also searches beside the compiler and adds .exe. The status alone
+    // cannot distinguish a failed start from an exit from the tool.
+    if (linuxHostIsWindows()) return " while running `${args[0]}`\n"
+    val error = bootstrapToolLookupError(args[0])
+    // Link and optimization commands can use env NAME=value tool ... .
+    if (error == "" && args[0] == "env" && args.size >= 3 && args[1].contains("=")) {
+        return bootstrapToolLookupError(args[2])
+    }
+    error
+}
+
+// A direct linker probe can fail and then fall back to clang. Keep only the final failure.
+private var bootstrapToolFailureDetail: string = ""
+
+fun bootstrapRememberToolFailure(command: LinuxCommand, status: int): void {
+    bootstrapToolFailureDetail = bootstrapToolFailure(command, status)
+}
+
+fun bootstrapRunTool(command: LinuxCommand): int {
+    val status = command.run()
+    bootstrapRememberToolFailure(command, status)
+    status
+}
+
+fun bootstrapToolStatusSuffix(status: int): string =
+    if ((status == 126 || status == 127) && bootstrapToolFailureDetail != "") bootstrapToolFailureDetail else "\n"
+
+// A required tool query feeds a later command. Its own status never reaches the final diagnostic.
+fun bootstrapToolQuery(command: LinuxCommand): string {
+    val result = command.capture()
+    val detail = bootstrapToolFailure(command, result.status)
+    if (detail != "") linuxPrintStandardError("warning: tool query failed$detail")
+    result.output
+}

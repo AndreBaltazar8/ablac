@@ -3,6 +3,7 @@
 # outside nix-shell), not only "native toolchain failed with status 127": the linker is forced external (ABLA_LINK_INPROCESS=0) and PATH
 # is a directory with nothing in it.
 set -euo pipefail
+unset ABLA_TEST_FAST_BUILDS # Exercise the external optimizer too.
 
 compiler=${1:-build/ablac}
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -35,3 +36,81 @@ env PATH="$output_directory/empty-path" ABLA_LINK_INPROCESS=0 ABLA_LINK_DIRECT=0
     "$output_directory/hello.ab" -o "$output_directory/hello" --no-cache >"$output_directory/log" 2>&1 || status=$?
 [[ $status == 1 ]] && grep -F '127: `clang` was not found' "$output_directory/log" &&
     grep -F 'install `clang`' "$output_directory/log" || { cat "$output_directory/log" >&2; exit 1; }
+
+fail() { echo "missing tool: $1" >&2; cat "$output_directory/log" >&2; exit 1; }
+
+# linuxExecutablePath passes explicit paths through, even for a missing program.
+# Force the external route even for a compiler carrying its own opt and llc.
+tools="$output_directory/llvm"
+mkdir "$tools"
+check_override() {
+    local tool=$1 reason=$2 status=0
+    env ABLA_LLVM_TOOLS="$tools" ABLA_LLVM_OUT_OF_PROCESS=1 ABLA_CODEGEN_INPROCESS=0 \
+        "$compiler" build "$output_directory/hello.ab" -o "$output_directory/hello" --no-cache \
+        >"$output_directory/log" 2>&1 || status=$?
+    [[ $status == 1 && ! -e "$output_directory/hello" ]] || fail "$tool did not stop the build"
+    grep -Fq "\`$tools/$tool\` $reason" "$output_directory/log" || fail "wrong override error for $tool"
+}
+check_override opt 'was not found'
+grep -qF ABLA_LLVM_TOOLS "$output_directory/log" || fail "missing LLVM directory hint"
+touch "$tools/opt"
+check_override opt 'is not executable'
+rm "$tools/opt"
+if command -v opt >/dev/null; then
+    ln -s "$(command -v opt)" "$tools/opt"
+    check_override llc 'was not found'
+    rm "$tools/opt"
+fi
+
+# Run the actual launcher with an isolated PATH, including tools for targets
+# that cannot be linked on this host. Optional discovery probes remain optional.
+cp "$project_root/src/native_tool.ab" "$output_directory/"
+cat >"$output_directory/driver.ab" <<'ABLA'
+import "native_tool.ab"
+import "abla/io"
+import "abla/process/arguments"
+import "abla/sys/linux/process"
+
+fun main {
+    val cmd = linuxCommand(processArgument(0))
+    if (processArgument(0) == "env") {
+        cmd.argument("ZERO_AR_DATE=1")
+        cmd.argument(processArgument(1))
+    }
+    if (processArgument(0) == "gcc" || processArgument(0) == "xcrun" || processArgument(0) == "llvm-config") {
+        print(bootstrapToolQuery(cmd))
+        return
+    }
+    val status = bootstrapRunTool(cmd)
+    print("$status" + bootstrapToolStatusSuffix(status))
+}
+ABLA
+"$compiler" build --fast "$output_directory/driver.ab" -o "$output_directory/driver"
+missing_path() {
+    local name=$1
+    shift
+    env PATH="$output_directory/empty-path" "$output_directory/driver" "$@" >"$output_directory/log" 2>&1
+    grep -qF "\`$name\` was not found (PATH is \`$output_directory/empty-path\`)" "$output_directory/log" ||
+        fail "missing PATH error for $name"
+}
+for tool in opt llc clang ld.lld lld-link wasm-ld llvm-extract llvm-ar llvm-objcopy \
+            dsymutil strip codesign xcodebuild cp llvm-config gcc xcrun; do
+    missing_path "$tool" "$tool"
+done
+missing_path wasm-opt env wasm-opt
+env ABLA_MACOS_CLANG="$tools/clang" "$output_directory/driver" "$tools/clang" >"$output_directory/log" 2>&1
+grep -qF ABLA_MACOS_CLANG "$output_directory/log" || fail "missing macOS clang override hint"
+for name in opt llc llvm-objcopy clang; do
+    "$output_directory/driver" "$tools/$name" >"$output_directory/log" 2>&1
+    grep -qF "\`$tools/$name\` was not found" "$output_directory/log" || fail "missing path for $name"
+done
+touch "$output_directory/empty-path/clang"
+env PATH="$output_directory/empty-path" "$output_directory/driver" env clang >"$output_directory/log" 2>&1
+grep -qF '126: `clang` is not executable' "$output_directory/log" || fail "non-executable clang through env"
+# A real tool can return either status itself. Do not invent a lookup failure.
+for code in 126 127; do
+    printf '#!/bin/sh\nexit %s\n' "$code" >"$tools/opt"
+    chmod +x "$tools/opt"
+    env PATH="$tools" "$output_directory/driver" opt >"$output_directory/log" 2>&1
+    grep -qx "$code" "$output_directory/log" || fail "tool exit $code mistaken for a lookup failure"
+done

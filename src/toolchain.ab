@@ -1,3 +1,4 @@
+import "native_tool.ab"
 import "image_id.ab"
 import "ct_failure.ab"
 import "wasm_javascript.ab"
@@ -358,36 +359,6 @@ fun bootstrapLinkerProgram(command: LinuxCommand): string {
     else if (program == "wasm-ld" || program.endsWith("/wasm-ld")) "wasm-ld"
     else if (program == "lld-link" || program.endsWith("/lld-link")) "lld-link"
     else ""
-}
-
-/** The program the last tool run could not start because no such executable is on PATH ("" when none): what the toolchain error that follows names. */
-var bootstrapToolNotFound: string = ""
-
-/** Runs an external tool (`opt`, `llc`, a linker, ...): as `command.run()`, and remembers a program that was not found, so that a failed build can say which. */
-fun bootstrapRunTool(command: LinuxCommand): int {
-    bootstrapToolNotFound = ""
-    val status = command.run()
-    if (status == 127 && command.arguments.size > 0) {
-        val args = command.arguments
-        if (linuxExecutablePath(args[0]) == "") bootstrapToolNotFound = args[0]
-        // Our link and optimization commands use env NAME=value tool ... .
-        // An existing tool may itself exit 127, so check both executables.
-        else if (args[0] == "env" && args.size >= 3 && args[1].contains("=") && linuxExecutablePath(args[2]) == "") {
-            bootstrapToolNotFound = args[2]
-        }
-    }
-    status
-}
-
-/** The text after "native toolchain failed with status 127": which program was not found, where it was looked for, and what to do. */
-fun bootstrapToolNotFoundText(program: string): string {
-    val configured = linuxEnvironment("PATH")
-    val where = if (configured.found) "PATH is `${configured.value}`" else "PATH is not set, so /usr/local/bin:/usr/bin:/bin were searched"
-    val llvm = program == "opt" || program == "llc" || program == "ld.lld" || program == "wasm-ld" || program == "lld-link" ||
-        program.startsWith("llvm-")
-    val remedy = if (llvm) "run it inside `nix-shell` (which provides LLVM and lld), or install LLVM and lld and put `$program` on PATH"
-        else "run it inside `nix-shell`, or install `$program` and put it on PATH"
-    ": `$program` was not found ($where)\nhelp: this compiler runs `$program`; $remedy\n"
 }
 
 /** Runs a linker command (`ld.lld` or `wasm-ld`): in this process when the compiler carries lld, else as a process. */
@@ -4077,7 +4048,13 @@ fun bootstrapEmitReleaseParts(optimizedPath: string, parts: int, objectPath: str
                 val observed = linuxWaitProcess(running[slot], true)
                 if (observed.output != "pending") {
                     progressed = true
-                    if (observed.status != 0 && status == 0) status = observed.status
+                    if (observed.status != 0 && status == 0) {
+                        status = observed.status
+                        // Only the external llc workers bypass bootstrapRunTool.
+                        if (!compilerParts && !parallel && !bootstrapInProcessEmitterOn() && (status == 126 || status == 127)) {
+                            bootstrapRememberToolFailure(linuxCommand(bootstrapHostLlvmTool("llc")), status)
+                        }
+                    }
                     running[slot] = 0
                     active = active - 1
                 }
@@ -6171,7 +6148,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             discoverSdk.argument("--sdk")
             discoverSdk.argument(appleSdk)
             discoverSdk.argument("--show-sdk-path")
-            macSdkRoot = discoverSdk.captureText()
+            macSdkRoot = bootstrapToolQuery(discoverSdk)
         }
         var sdkEnd = macSdkRoot.size
         while (sdkEnd > 0 &&
@@ -7673,7 +7650,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 var llvmLibraryDirectory = if (macTarget &&
                     configuredLlvm.found && configuredLlvm.value != "") {
                     configuredLlvm.value
-                } else llvmConfig.captureText()
+                } else bootstrapToolQuery(llvmConfig)
                 var end = llvmLibraryDirectory.size
                 while (end > 0 &&
                     (llvmLibraryDirectory[end - 1] == 10 ||
@@ -7756,7 +7733,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 // The C++ library's archive is the C compiler's (gcc's), not the LLVM clang's, which has no GCC installation to look in.
                 val stdcxx = linuxCommand("gcc")
                 stdcxx.argument("-print-file-name=libstdc++.a")
-                link.argument(stdcxx.captureText().trim())
+                link.argument(bootstrapToolQuery(stdcxx).trim())
                 val zlibQuery = linuxCommand("gcc")
                 zlibQuery.argument("-print-file-name=libz.a")
                 val zlibPath = zlibQuery.captureText().trim()
@@ -8019,7 +7996,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             var llvmLibraryDirectory = if (macTarget &&
                 configuredLlvm.found && configuredLlvm.value != "") {
                 configuredLlvm.value
-            } else llvmConfig.captureText()
+            } else bootstrapToolQuery(llvmConfig)
             var end = llvmLibraryDirectory.size
             while (end > 0 &&
                 (llvmLibraryDirectory[end - 1] == 10 ||
@@ -8397,7 +8374,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     }
     if (status != 0 && failureKind == "") {
         linuxPrintStandardError(
-            "error[E_NATIVE_TOOLCHAIN]: native toolchain failed with status $status${if (status == 127 && bootstrapToolNotFound != "") bootstrapToolNotFoundText(bootstrapToolNotFound) else "\n"}"
+            "error[E_NATIVE_TOOLCHAIN]: native toolchain failed with status $status${bootstrapToolStatusSuffix(status)}"
         )
     }
     if (fastRuntime.descriptor >= 0) linuxSyscall1(3, fastRuntime.descriptor)
