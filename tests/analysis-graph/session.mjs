@@ -4475,6 +4475,10 @@ async function quickFixes() {
     const oneLine = await fixedBuilds('enum Button { Sm, Md }\nfun size(b: Button): int = when (b) { Button.Sm -> 1 }\nfun main: int = size(Button.Sm)\n',
         (fixes) => fixes.find((f) => f.title === 'Add the missing arms'), 'one line');
     assert.match(oneLine.fixed, /Button\.Md -> panic/);
+    // The new arm goes into the inner `when`, not into the one around it.
+    const nested = await fixedBuilds('enum Button { Sm, Md }\nfun size(b: Button, c: Button): int = when (c) {\n    Button.Sm -> when (b) { // }\n        Button.Sm -> 1\n    }\n    Button.Md -> 2\n}\nfun main: int = size(Button.Sm, Button.Sm)\n',
+        (fixes) => fixes.find((f) => f.title === 'Add the missing arms'), 'nested arms');
+    assert.match(nested.fixed, /Button\.Sm -> 1\n        Button\.Md -> panic\("not handled yet"\)\n    \}\n    Button\.Md -> 2/);
     // A parameter used another way (iterated) gets no fix.
     const iterated = await analyze('fun main(args: array<string>): int {\n    var n = 0\n    for (a in args) n += a.size\n    n\n}\n');
     assert.ok(!iterated.diagnostics.some((d) => (d.fixes ?? []).some((f) => f.title === 'Read the arguments with processArgument')));
