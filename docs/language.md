@@ -624,7 +624,9 @@ fun main {
   ([ownership.md](ownership.md#parameters-borrow-var-and-own)). An array of
   resources owns its elements.
 - `isEmpty()` and `isNotEmpty()` (on arrays, strings and maps: `size == 0` and `size > 0`) and `first()` and `last()` (the
-  element, or `null` when the array is empty) need no import. `first` and `last` lend the element, as `Map.get` lends a value:
+  element, or `null` when the array is empty) need no import. For numbers, booleans, enums and strings,
+  `first` and `last` return [optional values you can keep](stdlib/arrays.md#read-the-ends-when-present).
+  They lend objects, nested arrays and resources:
   a resource stays in the array (`takeAt(0)` moves one out, and `removeLast()` of abla/array), and the array can't change while the element is
   used. The element of an object is read-only through the result; change it through its index (`xs[xs.size - 1].count = 3`).
   `any` and `all` of abla/array (a test, tried on each element until one decides: they look at resources without moving

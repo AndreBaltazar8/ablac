@@ -18,8 +18,8 @@ Import `abla/array` for `removeLastOrNull` and `getOrNull`.
 | [Sort by a key](#sort-by-a-key) | `jobs.sortedByKey { j -> j.name }` | `abla/array/sort` |
 | [Find the first positive number](#filtering-counting-and-totals) | `values.firstOrNull { n -> n > 0 }` | `abla/array/query` |
 
-`first()`, `last()`, `getOrNull(i)` and `firstOrNull { ... }` borrow the element
-and return `null` if they find none. For an array of nullable elements,
+`first()`, `last()`, `getOrNull(i)` and `firstOrNull { ... }` return the element
+or `null` if they find none. For an array of nullable elements,
 `getOrNull(i)` also returns `null` for a stored `null`.
 
 The built-in `filledArray(count, value)` creates a fresh mutable array with
@@ -90,16 +90,48 @@ fun main {
 // true true
 ```
 
-The result lends the element, as `Map.get` lends a value: the array keeps it.
-For a resource that means it can't be moved out through the result (use
-`takeAt(0)` or `removeLast()`, which return it owned) and the array can't
-change while the result is used. For an object (a class) the result is read-only;
-change the element through its index. Strings, numbers and arrays are read as they are.
+For numbers, booleans, enums and strings, you can return the optional
+value, store it or append it to an array of optional values. To append
+to an array of numbers, handle the empty case first.
+
+```abla
+import "abla/io"
+
+fun top(stack: array<int>): int? = stack.last()
+
+fun duplicateTop(var stack: array<int>) {
+    val value = top(stack) ?? return
+    stack.append(value)
+}
+
+fun main {
+    val stack: array<int> = []
+    val history: array<int?> = []
+    history.append(stack.last())
+    duplicateTop(stack)
+    println(stack.size)
+    stack.append(7)
+    history.append(top(stack))
+    duplicateTop(stack)
+    println(stack[1])
+    println(history[0] == null)
+    println(history[1] ?? 0)
+}
+// output:
+// 0
+// 7
+// true
+// 7
+```
+
+Objects, nested arrays and resources are still borrowed. Change an object's
+field through the array index. To move a resource out, use `takeAt(0)` or
+`removeLast()`. The array can't change while the resource is borrowed.
 
 ## Read a possibly missing index
 
 Import `abla/array` for `values.getOrNull(index)`.
-It borrows the element when the index is in range. A missing position
+It follows the same rules as `first()` for an element in range. A missing position
 and a stored null both return `null`. The
 [checked indexing example](../tour/07-collections.md#look-up-an-index-that-may-be-missing)
 shows how to choose a fallback.
@@ -197,7 +229,7 @@ These are in `abla/array/query`: `import "abla/array/query"` first (a call witho
 |---|---|
 | `values.filter { v -> test }` | a fresh array of the elements the test is true of |
 | `values.count { v -> test }` | how many |
-| `values.firstOrNull { v -> test }` | the first such element (lent, as `first()` does), or `null` |
+| `values.firstOrNull { v -> test }` | the first such element (as for `first()`), or `null` |
 | `values.indexOfFirst { v -> test }` | its position, or `-1` |
 | `values.sumOf { v -> int }` | the total (`0` for an empty array), wrapping on overflow. Use `sumOfChecked` to detect overflow. |
 | `ints.sum()`, `floats.sum()` | the total. Integer `sum()` wraps on overflow. Use `sumChecked()` to detect it. |
