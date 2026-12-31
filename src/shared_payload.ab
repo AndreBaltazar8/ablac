@@ -21,8 +21,8 @@ class BootstrapPayloadSummary(
     val callback: array<bool>,
     // The parameters this function is called with a payload in.
     val payloads: array<int>,
-    // By parameter: the type of the elements that are taken out of it into a payload, or "".
-    val givenElements: array<string>,
+    // By parameter: the types of the elements that are taken out of it into a payload.
+    val givenElements: array<array<string>>,
     // The parameters a callback hands (a part of) its payload to, and `groups` for such a call: what is replaced in there has left them.
     val inside: array<int>,
     val insideGroups: array<int>,
@@ -109,25 +109,45 @@ private fun payloadScalar(type: string): bool =
     type == "cstring" || bootstrapIsNumericScalarType(type) || bootstrapIsMachineValueType(type) || type.startsWith("ptr") ||
     type.endsWith("*")
 
+/** A handle that keeps what it holds safe by itself, whoever has it. */
+private fun payloadIsShareable(type: string): bool =
+    type.startsWith("shared:") || type.startsWith("mutex:") || type.startsWith("weak:") || type.startsWith("TVar<") || type.startsWith("Channel<") ||
+    type.startsWith("Frozen<") || type == "TVar" || type == "Channel"
+
+/** Whether a value of this type, or something it holds, can be changed. */
 fun BootstrapPayloadChecker.canChange(written: string): bool {
     val type = payloadBareType(written)
     if (payloadScalar(type)) return false
     val known = this.changeable.get(type)
     if (known != null) return known
-    if (type.startsWith("shared:") || type.startsWith("mutex:") || type.startsWith("weak:")) return false
-    if (type.startsWith("TVar<") || type.startsWith("Channel<") || type.startsWith("Frozen<") || type == "TVar" || type == "Channel") return false
-    val index = this.classes.get(type)
-    if (index == null) return true
-    val declaration = this.declarations[index]
-    if (declaration.kind != "class") return true
-    // A class that holds itself: only its other fields can say.
-    this.changeable.set(type, false)
+    // Classes may hold each other in a cycle, so a "no" is only known once everything in reach has been looked at, and then it is for all of it.
+    // A "yes" is for `type` alone: a class on the way to the one that can change may not reach it.
+    val reached: array<string> = [type]
+    val seen: Map<string, bool> = Map()
+    seen.set(type, true)
+    var next = 0
     var answer = false
-    for (i in 0 until declaration.parameters.size) {
-        if (i < declaration.parameterKinds.size && declaration.parameterKinds[i] == "var") answer = true
-        else if (this.canChange(bootstrapNormalizeType(declaration.parameterTypes[i]))) answer = true
+    while (next < reached.size && !answer) {
+        val here = reached[next]
+        next = next + 1
+        if (payloadScalar(here) || payloadIsShareable(here)) continue
+        val said = this.changeable.get(here)
+        val index = this.classes.get(here)
+        if (said != null) answer = said
+        else if (index == null || this.declarations[index].kind != "class") answer = true
+        else {
+            val declaration = this.declarations[index]
+            for (i in 0 until declaration.parameters.size) {
+                if (i < declaration.parameterKinds.size && declaration.parameterKinds[i] == "var") answer = true
+                val field = payloadBareType(bootstrapNormalizeType(declaration.parameterTypes[i]))
+                if (seen.has(field)) continue
+                seen.set(field, true)
+                reached.append(field)
+            }
+        }
     }
-    this.changeable.set(type, answer)
+    if (answer) this.changeable.set(type, true)
+    else for (each in reached) this.changeable.set(each, false)
     answer
 }
 
@@ -366,13 +386,15 @@ private fun payloadTouch(var checker: BootstrapPayloadChecker, index: int) {
     val function = checker.code[index]
     val groups: array<int> = []
     val insideGroups: array<int> = []
+    val givenElements: array<array<string>> = []
+    for (i in 0 until function.parameters.size) givenElements.append([])
     for (i in 0 until function.parameters.size + 2) {
         groups.append(i)
         insideGroups.append(i)
     }
     checker.summaries.set(index, BootstrapPayloadSummary(
         groups, filledArray(function.parameters.size, false), filledArray(function.parameters.size, false), [],
-        filledArray(function.parameters.size, ""), [], insideGroups, [], []
+        givenElements, [], insideGroups, [], []
     ))
     checker.changed = true
 }
@@ -963,8 +985,8 @@ private fun payloadGiveElements(
 ) {
     val group = graph.groups[container]
     for (slot in 0 until facts.function.parameters.size) {
-        if (graph.groups[facts.types.size + slot] == group && summary.givenElements[slot] == "") {
-            summary.givenElements[slot] = element
+        if (graph.groups[facts.types.size + slot] == group && !summary.givenElements[slot].contains(element)) {
+            summary.givenElements[slot].append(element)
             checker.changed = true
         }
     }
@@ -1120,8 +1142,8 @@ private fun payloadCheckFunction(var checker: BootstrapPayloadChecker, index: in
             val known = if (callee != null) checker.summaries.get(callee) else null
             if (known != null) for (i in 0 until instruction.operands.size) if (i < known.given.size) {
                 if (known.given[i]) payloadEnter(checker, facts, graph, summary, instruction.operands[i], at, false)
-                if (known.givenElements[i] != "" && checker.canChange(facts.types[instruction.operands[i]])) {
-                    payloadGiveElements(checker, facts, graph, summary, instruction.operands[i], known.givenElements[i], at)
+                if (checker.canChange(facts.types[instruction.operands[i]])) for (element in known.givenElements[i]) {
+                    payloadGiveElements(checker, facts, graph, summary, instruction.operands[i], element, at)
                 }
                 if (known.callback[i]) payloadMarkCallback(checker, facts, summary, instruction.operands[i], instruction)
             }
@@ -1130,8 +1152,8 @@ private fun payloadCheckFunction(var checker: BootstrapPayloadChecker, index: in
             val known = if (lambda != null) checker.summaries.get(lambda) else null
             if (known != null) for (i in 0 until instruction.operands.size) {
                 if (known.given[i]) payloadEnter(checker, facts, graph, summary, instruction.operands[i], at, true)
-                if (known.givenElements[i] != "" && checker.canChange(facts.types[instruction.operands[i]])) {
-                    payloadGiveElements(checker, facts, graph, summary, instruction.operands[i], known.givenElements[i], at)
+                if (checker.canChange(facts.types[instruction.operands[i]])) for (element in known.givenElements[i]) {
+                    payloadGiveElements(checker, facts, graph, summary, instruction.operands[i], element, at)
                 }
             }
         } else if (instruction.opcode.startsWith("call.indirect")) {
@@ -1260,7 +1282,7 @@ private fun payloadFindings(
             val summary = checker.summaries.get(index)
             if (summary == null) continue
             var gives = summary.given.contains(true) || summary.callback.contains(true)
-            for (element in summary.givenElements) if (element != "") gives = true
+            for (elements in summary.givenElements) if (elements.size > 0) gives = true
             if (!gives) continue
             val callers = checker.callers.get(functions[index].name)
             if (callers != null) for (caller in callers) payloadTouch(checker, caller)
