@@ -18,7 +18,8 @@ private class RecordWriter(
     val operation: string,
     var rootError: string = "",
     var diagnostics: string = "",
-    var count: int = 0
+    var count: int = 0,
+    var readerScope: int = -1
 ) {
     // The ordered, flat array has a fixed number of nodes per row.
     // On mismatch the decoded key loop owns validation and diagnostics,
@@ -220,19 +221,34 @@ private class RecordWriter(
         if (kind == "array") {
             val inner = type.arguments[0]
             val element = bootstrapGenericSourceType(inner)
-            this.lines.append("val $n = $input.readArray()")
-            this.check(path, id, "array")
-            // Only generated field reads see the row reader. Constructors
-            // receive the decoded fields, never the reader or its keys.
-            // Each nested array has its own reader, created on the first row.
             val hasRowReader = recordScalar(inner.head) == "" && inner.head != "nullable" && inner.head != "array"
+            val scope = this.readerScope
+            // A schema site cannot re-enter itself. Only the generated loops
+            // see these readers, never a constructor. Give each site its own
+            // pair inside the first nonempty outer record array. The element
+            // probe below resets keys and their index even across arrays.
+            val share = hasRowReader && scope >= 0
+            if (share) {
+                this.lines[scope] += "\nval inner$id = JsonArrayReader(state, true, false, false)"
+                this.lines.append("val $n = if ($input.expectingValue && state.errorCode.size == 0 && state.offset < source.size && source[state.offset] == 91) {")
+                this.lines.append("state.offset += 1; $input.expectingValue = false")
+                this.lines.append("inner$id.first = true; inner$id.done = false; inner$id.expectingValue = false")
+                this.lines.append("inner$id\n} else { $input.readArray() }")
+            } else this.lines.append("val $n = $input.readArray()")
+            this.check(path, id, "array")
             this.lines.append("val $v: array<$element> = []")
             if (hasRowReader) {
                 this.lines.append("if ($n.next()) {")
-                this.lines.append("val rowReader${this.count} = JsonObjectReader(state, [], true, false, false, null)")
+                val reader = "val rowReader${this.count} = JsonObjectReader(state, [], true, false, false, null)"
+                if (share) this.lines[scope] += "\n$reader"
+                else {
+                    this.readerScope = this.lines.size
+                    this.lines.append(reader)
+                }
                 this.lines.append("while (true) {")
             } else this.lines.append("while ($n.next()) {")
             val sub = this.value(inner, n, "$path + recordIndex($v.size)", owner, field, stack, depth + 1, false, hasRowReader)
+            this.readerScope = scope
             if (hasRowReader) this.lines.append("$v.append($sub)\nif (!$n.next()) break\n}\n}")
             else this.lines.append("$v.append($sub)\n}")
             this.check("$path + recordIndex($v.size)", id, "array")
