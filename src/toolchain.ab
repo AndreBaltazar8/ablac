@@ -1000,9 +1000,26 @@ private fun bootstrapMissingSymbolHelp(source: string, report: string): void {
     return
 }
 
+// A missing symbol or a missing tool says nothing about the installation
+// of a manifest library. Match lld's whole -l argument, including any suffix.
+private fun bootstrapMissingManifestLibrary(report: string, libraries: array<string>): bool {
+    var found = false
+    val lines = report.split("\n")
+    for (name in libraries) {
+        for (line in lines) {
+            if (line.endsWith(": error: unable to find library -l$name")) {
+                found = true
+                linuxPrintStandardError("error: `abla.toml` names `$name`, but the linker couldn't find it. Install the development library or set LIBRARY_PATH to the directory containing `lib${name}.so` or `lib${name}.a`.\n")
+                break
+            }
+        }
+    }
+    found
+}
+
 // Ask the same driver with the same options. Its -L paths include
 // directories supplied by wrappers as well as the configured search path.
-fun bootstrapNativeLinkHelp(link: LinuxCommand, outputPath: string, libraries: array<string>, manifest: string, line: int): void {
+fun bootstrapNativeLinkHelp(link: LinuxCommand, outputPath: string, libraries: array<string>, manifest: string, line: int, explained: bool): void {
     val paths: array<string> = []
     var separate = false
     for (word in bootstrapHostLinkWords(link, outputPath)) {
@@ -1012,7 +1029,8 @@ fun bootstrapNativeLinkHelp(link: LinuxCommand, outputPath: string, libraries: a
     }
     val search = if (paths.size == 0) "the system linker search path" else paths.join(", ")
     if (line > 0) linuxPrintStandardError("  --> $manifest:$line:1\n")
-    linuxPrintStandardError("help: nativeLibraries (${libraries.join(", ")}) searched $search. Check the library names and set LIBRARY_PATH to the directory containing the development library.\n")
+    val hint = if (explained) "" else " Check the library names and set LIBRARY_PATH to the directory containing the development library."
+    linuxPrintStandardError("help: nativeLibraries (${libraries.join(", ")}) searched $search.$hint\n")
 }
 
 // The command clang runs for `link`, one argument a line with the object and the output as
@@ -7825,6 +7843,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             else if (explainHosted) link.errors(hostedFailures)
             else if (explainCross) link.errors(crossFailures)
             val linkingNative = status == 0 && nativeLibraries.size > 0
+            var explainedLibrary = false
             if (status == 0) status = if (macTarget) bootstrapRunTool(link)
                 else bootstrapRunHostLink(link, linkedObject, publishPath)
             if (explainCross) {
@@ -7852,6 +7871,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 // The linker's own report stays as it was; a link that needs the C
                 // library's development files where there are none also says so.
                 val reported = Path(hostedFailures).readText()
+                if (status != 0 && linkingNative) explainedLibrary = bootstrapMissingManifestLibrary(reported, nativeLibraries)
                 if (reported != "") linuxPrintStandardError(reported)
                 if (status != 0 && !linkingNative) bootstrapMissingSymbolHelp(sourcePath, reported)
                 val missing = if (status != 0) bootstrapMissingCDevelopmentFiles(reported) else ""
@@ -7866,7 +7886,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 }
                 Path(hostedFailures).remove()
             }
-            if (linkingNative && status != 0) bootstrapNativeLinkHelp(link, publishPath, nativeLibraries, rootManifestPath.text, nativeLibraryManifest.line)
+            if (linkingNative && status != 0) bootstrapNativeLinkHelp(link, publishPath, nativeLibraries, rootManifestPath.text, nativeLibraryManifest.line, explainedLibrary)
             if (status == 0 && libcFree && !aarch64Linux) {
                 // abla_start applies R_X86_64_RELATIVE relocations only.
                 val other = bootstrapOtherRelocation(publishPath, "R_X86_64_", 8)

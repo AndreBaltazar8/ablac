@@ -148,6 +148,20 @@ AB
     fi
     grep -F "absent/abla.toml:4:1" err
     grep -F 'abla_missing_probe' err | grep -F "$PWD" > /dev/null || { cat err >&2; exit 1; }
+    if [[ $host == Linux ]]; then
+        grep -Fq 'unable to find library -labla_missing_probe' err
+        head -1 err | grep -Fq '`abla.toml` names `abla_missing_probe`, but the linker' || { cat err >&2; exit 1; }
+        grep -Fq 'Install the development library or set LIBRARY_PATH to the directory containing `libabla_missing_probe.so` or `libabla_missing_probe.a`.' err
+        # The library exists. An unresolved extern must not suggest installing it.
+        cp "$fixture/abla.toml" absent/abla.toml
+        sed s/abla_native_probe/abla_unknown_symbol/g "$fixture/src/main.ab" >absent/src/main.ab
+        if LIBRARY_PATH="$PWD${LIBRARY_PATH:+:$LIBRARY_PATH}" "$compiler" run --fast --project absent >out 2>err; then
+            echo 'linked a nonexistent function' >&2
+            exit 1
+        fi
+        grep -Fq 'undefined symbol: abla_unknown_symbol' err
+        if grep -Fq 'Install the development library' err; then cat err >&2; exit 1; fi
+    fi
 )
 
 # A balanced run with a native dependency links the emitted units into a
