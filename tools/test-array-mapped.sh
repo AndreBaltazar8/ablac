@@ -10,10 +10,10 @@ cases=tests/cases/array-mapped
 
 "$compiler" build "$cases/main.ab" --fast --strict-imports --no-cache -o "$out/test"
 "$out/test" > "$out/actual"
-printf '4 10 6 3\n3 2 5 3 0\na! bc! a 9\n' > "$out/expected"
+printf '4 10 6 3\n3 2 5 3 0\na! bc! a 9\ntea=2 milk=1 1 tea a 7 4\n' > "$out/expected"
 cmp "$out/expected" "$out/actual"
 
-for fixture in resource-input resource-output; do
+for fixture in resource-input resource-output resource-instance resource-field; do
     if "$compiler" build "$cases/$fixture.ab" --fast --strict-imports --no-cache \
         -o "$out/$fixture" > "$out/$fixture.log" 2>&1; then
         echo "array.mapped accepted $fixture" >&2
