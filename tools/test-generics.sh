@@ -47,6 +47,22 @@ output=$(run "$output_directory/own-result")
 [[ $output == "status 0" ]] ||
     { echo "generics, own result: $output" >&2; exit 1; }
 
+# Direct imports and explicit re-exports select the same visible overloads.
+for module in tools bridge; do
+    source_file="$cases/imported-result/$module-main.ab"
+    "$compiler" check "$source_file"
+    "$compiler" build "$source_file" -o "$output_directory/$module-main" --fast
+    output=$(run "$output_directory/$module-main")
+    [[ $output == "status 0" ]] ||
+        { echo "generics, $module result: $output" >&2; exit 1; }
+done
+if "$compiler" check "$cases/imported-result/ambiguous.ab" 2>"$output_directory/ambiguous.err"; then
+    echo "generics: accepted two equally good imports" >&2
+    exit 1
+fi
+grep -F 'error[E_IMPORT_UNQUALIFIED_AMBIGUOUS]' "$output_directory/ambiguous.err" |
+    grep -F 'tools.ab' | grep -F 'other.ab' >/dev/null
+
 # A private generic stays its module's (another module's public generic of
 # the same name is another generic), and is private there; a strict-imports
 # package's generic sees its own module's imports wherever it is used.
