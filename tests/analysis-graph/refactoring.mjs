@@ -46,3 +46,5 @@ rejected('map', 'fun collect() {\n    val rows: Map<int, string> = Map()\n    ro
 
 rejected('inner', 'fun <T> encode(x: T): int = 0\nfun runPage(): int = encode(OldPage(1))',
     ['Check the call to `OldPage` first', 'generic.cannot-infer:encode:T']);
+rejected('binding', result + 'fun <T> encode(x: T): Result<int> = Ok(0)\nfun runPage(): int {\n    val answer = encode(OldPage(1))\n    if (answer is Err) return 1\n    answer.value\n}',
+    ['generic.cannot-infer:encode:T'], ['No value called `answer`']);
