@@ -30,7 +30,7 @@ const cases = [
     [digits.replace('0 }', 'if (true < 2) return 3; 0 }'),
         ['method.unknown:string.parseDigits', 'comparison.type:bool:i64']],
     [digits.replace('n < 1 || 99 < n', 'n < true && true < false'),
-        ['method.unknown:string.parseDigits', 'comparison.type:never:bool', 'comparison.type:bool:bool']],
+        ['method.unknown:string.parseDigits', 'comparison.type:bool:bool']],
     ['import "abla/process/exit"\nfun stop(): never = panic("stop")\nfun main { missing(); val n = stop(); if (n < 1) return }',
         ['call.target:missing', 'comparison.type:never:i64']],
     [qr, ['expected token \`identifier\`']],
