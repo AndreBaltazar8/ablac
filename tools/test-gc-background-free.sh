@@ -52,6 +52,8 @@ grep -q "$helper" "$output_directory/background.ll" ||
     fail "a program with background freeing has no helper"
 # A release-built hosted Linux program has the helper without asking (decision #107); only a program with manual collection, which has no collection to
 # free after, is built without it.
+# What follows is about release builds, whatever the suite builds with.
+unset ABLA_TEST_FAST_BUILDS
 ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$project_root/tests/cases/gc-default/manual.ab" -o "$output_directory/manual" --no-cache
 ! grep -q "$helper" "$output_directory/manual.ll" ||
     fail "a program with manual collection has the helper"
