@@ -13392,7 +13392,10 @@ class BootstrapAnalyzer(
         if (required == given)
             this.headline("$argument to $target does not match the declared parameter. Check its type and how it is passed.")
         else this.headline("$argument to $target must be `$required`, but this value is `$given`.",
-            bootstrapArgumentHelp(name, expected, actual), bootstrapConversionRepair(this, expr, expected, actual))
+            bootstrapArgumentHelp(name, expected, actual),
+            if (bootstrapIsNullableType(actual) && bootstrapNullableElementType(actual) == expected)
+                bootstrapCheckedNullableHelp(this, expr) ?? bootstrapConversionRepair(this, expr, expected, actual)
+            else bootstrapConversionRepair(this, expr, expected, actual))
     }
 
     fun aritySentence(target: string, required: int, total: int, given: int) {
@@ -23684,7 +23687,15 @@ fun bootstrapInferCall(
         val privateModule = analyzer.privateModuleOf(expression.text)
         val fallback = bootstrapPendingTypedHelp == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)
         val localType = if (analyzer.hasVisibleLocal(expression.text)) analyzer.findType(expression.text) else ""
+        val checked = if (bootstrapIsNullableFunctionType(localType)) bootstrapCheckedNullableHelp(analyzer, expression, true)
+            else if (localType == "" && privateModule == "") {
+                val global = analyzer.symbolIndex(expression.text)
+                if (global >= 0 && bootstrapIsNullableFunctionType(analyzer.symbols[global].type))
+                    bootstrapCheckedNullableHelp(analyzer, expression, true)
+                else null
+            } else null
         if (privateModule != "") analyzer.privateSentence(expression.text)
+        else if (checked != null) analyzer.headline("`${expression.text}` may still be null here.")
         else if (bootstrapIsNullableFunctionType(localType)) analyzer.headline("`${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
         else if (privateModule == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline(
             "No function or class called `${bootstrapShortDiagnosticCode(expression.text)}` is visible here.",
@@ -23710,7 +23721,8 @@ fun bootstrapInferCall(
             // A runtime name on a target with no runtime: why, once (a near name would mislead).
             val runtimeHelp = bootstrapRuntimeNeutralTargetHelp(expression.text)
             val qualified = if (localType == "") bootstrapQualifiedCallHelp(analyzer, expression.text) else ""
-            if (qualified != "") analyzer.diagnostics = "${analyzer.diagnostics}$qualified"
+            if (checked != null) analyzer.diagnostics = "${analyzer.diagnostics}help: $checked\n"
+            else if (qualified != "") analyzer.diagnostics = "${analyzer.diagnostics}$qualified"
             else if (runtimeHelp != "") analyzer.diagnostics = "${analyzer.diagnostics}$runtimeHelp"
             else if (help != "") analyzer.diagnostics = "${analyzer.diagnostics}$help"
             else if (bootstrapRuntimeNeutralTarget == "" || !bootstrapIsRuntimeName(expression.text)) {
@@ -24476,11 +24488,14 @@ fun bootstrapInferIndex(
         result = result
     } else {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp = bootstrapIndexReceiverHelp(analyzer, receiver, expression, index)
-        if (bootstrapIsNullableType(receiver) && bootstrapIsArrayType(bootstrapNullableElementType(receiver))) {
+        val nullableArray = bootstrapIsNullableType(receiver) && bootstrapIsArrayType(bootstrapNullableElementType(receiver))
+        val checked = if (receiver == "nullable:string" || nullableArray)
+            bootstrapCheckedNullableHelp(analyzer, expression.children[0]) else null
+        if (checked != null || nullableArray) {
             val name = bootstrapRepairSource(analyzer, expression.children[0])
-            val subject = if (name == "") "This array" else "`$name`"
+            val subject = if (name != "") "`$name`" else if (nullableArray) "This array" else "This string"
             analyzer.headline("$subject is `${bootstrapShownCodeType(receiver)}` and may be null.",
-                bootstrapPendingTypedHelp, "Handle `null` before indexing the array.")
+                bootstrapPendingTypedHelp, checked ?? "Handle `null` before indexing the array.")
         } else if (!bootstrapDiagnosticTypeUnavailable(receiver))
             analyzer.headline("You cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`.",
                 "you cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`. Use an array or a string.", "Use an array or a string.")
@@ -25054,7 +25069,9 @@ fun bootstrapInferMemberCall(
             val nameBegin = bootstrapUnknownMethodOffset(analyzer, expression)
             val fallback = bootstrapPendingTypedHelp == "" && !bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)
             val fieldType = analyzer.fieldType(receiver, expression.text)
-            if (bootstrapIsNullableFunctionType(fieldType)) analyzer.headline(
+            val checked = if (bootstrapIsNullableFunctionType(fieldType)) bootstrapCheckedNullableHelp(analyzer, expression, true) else null
+            if (checked != null) analyzer.headline("The field `${bootstrapShownCodeType(receiver)}.${expression.text}` may still be null here.")
+            else if (bootstrapIsNullableFunctionType(fieldType)) analyzer.headline(
                 "The field `${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
             else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline("No method called `${bootstrapShortDiagnosticCode(expression.text)}` is visible on `${bootstrapShownCodeType(receiver)}`.",
                 bootstrapUnknownMethodHelp(receiver, expression.text), bootstrapMissingMethodRepair(analyzer, receiver, expression))
@@ -25064,7 +25081,7 @@ fun bootstrapInferMemberCall(
             )
             if (bootstrapIsNullableFunctionType(fieldType)) {
                 // A field holding a function that may be null: no method of that name, and the field is called after a check.
-                analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapNullableFunctionCallHelp("${bootstrapShownType(receiver)}.${expression.text}", fieldType, expression.text)}\n"
+                analyzer.diagnostics = "${analyzer.diagnostics}help: ${checked ?? bootstrapNullableFunctionCallHelp("${bootstrapShownType(receiver)}.${expression.text}", fieldType, expression.text)}\n"
             } else if (suppliedCount == 0 && fieldType != "unknown" && !bootstrapIsFunctionType(fieldType) &&
                 (bootstrapCollectSentences || analyzer.display != null) && analyzer.canReadField(receiver, expression.text)) {
                 analyzer.diagnostics = "${analyzer.diagnostics}help: Use `.${expression.text}` to read the field.\n"
@@ -26968,6 +26985,66 @@ private fun bootstrapOffersMember(var analyzer: BootstrapAnalyzer, owner: string
     !method.isPrivate || bootstrapGenericSourceFile(method.sourceIdentity) == bootstrapGenericSourceFile(analyzer.currentSourceIdentity)
 }
 
+// Diagnostic only. Follow the branch containing the failed read, never a sibling
+// branch or a different binding of the same name. No change to refinementSites.
+private fun bootstrapCheckedPath(expr: BootstrapExpression): string {
+    if (expr.kind == "identifier") return expr.text
+    if (expr.kind != "member" || expr.children.size != 1) return ""
+    val base = bootstrapCheckedPath(expr.children[0])
+    if (base == "") "" else "$base.${expr.text}"
+}
+
+private fun bootstrapTestsPresent(test: BootstrapExpression, holds: bool, path: string): bool {
+    if (test.kind == "unary!" && test.children.size == 1)
+        return bootstrapTestsPresent(test.children[0], !holds, path)
+    if (test.children.size != 2) return false
+    val left = test.children[0]
+    val right = test.children[1]
+    if ((holds && test.kind == "&&") || (!holds && test.kind == "||"))
+        return bootstrapTestsPresent(left, holds, path) || bootstrapTestsPresent(right, holds, path)
+    if (test.kind != (if (holds) "!=" else "==")) return false
+    (right.kind == "null" && bootstrapCheckedPath(left) == path) ||
+        (left.kind == "null" && bootstrapCheckedPath(right) == path)
+}
+
+private fun bootstrapInsideNullCheck(node: BootstrapExpression, at: int, declared: int, path: string): bool {
+    if (node.begin > at || at >= node.end) return false
+    if ((node.kind == "if" || node.kind == "while") && node.begin > declared) {
+        for (i in 1 until node.children.size) {
+            val arm = node.children[i]
+            if (arm.begin <= at && at < arm.end && bootstrapTestsPresent(node.children[0], i == 1, path))
+                return true
+        }
+    }
+    for (child in node.children)
+        if (bootstrapInsideNullCheck(child, at, declared, path)) return true
+    false
+}
+
+private fun bootstrapCheckedNullableHelp(var analyzer: BootstrapAnalyzer, expr: BootstrapExpression, callback: bool = false): string? {
+    if (!bootstrapCollectSentences && analyzer.display == null) return null
+    var path = bootstrapCheckedPath(expr)
+    if (callback && expr.kind == "call") path = expr.text
+    if (callback && expr.kind == "member.call" && expr.children.size > 0) {
+        val base = bootstrapCheckedPath(expr.children[0])
+        if (base != "") path = "$base.${expr.text}"
+    }
+    if (path == "" || path.contains("__abla_")) return null
+    val field = path.contains(".")
+    val root = if (field) path.slice(0, path.indexOf(".")) else path
+    val local = analyzer.hasVisibleLocal(root)
+    if (!field && local && analyzer.visibleLocalKind(root) != "var") return null
+    val declared = bootstrapLocalDeclarationBefore(analyzer.currentBody, root, expr.begin)
+    if (!bootstrapInsideNullCheck(analyzer.currentBody, expr.begin, declared, path)) return null
+    val why = if (field || (!local && analyzer.currentOwner != "" && analyzer.fieldType(analyzer.currentOwner, root) != "unknown"))
+            "A field can change after the check."
+        else if (!local) "A global is read again after the check."
+        else "`$path` is a `var`, so a check doesn't stay valid."
+    var name = "snapshot"
+    while (analyzer.hasVisibleLocal(name) || name == root) name = "${name}Value"
+    "$why Copy it first: `val $name = $path`, then check `$name`."
+}
+
 private fun bootstrapWrappedMember(var analyzer: BootstrapAnalyzer, owner: string, expr: BootstrapExpression, call: bool): string {
     val nullable = bootstrapIsNullableType(owner)
     if (!nullable && (!bootstrapIsResultType(owner) || !bootstrapCliTypeFrom(analyzer, owner, "result"))) return ""
@@ -26975,7 +27052,8 @@ private fun bootstrapWrappedMember(var analyzer: BootstrapAnalyzer, owner: strin
     val inner = if (nullable) owner.slice(9, owner.size) else if (args.size == 1) args[0] else ""
     if (inner == "" || !bootstrapOffersMember(analyzer, inner, expr.text, call)) return ""
     val shown = bootstrapShownCodeType(owner)
-    if (nullable) return "`$shown` can be null here: use `?.${expr.text}` or check it for null first."
+    if (nullable) return bootstrapCheckedNullableHelp(analyzer, expr.children[0]) ??
+        "`$shown` can be null here: use `?.${expr.text}` or check it for null first."
     val value = expr.children[0]
     val base = if (value.kind == "identifier") bootstrapRepairSource(analyzer, value) else ""
     val name = if (base == "") "opened" else base
