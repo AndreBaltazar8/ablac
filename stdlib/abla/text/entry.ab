@@ -632,14 +632,42 @@ private fun textPadding(size: int, length: int, pad: string): string {
     buffer.toText()
 }
 
+// Only for a positive gap on native hosts. One byte is one padding unit,
+// including an invalid UTF-8 byte. Leave room for adoptString's terminator.
+private trusted fun padByte(text: string, length: int, byte: int, start: bool): string {
+    val gap = length - text.size
+    val buffer = nativeByteBuffer(length + 1)
+    val address = ablaUnsafePointerAddress(buffer.pointerAt(0))
+    val offset = if (start) 0 else text.size
+    ablaUnsafeSetMemory(nativePointerFromAddress(address + offset), byte, gap)
+    joinCopy(address, length, if (start) gap else 0, text)
+    buffer.adoptString(length)
+}
+
+private fun paddedNative(text: string, length: int, pad: string, start: bool): string {
+    if (length <= text.size || pad.size == 0) return text
+    // Above the runtime's flat concat limit the input can be a rope
+    // much larger than memory. Keep that piece intact, even near 2^62.
+    val single = pad.size == 1 && length <= 4611686018427387904
+    if (single && text.size <= 64) return padByte(text, length, pad[0], start)
+    val extra = if (single) padByte("", length - text.size, pad[0], start)
+        else textPadding(text.size, length, pad)
+    if (extra.size == 0) return text
+    if (start) "$extra$text" else "$text$extra"
+}
+
 // Padded at the start (or end) with `pad` repeated, to `length` bytes (whole code points only: see textPadding); a
 // longer text is left as it is.
 fun string.padStart(length: int, pad: string = " "): string =
-    "${textPadding(this.size, length, pad)}$this"
+    if (!ablaAtCompileTime() && (ablaSimdTargetArch() == 1 || ablaSimdTargetArch() == 2))
+        paddedNative(this, length, pad, true)
+    else "${textPadding(this.size, length, pad)}$this"
 
 // Appends repeated `pad` bytes until reaching `length` bytes or the next UTF-8 scalar would not fit. An invalid pad byte counts as a single unit. An empty pad or an already long enough string leaves the string unchanged.
 fun string.padEnd(length: int, pad: string = " "): string =
-    "$this${textPadding(this.size, length, pad)}"
+    if (!ablaAtCompileTime() && (ablaSimdTargetArch() == 1 || ablaSimdTargetArch() == 2))
+        paddedNative(this, length, pad, false)
+    else "$this${textPadding(this.size, length, pad)}"
 
 // A copy of `values` in byte order (a stable merge sort, O(n log n)).
 fun sortedStrings(values: array<string>): array<string> {

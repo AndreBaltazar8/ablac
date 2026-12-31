@@ -24,6 +24,7 @@ expect_panic() { # case message-fragment
     grep -Eq -- "^panic: $2" "$out/$1.err" || fail "$1: $(head -c 200 "$out/$1.err")"
 }
 expect_panic concat 'string too long'
+expect_panic pad-rope 'string too long'
 expect_panic concat-sum 'string too long'
 expect_panic concat4 'string too long'
 expect_panic join 'string too long'
