@@ -50,7 +50,20 @@ status=0
 [[ $status -eq 37 ]] || { cat "$out/generate.log" >&2; fail "building the library failed ($status)"; }
 library=$PWD/$out/lib/src/main/jniLibs/arm64-v8a/libabla_app.so
 [[ -f $library ]] || fail "no $library"
-"$clang" -I "$out/lib/src/main/cpp" tests/cases/android-run/driver.c -o "$out/driver" -ldl -Wl,--export-dynamic ||
+# The forwarders are hidden. Give the driver their addresses relative to
+# the exported installer in this exact image, without adding test exports.
+nm=$(command -v llvm-nm || command -v nm)
+"$nm" "$library" | awk '
+    $3 == "abla_android_host_install" { base = $1 }
+    $3 ~ /^(abla_android_host_call|pthread_key_create|pthread_getspecific|pthread_setspecific|pthread_create|pthread_join)$/ {
+        address[++n] = $1
+    }
+    END {
+        if (!base || n != 6) exit 1
+        for (i = 1; i <= n; i++) print "0x" address[i] "UL - 0x" base "UL,"
+    }
+' > "$out/forwarders.inc" || fail 'missing Android host forwarders'
+"$clang" -DTEST_FORWARDERS -I "$out" -I "$out/lib/src/main/cpp" tests/cases/android-run/driver.c -o "$out/driver" -ldl -Wl,--export-dynamic ||
     fail 'the driver did not build'
 # The generated adapter (libabla_jni.so), compiled and linked as the app's CMake does: its DT_NEEDED libabla_app.so is the
 # library the driver loaded (the library's directory is on LD_LIBRARY_PATH); the -j runs install the table through its JNI_OnLoad.
@@ -111,15 +124,15 @@ run_android driver 120 "$library" -n abla_run_heap 465 > "$out/no-table.out" 2> 
     { cat "$out/no-table.out" >&2; grep -v 'linkerconfig' "$out/no-table.err" >&2; fail "an export without the host table: status $status"; }
 # The library copies the host's table (the host's may be a local, freed or overwritten later) and refuses one with a null function (-1,
 # nothing installed): the driver installs from a local of its own frame and overwrites it, then calls exports that need the table (thread-locals,
-# threads); and offers a table with a null entry first, then the valid one.
+# threads); and tries every local forwarder in every slot and a null entry first, then the valid one.
 status=0
 run_android driver 120 "$library" -s abla_run_heap 465 abla_run_thread 142 abla_run_threads_heap 1860 > "$out/stack-table.out" 2> "$out/stack-table.err" < /dev/null || status=$?
 [[ $status -eq 0 ]] && grep -qx 'stack table: 0 0' "$out/stack-table.err" && grep -qx 'abla_run_thread 142' "$out/stack-table.out" ||
     { cat "$out/stack-table.out" >&2; grep -v 'linkerconfig' "$out/stack-table.err" >&2; fail "exports after the host's table was overwritten: status $status"; }
 status=0
 run_android driver 120 "$library" -z abla_run_heap 465 abla_run_thread 142 > "$out/null-entry.out" 2> "$out/null-entry.err" < /dev/null || status=$?
-[[ $status -eq 0 ]] && grep -qx 'null entry: -1' "$out/null-entry.err" && grep -qx 'host table: 0 0 1 -1' "$out/null-entry.err" ||
-    { cat "$out/null-entry.out" >&2; grep -v 'linkerconfig' "$out/null-entry.err" >&2; fail "a table with a null function: status $status"; }
+[[ $status -eq 0 ]] && grep -qx 'forwarders refused: 30' "$out/null-entry.err" && grep -qx 'null entry: -1' "$out/null-entry.err" && grep -qx 'host table: 0 0 1 -1' "$out/null-entry.err" ||
+    { cat "$out/null-entry.out" >&2; grep -v 'linkerconfig' "$out/null-entry.err" >&2; fail "a table with a forwarder or null function: status $status"; }
 # Threads the library did not start (JNI-style) call one export at the same time, under the collector's stress mode
 # (a collection at every safe point) and without: each export enters and leaves the runtime (heap lock live, a count of threads inside, the globals initialized once), and a
 # nested export runs while the globals initialize. Without that this crashes. The table comes from the driver (host) and

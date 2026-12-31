@@ -9,7 +9,7 @@
 //                                                           export must end the process with status 70 and a message
 //   driver <library> -s ...                                 the table installed from a local that is overwritten right after: the library copied it,
 //                                                           so every call still works
-//   driver <library> -z ...                                 a table with a null function is refused (-1) and installs nothing; then the valid one installs
+//   driver <library> -z ...                                 a table with a forwarder or null function is refused (-1) and installs nothing; then the valid one installs
 //   driver <library> -j <libabla_jni.so> ...                the table installed by the generated libabla_jni.so's JNI_OnLoad
 //                                                           (linked against the library, as the app's CMake links it),
 //                                                           then any of the modes above
@@ -132,6 +132,23 @@ int main(int argc, char **argv) {
         other.key_create = other_key_create;
         newer.version = 2;
         if (null_entry) {
+#ifdef TEST_FORWARDERS
+            static const uintptr_t offsets[] = {
+#include "forwarders.inc"
+            };
+            for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; i++) {
+                uintptr_t address = (uintptr_t)install_host + offsets[i];
+                for (size_t slot = 0; slot < host.count; slot++) {
+                    struct abla_android_host loop = host;
+                    memcpy((char *)&loop + 16 + 8 * slot, &address, sizeof address);
+                    if (install_host(&loop) != -1) {
+                        fprintf(stderr, "accepted forwarder %zu in slot %zu\n", i, slot);
+                        return 3;
+                    }
+                }
+            }
+            fprintf(stderr, "forwarders refused: %zu\n", host.count * (sizeof offsets / sizeof offsets[0]));
+#endif
             // A null function is refused whole: nothing is installed (the valid table below still takes), not a jump to null at the first call.
             struct abla_android_host bad = host;
             bad.setspecific = 0;

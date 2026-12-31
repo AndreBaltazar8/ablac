@@ -165,7 +165,7 @@ fun bootstrapLlvmAarch64LibraryAssembly(android: bool): string {
 // (a compare-and-swap claims the copy, a store-release publishes it; each call loads it with acquire) and stays for the life
 // of the process. It returns 0 when the table is installed (or its five functions are the installed ones), 1 when other
 // functions were installed first (those stay), -1 for a table that is not version 1 with at least five entries, or has a
-// null function among the five. Each of the five names is a
+// null function or one of this image's own forwarders among the five. Each of the five names is a
 // hidden function here that branches to its entry with the caller's arguments, so libabla_app.so leaves no symbol
 // undefined and needs no libc.so. A library loaded without the table (a plain dlopen) loads and initializes; its first
 // call of one of them writes `message` to standard error and ends the process with status 70, not a jump to null.
@@ -194,10 +194,13 @@ fun bootstrapLlvmAndroidHostAssembly(): string {
     "    cbz x0, 3f\n" +
     "    ldr x1, [x0]\n    cmp x1, #1\n    b.ne 3f\n" +
     "    ldr x1, [x0, #8]\n    cmp x1, #5\n    b.lo 3f\n" +
-    // the five functions are not null
-    "    ldp x1, x2, [x0, #16]\n    cbz x1, 3f\n    cbz x2, 3f\n" +
-    "    ldp x1, x2, [x0, #32]\n    cbz x1, 3f\n    cbz x2, 3f\n" +
-    "    ldr x1, [x0, #48]\n    cbz x1, 3f\n" +
+    // The hidden pthread stubs and their shared dispatcher are contiguous.
+    // Code linked into this library can resolve a pthread name to our own stub.
+    // Reject that cycle in any slot before claiming the one install.
+    "    adr x2, abla_android_host_call\n    adr x3, .Labla_android_forwarders_end\n    sub x3, x3, x2\n" +
+    "    mov x4, #16\n8:  ldr x1, [x0, x4]\n    cbz x1, 3f\n" +
+    "    sub x1, x1, x2\n    cmp x1, x3\n    b.lo 3f\n" +
+    "    add x4, x4, #8\n    cmp x4, #56\n    b.lo 8b\n" +
     // claim the copy (0 -> 1)
     "    adrp x2, abla_android_host_state\n    add x2, x2, :lo12:abla_android_host_state\n" +
     "1:  ldaxr x1, [x2]\n    cbnz x1, 4f\n    mov x3, #1\n    stlxr w4, x3, [x2]\n    cbnz w4, 1b\n" +
@@ -224,7 +227,8 @@ fun bootstrapLlvmAndroidHostAssembly(): string {
     "1:  mov x0, #2\n    adrp x1, .Labla_android_host_message\n    add x1, x1, :lo12:.Labla_android_host_message\n" +
     "    mov x2, #${message.size}\n    mov x8, #64\n    svc #0\n" +
     "    mov x0, #70\n    mov x8, #94\n    svc #0\n    b 1b\n" +
-    ".size abla_android_host_call, . - abla_android_host_call\n" + trampolines
+    ".size abla_android_host_call, . - abla_android_host_call\n" + trampolines +
+    ".Labla_android_forwarders_end:\n"
 }
 
 fun bootstrapLlvmAarch64RoutinesAssembly(): string {
