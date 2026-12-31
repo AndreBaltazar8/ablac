@@ -65,6 +65,7 @@ Here each command prints the selected input and output paths.
 
 ```abla build
 import "abla/args"
+import "abla/array/slice"
 import "abla/io"
 import "abla/process/arguments"
 
@@ -83,9 +84,7 @@ fun main: int {
     val cli = Cli("ledger $name", if (name == "csv") "Read CSV." else "Read JSON Lines.")
     val out = cli.text("-o,--out", "FILE", "where to write", "report.csv")
     val files = cli.positionals("FILE", 1, 1)
-    val words: array<string> = []
-    for (i in 1 until processArgumentCount()) words.append(processArgument(i))
-    val parsed = cli.parse(words)
+    val parsed = cli.parse(processArguments().slice(1))
     if (parsed.helpRequested) { print(cli.help()); return 0 }
     if (!parsed.ok) { eprintln(parsed.message); eprintln(cli.usage()); return 2 }
     println("$name ${files.values[0]} -> ${out.value}")
@@ -121,7 +120,7 @@ A name is written as it is typed, `-o` or `--out`; several are separated by comm
 - `-h` or `--help` anywhere before the option terminator is help, whatever else is wrong with the line (so `--tag -h` is help, not a tag named `-h`). The program cannot declare `-h` or `--help` itself.
 - A declaration mistake (a name without its dash, `--`, `-h`, a name declared twice, a `--no-name` that another option has) is reported by `parse` as its message, since a declaration cannot stop the program.
 - The help says `(default N)` after an option's help, unless that help text already contains the word "default" (write `"context length (default: the prompt plus 8)"` and the help is left as written).
-- Not supported: subcommands, an option given several times as an array (the last one wins), `-abc` bundles of short flags and `-ovalue` (they are unknown options, with a hint: `-ofile` and `-o=file` suggest `-o file`, `-qx` says switches are not combined).
+- For [subcommands](#subcommands), select the command before parsing its options. The parser does not support an option given several times as an array (the last one wins), `-abc` bundles of short flags and `-ovalue` (they are unknown options, with a hint: `-ofile` and `-o=file` suggest `-o file`, `-qx` says switches are not combined).
 
 Edge cases, as they behave:
 
