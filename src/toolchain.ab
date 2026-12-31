@@ -1003,7 +1003,7 @@ fun bootstrapHostLinkWords(link: LinuxCommand, outputPath: string): array<string
 
 // Ask the same driver with the same options. Its -L paths include
 // directories supplied by wrappers as well as the configured search path.
-fun bootstrapNativeLinkHelp(link: LinuxCommand, outputPath: string, libraries: array<string>): void {
+fun bootstrapNativeLinkHelp(link: LinuxCommand, outputPath: string, libraries: array<string>, manifest: string, line: int): void {
     val paths: array<string> = []
     var separate = false
     for (word in bootstrapHostLinkWords(link, outputPath)) {
@@ -1012,6 +1012,7 @@ fun bootstrapNativeLinkHelp(link: LinuxCommand, outputPath: string, libraries: a
         separate = word == "-L"
     }
     val search = if (paths.size == 0) "the system linker search path" else paths.join(", ")
+    if (line > 0) linuxPrintStandardError("  --> $manifest:$line:1\n")
     linuxPrintStandardError("help: nativeLibraries (${libraries.join(", ")}) searched $search. Check the library names and set LIBRARY_PATH to the directory containing the development library.\n")
 }
 
@@ -6649,7 +6650,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // A check may consume a built artifact, never the reverse. Only a silent
     // success can be represented by these two fields. Use the same graph key
     // and revalidate the same journal of compile-time reads as for a build.
-    val keepCheck = checkOnly && cacheEnabled && compileInputsCacheable &&
+    val keepCheck = checkOnly && nativeLibrariesValid && cacheEnabled && compileInputsCacheable &&
         !bootstrapManifestWarned && bootstrapFlatImportsWarned.size == 0 &&
         !bootstrapCtTimes() && !bootstrapCtTrace()
     val checkPath = "$cacheStem.checked"
@@ -7162,6 +7163,14 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // Where the compile-time evaluation's time went (ABLA_COMPILE_EVAL_TIMES=1), failed or not.
     val compileTimes = bootstrapCtTimesReport()
     if (compileTimes != "") linuxPrintStandardError(compileTimes)
+    if (status == 0 && !nativeLibrariesValid) {
+        linuxPrintStandardError(
+            "error[E_NATIVE_LIBRARY_MANIFEST]: Invalid nativeLibraries in ${rootManifestPath.text}. Give library names such as [\"sqlite3\"] without paths.\nhelp: use one array of at most 32 distinct non-empty linker names using only letters, digits, '+', '-', '.', or '_'\n${
+                if (nativeLibraryManifest.line > 0) "  --> ${rootManifestPath.text}:${nativeLibraryManifest.line}:1\n" else ""}"
+        )
+        status = 158
+        failureKind = "reported"
+    }
     // A check consumes normal validated hits but never commits staged files or
     // publishes a native cache record. A subsequent build still needs codegen.
     if (checkOnly) {
@@ -7229,14 +7238,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             "error[E_BUILD_TARGET_CAPABILITY]: target '${target.name}' does not permit hosted or LLVM runtime imports\n"
         )
         status = 142
-        failureKind = "reported"
-    }
-    if (status == 0 && !nativeLibrariesValid) {
-        linuxPrintStandardError(
-            "error[E_NATIVE_LIBRARY_MANIFEST]: nativeLibraries must be one valid array of at most 32 distinct non-empty linker names using only letters, digits, '+', '-', '.', or '_'\n${
-                if (nativeLibraryManifest.line > 0) "  --> ${rootManifestPath.text}:${nativeLibraryManifest.line}:1\n" else ""}"
-        )
-        status = 158
         failureKind = "reported"
     }
     if (status == 0 && nativeLibraries.size > 0 && !target.hosted) {
@@ -7795,7 +7796,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 }
                 Path(hostedFailures).remove()
             }
-            if (linkingNative && status != 0) bootstrapNativeLinkHelp(link, publishPath, nativeLibraries)
+            if (linkingNative && status != 0) bootstrapNativeLinkHelp(link, publishPath, nativeLibraries, rootManifestPath.text, nativeLibraryManifest.line)
             if (status == 0 && libcFree && !aarch64Linux) {
                 // abla_start applies R_X86_64_RELATIVE relocations only.
                 val other = bootstrapOtherRelocation(publishPath, "R_X86_64_", 8)

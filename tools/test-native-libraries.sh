@@ -50,6 +50,13 @@ grep -q 'error\[E_NATIVE_LIBRARY_MANIFEST\]' \
 # At the manifest's nativeLibraries line (4), as a place an editor reads.
 grep -q '^  --> .*native-library-invalid/abla\.toml:4:1$' "$output_directory/invalid.log" ||
     { printf '%s\n' 'E_NATIVE_LIBRARY_MANIFEST has no place at abla.toml:4:1' >&2; cat "$output_directory/invalid.log" >&2; exit 1; }
+for attempt in 1 2; do
+    status=0
+    "$compiler" check --project "$project_root/tests/cases/native-library-invalid" >"$output_directory/check.log" 2>&1 || status=$?
+    [[ $status == 1 ]] || { echo "invalid nativeLibraries check $attempt returned $status" >&2; exit 1; }
+    grep -F "error[E_NATIVE_LIBRARY_MANIFEST]" "$output_directory/check.log"
+    grep -q "^  --> .*native-library-invalid/abla\.toml:4:1$" "$output_directory/check.log"
+done
 # The same manifest with CR LF line ends and a blank line and a comment first: each CR LF is one line, so the place is line 6.
 crlf=$output_directory/invalid-crlf
 rm -rf "$crlf"; mkdir -p "$crlf"
@@ -139,6 +146,7 @@ AB
         echo 'linked a nonexistent library' >&2
         exit 1
     fi
+    grep -F "absent/abla.toml:4:1" err
     grep -F 'abla_missing_probe' err | grep -F "$PWD" > /dev/null || { cat err >&2; exit 1; }
 )
 
