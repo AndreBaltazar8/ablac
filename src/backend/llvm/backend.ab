@@ -367,7 +367,8 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     bootstrapLlvmProgramUsesSimd = bootstrapTextContains(targetTriple, "wasm32") &&
         bootstrapLlvmProgramHasSimd(program)
     bootstrapLlvmBridgeSymbolsReset()
-    var exports = bootstrapTakeExportRequests()
+    // Collector planning needs the original requests, before export pruning.
+    val requestedExports = bootstrapTakeExportRequests()
     val functionNames: array<string> = []
     val nativeNames: array<string> = []
     var index = 0
@@ -387,18 +388,6 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     val classIndex = bootstrapLlvmClassIndex(program)
     bootstrapLlvmFindWordClasses(program, functionIndex)
     val fieldIndex = bootstrapLlvmFieldIndex(program)
-    val addressTaken = bootstrapLlvmAddressTaken(program, functionIndex)
-    val pressureSafePoints =
-        bootstrapLlvmNeedsCollector(program, exports, targetTriple)
-    val wasmEntryPolls = bootstrapLlvmWasmEntryPolls(program, functionIndex)
-    val threadedWasi = bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsWasi(targetTriple)
-    var callbacks = bootstrapLlvmCallbacks(program,
-        requireMain && !bootstrapLlvmLiveRun)
-    val mayCollect = bootstrapLlvmCollectingFunctions(
-        program, functionIndex, addressTaken, pressureSafePoints, false, wasmEntryPolls,
-        threadedWasi, nativeIndex, callbacks
-    )
-    val identities = bootstrapLlvmFunctionIdentities(program)
     val interruptHandlerRoots = bootstrapLlvmXtensaInterruptHandlerRoots(
         program, functionIndex
     )
@@ -461,7 +450,7 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     bootstrapLlvmPruneFieldFamily = false
     bootstrapLlvmPruneConcurrencyFamily = false
     val exportReachability = bootstrapLlvmReachableExports(
-        program, exports, functionIndex,
+        program, requestedExports, functionIndex,
         interruptHandlerRoots, if (pruning || wasi || pageMain) reachRoots else initialNativeRoots, ios
     )
     if (bootstrapLlvmWasmThreads && !bootstrapLlvmWasmUnwinding) {
@@ -530,7 +519,7 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
         ) > 0) {
         return BootstrapLlvmEmission("", program.errors + 1, "")
     }
-    exports = exportReachability.exports
+    val exports = exportReachability.exports
     bootstrapLlvmCheckedExports = false
     for (export in exports) {
         if (export.checked) bootstrapLlvmCheckedExports = true
@@ -557,6 +546,19 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
         return BootstrapLlvmEmission("", program.errors + (if (missing == "") 0 else 1),
             bootstrapLlvmExportAbi(exports), missing)
     }
+    // Only emission needs the callback, collector and symbol plans.
+    val addressTaken = bootstrapLlvmAddressTaken(program, functionIndex)
+    val pressureSafePoints =
+        bootstrapLlvmNeedsCollector(program, requestedExports, targetTriple)
+    val wasmEntryPolls = bootstrapLlvmWasmEntryPolls(program, functionIndex)
+    val threadedWasi = bootstrapLlvmWasmThreads && bootstrapLlvmTargetIsWasi(targetTriple)
+    var callbacks = bootstrapLlvmCallbacks(program,
+        requireMain && !bootstrapLlvmLiveRun)
+    val mayCollect = bootstrapLlvmCollectingFunctions(
+        program, functionIndex, addressTaken, pressureSafePoints, false, wasmEntryPolls,
+        threadedWasi, nativeIndex, callbacks
+    )
+    val identities = bootstrapLlvmFunctionIdentities(program)
     val backend = bootstrapLlvmBackend(targetTriple)
     for (instruction in program.instructions) {
         if (instruction.opcode == "extern.intrinsic" &&
