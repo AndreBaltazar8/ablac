@@ -20,6 +20,7 @@ done
 llvm="$HOME/archive/$LLVM_LINUX_PORTABLE_TAG/$LLVM_LINUX_PORTABLE_NAME.tar.xz"
 [[ -s $llvm ]] || fail "install https://github.com/AndreBaltazar8/llvm-project/releases/download/$LLVM_LINUX_PORTABLE_TAG/$LLVM_LINUX_PORTABLE_NAME.tar.xz at $llvm (sha256 $LLVM_LINUX_PORTABLE_SHA256)"
 
+static_env=$(tools/static-llvm-env.sh --offline) || fail "prepare static compiler inputs with tools/static-llvm-env.sh"
 mkdir -p build/gate
 work=$(mktemp -d "$PWD/build/gate/package.XXXXXXXX")
 trap 'chmod -R u+w "$work"; rm -rf -- "$work"' EXIT
@@ -84,3 +85,12 @@ chmod +x "$work/bin/patchelf"
 ' bash "$mode"
 tools/test-toolchain-without-c-development.sh "$work/install"
 tools/test-linux-toolchain-portability.sh "$work/install"
+
+# Rehearse the default download too. Unlike the dynamic package it has
+# in-process lld and no clang driver.
+eval "$static_env"
+tools/build-static-compiler.sh build/gate/stage2 "$work/ablac-static"
+tools/package-linux-static-toolchain.sh "$work/ablac-static" "$PWD" "$work/static.tar.gz"
+mkdir "$work/static"
+tar -xzf "$work/static.tar.gz" -C "$work/static" --strip-components=1
+tools/test-toolchain-without-c-development.sh "$work/static"

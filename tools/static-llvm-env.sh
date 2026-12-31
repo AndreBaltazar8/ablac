@@ -8,7 +8,14 @@
 # against, and the patches change no header. Use: eval "$(tools/static-llvm-env.sh)"
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-paths=$(nix-build --no-out-link -E "let pkgs = import $root/nix/nixpkgs.nix; in [(import $root/nix/llvm-prebuilt.nix { inherit pkgs; }).staticLibs pkgs.zlib.static pkgs.llvmPackages_23.lld.lib pkgs.llvmPackages_23.lld.dev pkgs.llvmPackages_23.libllvm.dev]")
+inputs="let pkgs = import $root/nix/nixpkgs.nix; in [(import $root/nix/llvm-prebuilt.nix { inherit pkgs; }).staticLibs pkgs.zlib.static pkgs.llvmPackages_23.lld.lib pkgs.llvmPackages_23.lld.dev pkgs.llvmPackages_23.libllvm.dev]"
+if [[ ${1:-} == --offline ]]; then
+    # Release gate preflight must not build or fetch missing archives.
+    shift
+    paths=$(nix-instantiate --eval --raw -E "builtins.concatStringsSep \"\\n\" (map (p: p.outPath) ($inputs))")
+else
+    paths=$(nix-build --no-out-link -E "$inputs")
+fi
 llvm=$(sed -n 1p <<< "$paths")
 zlib=$(sed -n 2p <<< "$paths")
 lld=$(sed -n 3p <<< "$paths")

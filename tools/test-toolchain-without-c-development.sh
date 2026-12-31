@@ -31,9 +31,15 @@ source "$(dirname "$0")/linux-smoke-images.sh"
     if ablac build needs-libc.ab -o needs-libc --no-cache 2> needs-libc.log; then
         echo "a program calling the C library built without C development files" >&2
         exit 1
+    else
+        test "$?" = 1
     fi
+    test ! -e needs-libc
     cat needs-libc.log >&2
     grep -F "links the C library because it calls C functions: getpid, and this machine has no C development files" needs-libc.log >/dev/null
+    if ! command -v clang >/dev/null; then
+        grep -F "Install clang" needs-libc.log >/dev/null
+    fi
     printf "import \"abla/build\"\n@export(\"abla_app_answer\")\nfun answer: int = 42\n" > library.ab
     ablac build library.ab --emit shared-library -o library.so --no-cache
     test -s library.so

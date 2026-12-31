@@ -497,6 +497,12 @@ fun bootstrapRunHostLink(link: LinuxCommand, objectPath: string, outputPath: str
             val builtinErrors = "$outputPath.link-errors"
             own.errors(builtinErrors)
             val builtinStatus = bootstrapRunLinker(own)
+            // A static package can run lld without clang. Keep its unresolved
+            // symbols for the hosted retry instead of overwriting them with
+            // env's failure to start the missing driver.
+            if (builtinStatus != 0 && link.errorPath != "" && link.errorPath != builtinErrors &&
+                linuxExecutablePath("clang") == "" &&
+                Path(builtinErrors).moveTo(Path(link.errorPath))) return builtinStatus
             Path(builtinErrors).remove()
             if (builtinStatus == 0) return 0
         }
@@ -7834,7 +7840,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 if (reported != "") linuxPrintStandardError(reported)
                 if (status != 0 && !linkingNative) bootstrapMissingSymbolHelp(sourcePath, reported)
                 val missing = if (status != 0) bootstrapMissingCDevelopmentFiles(reported) else ""
-                if (missing != "") {
+                if (status == 127 && linuxExecutablePath("clang") == "") {
+                    linuxPrintStandardError(
+                        "error: $outputPath links the C library because $libcReason, and this machine has no C development files accessible through clang. Install clang and the C development files (Debian/Ubuntu: `apt install clang gcc libc6-dev`).\n"
+                    )
+                } else if (missing != "") {
                     linuxPrintStandardError(
                         "error: $outputPath links the C library because $libcReason, and this machine has no C development files ($missing). Install them (Debian/Ubuntu: `apt install gcc libc6-dev`), or build a program that brings no C library: such a program links with the Abla toolchain alone.\n"
                     )
@@ -7956,14 +7966,19 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         status = bootstrapRunTool(archive)
     }
     if (status == 0 && target.hosted && artifact == "shared-library") {
-        val linkShared = bootstrapLinkCommand(if (macTarget) macClang else "clang")
         // An x86-64 Linux library carries its own memory and jump routines and makes its system calls itself (#806). It
         // names a library only for a symbol it leaves undefined: the loader (ld-linux) for __tls_get_addr, which a
         // dlmopen namespace needs named too, libc or libpthread for a C function or a thread it uses (as needed).
-        val x64Library = !macTarget && bootstrapLlvmTargetIsX8664Linux(target.llvmTriple) &&
-            !linkOpenSsl && !linkLlvm && !hostImports && nativeLibraries.size == 0 &&
+        val plainLinux = !macTarget && bootstrapLlvmTargetIsX8664Linux(target.llvmTriple) &&
+            !linkOpenSsl && !linkLlvm && !hostImports && nativeLibraries.size == 0
+        val direct = plainLinux && bootstrapInProcessLinkerInstalled &&
+            bootstrapHostTargetName() == "x86_64-linux" && linuxExecutablePath("clang") == "" &&
+            bootstrapToolchainBuiltins() != ""
+        val linkShared = if (direct) linuxCommand("ld.lld")
+            else bootstrapLinkCommand(if (macTarget) macClang else "clang")
+        val x64Library = direct || (plainLinux &&
             bootstrapClangHasFile("ld-linux-x86-64.so.2") && bootstrapClangHasFile("libc.so.6") &&
-            bootstrapClangHasFile("libpthread.so.0") && bootstrapClangHasFile("libm.so.6")
+            bootstrapClangHasFile("libpthread.so.0") && bootstrapClangHasFile("libm.so.6"))
         // Like the libc-free executable: nothing from C development files (no start files, no libgcc, no libm.so
         // dev symlink), only the loader's and libc6's runtime libraries by name and the builtins of the toolchain's
         // own clang, which a library with none of them cannot link without.
@@ -7975,6 +7990,12 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         if (aarch64Library) {
             linkShared.argument("--target=${target.llvmTriple}")
             linkShared.argument("-nostdlib")
+        } else if (direct) {
+            // No clang search paths in the static package. Use only the host's
+            // versioned glibc runtime libraries, in the usual multiarch or lib64 directories.
+            for (directory in ["/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib64", "/usr/lib64"]) {
+                linkShared.argument("-L$directory")
+            }
         } else if (x64NoDevelopment) {
             linkShared.argument("-nostdlib")
         } else if (x64Library) {
@@ -8003,6 +8024,10 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             // Chained fixups, as for an executable (#811 G5, #833 c): no lazy stubs and no dyld_stub_binder import. An
             // `@hostImport` symbol becomes a flat-namespace bind (lld and Apple's ld both write one).
             if (bootstrapLlvmTargetIsMacOS(target.llvmTriple)) linkShared.argument("-Wl,-fixup_chains")
+        } else if (direct) {
+            linkShared.argument("-shared")
+            linkShared.argument("--threads=1")
+            linkShared.argument("--gc-sections")
         } else {
             linkShared.argument("-shared")
             linkShared.argument("-fuse-ld=lld")
@@ -8055,7 +8080,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
             // As needed: a library that calls no libm function does not depend on it.
             if (x64Library) {
                 // Named one by one, as needed: the default -lc is a linker script whose libc.so.6 is not as-needed.
-                linkShared.argument("-Wl,--as-needed")
+                linkShared.argument(if (direct) "--as-needed" else "-Wl,--as-needed")
                 linkShared.argument("-l:ld-linux-x86-64.so.2")
                 linkShared.argument("-l:libc.so.6")
                 linkShared.argument("-l:libpthread.so.0")
