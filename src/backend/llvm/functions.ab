@@ -2613,6 +2613,7 @@ fun bootstrapLlvmRuntimeOperationOf(opcode: string): string {
     if (opcode == "array.length") name = "abla_array_length"
     if (opcode == "array.get") name = "abla_array_get"
     if (opcode == "array.get.boxed") name = "abla_array_get_boxed"
+    if (opcode == "array.get.object") name = "abla_array_get_object"
     if (opcode == "string.equal") name = "abla_string_equal"
     if (opcode == "string.not.equal") name = "abla_string_not_equal"
     if (opcode == "array.append") name = "abla_array_append"
@@ -3028,6 +3029,13 @@ private fun bootstrapLlvmAddBounds(
     } else args.append(LLVMConstInt(backend.i64Type, bootstrapLlvmBoundsId(debug, position), 0))
 }
 
+// The first payload word of the boxed value at `value`.
+private fun bootstrapLlvmFirstWord(backend: BootstrapLlvmBackend, value: i64*, name: string): i64* {
+    val payload = LLVMBuildStructGEP2(backend.builder, backend.valueType, value, 2, "$name.payload")
+    LLVMBuildLoad2(backend.builder, backend.i64Type,
+        LLVMBuildStructGEP2(backend.builder, backend.payloadType, payload, 0, "$name.address"), name)
+}
+
 private fun bootstrapLlvmDenseArrayElement(
     backend: BootstrapLlvmBackend, function: i64*, array: i64*, index: i64*, word: i64*,
     debug: BootstrapLlvmDebug, position: int
@@ -3206,7 +3214,7 @@ private fun bootstrapLlvmPlanRow(function: BootstrapIrFunction, storage: Bootstr
         } else if (op == "+" || op == "*" || op == "-" || op == "scalar.cast") {
             if (x.result < 0 || (storage.valueTypes[x.result] != "i64" &&
                 storage.valueTypes[x.result] != "f64")) return null
-        } else if (op != "place.load" && op != "place.root" && op != "array.get.boxed" &&
+        } else if (op != "place.load" && op != "place.root" && op != "array.get.boxed" && op != "array.get.object" &&
             op != "local.load" && op != "parameter.load" &&
             op != "const.i64" && op != "const.f64") return null
     }
@@ -10489,7 +10497,7 @@ fun bootstrapLlvmEmitFunction(
             !scalarOperation) {
             matched = true
             if (locating && (opcode == "string.slice" || opcode == "index.get" || opcode == "string.get" ||
-                opcode == "array.get" || opcode == "array.get.boxed")) {
+                opcode == "array.get" || opcode == "array.get.boxed" || opcode == "array.get.object")) {
                 val args = [storage.values[instruction.result]]
                 if (instruction.operands.size > 0) {
                     for (id in instruction.operands) args.append(storage.values[id])
@@ -10955,10 +10963,20 @@ fun bootstrapLlvmEmitFunction(
             matched = true
             if (instruction.operands.size != 3) supported = false
             if (instruction.operands.size == 3) {
-                val args = [storage.values[instruction.operands[0]],
-                    storage.values[instruction.operands[1]], storage.values[instruction.operands[2]]]
-                bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
-                bootstrapLlvmCallNamed(backend, "abla_array_set", args, "", false, [true, true, true])
+                if (instruction.text == "object") {
+                    // The element is an instance: its address is all the array holds (kind 7).
+                    val args = [bootstrapLlvmFirstWord(backend, storage.values[instruction.operands[0]], "object.array.set.array"),
+                        bootstrapLlvmScalarOperand(backend, storage, instruction.operands[1], "i64"),
+                        bootstrapLlvmFirstWord(backend, storage.values[instruction.operands[2]], "object.array.set.word"),
+                        LLVMConstInt(backend.i64Type, 7, 0)]
+                    bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
+                    bootstrapLlvmCallNamed(backend, "abla_array_set_word", args, "", false, [false, false, false, false])
+                } else {
+                    val args = [storage.values[instruction.operands[0]],
+                        storage.values[instruction.operands[1]], storage.values[instruction.operands[2]]]
+                    bootstrapLlvmAddBounds(backend, debug, instruction.position, args)
+                    bootstrapLlvmCallNamed(backend, "abla_array_set", args, "", false, [true, true, true])
+                }
                 bootstrapLlvmCopyValue(
                     backend, storage.values[instruction.operands[2]],
                     storage.values[instruction.result], "index.set"

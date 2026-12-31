@@ -455,7 +455,7 @@ trusted fun __ablaRuntimeMapRehashHere(map: any, extra: int): int {
             __ablaRuntimeI64(0))
         var position = 0
         val keysAddress = __ablaRuntimeArrayAddress(keys)
-        val dense = __ablaRuntimeArrayKind(keysAddress) != 0
+        val dense = __ablaRuntimeArrayKind(keysAddress) == 1
         while (position < live) {
             val hash = if (dense) {
                 // An int key array is dense: the key's word, through the hash's int finalizer.
@@ -513,7 +513,7 @@ trusted fun __ablaRuntimeMapAppend(value: any, element: any): void {
     val kind = __ablaRuntimeArrayKind(array)
     val source = ablaRuntimeValueAddress(element)
     if (length < __ablaRuntimeArrayCapacity(array) &&
-        (kind == 0 || __ablaRuntimeDenseKind(source) == kind)) {
+        (kind == 0 || __ablaRuntimeIsDenseKind(source, kind))) {
         val values = ablaRuntimeLoadI64(array + 16)
         if (kind != 0) {
             ablaRuntimeStoreI64(values + length * 8, ablaRuntimeLoadI64(source + 8))
@@ -530,7 +530,7 @@ trusted fun __ablaRuntimeMapStore(value: any, index: int, element: any): void {
     val kind = __ablaRuntimeArrayKind(array)
     if (kind == 0) {
         __ablaRuntimeCopyValue(element, ablaRuntimeLoadI64(array + 16) + index * 24)
-    } else if (__ablaRuntimeDenseKind(source) == kind) {
+    } else if (__ablaRuntimeIsDenseKind(source, kind)) {
         ablaRuntimeStoreI64(
             ablaRuntimeLoadI64(array + 16) + index * 8,
             ablaRuntimeLoadI64(source + 8)
@@ -2349,9 +2349,20 @@ trusted fun __ablaRuntimeArraySetCapacity(
 @inline
 trusted fun __ablaRuntimeDenseKind(address: int): int {
     val tag = ablaRuntimeLoadI32(address)
-    if ((tag == 2 || tag == 3) && ablaRuntimeLoadI32(address + 4) == 0 &&
+    if ((tag == 2 || tag == 3 || tag == 8) && ablaRuntimeLoadI32(address + 4) == 0 &&
         ablaRuntimeLoadI64(address + 16) == 0) tag - 1 else 0
 }
+
+// Whether the value at `address` is stored as it is in an array of the dense `kind` (not 0): __ablaRuntimeDenseKind(address) == kind
+// without finding out which kind the value has.
+@inline
+trusted fun __ablaRuntimeIsDenseKind(address: int, kind: int): bool =
+    ((ablaRuntimeLoadI32(address) ^ (kind + 1)) | ablaRuntimeLoadI32(address + 4) | ablaRuntimeLoadI64(address + 16)) == 0
+
+// The allocation layout of a separate element buffer: 8 is scanned through its array (boxed values, and the instance
+// addresses of kind 7), 1 holds no pointers.
+@inline
+trusted fun __ablaRuntimeArrayBufferLayout(kind: int): int = if (kind == 0 || kind == 7) 8 else 1
 
 // Apart from what inlines the create: the allocator is most of its code.
 @noinline
@@ -2540,7 +2551,7 @@ trusted fun __ablaRuntimeArrayAppend(value: any, element: any): any {
     val source = ablaRuntimeValueAddress(element)
     // Room left and an element of the array's storage: store it here.
     if (length < __ablaRuntimeArrayCapacity(array) &&
-        (kind == 0 || __ablaRuntimeDenseKind(source) == kind)) {
+        (kind == 0 || __ablaRuntimeIsDenseKind(source, kind))) {
         val values = ablaRuntimeLoadI64(array + 16)
         if (kind != 0) {
             ablaRuntimeStoreI64(values + length * 8, ablaRuntimeLoadI64(source + 8))
@@ -2555,7 +2566,7 @@ trusted fun __ablaRuntimeArrayAppend(value: any, element: any): any {
 trusted fun __ablaRuntimeArrayGrow(array: int, kind: int, length: int, values: int, next: int): int {
     val width = if (kind == 0) 24 else 8
     val replacement = __ablaRuntimePlatformAllocateOwned(
-        next * width, if (kind == 0) 8 else 1, array
+        next * width, __ablaRuntimeArrayBufferLayout(kind), array
     )
     // Nothing allocates or reaches a safe point between the copy and the
     // stores that publish it: until then the array keeps its old elements.
@@ -2800,6 +2811,22 @@ trusted fun __ablaRuntimeArrayGetBoxed(value: any, indexValue: any): any {
     } else __ablaRuntimeArrayGetBoxedOther(array, index)
 }
 
+/// The reader of an array whose static element type is a class or an interface: its storage is the instances' addresses, unless
+/// a value of another kind was stored through a wider type.
+@inline
+trusted fun __ablaRuntimeArrayGetObject(value: any, indexValue: any): any {
+    val array = ablaRuntimeValueWord0(value)
+    if (array == 0) ablaRuntimeTrap()
+    val index = __ablaRuntimeAsI64(indexValue)
+    val length = __ablaRuntimeArrayLoadI64(array)
+    if (index < 0 || index >= length) __ablaRuntimePanicArrayIndex(index, length)
+    // (No call returns here: one on the boxed edge made a loop keep its values in memory.)
+    val data = __ablaRuntimeArrayLoadI64(array + 16)
+    val word = __ablaRuntimeArrayLoadI64(
+        data + if ((__ablaRuntimeArrayLoadI64(array + 8) >> 56) == 0) index * 24 + 8 else index * 8)
+    ablaRuntimeMakeValue(8, 0, word, 0)
+}
+
 /// ArrayGetBoxed's other cases: an index out of bounds panics, and a dense array's element (another kind after a cast) is boxed.
 @noinline
 trusted fun __ablaRuntimeArrayGetBoxedOther(array: int, index: int): any {
@@ -2909,7 +2936,7 @@ trusted fun __ablaRuntimeArraySet(
     val inBounds = index >= 0 && index < ablaRuntimeLoadI64(array)
     if (inBounds && kind == 0) {
         __ablaRuntimeCopyValue(element, ablaRuntimeLoadI64(array + 16) + index * 24)
-    } else if (inBounds && __ablaRuntimeDenseKind(source) == kind) {
+    } else if (inBounds && __ablaRuntimeIsDenseKind(source, kind)) {
         ablaRuntimeStoreI64(
             ablaRuntimeLoadI64(array + 16) + index * 8,
             ablaRuntimeLoadI64(source + 8)
@@ -2943,7 +2970,7 @@ trusted fun __ablaRuntimeArraySetOther(array: int, index: int, element: any): vo
     val checked = __ablaRuntimeArrayIndex(array, index)
     val source = ablaRuntimeValueAddress(element)
     val kind = __ablaRuntimeArrayKind(array)
-    if (kind != 0 && __ablaRuntimeDenseKind(source) == kind) {
+    if (kind != 0 && __ablaRuntimeIsDenseKind(source, kind)) {
         ablaRuntimeStoreI64(
             ablaRuntimeLoadI64(array + 16) + checked * 8,
             ablaRuntimeLoadI64(source + 8)
