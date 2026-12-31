@@ -59,10 +59,21 @@ grep -Fq 'Return a new value or a copy, or take the value out with `takeAt` or `
 
 
 # Nor can it return what someone outside the lock still holds, or an element a loop is at: only what comes from the value is followed.
+# A local of the callback with the same name (`j`, or its parameter's `q`) is another one wherever its own scope does not reach.
 index=0
-for body in 'j' 'for (each in q.all) if (each.id == 1) return each; Job(0)'; do
+for body in 'j' 'for (each in q.all) if (each.id == 1) return each; Job(0)' \
+    'if (q.all.size > 5) { val j = Job(3); j.id = 4 }; j' \
+    'if (q.all.size > 5) { val j = Job(3); return j }; j' \
+    'if (q.all.size > 5) { val (j, n) = Pair(Job(3), 2); j.id = n }; j' \
+    'if (q.all.size > 5) return j; val j = Job(3); j' \
+    'val r = if (q.all.size > 5) { val j = Job(3); j } else j; r' \
+    'val f = { -> val j = Job(3); j.id }; if (f() > 7) Job(4) else j' \
+    'val f = { j: int -> j + 1 }; if (f(1) > 7) Job(4) else j' \
+    'for (j in 0 until 3) if (j > 9) return Job(4); j' \
+    'if (q.all.size > 5) { val q = Jobs([Job(3)]); return q.all[0] }; q.all[0]'; do
     index=$((index + 1))
     cat > "$output_directory/outside-$index.ab" <<ABLA
+import "abla/tuple"
 class Job(var id: int)
 resource class Jobs(val all: array<Job>)
 fun go(jobs: Mutex<Jobs>, j: Job): void {

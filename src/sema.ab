@@ -1814,14 +1814,49 @@ private fun bootstrapValuesGiven(body: BootstrapExpression, name: string, var va
     for (child in body.children) bootstrapValuesGiven(child, name, values)
 }
 
+/** Every node of `body` that declares a local called `name`, a lambda's parameter and a loop's variable too. */
+private fun bootstrapLocalsNamed(body: BootstrapExpression, name: string, var found: array<BootstrapExpression>): void {
+    if ((body.kind == "local.val" || body.kind == "local.var" || body.kind == "lambda.parameter") && body.text == name ||
+        body.kind == "for" && bootstrapForName(body) == name) found.append(body)
+    for (child in body.children) bootstrapLocalsNamed(child, name, found)
+}
+
+private fun bootstrapHoldsNode(tree: BootstrapExpression, node: BootstrapExpression): bool {
+    if (tree == node) return true
+    for (child in tree.children) if (bootstrapHoldsNode(child, node)) return true
+    false
+}
+
+/** Whether `use` is in a later statement of the block that has `declaration` as a statement. */
+private fun bootstrapDeclaredBefore(tree: BootstrapExpression, declaration: BootstrapExpression, use: BootstrapExpression): bool {
+    var declared = false
+    for (child in tree.children) {
+        if (declared && bootstrapHoldsNode(child, use)) return true
+        if (tree.kind == "block" && child == declaration) declared = true
+        else if (!declared && bootstrapDeclaredBefore(child, declaration, use)) return true
+    }
+    false
+}
+
+/** Fills `values` with what the local of `body` that `use` calls `name` is ever given. False when that is not known to be a local of
+ *  `body`: it has none of that name, or another one, whose scope `use` is not in or which hides it. */
+private fun bootstrapLocalValuesAt(
+    body: BootstrapExpression, use: BootstrapExpression, name: string, var values: array<BootstrapExpression>
+): bool {
+    val found: array<BootstrapExpression> = []
+    bootstrapLocalsNamed(body, name, found)
+    if (found.size != 1 || !found[0].kind.startsWith("local.") || !bootstrapDeclaredBefore(body, found[0], use)) return false
+    bootstrapValuesGiven(body, name, values)
+    values.size > 0
+}
+
 /** The locals the value `value` of a `Mutex.with` callback is made of, `body` being the callback's. */
 private fun bootstrapMutexResultNames(body: BootstrapExpression, value: BootstrapExpression, var names: Map<string, bool>): void {
     if (value.kind == "identifier" || value.kind == "member" || value.kind == "index") {
         val root = bootstrapPlaceRootName(value)
-        if (root == "" || names.has(root)) return
-        names.set(root, true)
         val givers: array<BootstrapExpression> = []
-        bootstrapValuesGiven(body, root, givers)
+        if (root == "" || names.has(root) || !bootstrapLocalValuesAt(body, value, root, givers)) return
+        names.set(root, true)
         for (giver in givers) bootstrapMutexResultNames(body, giver, names)
     } else if (value.kind == "block") {
         if (value.children.size > 0) bootstrapMutexResultNames(body, value.children[value.children.size - 1], names)
@@ -19837,9 +19872,13 @@ class BootstrapAnalyzer(
         if (value.kind == "identifier" || value.kind == "member" || value.kind == "index") {
             val root = bootstrapPlaceRootName(value)
             if (root == "") return false
+            val body = callback.children[callback.children.size - 1]
             val givers: array<BootstrapExpression> = []
-            bootstrapValuesGiven(callback.children[callback.children.size - 1], root, givers)
-            if (givers.size == 0) return callback.children[0].kind == "lambda.parameter" && callback.children[0].text == root
+            if (!bootstrapLocalValuesAt(body, value, root, givers)) {
+                val others: array<BootstrapExpression> = []
+                bootstrapLocalsNamed(body, root, others)
+                return others.size == 0 && callback.children[0].kind == "lambda.parameter" && callback.children[0].text == root
+            }
             for (giver in givers) if (!this.mutexValueIsJudged(callback, giver, depth + 1)) return false
             return true
         }
