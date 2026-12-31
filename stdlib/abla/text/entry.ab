@@ -366,9 +366,38 @@ fun string.lines(): array<string> {
     pieces
 }
 
+// Up to 128 bytes, each matching offset fits in one byte. Before a store,
+// count <= i < size <= 128. Keep only the offsets across the allocation so
+// the result header and all of its slices fit in one filled array.
+private trusted fun splitShortBytes(text: string, byte: int): array<string> {
+    val size = text.size
+    val source = ablaUnsafeStringAddress(text)
+    val ends = nativeStackAllocate(128)
+    var count = 0
+    for (i in 0 until size) {
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(source + i)) == byte) {
+            ablaUnsafeStoreU8(nativePointerFromAddress(ends + count), i)
+            count += 1
+        }
+    }
+    val parts = filledArray(count + 1, "")
+    var begin = 0
+    for (i in 0 until count) {
+        val end = ablaUnsafeLoadU8(nativePointerFromAddress(ends + i))
+        parts[i] = text.slice(begin, end)
+        begin = end + 1
+    }
+    parts[count] = text.slice(begin, size)
+    parts
+}
+
 // The pieces between the occurrences of `separator`: n occurrences give
 // n + 1 pieces, empty ones included. An empty separator leaves it whole.
 fun string.split(separator: string): array<string> {
+    if (!ablaAtCompileTime() && (ablaSimdTargetArch() == 1 || ablaSimdTargetArch() == 2) &&
+        separator.size == 1 && this.size <= 128) {
+        return splitShortBytes(this, separator[0])
+    }
     val pieces: array<string> = []
     var begin = 0
     if (separator.size == 1) {
