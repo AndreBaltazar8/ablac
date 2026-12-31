@@ -211,3 +211,46 @@ for scope in local imported; do
         "$storage/instances"
     done
 done
+
+# A symbol lookup can precede its definition in emission order, including
+# inside one function. Exercise both module initializers and function bodies.
+cat >"$storage/link.ab" <<'ABLA'
+import "abla/unsafe/memory/raw"
+val before = nativeLinkerSymbolAddress("forward_cell")
+val allocated = nativeLinkedStaticAllocate(8, "forward_cell")
+val second = nativeLinkedStaticAllocate(8, "second_cell")
+trusted fun main: int {
+    val after = nativeLinkerSymbolAddress("second_cell")
+    val local = nativeLinkerSymbolAddress("inside_cell")
+    val address = nativeLinkedStaticAllocate(8, "inside_cell")
+    if (before != allocated || second != after || local != address) return 1
+    ablaUnsafeStoreI64(nativePointerFromAddress(local), 123)
+    ablaUnsafeStoreI64(nativePointerFromAddress(allocated), 456)
+    if (ablaUnsafeLoadI64(nativePointerFromAddress(address)) != 123) return 2
+    if (ablaUnsafeLoadI64(nativePointerFromAddress(before)) != 456) return 3
+    if (ablaUnsafeLoadI64(nativePointerFromAddress(after)) != 0) return 4
+    0
+}
+ABLA
+"$compiler" run "$storage/link.ab"
+for mode in 'build --fast' build; do
+    "$compiler" $mode "$storage/link.ab" -o "$storage/link"
+    "$storage/link"
+done
+
+# A data placeholder must not rename a runtime call to strlen.1 either.
+if [[ $(uname -s) == Linux ]]; then
+    cat > "$storage/strlen.ab" <<'ABLA'
+import "abla/io"
+import "abla/unsafe/memory/raw"
+trusted fun main: void {
+    val addr = nativeLinkerSymbolAddress("strlen")
+    println(if (addr != 0) "found" else "missing")
+}
+ABLA
+    [[ $("$compiler" run "$storage/strlen.ab") == found ]] || exit 1
+    for mode in 'build --fast' build; do
+        "$compiler" $mode "$storage/strlen.ab" -o "$storage/strlen"
+        [[ $("$storage/strlen") == found ]] || exit 1
+    done
+fi

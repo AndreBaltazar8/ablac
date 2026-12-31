@@ -558,6 +558,12 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
             bootstrapLlvmExportAbi(exports), missing)
     }
     val backend = bootstrapLlvmBackend(targetTriple)
+    for (instruction in program.instructions) {
+        if (instruction.opcode == "extern.intrinsic" &&
+            instruction.text == "nativeLinkerSymbolAddress" && instruction.operands.size == 1) {
+            bootstrapLlvmReserveSymbol(backend, bootstrapLlvmInstructionConstantString(program, instruction.operands[0]))
+        }
+    }
     backend.pressureSafePoints = pressureSafePoints
     // A live run keeps the panic recovery: a reload contains a panic in its new variables' initializers
     // (live_globals.ab), which may reach the running program's own code.
@@ -877,6 +883,13 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
                     bootstrapLiveSiteKeys.append(0)
                     bootstrapLiveSiteOwners.append(0)
                 }
+                // Reserve forward references here. Growing the pending list
+                // inside a function would leave it pointing into reset memory.
+                if (instruction.opcode == "extern.intrinsic" &&
+                    instruction.text == "nativeLinkerSymbolAddress" && instruction.operands.size == 1) {
+                    val symbol = bootstrapLlvmCoreIntrinsicConstantString(program.functions[index], instruction.operands[0])
+                    if (symbol != null) bootstrapLlvmReserveSymbol(backend, symbol)
+                }
                 if (instruction.opcode == "inline.assembly" && instruction.texts.size > 1) {
                     bootstrapLlvmInlineAssembly.append(instruction.texts[1])
                 }
@@ -1011,6 +1024,7 @@ trusted fun bootstrapEmitLlvmProgramPrepared(
     // an instruction that could not be lowered has no value, so passes over
     // its users (and the verifier) would read a null operand. Skip them.
     if (errors == 0) {
+        bootstrapLlvmResolveLinkerSymbols(backend)
         bootstrapLlvmMaterializeUsedWrappers(
             backend, program, identities, emittedFunctions,
             bootstrapLlvmInlineAssembly.size > 0

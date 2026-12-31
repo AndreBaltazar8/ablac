@@ -49,8 +49,48 @@ class BootstrapLlvmBackend(
     // Static executable TLS can use the initial-exec model. Object/shared
     // outputs and externally named TLS keep their general-dynamic model.
     var executableTls: bool = false,
-    var noPanicRecovery: bool = false
+    var noPanicRecovery: bool = false,
+    val pendingSymbols: array<BootstrapLlvmPendingSymbol> = []
 )
+
+class BootstrapLlvmPendingSymbol(val name: string, val pointer: i64*)
+
+private noescape extern:"c" fun LLVMDeleteGlobal(global: i64*): void
+
+// A lookup can precede a definition of any size or a function declaration.
+// Don't occupy its name with an external byte and thereby hide the definition.
+fun bootstrapLlvmLinkerSymbol(backend: BootstrapLlvmBackend, name: string): i64* {
+    val global = LLVMGetNamedGlobal(backend.module, name)
+    if (!pointerIsNull(global)) return global
+    val function = LLVMGetNamedFunction(backend.module, name)
+    if (!pointerIsNull(function)) return function
+    for (symbol in backend.pendingSymbols) {
+        if (symbol.name == name) return symbol.pointer
+    }
+    nativeNullPointer()
+}
+
+fun bootstrapLlvmReserveSymbol(var backend: BootstrapLlvmBackend, name: string): void {
+    if (name != "" && pointerIsNull(bootstrapLlvmLinkerSymbol(backend, name))) {
+        val pointer = LLVMAddGlobal(backend.module, backend.i8Type, "")
+        backend.pendingSymbols.append(BootstrapLlvmPendingSymbol(name, pointer))
+    }
+}
+
+// Replace only after lowering. The per-function value cache can still hold
+// pointers to constant expressions built with the temporary declaration.
+fun bootstrapLlvmResolveLinkerSymbols(backend: BootstrapLlvmBackend): void {
+    for (symbol in backend.pendingSymbols) {
+        var definition = LLVMGetNamedGlobal(backend.module, symbol.name)
+        if (pointerIsNull(definition)) definition = LLVMGetNamedFunction(backend.module, symbol.name)
+        if (pointerIsNull(definition)) {
+            LLVMSetValueName2(symbol.pointer, symbol.name, symbol.name.size)
+        } else {
+            LLVMReplaceAllUsesWith(symbol.pointer, definition)
+            LLVMDeleteGlobal(symbol.pointer)
+        }
+    }
+}
 
 fun bootstrapLlvmBackend(targetTriple: string): BootstrapLlvmBackend {
     val context = LLVMContextCreate()
