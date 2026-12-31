@@ -492,7 +492,9 @@ Give blocking operations their own timeouts.
 
 `cancel()` immediately discards queued values for **every** receiver.
 On failure, cancel the input to wake blocked producers and close the output
-normally if earlier results still matter.
+normally if earlier results still matter. If you stop reading results early,
+cancel the results channel too before awaiting workers. Otherwise a worker
+can be stuck sending to a full channel that nobody reads.
 
 For a deadline on the whole stream, let a timer cancel the channel.
 Here the timer checks a `TVar` between short sleeps so it can exit early.
