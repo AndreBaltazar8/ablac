@@ -1883,8 +1883,10 @@ trusted fun __ablaRuntimePlatformNativeLeave(): void {
         // A collection claimed the thread while it was away (its claim is -2 - the stop's token): wait for the
         // stop to end, then try again: the stop put the thread back to -1, and the next stop may have claimed it
         // already (a plain store of 0 here would let that stop collect while this thread runs).
+        // (Or for it to hand the claim back, __ablaRuntimeHostStwStop. One that does so just before the wait below is noticed when the
+        // stop ends or is given up.)
         val token = -2 - seen
-        while (ablaRuntimeAtomicLoadI64(stw) == token) {
+        while (ablaRuntimeAtomicLoadI64(stw) == token && ablaRuntimeAtomicLoadI64(record + 24) == seen) {
             // A child of a fork that came back from the system call during a stop: the collector did not survive the
             // fork, and the repair (the first thing a forked child's check finds) ends the stop and clears this claim.
             __ablaRuntimeHostForkCheck()
@@ -2174,6 +2176,8 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                     isParked = ablaRuntimeAtomicCompareExchangeI64(other + 24, -1, -2 - token) == -1
                 }
                 if (__ablaRuntimeHostRegionOpen(ablaRuntimeLoadI64(other + 8))) {
+                    // One claimed in C goes on: back from C it would wait for this stop, which waits for its region to end.
+                    if (ablaRuntimeAtomicCompareExchangeI64(other + 24, -2 - token, -1) == -2 - token) __ablaRuntimeFutexWake(stw, 2147483647)
                     // A thread does not park inside a region. Most are short: it has a moment to leave.
                     blocker = other
                     reason = 2

@@ -16,6 +16,7 @@
 //   idle   threads that keep a region and wait: one allocates all that the limit has left, and a collection drops them all.
 //   many   more threads than keep a region: none is kept.
 //   pace   regions that also make garbage on the heap: collections come, and the heap stays small.
+//   calls  threads that go from a region they keep into a C call and back, while another collects, freezes and stops them.
 // The second argument is how many threads run at once.
 import "abla/integer"
 import "abla/io"
@@ -478,6 +479,90 @@ private trusted fun keeper(): int {
     if (gone && right) 0 else 1
 }
 
+private trusted noescape extern:"c" fun getppid(): i32
+
+// C calls that take no time, inside regions and between them.
+private trusted fun quick(): int {
+    var bad = 0
+    while (word(1) == 0) {
+        getppid()
+        add(2, 1)
+        val region = __ablaRuntimePlatformRegionBegin()
+        val made = block(64)
+        getppid()
+        if (ablaRuntimeLoadI64(made) != 64) bad += 1
+        __ablaRuntimePlatformRegionEnd(region)
+    }
+    bad
+}
+
+// Ends a region, waits in C, and begins the next one: word 2 counts the begins, word 3 the kept regions that were gone after C.
+private trusted fun caller(seed: int): int {
+    var bad = 0
+    var round = 0
+    while (word(1) == 0) {
+        add(2, 1)
+        val region = __ablaRuntimePlatformRegionBegin()
+        val blocks = block(400)
+        for (index in 0 until 40) {
+            val made = block(64 + (round + index) % 50 * 8)
+            ablaRuntimeStoreI64(made, seed * 1000000 + index)
+            ablaRuntimeStoreI64(blocks + index * 8, made)
+        }
+        // Sometimes in C with the region open: nothing may collect then.
+        if (round % 16 == 0) usleep(i32(20))
+        for (index in 0 until 40) {
+            if (ablaRuntimeLoadI64(ablaRuntimeLoadI64(blocks + index * 8)) != seed * 1000000 + index) bad += 1
+        }
+        __ablaRuntimePlatformRegionEnd(region)
+        val kept = keeps()
+        usleep(i32(20 + (round + seed) % 5 * 40))
+        val gone = !keeps()
+        // Straight from C into the next region, with no safe point between.
+        add(2, 1)
+        __ablaRuntimePlatformRegionEnd(__ablaRuntimePlatformRegionBegin())
+        if (kept && gone) add(3, 1)
+        round += 1
+    }
+    bad
+}
+
+private trusted fun calls(threads: int): int {
+    val lines = array<Thread<int>>()
+    for (index in 0 until threads) lines.append(thread { if (index % 2 == 0) caller(index + 1) else quick() })
+    var stops = 0
+    var moved = 0
+    val givenUp = memoryHeapStat(8)
+    var round = 0
+    // Every third round tries one: with a stop given up now and then, some more rounds.
+    while (stops < 100 && round < 3000) {
+        round += 1
+        if (round % 3 == 0) memoryCollect()
+        else if (round % 3 == 1) {
+            val constant = Frozen([round, 2, 3])
+            if (constant.get()[0] != round) return 1
+        } else {
+            // A stop of its own, longer than any of the C calls: they return meanwhile, and no thread may begin a region.
+            val stopped = __ablaRuntimeHostStwStop()
+            if (stopped == 1) {
+                val before = word(2)
+                for (wait in 0 until 20) __ablaRuntimeHostStwSleep()
+                if (word(2) != before) moved += 1
+                stops += 1
+            }
+            __ablaRuntimeHostStwDone(stopped)
+        }
+        usleep(i32(100))
+    }
+    val lost = memoryHeapStat(8) - givenUp
+    add(1, 1)
+    var bad = 0
+    for (line in move(lines)) bad += await line
+    dropKept()
+    println("calls stops $stops in $round given up $lost moved $moved bad $bad dropped ${word(3)} reserved ${__ablaRuntimeHostRegionReserved} region bytes ${__ablaRuntimeHostRegionLiveBytes}")
+    if (stops == 100 && moved == 0 && bad == 0 && word(3) > 0 && __ablaRuntimeHostRegionReserved == 0 && __ablaRuntimeHostRegionLiveBytes == 0) 42 else 1
+}
+
 private trusted fun idle(threads: int): int {
     val lines = array<Thread<int>>()
     for (index in 1 until threads) lines.append(thread { keeper() })
@@ -556,5 +641,5 @@ trusted fun main: int {
     val what = processArgument(0)
     val threads = processArgument(1).parseInt() ?? 4
     if (what == "limit") limit(threads) else if (what == "leave") leave() else if (what == "race") race() else if (what == "ends") ends(threads) else if (what == "keep") keep()
-        else if (what == "own") own() else if (what == "idle") idle(threads) else if (what == "many") many() else if (what == "pace") pace(threads) else if (what == "fork") forks(threads) else churn(threads)
+        else if (what == "own") own() else if (what == "idle") idle(threads) else if (what == "many") many() else if (what == "calls") calls(threads) else if (what == "pace") pace(threads) else if (what == "fork") forks(threads) else churn(threads)
 }

@@ -12,7 +12,7 @@
 # `manual-bare` is a manual program with threads and no growth call.
 # `region-pages` (--stdlib-internals; release and --fast) has threads place blocks in their regions without the heap lock: nested and
 # large regions, all of a memory limit used while others hold room, frees by another thread, regions left by a panic, a suspend or their thread's
-# end, forks, and regions a thread keeps for the next one.
+# end, forks, and regions a thread keeps for the next one, also across C calls.
 set -euo pipefail
 
 compiler=${1:-build/ablac}
@@ -68,7 +68,7 @@ for mode in release fast; do
     "$compiler" build tests/cases/gc-threads/region-pages.ab -o "$output_directory/region-pages-$mode" --stdlib-internals --no-cache \
         ${flags[@]+"${flags[@]}"} 2> "$output_directory/region-pages-$mode.log" || { cat "$output_directory/region-pages-$mode.log" >&2; fail "region-pages did not build"; }
     for case in "churn 1" "churn 4" "limit 1" "limit 4" "limit 16" "race 3" "fork 4" "ends 4" "leave 1" \
-        "keep 1" "own 1" "idle 4" "many 1" "pace 1" "pace 4"; do
+        "keep 1" "own 1" "idle 4" "many 1" "calls 4" "pace 1" "pace 4"; do
         # Children of a fork go on only where the kernel says that they are one.
         [[ $case == fork* && $(uname -s) != Linux ]] && continue
         for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do

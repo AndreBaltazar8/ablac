@@ -16,7 +16,7 @@ rm -rf "$out"
 mkdir -p "$out"
 clang -O1 -fPIC -c "$project/probe.c" -o "$out/probe.o"
 llvm-ar rcs "$out/libabla_calls_probe.a" "$out/probe.o"
-cases=(name inside address callback arguments structure jump fork errno signal exported contained)
+cases=(name inside address callback arguments structure jump fork errno signal exported contained regions)
 # Whether a thread has ended can only be asked on Linux; a Mac program whose C code ends a thread is not covered.
 [[ $(uname -s) != Linux ]] || cases+=(thread-exit)
 limited() {
