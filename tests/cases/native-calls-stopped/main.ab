@@ -16,6 +16,7 @@ import "abla/runtime/memory"
 
 trusted noescape extern:"c" fun probe_wait(ms: int): int
 trusted noescape extern:"c" fun probe_read_late(bytes: i64*, size: int, ms: int): int
+trusted noescape extern:"c" fun probe_read_pieces(pieces: i64*, count: int, ms: int): int
 trusted noescape extern:"c" fun probe_wait_address(): int
 trusted noescape extern:"c" fun probe_read_late_address(): int
 trusted noescape extern:"c" fun probe_changed(): int
@@ -180,6 +181,31 @@ fun arguments(): int {
     judge(await other, rows) + total
 }
 
+/** Addresses that are only in a structure C reads: each text is kept until the function that took its address returns. */
+@noinline trusted fun pieces(seed: int): int {
+    val vector = nativeByteBuffer(64)
+    val holder = Holder(made(seed + 2))
+    vector.storeI64(0, nativeStringDataAddress(made(seed)))
+    vector.storeI64(16, nativeCStringAddress(made(seed + 1)))
+    vector.storeI64(32, nativeStringDataAddress(holder.text))
+    vector.storeI64(48, nativeStringAddress("abcdefgh${made(seed + 3)}"))
+    holder.text = ""
+    for (index in 0 until 4) vector.storeI64(index * 16 + 8, 320)
+    // Another C call first: what it was given takes the places of earlier arguments.
+    probe_wait(50)
+    val wrong = probe_read_pieces(vector.address, 4, 200)
+    vector.close()
+    wrong
+}
+fun structure(): int {
+    val rows = held()
+    val other = thread { collecting(1000) }
+    var wrong = 0
+    for (round in 0 until 4) wrong += pieces(round)
+    if (wrong != 0) println("bytes changed in a structure: $wrong")
+    judge(await other, rows) + wrong
+}
+
 /** C jumps over a callback's frames: the program goes on, and collects, with the caller's own. */
 trusted fun leaving(value: int): int {
     val own = held()
@@ -317,7 +343,8 @@ fun main: int {
         else if (name == "thread-exit") threadExit() else if (name ==
             "fork") forking() else if (name == "errno") errorCode()
         else if (name == "signal") signalled() else if (name ==
-            "exported") exported() else if (name == "contained") contained() else 99
+            "exported") exported() else if (name == "contained") contained()
+        else if (name == "structure") structure() else 99
     if (failed == 0) println("native calls stopped ok: $name")
     if (failed == 0) 0 else 1
 }

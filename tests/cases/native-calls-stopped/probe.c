@@ -22,6 +22,15 @@ int64_t probe_read_late(const char *bytes, int64_t size, int64_t ms) {
     return wrong;
 }
 
+// The same for texts whose addresses and sizes are in a structure, as an iovec's are.
+struct piece { const char *bytes; int64_t size; };
+int64_t probe_read_pieces(const struct piece *pieces, int64_t count, int64_t ms) {
+    int64_t wrong = 0;
+    wait_ms(ms);
+    for (int64_t index = 0; index < count; index++) wrong += probe_read_late(pieces[index].bytes, pieces[index].size, 0);
+    return wrong;
+}
+
 // The same two through an address, as a library looked up at run time is called.
 int64_t probe_wait_address(void) { return (int64_t)(intptr_t)probe_wait; }
 static int64_t changed;

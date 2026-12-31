@@ -86,8 +86,11 @@ call returns during a collection, the thread waits for the collection to end.
 - **Callbacks.** An Abla function that C calls back, by address or by an
   exported name, runs like any other Abla code: it may allocate and collect.
 - **Addresses.** The memory an argument points into is kept until the call
-  returns. An address stored inside a C structure is not seen: keep the value
-  it came from in a variable that is used after the call.
+  returns. An address stored in a C structure is good until the function that
+  took it (`nativeStringDataAddress`, `nativeCStringAddress`) returns, or in
+  a loop until the same line takes the next one. So fill the structure and
+  call C in one function. For anything C keeps longer, copy the bytes into a
+  `nativeByteBuffer`, which is never collected, and close it when C is done.
 - **Regions.** While a `region { }` is open on a thread, nothing in the
   program collects, also during that thread's C calls. Make long C calls
   outside regions.
