@@ -23,7 +23,7 @@ import "abla/io"
 
 fun main: int {
     val allocating = [
-        "array.create", "array.append", "array.filled", "map.create", "map.set", "map.remove",
+        "array.create", "array.append", "array.reserve", "array.filled", "map.create", "map.set", "map.remove",
         "map.take", "map.keys", "map.values", "map.clear", "cell.create", "closure.create",
         "generator.create", "task.create", "thread.create", "field.set", "object.allocate",
         "object.create", "shared.create", "string.concat", "to.string", "extern.c", "extern.host"
