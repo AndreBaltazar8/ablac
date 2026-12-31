@@ -150,3 +150,4 @@ echo "diagnostic hints: method.unknown (+ import), ?. and ?:, defer ending in an
 node "$project_root/tests/analysis-graph/failed-operands.mjs" "$compiler" "$output_directory"
 node "$project_root/tests/analysis-graph/newcomer.mjs" "$compiler" "$output_directory"
 node "$project_root/tests/analysis-graph/invalid-utf8.mjs" "$compiler" "$output_directory"
+node "$project_root/tests/analysis-graph/refactoring.mjs" "$compiler" "$output_directory"

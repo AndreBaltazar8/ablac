@@ -1,0 +1,25 @@
+// Check the first call sites a change of signature leaves behind.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+
+const [compiler, dir] = process.argv.slice(2);
+function rejected(name, source, expected, absent = []) {
+    const file = dir + '/refactor-' + name + '.ab';
+    writeFileSync(file, source + '\nfun main: int = 0\n');
+    const { status, stderr } = spawnSync(compiler, ['check', file], { encoding: 'utf8' });
+    assert.equal(status, 1, stderr);
+    for (const text of expected) assert.ok(stderr.includes(text), stderr);
+    for (const text of absent) assert.ok(!stderr.includes(text), stderr);
+}
+
+const result = 'import "abla/result"\nclass Row(val id: int)\n';
+for (const [site, expr] of Object.entries({
+    safe: 'r?.id == 1', null: 'null == r', field: 'r.error.code == ""', argument: 'use(r)'
+})) {
+    rejected(site, result + 'fun use(x: Row): bool = true\nfun read(r: Result<Row>): bool = ' + expr,
+        ['Check the result with `is Ok`'], ['Use `.` here']);
+}
+rejected('failed', result + 'fun didFail(r: Result<void>): bool = !r', ['Test for failure with `is Err`']);
+rejected('own', 'class Result<T>(val data: T)\nfun read(r: Result<int>): bool = r == null',
+    ['comparison.type:'], ['is Ok', 'is Err']);

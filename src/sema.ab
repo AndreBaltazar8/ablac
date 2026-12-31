@@ -21489,8 +21489,11 @@ class BootstrapAnalyzer(
             result = this.infer(expression.children[0])
             if (result != "bool" && !(result == "unknown" && (this.errors > before ||
                 this.failedReceiver(expression.children[0]) || expression.children[0].kind.endsWith(".overload.failed")))) {
-                if (!bootstrapDiagnosticTypeUnavailable(result))
-                    this.headline("`!` needs a `bool`, but this value is `${bootstrapShownCodeType(result)}`.")
+                if (!bootstrapDiagnosticTypeUnavailable(result)) {
+                    val repair = bootstrapResultRepair(this, result)
+                    this.headline("`!` needs a `bool`, but this value is `${bootstrapShownCodeType(result)}`." +
+                        if (repair == "") "" else " $repair")
+                }
                 this.fail("unary.boolean")
             }
             result = "bool"
@@ -27738,12 +27741,20 @@ private fun bootstrapCheckedNullableHelp(var analyzer: BootstrapAnalyzer, expr: 
     "$why Copy it first: `val $name = $path`, then check `$name`."
 }
 
+// Do not suggest the library's cases for an unrelated user-defined Result.
+private fun bootstrapResultRepair(analyzer: BootstrapAnalyzer, owner: string): string {
+    if (bootstrapGenericInstanceGeneric(owner) != "Result" || !bootstrapCliTypeFrom(analyzer, owner, "result")) return ""
+    if (bootstrapShownCodeType(owner) == "Result<void>") return "Test for failure with `is Err` or success with `is Ok` from `abla/result`."
+    "Check the result with `is Ok` before reading `.value`, or with `is Err` before reading `.error`. Both cases are in `abla/result`."
+}
+
 private fun bootstrapWrappedMember(var analyzer: BootstrapAnalyzer, owner: string, expr: BootstrapExpression, call: bool): string {
     val nullable = bootstrapIsNullableType(owner)
     if (!nullable && (!bootstrapIsResultType(owner) || !bootstrapCliTypeFrom(analyzer, owner, "result"))) return ""
     val args = bootstrapGenericInstanceArguments(owner)
     val inner = if (nullable) owner.slice(9, owner.size) else if (args.size == 1) args[0] else ""
-    if (inner == "" || !bootstrapOffersMember(analyzer, inner, expr.text, call)) return ""
+    if (inner == "" || !bootstrapOffersMember(analyzer, inner, expr.text, call))
+        return if (nullable || call) "" else bootstrapResultRepair(analyzer, owner)
     val shown = bootstrapShownCodeType(owner)
     if (nullable) return bootstrapCheckedNullableHelp(analyzer, expr.children[0]) ??
         "`$shown` can be null here: use `?.${expr.text}` or check it for null first."
@@ -28404,6 +28415,10 @@ private fun bootstrapAsTemplate(expr: BootstrapExpression, text: string): string
 
 private fun bootstrapConversionRepair(var analyzer: BootstrapAnalyzer, expr: BootstrapExpression,
     expected: string, actual: string): string {
+    if (bootstrapGenericInstanceGeneric(actual) == "Result") {
+        val args = bootstrapGenericInstanceArguments(actual)
+        if (args.size == 1 && args[0] == expected) return bootstrapResultRepair(analyzer, actual)
+    }
     if (expected == "int[]" && actual == "array:i64" && !bootstrapForeignNameTaken(analyzer, "int"))
         return "Write this array type as `array<int>`, for example `val values: array<int> = [1, 2]`."
     if (bootstrapIsTaskType(actual) && bootstrapTaskResultType(actual) == expected) {
@@ -30633,6 +30648,11 @@ fun bootstrapInferComparison(
                 else if (expression.text == "??") analyzer.headline(
                     "The left side of `??` is ${bootstrapTypedValue(left)} and cannot be null, so the fallback is never used.",
                     bootstrapSemanticHelp("null-default.non-null:$resultType"), bootstrapFallbackRepair(analyzer, expression))
+                else if (bootstrapIsResultType(resultType) && bootstrapCliTypeFrom(analyzer, resultType, "result"))
+                    analyzer.headline("The value before `?.` has type `${bootstrapShownCodeType(resultType)}` and cannot be null here.",
+                        bootstrapSemanticHelp("safe-call.non-null:$resultType"),
+                        if (bootstrapGenericInstanceGeneric(resultType) == "ResourceResult")
+                            "Handle `ResourceOk` and `ResourceErr` with `when`." else bootstrapResultRepair(analyzer, resultType))
                 else analyzer.headline("The value before `?.` has type `${bootstrapShownCodeType(resultType)}` and cannot be null here.",
                     bootstrapSemanticHelp("safe-call.non-null:$resultType"), "Use `.` here. After `?.`, the rest of the chain already runs only when the receiver is present.")
                 analyzer.fail("${if (expression.text == "??") "null-default" else "safe-call"}.non-null:$resultType")
@@ -30646,6 +30666,8 @@ fun bootstrapInferComparison(
         val sentence = bootstrapComparisonHelp(expression.kind, left, right)
         analyzer.headline(bootstrapComparisonSentence(expression.kind, left, right), sentence,
             if (bootstrapSendSpelling(analyzer, expression)) "`<-` compares with a negative value. ${bootstrapChannelSendHelp()}"
+            else if (bootstrapIsResultType(left)) bootstrapResultRepair(analyzer, left)
+            else if (bootstrapIsResultType(right)) bootstrapResultRepair(analyzer, right)
             else if (left == "i64" && right == "string")
                 bootstrapIndexedByteHelp(analyzer, expression.children[0], expression.children[1])
             else if (right == "i64" && left == "string")
