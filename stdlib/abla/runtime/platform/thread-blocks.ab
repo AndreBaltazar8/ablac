@@ -770,6 +770,18 @@ private trusted fun hostRunFits(owner: int, size: int): bool =
     ablaRuntimeLoadI64(owner + 72) + (hostRunStride(size) - 16) * 32 <= hostCacheHeldLimit &&
         __ablaRuntimePlatformMemoryLimit() / (16 * hostCacheHeldLimit) >= __ablaRuntimeHostActiveThreads
 
+/// Closes the calling thread's batches of runs: at a checkpoint, as what a reset frees must be in the registry, and none opens while
+/// one is held. Another thread's stay open, and a reset leaves what they hand out to the collector. The caller holds the heap lock.
+@noinline trusted fun __ablaRuntimeHostRunsLeave(): void {
+    val owner = ablaRuntimeLoadI64(hostCacheOwnerCell())
+    if (owner == 0) return
+    var kind = 0
+    while (kind < hostCacheKinds) {
+        hostRunClose(owner, hostCacheBank(owner, kind))
+        kind = kind + 1
+    }
+}
+
 /// Before a memory limit is reported as reached, or a lower one set: closes the calling thread's batches of runs, and no longer
 /// counts as live what was freed in any run since the last sweep. The caller holds the heap lock.
 ///
@@ -777,14 +789,7 @@ private trusted fun hostRunFits(owner: int, size: int): bool =
 /// at the fork, its own among them, may have been in the middle of a change: they stay as they are, all of their places live.
 @noinline trusted fun __ablaRuntimeHostRunsRecall(): void {
     if (__ablaRuntimeHostRunTable == 0) return
-    val owner = ablaRuntimeLoadI64(hostCacheOwnerCell())
-    if (owner != 0 && !__ablaRuntimeHostForkNoCollect) {
-        var kind = 0
-        while (kind < hostCacheKinds) {
-            hostRunClose(owner, hostCacheBank(owner, kind))
-            kind = kind + 1
-        }
-    }
+    if (!__ablaRuntimeHostForkNoCollect) __ablaRuntimeHostRunsLeave()
     var run = 0
     while (run < __ablaRuntimeHostRunCount) {
         val info = __ablaRuntimeHostRunInfo + run * 32

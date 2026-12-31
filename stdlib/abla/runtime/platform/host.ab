@@ -4212,7 +4212,10 @@ trusted fun __ablaRuntimePlatformFree(address: int): void {
 // marker, so a checkpoint/reset loop adds one marker in all.
 trusted fun __ablaRuntimePlatformMemoryCheckpoint(): int {
     val mutex = __ablaRuntimeHostHeapLock()
-    if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkEnabled) __ablaRuntimeHostCacheSealAll()
+    if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkEnabled) {
+        __ablaRuntimeHostCacheSealAll()
+        __ablaRuntimeHostRunsLeave()
+    }
     var marker = __ablaRuntimeHostRegistryLast()
     if (marker == 0 || (ablaRuntimeLoadI64(marker - 8) & 63) != 12) {
         // Room first: a refused allocation (a recovered panic) must not leave a marker the list lacks.
@@ -4281,11 +4284,14 @@ trusted fun __ablaRuntimeHostPlaceBeforeMarkers(payload: int, owner: int): void 
 
 /// The rotation of __ablaRuntimeHostPlaceBeforeMarkers, under the heap lock.
 trusted fun __ablaRuntimeHostMarkersRotate(payload: int, owner: int): void {
+    // A block of a run has no slot, and no reset frees it.
+    if (__ablaRuntimeHostRunIn(payload)) return
     __ablaRuntimeHostLazyFinish()
     val ownerWord = ablaRuntimeLoadI64(owner - 8)
     val ownerState = ownerWord & 63
     if (ownerState >= 16 || ownerState == 12) return
-    val ownerSlot = ownerWord >>> 6
+    // An owner in a run counts as older than every marker: the thread that made the marker closed its batches first.
+    val ownerSlot = if (__ablaRuntimeHostRunIn(owner)) -1 else ownerWord >>> 6
     var slot = ablaRuntimeLoadI64(payload - 8) >>> 6
     var moving = ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8)
     val copySlot = slot
