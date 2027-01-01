@@ -466,18 +466,25 @@ fun string.splitWhitespace(): array<string> {
 }
 
 // Check each add against the maximum string length before summing.
-// The extra byte belongs to adoptString's terminator.
+// The extra byte holds the terminator.
 private fun joinLength(total: int, length: int): int {
     if (length > 4611686018427387904 - total)
         panic("string too long: $total and $length bytes cannot be joined")
     total + length
 }
 
+// The raw block stays pinned across calls until adoption. On a failed
+// size check release it here, before a checked export can catch the panic.
+private trusted fun joinSizeChanged(address: int): never {
+    ablaUnsafeFree(nativePointerFromAddress(address))
+    panic("string join size changed")
+}
+
 // The destination is fresh and disjoint from every source. Check each
 // copy against the remaining capacity, including separators.
 private trusted fun joinCopy(destination: int, total: int, at: int, piece: string): int {
     val size = piece.size
-    if (size > total - at) panic("string join size changed")
+    if (size > total - at) joinSizeChanged(destination)
     if (size > 0) ablaUnsafeCopyMemory(destination + at, ablaUnsafeStringAddress(piece), size)
     at + size
 }
@@ -490,15 +497,14 @@ private trusted fun textJoinNative(parts: array<string>, separator: string): str
         total = joinLength(total, parts[i].size)
     }
     if (total == 0) return ""
-    val buffer = nativeByteBuffer(total + 1)
-    val address = ablaUnsafePointerAddress(buffer.pointerAt(0))
+    val address = ablaUnsafePointerAddress(ablaUnsafeAllocate(total + 1))
     var at = joinCopy(address, total, 0, parts[0])
     for (i in 1 until count) {
         at = joinCopy(address, total, at, separator)
         at = joinCopy(address, total, at, parts[i])
     }
-    if (at != total) panic("string join size changed")
-    buffer.adoptString(total)
+    if (at != total) joinSizeChanged(address)
+    adoptNativeString(address, total)
 }
 
 // The parts, in order, with `separator` between each two.
@@ -633,15 +639,14 @@ private fun textPadding(size: int, length: int, pad: string): string {
 }
 
 // Only for a positive gap on native hosts. One byte is one padding unit,
-// including an invalid UTF-8 byte. Leave room for adoptString's terminator.
+// including an invalid UTF-8 byte. Leave room for the terminator.
 private trusted fun padByte(text: string, length: int, byte: int, start: bool): string {
     val gap = length - text.size
-    val buffer = nativeByteBuffer(length + 1)
-    val address = ablaUnsafePointerAddress(buffer.pointerAt(0))
+    val address = ablaUnsafePointerAddress(ablaUnsafeAllocate(length + 1))
     val offset = if (start) 0 else text.size
     ablaUnsafeSetMemory(nativePointerFromAddress(address + offset), byte, gap)
     joinCopy(address, length, if (start) gap else 0, text)
-    buffer.adoptString(length)
+    adoptNativeString(address, length)
 }
 
 private fun paddedNative(text: string, length: int, pad: string, start: bool): string {

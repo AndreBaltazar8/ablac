@@ -15,5 +15,7 @@ for mode in release fast; do
     "$compiler" build tests/cases/text-native/main.ab -o "$out/test.$mode" "${flags[@]}"
     result=$("$root/tools/run-limited.sh" "$out/test.$mode" | tail -1) || { echo "text-native ($mode) failed" >&2; exit 1; }
     [[ $result == 'text-native ok' ]] || { echo "text-native ($mode): $result" >&2; exit 1; }
+    "$compiler" build tests/cases/text-native/flat.ab -o "$out/flat.$mode" "${flags[@]}"
+    ABLA_GC_POISON=1 "$out/flat.$mode" || { echo "text-native ($mode): padding and join" >&2; exit 1; }
 done
 echo "ok   uppercase, lowercase, codePointCount, percentEncode, percentDecode and lastIndexOf against the previous loops, release and --fast"
