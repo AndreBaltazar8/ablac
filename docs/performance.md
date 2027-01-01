@@ -1407,8 +1407,8 @@ with two patterns and compares every byte.
 
 A program that reads a large heap all over spends much of its time on address
 translation. On Linux the native heap now asks for huge pages once it holds
-72 MiB: its chunks are 2 MiB instead of 1 MiB, each one huge page, cut from
-8 MiB regions. An allocation of 128 MiB or more asks for them too. Where the
+8 MiB: its chunks are 2 MiB instead of 1 MiB, each one huge page, cut from
+8 MiB regions. An allocation of 4 MiB or more asks for them too. Where the
 system has none, or turns them off, the heap works as before.
 
 | Program | Time |
@@ -1423,9 +1423,21 @@ system has none, or turns them off, the heap works as before.
 elapsed time for the others.) A compiler that loads LLVM as a shared library
 gains nothing measurable: LLVM then has an allocator of its own.
 
+These were measured with limits of 72 MiB and 128 MiB. The lower ones
+(2027-01-01) save page faults in smaller programs. Elapsed time on one core,
+medians of 22 interleaved runs:
+
+| Program | Time | Peak |
+|---|---|---|
+| Splitting and joining 200,000 CSV rows | 24.8% less | 104 → 108 MiB |
+| A report of 200,000 padded lines | 16.9% less | 84 → 90 MiB |
+| Counting 800,000 words | 27.0% less | 43 → 44 MiB |
+| Searching a 30 MB log | 38.5% less | 29 → 29 MiB |
+| Appending a million integers, 20 times | 37.2% less | 35 → 36 MiB |
+
 - **Memory:** the newest huge page counts whole before it is used, so a peak is
-  about 2 MiB higher. That sets the threshold: from 72 MiB on it is under 3%.
-  With a 16 MiB threshold, a 24 MiB program grew by 8.7%.
+  about 2 MiB higher, and so can each allocation of 4 MiB or more be. Programs
+  that hold less than 8 MiB keep small pages.
 - **Giving memory back:** discarding part of a huge page leaves all of it
   allocated until the system runs short, which the resident size does not show
   and a control group's charge does. The kernel also fills such holes again
