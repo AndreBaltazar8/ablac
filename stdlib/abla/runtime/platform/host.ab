@@ -1796,8 +1796,9 @@ trusted fun __ablaRuntimeExportInitEnd(): int {
 // of exited threads (the permanent global-roots frames)  72 stop-threshold lock  96 number scratch (32)
 // 128 no stop starts before this time (milliseconds), after one was abandoned  136 the debug hold  144 free records
 // 160 the path of a thread's stat file (48)  208 what was read from it (256)  464 the pause after the last stop a region made
-// fail (milliseconds), 0 once a stop succeeds
-private trusted fun __ablaRuntimeHostStwAddress(): int = nativeStaticAllocate(480)
+// fail (milliseconds), 0 once a stop succeeds  472 threads that wait to stop the others for a census  480 the record of the thread whose
+// stop ended last  488 how often a census was parked for another thread's stop (memoryHeapStat 15)
+private trusted fun __ablaRuntimeHostStwAddress(): int = nativeStaticAllocate(496)
 
 // The calling thread's record (0 before its first registration).
 private trusted fun __ablaRuntimeHostStwRecordCell(): int =
@@ -2339,12 +2340,36 @@ trusted fun __ablaRuntimeHostStwRelease(restore: bool): void {
     val me = __ablaRuntimeHostStwRecord()
     if (me == 0 || ablaRuntimeLoadI64(stw + 48) != me) return
     ablaRuntimeStoreI64(stw + 48, 0)
+    ablaRuntimeAtomicStoreI64(stw + 480, me)
     if (restore) __ablaRuntimeHostSetThreshold(ablaRuntimeLoadI64(stw + 56))
     __ablaRuntimeHostStwUnclaim(ablaRuntimeAtomicLoadI64(stw))
     __ablaRuntimeFutexUnlock(stw + 8)
     ablaRuntimeAtomicStoreI64(stw, ablaRuntimeAtomicLoadI64(stw) + 1)
     __ablaRuntimeFutexWake(stw, 2147483647)
     return
+}
+
+// Before a collection: a thread that made the last stop too lets one that waits to stop the others for a census go first. That one was
+// parked for the last stop and needs tens of microseconds to wake, so a thread that collects over and over would win every time. It waits
+// stopped, for at most 32 short sleeps; with no such waiter this is one load. True when another thread collected meanwhile: then this one
+// counts as parked for that collection (+48), as in Stop.
+private @noinline trusted fun __ablaRuntimeHostStwGiveWay(): bool {
+    val stw = __ablaRuntimeHostStwAddress()
+    if (ablaRuntimeAtomicLoadI64(stw + 472) == 0) return false
+    val me = __ablaRuntimeHostStwRecord()
+    if (me == 0 || ablaRuntimeAtomicLoadI64(stw + 480) != me) return false
+    val token = ablaRuntimeAtomicLoadI64(stw)
+    val before = __ablaRuntimeHostCollections
+    __ablaRuntimePlatformNativeEnter()
+    var left = 32
+    while (left > 0 && ablaRuntimeAtomicLoadI64(stw) == token && ablaRuntimeAtomicLoadI64(stw + 472) != 0) {
+        __ablaRuntimeHostStwSleep()
+        left = left - 1
+    }
+    __ablaRuntimePlatformNativeLeave()
+    if (__ablaRuntimeHostCollections == before) return false
+    ablaRuntimeStoreI64(me + 48, 1)
+    true
 }
 
 // The end of a collection that Stop let run: the pressure collection keeps the stop until it has set its threshold.
@@ -2405,9 +2430,10 @@ trusted fun __ablaRuntimeHostStwHoldPoint(): void {
     return
 }
 
-// Stops abandoned and collections that stopped threads (memoryHeapStat 8 and 7).
+// Stops abandoned, collections that stopped threads, and how often a census had to wait for another thread's stop (memoryHeapStat 8, 7
+// and 15).
 trusted fun __ablaRuntimeHostStwStat(which: int): int =
-    ablaRuntimeLoadI64(__ablaRuntimeHostStwAddress() + (if (which == 8) 40 else 32))
+    ablaRuntimeLoadI64(__ablaRuntimeHostStwAddress() + (if (which == 8) 40 else if (which == 15) 488 else 32))
 
 // In a forked child only the forking thread exists: the registry is that thread's record alone, no stop under way.
 trusted fun __ablaRuntimeHostStwForkReset(): void {
@@ -2416,6 +2442,7 @@ trusted fun __ablaRuntimeHostStwForkReset(): void {
     ablaRuntimeAtomicStoreI64(stw + 8, 0)
     ablaRuntimeAtomicStoreI64(stw + 72, 0)
     ablaRuntimeStoreI64(stw + 16, 0)
+    ablaRuntimeStoreI64(stw + 472, 0)
     if (record != 0) {
         ablaRuntimeStoreI64(record, 0)
         ablaRuntimeStoreI64(stw + 16, record)
@@ -4450,6 +4477,7 @@ trusted fun __ablaRuntimePlatformMemoryHeapStat(which: int): int {
     else if (which == 12) ablaRuntimeLoadI64(__ablaRuntimeHostFrozenState() + 32)
     else if (which == 13) __ablaRuntimeHostCollectionKept
     else if (which == 14) __ablaRuntimeHostCollections
+    else if (which == 15) __ablaRuntimeHostStwStat(which)
     else if (which == 128) __ablaRuntimeHostGcPhaseSetup
     else if (which == 130) __ablaRuntimeHostGcPhaseIndex
     else if (which == 132) __ablaRuntimeHostGcPhaseRoots
@@ -4476,11 +4504,19 @@ var __ablaRuntimeHostCensusFrom: int = 0
 
 /// Stops the other threads for a census as a collection does, with the same results as __ablaRuntimeHostStwStop. When another thread
 /// is stopping them it parks for that one and tries again, and it waits out the pause after an abandoned stop. Gives up (0) when a
-/// thread doesn't stop, or after a second of this.
+/// thread doesn't stop, or after a second of this. Meanwhile it counts as waiting, for __ablaRuntimeHostStwGiveWay.
 private @noinline trusted fun __ablaRuntimeHostCensusStop(): int {
     if (!__ablaRuntimePlatformThreadsEnabled()) return 2
     val me = __ablaRuntimeHostStwRecord()
     if (me == 0) return 0
+    val waiting = __ablaRuntimeHostStwAddress() + 472
+    ablaRuntimeAtomicFetchAddI64(waiting, 1)
+    val stopped = __ablaRuntimeHostCensusTry(me)
+    ablaRuntimeAtomicFetchAddI64(waiting, -1)
+    stopped
+}
+
+private trusted fun __ablaRuntimeHostCensusTry(me: int): int {
     val stw = __ablaRuntimeHostStwAddress()
     val limit = __ablaRuntimeHostStwMilliseconds() + 1000
     while (__ablaRuntimeHostStwMilliseconds() < limit) {
@@ -4491,6 +4527,7 @@ private @noinline trusted fun __ablaRuntimeHostCensusStop(): int {
             val stopped = __ablaRuntimeHostStwStop()
             // Parked for another thread's stop (+48), it has not tried its own yet.
             if (stopped != 0 || ablaRuntimeLoadI64(me + 48) == 0) return stopped
+            ablaRuntimeAtomicFetchAddI64(stw + 488, 1)
         }
     }
     0
@@ -6494,6 +6531,7 @@ trusted fun __ablaRuntimePlatformMemoryCollectMode(mode: int): int {
     __ablaRuntimeHostStwHoldPoint()
     if (__ablaRuntimeHostForkChildFirstCollect()) return 0
     if (__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress()) || __ablaRuntimeHostForkNoCollect) return 0
+    if (__ablaRuntimeHostStwGiveWay()) return 0
     val stopped = __ablaRuntimeHostStwStop()
     if (stopped == 0) return 0
     val mutex = __ablaRuntimeHostHeapLock()
@@ -6681,6 +6719,7 @@ trusted fun __ablaRuntimeHostBackgroundMemoryCollectMode(mode: int): int {
     __ablaRuntimeHostStwHoldPoint()
     if (__ablaRuntimeHostForkChildFirstCollect()) return 0
     if (__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress()) || __ablaRuntimeHostForkNoCollect) return 0
+    if (__ablaRuntimeHostStwGiveWay()) return 0
     val stopped = __ablaRuntimeHostStwStop()
     if (stopped == 0) return 0
     val mutex = __ablaRuntimeHostHeapLock()
