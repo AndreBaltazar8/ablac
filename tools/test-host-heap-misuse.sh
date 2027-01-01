@@ -30,5 +30,15 @@ for kind in release fast; do
         timeout 60 "$out/heap-$kind" "$mode" > /dev/null 2>&1 || status=$?
         [[ $status == 132 ]] || fail "$kind $mode: status $status, not the heap's trap (132): 30/35/60 mean the block was handed out twice, 41/61 the free was accepted"
     done
+    # A freed block that is made a text, and both misuses where threads get blocks in batches: from runs (only Linux x86-64) and without.
+    # After a collection a run's freed place belongs to its thread's open batch again, and neither misuse is noticed there.
+    for mode in adopted late adopted-soon adopted-late; do
+        for runs in 1 0; do
+            [[ $runs == 1 && $mode == *late ]] && continue
+            status=0
+            ABLA_GC_RUNS=$runs timeout 60 "$out/heap-$kind" "$mode" > /dev/null 2>&1 || status=$?
+            [[ $status == 132 ]] || fail "$kind $mode, runs $runs: status $status, not a trap (132): 63/64 mean it was accepted"
+        done
+    done
 done
-echo "host heap misuse: double frees and interior frees stop the program; the control passes"
+echo "host heap misuse: double frees, interior frees and adopting a freed block stop the program; the control passes"

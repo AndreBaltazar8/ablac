@@ -1,8 +1,12 @@
 // The host heap stops a program that frees a block twice, or frees an address inside a block (#1139 area 10):
 // tools/test-host-heap-misuse.sh runs each mode and expects SIGILL; `control` must pass and leave the heap consistent.
+import "abla/memory"
 import "abla/runtime/scalar"
 import "abla/unsafe/memory"
 import "abla/sys/linux/process"
+import "abla/unsafe/memory/raw"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
 
 trusted fun doubleFree(): int {
     val a = __ablaRuntimeHostHeapAllocate(48, false)
@@ -51,6 +55,40 @@ trusted fun unsafeDoubleFreeListed(between: bool): int {
     62
 }
 
+private trusted fun word(index: int): int = nativeStaticAllocate(64) + index * 8
+
+private trusted fun waiter(): int {
+    ablaRuntimeAtomicFetchAddI64(word(0), 1)
+    while (ablaRuntimeAtomicLoadI64(word(1)) == 0) usleep(i32(1000))
+    0
+}
+
+// With other threads, where a block has no registry slot at first, or comes from a run: a second free after a collection has put the block
+// on the list of free ones (`late`), and a freed block adopted as a text, before or after that.
+trusted fun threaded(which: string): int {
+    val threads: array<Thread<int>> = []
+    for (i in 0 until 2) threads.append(thread { waiter() })
+    while (ablaRuntimeAtomicLoadI64(word(0)) < 2) usleep(i32(1000))
+    // The first ones of a size don't come from a batch.
+    for (i in 0 until 100) ablaUnsafeAllocate(456)
+    val a = ablaUnsafeAllocate(456)
+    ablaUnsafeFree(a)
+    if (which != "adopted-soon") memoryCollect()
+    if (which == "late") ablaUnsafeFree(a) else adoptNativeString(ablaRuntimePointerAddress(a), 3)
+    ablaRuntimeAtomicStoreI64(word(1), 1)
+    for (one in move(threads)) await one
+    63
+}
+
+trusted fun adoptedFreed(): int {
+    val a = ablaUnsafeAllocate(48)
+    val other = ablaUnsafeAllocate(48)
+    ablaUnsafeFree(other)
+    ablaUnsafeFree(a)
+    adoptNativeString(ablaRuntimePointerAddress(a), 3)
+    64
+}
+
 trusted fun control(): int {
     var i = 0
     while (i < 100000) {
@@ -67,5 +105,7 @@ fun main: int {
     val which = if (linuxArgumentCount() > 0) linuxArgument(0) else "control"
     if (which == "double") doubleFree() else if (which == "large") largeDoubleFree()
     else if (which == "listed") unsafeDoubleFreeListed(false) else if (which == "between") unsafeDoubleFreeListed(true)
+    else if (which == "adopted") adoptedFreed()
+    else if (which == "late" || which == "adopted-soon" || which == "adopted-late") threaded(which)
     else if (which == "interior") interiorFree() else if (which == "unsafe") unsafeDoubleFree() else control()
 }

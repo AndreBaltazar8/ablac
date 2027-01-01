@@ -4410,10 +4410,15 @@ trusted fun __ablaRuntimeHostFreeUnlocked(address: int): void {
 }
 
 // A free of a block whose header says 0 bytes: a region's that was freed before, or an empty one, which stays. A 16-byte header also
-// says that once the block is on a list of free ones, whose link is its first word, if it was the first there: a second free.
+// says that once the block is on a list of free ones, whose link is its first word, if it was the first there: a second free. So does one
+// that was freed before it had a registry slot.
 private @noinline trusted fun __ablaRuntimeHostFreeEmpty(address: int): void {
     val packed = ablaRuntimeLoadI64(address - 8)
-    if (packed < 0 || (packed & 63) == 63 || (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkDirtyChild)) return
+    if ((packed & 63) == 63 || (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheForkDirtyChild)) return
+    if (packed < 0) {
+        if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostCacheFreed(address, packed)) ablaRuntimeTrap()
+        return
+    }
     val slot = packed >>> 6
     if (slot >= __ablaRuntimeHostRegistrySlots ||
         (ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16) != address) ablaRuntimeTrap()
@@ -4956,12 +4961,18 @@ trusted fun __ablaRuntimePlatformMemorySetLayout(
     val packed = ablaRuntimeLoadI64(address - 8)
     val state = packed & 63
     if (state < 48) {
+        // As for a free: a block that was freed has no slot, and the list of free ones may have its link where the size was.
+        val slot = packed >>> 6
+        if (slot >= __ablaRuntimeHostRegistrySlots || (ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16) != address) {
+            if (!__ablaRuntimeHostCachePlatform() || !__ablaRuntimeHostCacheForkDirtyChild) ablaRuntimeTrap()
+            __ablaRuntimeHostHeapUnlock(mutex)
+            return
+        }
         val pinned = __ablaRuntimeHostLayoutPinned(state)
         val nowPinned = __ablaRuntimeHostLayoutPinned(layout)
         if (pinned != nowPinned) {
             val size = ablaRuntimeLoadI64(address - 16)
             if (nowPinned) __ablaRuntimeHostAccountPinned(size, 1) else __ablaRuntimeHostAccountPinned(-size, -1)
-            val slot = packed >>> 6
             // Adoption of a pinned buffer after the mark must survive that sweep.
             if (pinned && slot >= __ablaRuntimeHostLazyCursor && slot < __ablaRuntimeHostLazyEnd) {
                 val word = __ablaRuntimeHostLazyBits + (slot >>> 6) * 8
