@@ -74,7 +74,7 @@ program="$output_directory/blocking"
 attribute=$(sed -n 's/^attributes \(#[0-9]*\) = .*"abla.source"="[^"]*__reader".*/\1/p' "$program.ll")
 [[ -n $attribute ]] || { echo 'lazy root frames: reader is not in the module text' >&2; exit 1; }
 body=$(awk -v attribute="$attribute" '/^define / && index($0, " " attribute " {") { inside = 1 } inside { print } inside && /^}/ { exit }' "$program.ll")
-grep -q 'call .*@abla_runtime_native_call_enter' <<<"$body" || { echo 'lazy root frames: reader is not bracketed' >&2; exit 1; }
+grep -q 'call .*@abla_runtime_system_call_enter' <<<"$body" || { echo 'lazy root frames: reader is not bracketed' >&2; exit 1; }
 grep -q 'call void @abla_runtime_roots_push' <<<"$body" || {
     echo 'lazy root frames: reader blocks in a syscall without rooting what it holds' >&2
     exit 1
