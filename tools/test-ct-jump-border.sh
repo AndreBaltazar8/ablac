@@ -14,6 +14,9 @@ cd "$root"
 fail() { echo "ct jump border: $1" >&2; [[ -z ${2:-} ]] || tail -12 "$2" >&2; exit 1; }
 out=$root/build/ct-jump-border
 case_dir=tests/cases/ct-jump-border
+. "$root/tools/lib/static-compiler.sh"
+static=0
+if compiler_is_static "$compiler"; then static=1; fi
 rm -rf "$out"
 mkdir -p "$out"
 export ABLA_COMPILE_EVAL=jit
@@ -41,12 +44,20 @@ check() {
     local name=$1 jobs=$2 status=0
     shift 2
     env "$@" ABLA_NATIVE_JOBS="$jobs" ABLA_COMPILE_EVAL_TRACE=1 "$compiler" build $case_dir/caught.ab -o "$out/$name-caught" --fast --no-cache \
-        > "$out/$name-caught.log" 2>&1 || fail "$name: caught.ab does not build" "$out/$name-caught.log"
-    [[ $(grep -c 'note\[ct-jit\]: native at .*caught.ab' "$out/$name-caught.log") == 4 ]] ||
-        fail "$name: a site of caught.ab did not run natively" "$out/$name-caught.log"
-    "$out/$name-caught" > "$out/$name-caught.txt" || status=$?
-    [[ $status == 42 && $(cat "$out/$name-caught.txt") == '330 7 41 true' ]] ||
-        fail "$name: caught.ab exits $status" "$out/$name-caught.txt"
+        > "$out/$name-caught.log" 2>&1 || status=$?
+    if [[ $static == 1 ]]; then
+        # A statically linked compiler loads no shared object, so caught.ab's library is not there, and it says why.
+        [[ $status == 1 ]] && grep -F 'E_COMPILE_NATIVE_SYMBOL' "$out/$name-caught.log" >/dev/null &&
+            grep -F 'statically linked' "$out/$name-caught.log" >/dev/null ||
+            fail "$name: caught.ab exits $status with a static compiler" "$out/$name-caught.log"
+    else
+        [[ $status == 0 ]] || fail "$name: caught.ab does not build" "$out/$name-caught.log"
+        [[ $(grep -c 'note\[ct-jit\]: native at .*caught.ab' "$out/$name-caught.log") == 4 ]] ||
+            fail "$name: a site of caught.ab did not run natively" "$out/$name-caught.log"
+        "$out/$name-caught" > "$out/$name-caught.txt" || status=$?
+        [[ $status == 42 && $(cat "$out/$name-caught.txt") == '330 7 41 true' ]] ||
+            fail "$name: caught.ab exits $status" "$out/$name-caught.txt"
+    fi
     stops "$name" panic E_EVAL_OUT_OF_BOUNDS "$jobs" "$@"
     stops "$name" transaction E_EVAL_OUT_OF_BOUNDS "$jobs" "$@"
     stops "$name" overflow E_EVAL_STACK_DEPTH "$jobs" "$@"
@@ -105,4 +116,8 @@ if [[ $(uname -m) == x86_64 ]] && LC_ALL=C ldd "${ABLA_BORDER_BINARY:-$compiler}
     grep -q 'mixed-panic: exits' "$out/mixed.txt" || fail 'the mismatched run failed for another reason' "$out/mixed.txt"
     echo "ct jump border: $(stat -c %s "$out/jumps") jumps in the compiler's process, each to a buffer the same pair set"
 fi
-echo 'ct jump border: retries, C pairs, caught panics, panics, a stack overflow and the time limit in compile-time code, with 1 and 8 jobs'
+if [[ $static == 1 ]]; then
+    echo 'ct jump border: panics, a stack overflow and the time limit in compile-time code, with 1 and 8 jobs (static compiler: no library)'
+else
+    echo 'ct jump border: retries, C pairs, caught panics, panics, a stack overflow and the time limit in compile-time code, with 1 and 8 jobs'
+fi
