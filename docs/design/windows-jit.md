@@ -170,11 +170,11 @@ Linux: on a change the program cannot take live, `bootstrapLiveRestart` re-execu
 `ABLAC_WATCH_RESTARTED=<reason>`. Windows has no exec; spawning a new `ablac.exe` and exiting would end the process the shell waits on.
 
 **Recommendation: a supervising parent.** On Windows, `ablac run --watch` starts itself as a child (the runtime's spawn, the same
-arguments, the standard handles inherited, `ABLA_LIVE_SUPERVISED=1`) and waits. The child does the watching. To restart, it
-writes the reason where the parent reads it (an environment value is not returned, so a file beside the cache) and exits with a
-status of its own (75, EX_TEMPFAIL). The parent starts a new child with `ABLAC_WATCH_RESTARTED=<reason>`. Any other status ends the
-parent with that status. One level of processes whatever the number of restarts; the "refused again after a restart" check is
-unchanged. Ctrl+C reaches both through the console, and the parent ends when the child does.
+arguments, the standard handles inherited, a file's path in `ABLAC_WATCH_RESTART_FILE`) and waits. The child does the watching. To
+restart, it writes the reason to that file (`build/.abla-run/<parent's process id>.restart`) and exits with status 0. If the file
+exists when the child ends, the parent reads it, removes it and starts a new child with `ABLAC_WATCH_RESTARTED=<reason>`. Without
+the file, the parent ends with the child's status; no exit status is reserved, so a program may use any. One level of processes
+whatever the number of restarts; the "refused again after a restart" check is unchanged. Ctrl+C reaches both through the console, and the parent ends when the child does.
 
 `linuxReexecute` itself (the compiler's stack raise) is not needed on Windows: the image is linked with its 128 MiB stack
 (`2384128e8`), and `getrlimit` reads it back, so `bootstrapEnsureCompilerStack` never asks.

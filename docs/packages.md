@@ -692,7 +692,17 @@ digest and source markers are the lock's (a copy with no lock row, or a stale on
 left behind after the lock moved, is not the package), and otherwise, where `abla.lock`
 locks the package, the checked-in `vendor/<package>` whose revision and digest
 markers match the lock. The first directory whose lock names the package ends
-the search. A cached build or run is used only while these files are as they were
+the search. The exception is a dependency's own copy: if neither copy is there,
+the search goes on to the project it was installed for.
+
+When your project's `abla.lock` also locks the package, a module outside the
+project, such as a sibling checkout imported by path, uses the project's copy if
+the copy found from the module's own directory is the same revision and digest.
+It also does if no copy is found there, unless the nearest `abla.lock` above the
+module locks the package differently. A copy of another revision stops the build
+with `E_PACKAGE_LOCK_DISAGREEMENT`.
+
+A cached build or run is used only while these files are as they were
 when it was built: the `abla.lock` of every directory at or above the program's
 modules (or its absence), and for each package a lock names, its prepared copy's
 markers and its copy's or vendored tree's `abla.toml`. A changed lock row, a
