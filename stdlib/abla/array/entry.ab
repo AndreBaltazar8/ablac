@@ -1,3 +1,5 @@
+import "../bytes/at-compile-time.ab"
+import "abla/unsafe/memory/raw"
 import "abla/compiler"
 import "abla/process/exit"
 
@@ -63,7 +65,73 @@ fun <T> array<T>.removeLastOrNull(): T? {
 fun <T> array<T>.removeAt(index: int): T = this.takeAt(index)
 
 // One bottom-up merge pass: the runs of `width` in `source` are merged pairwise into `target`.
-private fun <T> arrayMergePass(source: array<T>, var target: array<T>, width: int, var less: FnMut(T, T) -> bool): void {
+private trusted fun <T> arrayMergePass(
+    source: array<T>, var target: array<T>, width: int, var less: FnMut(T, T) -> bool
+): void {
+    if (ablaAtCompileTime()) {
+        mergeChecked(source, target, width, less)
+    } else {
+        val a = __ablaRuntimeSortData(source, true)
+        val b = __ablaRuntimeSortData(target, true)
+        if (a != 0 && b != 0) mergeSlots(8, source, a, b, width, less)
+        else {
+            val x = __ablaRuntimeSortData(source, false)
+            val y = __ablaRuntimeSortData(target, false)
+            if (x != 0 && y != 0) mergeSlots(24, source, x, y, width, less)
+            else mergeChecked(source, target, width, less)
+        }
+    }
+}
+
+// Both arrays are full, private copies of the same input. sortedBy keeps both rooted
+// throughout the call. The comparator can see elements, never the two arrays: neither
+// buffer can grow, change representation or move, even if it collects. Source holds
+// every element until the pass ends. Dense instance references and scalar bits both
+// copy as one word, boxed values as all three. No safe point inside a slot copy.
+private trusted fun <T> mergeSlots(
+    const stride: int, source: array<T>, fromData: int, toData: int,
+    width: int, var less: FnMut(T, T) -> bool
+): void {
+    val size = source.size
+    var start = 0
+    while (start < size) {
+        val middle = if (start + width < size) start + width else size
+        val end = if (start + 2 * width < size) start + 2 * width else size
+        var left = start
+        var right = middle
+        var out = start
+        // Cache both heads. Read just the one that advances, keeping the old
+        // comparison order (right against left, left wins a tie).
+        if (right < end) {
+            var a = source[left]
+            var b = source[right]
+            while (true) {
+                if (less(b, a)) {
+                    ablaUnsafeCopyMemory(toData + out * stride, fromData + right * stride, stride)
+                    out += 1
+                    right += 1
+                    if (right == end) break
+                    b = source[right]
+                } else {
+                    ablaUnsafeCopyMemory(toData + out * stride, fromData + left * stride, stride)
+                    out += 1
+                    left += 1
+                    if (left == middle) break
+                    a = source[left]
+                }
+            }
+        }
+        // Exactly one run remains. Its length is end - out, including the case
+        // of a final unpaired run. No comparator is called for these elements.
+        val rest = if (left < middle) left else right
+        ablaUnsafeCopyMemory(toData + out * stride, fromData + rest * stride, (end - out) * stride)
+        start = end
+    }
+}
+
+private fun <T> mergeChecked(
+    source: array<T>, var target: array<T>, width: int, var less: FnMut(T, T) -> bool
+): void {
     val size = source.size
     var start = 0
     while (start < size) {

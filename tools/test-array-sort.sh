@@ -45,3 +45,17 @@ fi
 [[ $(cat "$out/log") == "$prefix" ]] || fail "trap changed comparison order"
 grep -Fxq 'panic: stop' "$out/err" || fail "trap changed panic message"
 echo 'ok   callback identity, order, mutation and trap'
+
+# Contain a panic in a comparator, inspect the original, then sort again.
+lib=$out/libsort.so
+if [[ $(uname -s) == Darwin ]]; then lib=$out/libsort.dylib; fi
+"$compiler" build tests/cases/array-sort/collect.ab --emit shared-library -o "$lib"
+clang tests/cases/array-sort/collect.c "$lib" -Wl,-rpath,"$PWD/$out" -o "$out/collect"
+ABLA_GC_STRESS=1 ABLA_GC_POISON=1 "$out/collect" || fail "collection and caught panic during a merge"
+echo 'ok   sort survives collection and a caught panic'
+
+for mode in "" --fast; do
+    "$compiler" build tests/cases/array-sort/roots.ab $mode -o "$out/roots"
+    [[ $(ABLA_GC_STRESS=1 ABLA_GC_POISON=1 "$out/roots") == 'roots ok' ]] ||
+        fail "sort roots, float and boxed slots (${mode:-optimized})"
+done
