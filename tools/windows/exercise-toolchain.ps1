@@ -4,9 +4,14 @@
 #   - `bin\ablac.exe --version` prints `ablac <version>` (the version the release was built as);
 #   - a hello-world program builds and runs with the compiler's default cache;
 #   - `--fast` builds and runs the same program twice using one cache;
+#   - `ablac run` runs it, in process and built (--built);
+#   - `ablac new` makes a project, which `ablac run` runs;
+#   - compile-time code past the interpreter's trial runs as native code in the compiler;
 #   - a program that imports a project module builds and runs;
 #   - `--backtrace` builds (the packaged llvm-objcopy.exe is found beside ablac.exe, with no PATH to find it by);
 #   - the toolchain moved to another directory still works (it finds its sysroot beside its own image).
+# Then with the machine's own tools, which a user installs beside it (exercise-packages.ps1): packages through git from a repository made
+# here, and a release WebAssembly build where there are a clang and a wasm-opt it can use (the output says when there are not).
 # Any failure stops with a message naming the step.
 param(
     [Parameter(Mandatory)][string]$Archive,
@@ -24,6 +29,13 @@ function Run([string]$exe, [string[]]$arguments, [string]$step) {
 }
 
 . (Join-Path $PSScriptRoot 'move-toolchain.ps1')
+. (Join-Path $PSScriptRoot 'exercise-packages.ps1')
+
+# Found before the PATH is cut down to System32 below.
+function Find-Tool([string]$name) { (Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+$machineGit = Find-Tool 'git'
+$machineClang = Find-Tool 'clang'
+$machineWasmOpt = Find-Tool 'wasm-opt'
 
 $temp = Join-Path $env:RUNNER_TEMP ('toolchain-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temp | Out-Null
@@ -87,6 +99,34 @@ fun main { println("hello from abla on windows") }
         if ($said -cne 'hello from abla on windows') { Fail "$label $build --fast hello printed '$said'" }
     }
     Write-Host "Windows $Architecture $label passed both --fast builds with the default cache"
+    # Compiled in the compiler's own process, and as a cached executable it starts.
+    foreach ($mode in '--no-live', '--built') {
+        $said = (Run $ablac @('run', $mode, 'hello.ab') "$label run $mode hello").Trim()
+        if ($said -cne 'hello from abla on windows') { Fail "$label run $mode hello printed '$said'" }
+    }
+    Run $ablac @('new', 'demo') "$label new demo" | Out-Null
+    Run $ablac @('run', '--project', 'demo') "$label run the new project" | Out-Null
+    Set-Content -Path native.ab -Encoding ascii -Value @'
+import "abla/io"
+import "abla/text"
+fun names(n: int): array<string> {
+    val out: array<string> = []
+    for (i in 0 until n) { if (i % 14 == 0) out.append("item ${i * 2}") }
+    out
+}
+fun count(n: int): int {
+    var sum = 0
+    for (name in names(n)) sum += name.size
+    sum
+}
+val total = #count(200000)
+fun main { println("total ${total}, again ${count(200000)}") }
+'@
+    $env:ABLA_COMPILE_EVAL = 'jit'
+    try { Run $ablac @('build', 'native.ab', '-o', 'native.exe', '--no-cache') "$label build native compile-time code" | Out-Null }
+    finally { Remove-Item Env:ABLA_COMPILE_EVAL }
+    $said = (Run (Join-Path $work 'native.exe') @() "$label run native compile-time code").Trim()
+    if ($said -cne 'total 153175, again 153175') { Fail "$label native compile-time code printed '$said'" }
     Set-Content -Path helper.ab -Encoding ascii -Value 'fun answer(): int = 41 + 1'
     Set-Content -Path project.ab -Encoding ascii -Value @'
 import "abla/io"
@@ -114,3 +154,7 @@ Move-Toolchain $top $second
 if (-not (Test-Path -LiteralPath (Join-Path $second 'bin\ablac.exe'))) { Fail "the moved toolchain has no bin\ablac.exe at $second" }
 Check-Toolchain $second 'moved'
 Write-Host "windows toolchain: ablac $Version builds with the default cache and with --no-cache, and runs programs from the unpacked and moved toolchain with only System32 on the PATH"
+if (-not $machineGit) { Fail 'git is not installed on this machine, so packages are not checked' }
+$ablac = Join-Path $second 'bin\ablac.exe'
+Check-Packages $ablac $machineGit (Join-Path $temp 'packages')
+Check-Wasm $ablac $machineClang $machineWasmOpt 23 (Join-Path $temp 'wasm')
