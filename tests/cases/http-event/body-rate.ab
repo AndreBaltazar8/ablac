@@ -57,12 +57,12 @@ resource class Server(val plain: HttpEventServer, val https: HttpsEventServer, v
     }
 }
 
-fun server(kind: int, rate: int = 500, budget: int = 268435456): Server = Server(
+fun newServer(kind: int, rate: int = 500, budget: int = 268435456): Server = Server(
     httpEventServerHandler(answer, ipv4Loopback(0), options(rate, budget)),
     httpsEventServerHandler(answer, ipv4Loopback(0), null, HttpsEventServerOptions(options(rate, budget))), kind == 1
 )
 
-fun client(var server: Server, request: string): TcpConnection {
+fun newClient(var server: Server, request: string): TcpConnection {
     val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
     client.setNonblocking()
     client.setNoDelay(true) // a small write must not wait for the acknowledgement of the one before
@@ -75,9 +75,9 @@ fun head(path: string, size: int): string = "POST $path HTTP/1.1\r\nHost: a\r\nC
 
 fun rate(kind: int): void {
     for (chunked in [false, true]) {
-        val server = server(kind)
+        val server = newServer(kind)
         val name = "${server.name()}${if (chunked) ", chunked" else ""}"
-        val client = client(server, if (chunked) "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1388\r\n" else head("/", 10000))
+        val client = newClient(server, if (chunked) "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1388\r\n" else head("/", 10000))
         server.age(ALLOWANCE - 2000)
         expect(server.open() == 1, "$name: closed before the allowance was over")
         client.write("b".repeat(5000)) // ten seconds more
@@ -87,10 +87,10 @@ fun rate(kind: int): void {
         server.age(3000)
         expect(server.open() == 0, "$name: a body slower than the rate is still open")
     }
-    val server = server(kind)
+    val server = newServer(kind)
     // A head is not a body, and a body that is complete in time is answered, also the second one of a connection.
-    val slow = client(server, "POST / HTTP/1.1\r\n")
-    val client = client(server, head("/", 10))
+    val slow = newClient(server, "POST / HTTP/1.1\r\n")
+    val client = newClient(server, head("/", 10))
     for (i in 0 until 2) {
         server.age(ALLOWANCE - 2000)
         client.write("0123456789")
@@ -102,18 +102,18 @@ fun rate(kind: int): void {
         server.step()
     }
     expect(server.open() == 2, "${server.name()}: ${server.open()} connections are open, not 2")
-    val off = server(kind, 0)
-    val never = client(off, head("/", 10))
+    val off = newServer(kind, 0)
+    val never = newClient(off, head("/", 10))
     off.age(1000000000)
     expect(off.open() == 1, "${off.name()}: closed with the rate switched off")
     return
 }
 
 fun busy(kind: int): void {
-    val server = server(kind)
-    val client = client(server, head("/", 10))
+    val server = newServer(kind)
+    val client = newClient(server, head("/", 10))
     server.age(ALLOWANCE - 500)
-    val other = client(server, head("/slow", 0))
+    val other = newClient(server, head("/slow", 0))
     server.step()
     expect(server.open() == 2, "${server.name()}: the time of another handler was counted")
     server.age(1000)
@@ -123,8 +123,8 @@ fun busy(kind: int): void {
 
 // The answer before the body is not taken yet.
 fun answerBefore(kind: int): void {
-    val server = server(kind)
-    val client = client(server, "GET /big HTTP/1.1\r\nHost: a\r\n\r\n" + head("/", 10) + "01234")
+    val server = newServer(kind)
+    val client = newClient(server, "GET /big HTTP/1.1\r\nHost: a\r\n\r\n" + head("/", 10) + "01234")
     server.age(ALLOWANCE * 10)
     expect(server.open() == 1, "${server.name()}: closed while the answer before waited")
     var got = 0
@@ -143,10 +143,10 @@ fun answerBefore(kind: int): void {
 
 // Two bodies that do not fit in the memory budget together: one waits, and its time does not count.
 fun budget(kind: int): void {
-    val server = server(kind, 500, 60000)
-    val waiting = client(server, head("/", 50000) + "b".repeat(20000))
+    val server = newServer(kind, 500, 60000)
+    val waiting = newClient(server, head("/", 50000) + "b".repeat(20000))
     server.age(ALLOWANCE - 2000)
-    val first = client(server, head("/", 50000) + "b".repeat(39000))
+    val first = newClient(server, head("/", 50000) + "b".repeat(39000))
     waiting.write("b".repeat(3000))
     server.step()
     val paused = if (server.secure) server.https.budget.paused else server.plain.budget.paused
@@ -218,9 +218,9 @@ fun http2Credit(): void {
 // The server gives its connections the option.
 fun http2Served(): void {
     for (rate in [500, 0]) {
-        val server = server(1, rate)
+        val server = newServer(1, rate)
         var encoder = hpackEncoderNew(4096)
-        val client = client(server, H2_PREFACE + h2Frame(4, 0, 0, "") + h2Frame(4, 1, 0, "") + h2Request(encoder, 1))
+        val client = newClient(server, H2_PREFACE + h2Frame(4, 0, 0, "") + h2Frame(4, 1, 0, "") + h2Request(encoder, 1))
         server.step()
         expect(server.https.h2[0].streams.size == 1, "HTTP/2: no stream")
         server.https.h2[0].streams[0].bodySince = server.https.h2[0].streams[0].bodySince - ALLOWANCE - 1000
@@ -240,12 +240,12 @@ class Taker : HttpStreamHandler {
 
 // A streaming route has no rate, over HTTP/1 and HTTP/2, whatever the framing.
 fun streaming(): void {
-    val server = server(1)
+    val server = newServer(1)
     server.https.streamRoute("POST", "/up", Taker())
     var encoder = hpackEncoderNew(4096)
-    val sized = client(server, head("/up", 10) + "01234")
-    val chunked = client(server, "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n01")
-    val http2 = client(server, H2_PREFACE + h2Frame(4, 0, 0, "") + h2Frame(4, 1, 0, "") + h2Frame(1, 4, 1, encoder.encode([HpackField(":method", "POST"),
+    val sized = newClient(server, head("/up", 10) + "01234")
+    val chunked = newClient(server, "POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n01")
+    val http2 = newClient(server, H2_PREFACE + h2Frame(4, 0, 0, "") + h2Frame(4, 1, 0, "") + h2Frame(1, 4, 1, encoder.encode([HpackField(":method", "POST"),
         HpackField(":scheme", "https"), HpackField(":path", "/up"), HpackField(":authority", "a")])))
     server.age(ALLOWANCE * 10)
     for (stream in server.https.h2[2].streams) expect(stream.bodySince == 0, "HTTP/2: the clock runs for a streaming route")

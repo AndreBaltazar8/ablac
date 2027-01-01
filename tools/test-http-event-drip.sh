@@ -14,9 +14,14 @@ cd "$root"
 out=build/http-event-drip
 rm -rf "$out"
 mkdir -p "$out"
+# The programs are built as two (all-plain.ab, all-tls.ab), each with the server library once; HTTP_EVENT_CASE names the one a process runs.
+for group in plain tls; do
+    "$compiler" build "tests/cases/http-event/all-$group.ab" -o "$out/all-$group" --no-cache
+done
 for case in "ready:http-event ready ok" "any-timeout:http-event any timeout ok" "handler-router:http-event handler router ok" "replies:http-event replies ok" "short-receive:http-event short receive ok" "partial:http-event partial ok" "pieces:http-event pieces ok" "retained:http-event retained ok" "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "late:http-event late ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "stream-chunked:http-event stream-chunked ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "clock-starts:http-event clock starts ok" "stream-abort:http-event stream-abort ok" "stuck-output:http-event stuck-output ok" "too-large:http-event too large ok" "body-rate:http-event body rate ok" "half-close:http-event half-close ok"; do
     name=${case%%:*} expected=${case#*:}
-    "$compiler" build "tests/cases/http-event/$name.ab" -o "$out/$name" --no-cache
+    program=$out/all-plain
+    if grep -q "^import \"./$name.ab\"" tests/cases/http-event/all-tls.ab; then program=$out/all-tls; fi
     # A shutdown that is never seen leaves run() running: 30 s, not the runner's default 600, says so.
     seconds=600
     [[ $name == shutdown ]] && seconds=30
@@ -37,7 +42,7 @@ for case in "ready:http-event ready ok" "any-timeout:http-event any timeout ok" 
             args=("$count")
         fi
         if [[ $name == retained ]]; then export ABLA_GC_STRESS=1; fi
-        ABLA_MAX_SECONDS=$seconds "$root/tools/run-limited.sh" "$out/$name" "${args[@]}"
+        HTTP_EVENT_CASE=$name ABLA_MAX_SECONDS=$seconds "$root/tools/run-limited.sh" "$program" "${args[@]}"
     ) || { echo "http-event-drip: $name: $result" >&2; exit 1; }
     [[ $result == "$expected" ]] || { echo "http-event-drip: $name: $result" >&2; exit 1; }
     echo "$result"
@@ -50,11 +55,11 @@ for case in "ready:http-event ready ok" "any-timeout:http-event any timeout ok" 
             openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
                 -keyout "$keys/key" -out "$keys/cert" -subj /CN=localhost \
                 -addext subjectAltName=DNS:localhost -days 2
-            node tests/cases/http-event/pipeline.mjs "$out/deadlines-https" "$keys/cert" "$keys/key"
-            node tests/cases/http-event/pieces.mjs "$out/pieces" "$keys/cert" "$keys/key"
-            timeout 60 node tests/cases/http-event/too-large.mjs "$out/too-large" "$keys/cert" "$keys/key"
-            timeout 30 node tests/cases/http-event/body-rate.mjs "$out/body-rate" "$keys/cert" "$keys/key"
-            timeout 30 node tests/cases/http-event/half-close-tls.mjs "$out/half-close" "$keys/cert" "$keys/key"
+            HTTP_EVENT_CASE=deadlines-https node tests/cases/http-event/pipeline.mjs "$out/all-tls" "$keys/cert" "$keys/key"
+            HTTP_EVENT_CASE=pieces node tests/cases/http-event/pieces.mjs "$out/all-tls" "$keys/cert" "$keys/key"
+            HTTP_EVENT_CASE=too-large timeout 60 node tests/cases/http-event/too-large.mjs "$out/all-tls" "$keys/cert" "$keys/key"
+            HTTP_EVENT_CASE=body-rate timeout 30 node tests/cases/http-event/body-rate.mjs "$out/all-tls" "$keys/cert" "$keys/key"
+            HTTP_EVENT_CASE=half-close timeout 30 node tests/cases/http-event/half-close-tls.mjs "$out/all-tls" "$keys/cert" "$keys/key"
         )
     fi
 done
