@@ -4001,7 +4001,9 @@ async function outsideImportFix(mode) {
             await succeeded(s, version === 1 ? 'document/open' : 'document/change', { uri: uri(path.join(p, file)), version, text });
         };
         let revision = '';
-        const settle = async () => { await s.analyze(); revision = (await s.analyze()).revision; };
+        // (Of the replies only the revision is read.)
+        const analyze = () => succeeded(s, 'analyze', { fields: ['diagnostics'] });
+        const settle = async () => { await analyze(); revision = (await analyze()).revision; };
         // The reply to the last change alone, before any idle analyze.
         const reply = async () => { revision = (await s.analyze()).revision; };
         const ask = (file) => succeeded(s, 'query/missingImports', { uri: uri(path.join(p, file)), revision });
@@ -6077,6 +6079,35 @@ async function explicitGenericWidths(mode) {
 }
 tests.explicit_width = () => explicitGenericWidths('graph-v1');
 tests.explicit_width_v2 = () => explicitGenericWidths('graph-v2');
+// Checks many small programs in one service: each replaces the last and is typed in full (ABLA_ANALYSIS_INCREMENTAL_TYPING=0), and the
+// reply carries only the diagnostics, which are all these cases read. Returns the analysis of `texts` (by file name, also written to disk).
+async function programs(name, mode, files, run) {
+    const p = fixture(name, files);
+    const s = await start(p, { mode, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TYPING: '0' } });
+    const opened = new Map();
+    let revision;
+    try {
+        await run(p, async (texts) => {
+            const changed = Object.entries(texts).filter(([file, text]) => opened.get(file)?.text !== text);
+            assert.ok(changed.length > 0, 'the program is the last one again');
+            for (const [file, text] of changed) fs.writeFileSync(path.join(p, file), text);
+            for (const [file, text] of changed) {
+                const last = opened.get(file);
+                const version = (last?.version ?? 0) + 1;
+                await succeeded(s, last ? 'document/change' : 'document/open', { uri: uri(path.join(p, file)), version, text });
+                opened.set(file, { version, text });
+            }
+            const analyze = () => succeeded(s, 'analyze', { fields: ['diagnostics'] });
+            let snapshot = await analyze();
+            if (snapshot.deferred) snapshot = await analyze();
+            assert.ok(snapshot.complete && !snapshot.deferred);
+            assert.notEqual(snapshot.revision, revision, 'the answer is the last program\'s');
+            revision = snapshot.revision;
+            for (const file of Object.keys(files)) assert.ok(doc(snapshot, path.join(p, file)), 'no diagnostics of ' + file);
+            return snapshot;
+        });
+    } finally { await s.close(); }
+}
 // Named calls on a generic receiver must ignore an unrelated method even
 // when only the omitted parameter has a different name. A real overload
 // on Box still makes the shared label ambiguous.
@@ -6088,22 +6119,19 @@ async function genericMethodLabels(mode) {
     const bag = 'class Bag { fun get(n: u8, b: bool = true): int = int(n) }\n';
     const calls = ['255, true', 'n = 255', 'flag = true, n = 255', 'b = true, n = 255', 'n = u8(255)'];
     let count = 0;
-    for (const variant of ['solo', 'first', 'last', 'same', 'overload']) {
-        const second = variant === 'overload' ? '\n fun get(n: T, b: int = 0): T = n' : '';
-        const box = 'class Box<T> { fun get(n: T, flag: bool = true): T = n' + second + ' }\n';
-        const dep = (variant === 'first' ? bag : variant === 'same' ? bag.replace('b:', 'flag:') : '') +
-            box + (variant === 'last' ? bag : '') + 'fun make(): Box<u8> = Box<u8>()\n';
-        for (const [receiver, init] of receivers) for (const args of calls) {
-            const call = receiver + '.get(' + args + ')';
-            const main = 'import "dep.ab"\nfun main: int {\n    ' + init + '\n    int(' + call + ')\n}\n';
-            const p = fixture('method-labels-' + mode + '-' + count++, { 'dep.ab': dep, 'main.ab': main });
-            const file = path.join(p, 'main.ab');
-            const invalid = args.startsWith('b =') || (variant === 'overload' && args.startsWith('n ='));
-            const s = await start(p, { mode });
-            try {
-                let snapshot = await s.analyze();
-                if (snapshot.deferred) snapshot = await s.analyze();
-                assert.ok(snapshot.complete && !snapshot.deferred);
+    await programs('method-labels-' + mode, mode, { 'dep.ab': '', 'main.ab': 'import "dep.ab"\nfun main: int = 0\n' }, async (p, analyze) => {
+        const file = path.join(p, 'main.ab');
+        for (const variant of ['solo', 'first', 'last', 'same', 'overload']) {
+            const second = variant === 'overload' ? '\n fun get(n: T, b: int = 0): T = n' : '';
+            const box = 'class Box<T> { fun get(n: T, flag: bool = true): T = n' + second + ' }\n';
+            const dep = (variant === 'first' ? bag : variant === 'same' ? bag.replace('b:', 'flag:') : '') +
+                box + (variant === 'last' ? bag : '') + 'fun make(): Box<u8> = Box<u8>()\n';
+            for (const [receiver, init] of receivers) for (const args of calls) {
+                const call = receiver + '.get(' + args + ')';
+                const main = 'import "dep.ab"\nfun main: int {\n    ' + init + '\n    int(' + call + ')\n}\n';
+                count++;
+                const invalid = args.startsWith('b =') || (variant === 'overload' && args.startsWith('n ='));
+                const snapshot = await analyze({ 'dep.ab': dep, 'main.ab': main });
                 const diagnostics = snapshot.documents.flatMap(d => d.diagnostics);
                 const context = dep + main;
                 if (invalid) {
@@ -6116,9 +6144,9 @@ async function genericMethodLabels(mode) {
                     assert.equal(cli.status, invalid ? 1 : 0, context + cli.stderr);
                     for (const d of diagnostics) assert.ok(cli.stderr.includes(d.message), context + cli.stderr);
                 }
-            } finally { await s.close(); }
+            }
         }
-    }
+    });
     assert.equal(count, 100);
 }
 tests.generic_method_labels = () => genericMethodLabels('graph-v1');
@@ -6147,7 +6175,7 @@ async function overloadLabels(mode) {
             for (const methods of [[flag, b], [b, flag]]) for (const [args, expected] of calls) {
                 const text = `class ${owner} {\n ${methods.join('\n ')}\n}\nfun main: int = ${instance}().get(${args})\n`;
                 await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(main), version: ++version, text });
-                const snapshot = await s.analyze();
+                const snapshot = await succeeded(s, 'analyze', { fields: ['diagnostics'] });
                 assert.ok(snapshot.complete && !snapshot.deferred);
                 const diagnostics = doc(snapshot, main).diagnostics;
                 if (expected === undefined) assert.equal(diagnostics[0]?.code, 'E_NAMED_ARGUMENT_TARGET', text);
@@ -6204,15 +6232,11 @@ fun make(): ${type} = ${type}()
 
 async function ownerParameterLabels(mode) {
     let count = 0;
-    for (const [text, error] of ownerParameterCases()) {
-        const p = fixture('owner-parameter-' + mode + '-' + count++, { 'main.ab': text });
+    await programs('owner-parameter-' + mode, mode, { 'main.ab': 'fun main: int = 0\n' }, async (p, analyze) => {
         const file = path.join(p, 'main.ab');
-        const s = await start(p, { mode });
-        try {
-            let snapshot = await s.analyze();
-            if (snapshot.deferred) snapshot = await s.analyze();
-            assert.ok(snapshot.complete && !snapshot.deferred);
-            const diagnostics = doc(snapshot, file).diagnostics;
+        for (const [text, error] of ownerParameterCases()) {
+            count++;
+            const diagnostics = doc(await analyze({ 'main.ab': text }), file).diagnostics;
             if (error) assert.ok(diagnostics[0]?.message.includes(error), text + JSON.stringify(diagnostics));
             else assert.deepEqual(diagnostics, [], text);
             if (mode === 'graph-v1') {
@@ -6220,8 +6244,8 @@ async function ownerParameterLabels(mode) {
                 assert.equal(cli.status, error ? 1 : 0, text + cli.stderr);
                 if (error) assert.ok(cli.stderr.includes(diagnostics[0].message), text + cli.stderr);
             }
-        } finally { await s.close(); }
-    }
+        }
+    });
     assert.equal(count, 229);
 }
 tests.owner_parameter_labels = () => ownerParameterLabels('graph-v1');
@@ -6295,7 +6319,7 @@ async function receiverFloats(mode) {
     try {
         for (const [text, expected, error] of receiverFloatCases()) {
             await succeeded(s, version ? 'document/change' : 'document/open', { uri: uri(main), version: ++version, text });
-            const snapshot = await s.analyze();
+            const snapshot = await succeeded(s, 'analyze', { fields: ['diagnostics'] });
             assert.ok(snapshot.complete && !snapshot.deferred);
             const errors = doc(snapshot, main).diagnostics;
             if (expected === 1) assert.match(errors[0]?.message ?? '', error ?? /E_NAMED_ARGUMENT_TARGET|:f32:f64/, text);
