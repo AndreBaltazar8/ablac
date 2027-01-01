@@ -258,8 +258,9 @@ x25519_read() { # object, architecture (default x86_64)
     local leaks_wide=()
     if [[ $arch == x86_64 || $arch == aarch64 ]]; then
         specs+=(ct_x25519w_swap:0,@1,@2 ct_x25519w_mul:@0,@1,@2 ct_x25519w_square:@0,@1 ct_x25519w_mul_constant:@0,@1
-            ct_x25519w_ladder:@0 ct_x25519w_invert:@0,@1,@2 ct_x25519w_pack:@0,@1,@2 ct_x25519w_unpack:@0,@1)
-        leaks_wide=(ct_x25519w_leak_branch:@0,@1 ct_x25519w_leak_index:@0,@1)
+            ct_x25519w_ladder:@0 ct_x25519w_invert:@0,@1,@2 ct_x25519w_pack:@0,@1,@2 ct_x25519w_unpack:@0,@1
+            ct_x25519w_base_double:@0,@1 ct_x25519w_base_add:@0,@1,@2 ct_x25519w_base_lookup:@0,@1,2 ct_x25519w_compute_base:@0)
+        leaks_wide=(ct_x25519w_leak_branch:@0,@1 ct_x25519w_leak_index:@0,@1 ct_x25519w_leak_lookup:@0)
     fi
     $check --follow-calls "$arch" "$object" "${specs[@]}" > "$out/$arch-x25519.log" 2>&1 || {
         cat "$out/$arch-x25519.log" >&2; echo "ct: a secret reached a branch or an address in X25519" >&2; exit 1

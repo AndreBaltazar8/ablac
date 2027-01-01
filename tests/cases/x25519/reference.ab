@@ -1,7 +1,8 @@
 // The two X25519 ladders of abla/crypto/x25519, on ten limbs and (on x86-64 and AArch64) on five limbs of 51 bits, against the thirty-two-limb one they replaced (the reference below is that ladder, kept as it was,
 // over the field operations abla/crypto/x25519 still has for abla/crypto/ed25519): 20,000 random scalars and points (a fixed seed), the
 // edge points (zero, one, p - 1, p, p + 1, 2^255 - 1 with and without bit 255, the small-order points) with random scalars, the
-// all-ones and all-zero scalars, and each result against the other's; and the operations of the five-limb field one by one, on the largest limbs they may get. Prints "x25519 reference ok".
+// all-ones and all-zero scalars, and each result against the other's; public keys from the table of the base point's
+// multiples against the ladder on the point 9 (random scalars, every bit alone and missing, every digit, the clamp's edges); and the operations of the five-limb field one by one, on the largest limbs they may get. Prints "x25519 reference ok".
 import "abla/io"
 import "abla/crypto"
 import "abla/crypto/alloc"
@@ -293,6 +294,71 @@ fun check(name: string, scalar: string, point: string): void {
 
 fun hex(text: string): string = hexDecode(text)
 
+val nine = "\x09" + "\x00".repeat(31)
+
+// A public key through the table of the base point's multiples (x25519ComputeBase), whatever x25519PublicKey picks on this target.
+trusted fun fromTable(scalar: string): string {
+    val work = cryptoAllocate(x25519WorkSize())
+    val table = cryptoAllocate(X25519_BASE_TABLE.size)
+    for (i in 0 until x25519WorkSize()) ablaUnsafeStoreU8(x25519Pointer(work + i), 255)
+    ablaUnsafeCopyMemory(work, ablaUnsafeStringAddress(scalar), 32)
+    ablaUnsafeCopyMemory(table, ablaUnsafeStringAddress(X25519_BASE_TABLE), X25519_BASE_TABLE.size)
+    x25519ComputeBase(work, table)
+    val bytes = cryptoBytesAt(work + 1040, 32)
+    ablaUnsafeFree(x25519Pointer(work))
+    ablaUnsafeFree(x25519Pointer(table))
+    bytes
+}
+
+// The public key of `scalar` by the table, by the public function and by the ladder on the point 9 (five limbs, or the oldest one).
+fun checkPublic(name: string, scalar: string, oldest: bool): void {
+    val want = if (oldest) reference(scalar, nine) else compute(true, scalar, nine)
+    val got = fromTable(scalar)
+    val public = x25519PublicKey(scalar)
+    if (got != want || public.bytes != want || !public.ok) {
+        failures = failures + 1
+        if (failures < 20) println("FAIL public key, $name: scalar ${hexEncode(scalar)}: table ${hexEncode(got)}, x25519PublicKey ${hexEncode(public.bytes)}, want ${hexEncode(want)}")
+    }
+    return
+}
+
+fun publicKeys(rounds: int): void {
+    for (round in 0 until rounds) checkPublic("random $round", random32(), round % 20 == 0)
+    // One bit at a time (the clamped ones too, which change nothing), alone and missing from all ones: every row, half and column of the table's digits.
+    for (bit in 0 until 256) {
+        val alone: array<int> = []
+        val missing: array<int> = []
+        for (i in 0 until 32) {
+            val byte = if (i == bit / 8) 1 << (bit % 8) else 0
+            alone.append(byte)
+            missing.append(255 - byte)
+        }
+        checkPublic("bit $bit", cryptoByteString(alone), true)
+        checkPublic("all but bit $bit", cryptoByteString(missing), false)
+    }
+    // The same digit in every column, each of the sixteen in each half: the same entry added to its own multiples. And around the clamp's edges.
+    for (low in 0 until 16) {
+        for (high in 0 until 16) {
+            val bytes: array<int> = []
+            for (row in 0 until 4) {
+                for (i in 0 until 8) bytes.append(if (((if (i < 4) low else high) >> row & 1) == 1) 255 else 0)
+            }
+            checkPublic("digits $low and $high", cryptoByteString(bytes), false)
+        }
+    }
+    for (first in [0, 1, 7, 8, 248, 249, 255]) {
+        for (last in [0, 1, 63, 64, 65, 127, 128, 192, 255]) {
+            for (middle in [0, 255]) {
+                val bytes: array<int> = [first]
+                for (i in 1 until 31) bytes.append(middle)
+                bytes.append(last)
+                checkPublic("clamp $first $middle $last", cryptoByteString(bytes), true)
+            }
+        }
+    }
+    return
+}
+
 fun main: int {
     squaring()
     if (ablaU128NativeMul()) wideField()
@@ -300,6 +366,7 @@ fun main: int {
     // tools/test-x25519.sh); 20,000 without it.
     val randomRounds = if (processArgumentCount() > 0) processArgument(0).parseInt() ?? 20000 else 20000
     for (round in 0 until randomRounds) check("random $round", random32(), random32())
+    if (ablaU128NativeMul()) publicKeys(randomRounds)
     val edges = [
         "0000000000000000000000000000000000000000000000000000000000000000",
         "0100000000000000000000000000000000000000000000000000000000000000",

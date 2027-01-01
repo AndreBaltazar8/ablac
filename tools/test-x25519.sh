@@ -11,6 +11,11 @@ out=build/x25519
 rounds=${X25519_ROUNDS:-60}
 rm -rf "$out"
 mkdir -p "$out"
+# The table a public key is made with is what its definition gives (plain integers, no code of the library).
+if command -v node > /dev/null; then node tools/x25519/base-table.mjs --check; else echo 'x25519: no node; the table is checked through the keys only'; fi
+# The reference test reads the table, which is private to the file.
+cp -r stdlib "$out/stdlib-open"
+sed -i 's/^private val X25519_BASE_TABLE/val X25519_BASE_TABLE/' "$out/stdlib-open/abla/crypto/x25519/core.ab"
 random_hex() { head -c "$1" /dev/urandom | od -An -vtx1 | tr -d ' \n'; }
 for mode in release fast; do
     flags=(--no-cache)
@@ -21,7 +26,7 @@ for mode in release fast; do
     result=$(ABLA_MAX_SECONDS=3000 "$root/tools/run-limited.sh" "$out/main.$mode" "${extra[@]}") || { echo "x25519 ($mode): $result" >&2; exit 1; }
     [[ $result == 'x25519 ok' ]] || { echo "x25519 ($mode): $result" >&2; exit 1; }
     # Both fields, ten limbs and five, against the thirty-two-limb ladder they replaced (20,000 random inputs and the edge points).
-    "$compiler" build tests/cases/x25519/reference.ab -o "$out/reference.$mode" "${flags[@]}" --stdlib-internals
+    ABLA_STDLIB="$root/$out/stdlib-open" "$compiler" build tests/cases/x25519/reference.ab -o "$out/reference.$mode" "${flags[@]}" --stdlib-internals
     # The release run takes all 20,000 random inputs; the --fast one (about twelve times slower per input) 2,000, plus the edge and special inputs: the same code, another code generator.
     reference_arguments=()
     [[ $mode == fast ]] && reference_arguments=(2000)
