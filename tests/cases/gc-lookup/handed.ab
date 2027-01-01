@@ -3,6 +3,7 @@
 // The blocks of a round have to come from batches, or this tests nothing. Run by tools/test-gc-lookup.sh.
 import "abla/io"
 import "abla/memory"
+import "abla/runtime/memory"
 import "abla/runtime/scalar"
 import "abla/runtime/self"
 import "abla/unsafe/memory"
@@ -101,16 +102,32 @@ private trusted fun work(me: int): int {
     bad
 }
 
-// What lives once another collection finds nothing more.
-private fun settled(): int {
-    memoryCollect()
-    var bytes = memoryLiveBytes()
-    for (round in 0 until 8) {
+// Collects once for certain. When a thread does not park in time the runtime gives the stop up, and for 200 ms afterwards memoryCollect()
+// returns without having done anything.
+private trusted fun collect(): void {
+    // With an empty heap there is no collection to count.
+    val block = ablaUnsafeAllocate(16)
+    val before = memoryHeapStat(14)
+    for (round in 0 until 5000) {
         memoryCollect()
+        if (memoryHeapStat(14) != before) break
+        usleep(i32(2000))
+    }
+    ablaUnsafeFree(block)
+}
+
+// What lives once another collection finds nothing more. A first memoryCollect() that left over 1 MB more is said on standard error.
+private trusted fun settled(): int {
+    memoryCollect()
+    val first = memoryLiveBytes()
+    var bytes = -1
+    for (round in 0 until 8) {
+        collect()
         val next = memoryLiveBytes()
-        if (next == bytes) return bytes
+        if (next == bytes) break
         bytes = next
     }
+    if (first - bytes > 1000000) eprintln("handed: $first bytes live after the first collection, $bytes settled, stops given up ${memoryHeapStat(8)}")
     bytes
 }
 
