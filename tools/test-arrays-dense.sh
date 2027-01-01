@@ -181,7 +181,7 @@ for profile in release fast o1; do
     done
     "$compiler" build "$project_root/tests/cases/modules/scalar-array-set-trap.ab" \
         --no-cache -o "$output_directory/trap-$profile" "${flags[@]}"
-    for kind in i64 bool f64 f32 read-f64; do
+    for kind in i64 u8 bool f64 f32 read-f64; do
         for bound in upper negative; do
             arguments=("$kind")
             index=2
@@ -207,8 +207,12 @@ done
 "$compiler" --emit-llvm "$project_root/tests/cases/modules/scalar-array-setters.ab" \
     > "$output_directory/scalars.ll"
 cat > "$output_directory/scalars.awk" <<'AWK'
-# Scalar array setters must lower to the word store with at most one value slot.
-BEGIN { want["scalarI64Store"]; want["scalarBoolStore"]; want["scalarF64Store"]; want["scalarF32Store"] }
+# Direct scalar stores need at most one value slot. A compound store also evaluates a read and addition.
+BEGIN {
+    split("I64 Bool F64 F32 I8 U8 Char I16 U16 I32 U32 U64", kinds)
+    for (i in kinds) want["scalar" kinds[i] "Store"]
+    want["scalarCompound"]
+}
 NR == FNR {
     if (match($0, /^attributes #[0-9]+ = /)) {
         id = substr($0, 13, RLENGTH - 15)
@@ -234,7 +238,7 @@ inside {
         if ((name in want) && !(name in seen)) {
             if (!hasword) { print name ": no word store"; bad = 1 }
             if (hasgeneric) { print name ": generic store call"; bad = 1 }
-            if (slots > 1) { print name ": " slots " value slots"; bad = 1 }
+            if (slots > (name == "scalarCompound" ? 3 : 1)) { print name ": " slots " value slots"; bad = 1 }
             seen[name] = 1
         }
     }
