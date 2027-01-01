@@ -4841,9 +4841,12 @@ async function interrupted(mode) {
     const stale = (reply) => reply.error?.code === 'stale_revision';
     // Stopped at each place in turn (every point, and a sample of the bodies), then asked again: what a service that is never stopped says.
     const a = await raw('stepped', { interruptAnalysis: true }, { ABLA_ANALYSIS_STOP_STEP: '3000', ...writes('stepped') });
-    // The service answers in a process of its own, a child of the one started here (ABLA_ANALYSIS_SCRATCH): that one starts nothing.
+    // The service answers in a process of its own, below the one started here (ABLA_ANALYSIS_SCRATCH) and the launcher's supervisors, if
+    // the compiler is started by build/ablac: that one starts nothing.
     const childrenOf = (pid) => fs.readdirSync(`/proc/${pid}/task`)
         .flatMap((task) => fs.readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8').split(' ').filter((child) => child !== ''));
+    const servicesBelow = (pid) => childrenOf(pid).flatMap((child) =>
+        fs.readFileSync(`/proc/${child}/cmdline`, 'utf8').startsWith('/proc/self/exe\0analyze\0') ? [child] : servicesBelow(child));
     const b = await raw('whole', {}, writes('whole'));
     let stops = 0;
     for (let value = 1; ; value++) {
@@ -4855,7 +4858,7 @@ async function interrupted(mode) {
         const whole = (await b.together(...edits, ['analyze', {}])).at(-1);
         if (value === 1) noErrors(whole.result);
         if (process.platform === 'linux') {
-            const services = childrenOf(a.process.pid);
+            const services = servicesBelow(a.process.pid);
             assert.equal(services.length, 1);
             assert.deepEqual(childrenOf(services[0]), [], 'a process runs after a stop');
         }
