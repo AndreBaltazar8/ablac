@@ -2,6 +2,7 @@ import "abla/io"
 import "abla/memory"
 import "abla/process/arguments"
 import "abla/runtime/scalar"
+import "abla/runtime/self"
 import "@HOST_PLATFORM@"
 
 class Node(val value: int, val next: Node?)
@@ -25,6 +26,39 @@ trusted fun checkHeaders(compact: bool): bool {
         slot = slot + 1
     }
     nodes >= 2
+}
+
+// The header in front of a fresh block: its layout, and its registry entry's width.
+trusted fun headerIs(payload: int, layout: int, width: int): bool {
+    val packed = ablaRuntimeLoadI64(payload - 8)
+    val entry = ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + (packed >>> 6) * 8)
+    (packed & 63) == layout && (entry & -16) == payload && __ablaRuntimeHostEntryWidth(entry) == width
+}
+
+// Small texts (1), array headers (4) and native blocks (10) share the instances' width up to 480 bytes; a native block
+// that becomes text keeps the header it has, and its free returns as many bytes as it took.
+trusted fun checkLayouts(compact: bool): bool {
+    val width = if (compact) 16 else 32
+    for (layout in [1, 4, 10]) {
+        for (size in [32, 480, 481, 4096]) {
+            val before = __ablaRuntimeHostLiveBytes
+            val payload = __ablaRuntimeAllocateLayout(size, layout)
+            // An array header is read by the collector: empty until it is freed.
+            for (at in 0 until size / 8) ablaRuntimeStoreI64(payload + at * 8, 0)
+            if (!headerIs(payload, layout, if (size <= 480) width else 32)) return false
+            __ablaRuntimeFree(payload)
+            if (__ablaRuntimeHostLiveBytes != before) return false
+        }
+    }
+    for (size in [32, 480, 481]) {
+        val before = __ablaRuntimeHostLiveBytes
+        val payload = __ablaRuntimeAllocateLayout(size, 10)
+        __ablaRuntimePlatformMemorySetLayout(payload, 1)
+        if (!headerIs(payload, 1, if (size <= 480) width else 32)) return false
+        __ablaRuntimeFree(payload)
+        if (__ablaRuntimeHostLiveBytes != before) return false
+    }
+    true
 }
 
 fun makeNodes(seed: int): Node {
@@ -52,6 +86,7 @@ fun main: int {
     val next = kept.next
     if (next == null || next.value != 42 || other != "separate legacy allocation 41") return 2
     if (!checkHeaders(compact)) return 3
+    if (!checkLayouts(compact)) return 4
     println("mixed tracked headers ok")
     0
 }
