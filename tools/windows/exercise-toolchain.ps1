@@ -175,6 +175,11 @@ fun main { println("${down(1)}") }
         $said = & $ablac run $case[0] 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -or -not $said.Contains($case[1])) { Fail "$label run $($case[0]) ended with $LASTEXITCODE and printed '$said'" }
     }
+    # A program under build/ starts where the current directory is not searched for programs (some tools set this).
+    $env:NoDefaultCurrentDirectoryInExePath = '1'
+    $said = Run $ablac @('run', '--built', 'hello.ab') "$label run --built hello.ab"
+    Remove-Item Env:NoDefaultCurrentDirectoryInExePath
+    if (-not $said.Contains('hello from abla on windows')) { Fail "$label run --built printed '$said'" }
     # The stack of a crash, named with what the package brings: no LLVM tool is on PATH here.
     Set-Content -Path crash.ab -Encoding ascii -Value @'
 import "abla/io"
