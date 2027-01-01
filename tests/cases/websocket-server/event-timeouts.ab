@@ -1,0 +1,120 @@
+// WebSocketEventServer: an upgrade request must be complete within handshakeTimeoutMilliseconds of the connection, however its bytes arrive; an open
+// connection gets pings and is closed after idleTimeoutMilliseconds without a byte from it, also while it is being closed; one that answers the pings
+// stays; 0 switches each off; and no connection is looked at before something can be due.
+import "abla/io"
+import "abla/net"
+import "abla/sys/linux/process"
+import "abla/websocket"
+import "abla/websocket/event"
+
+var failures = 0
+
+fun expect(condition: bool, what: string): void {
+    if (!condition) {
+        println("FAIL $what")
+        failures += 1
+    }
+    return
+}
+
+fun echo(path: string, parameter: string, message: string): WebSocketEventReply = webSocketEventReply(message, "text", message == "close")
+
+fun server(handshake: int, idle: int, ping: int): WebSocketEventServer = webSocketEventServer(
+    webSocketEventRouter().route("/", echo), ipv4Loopback(0), WebSocketEventOptions(20, 65536, 1048576, 2097152, 1000, handshake, idle, ping)
+)
+
+fun client(port: int, first: string): TcpConnection {
+    val connection = tcpConnectIpv4("127.0.0.1", port, 2000)
+    connection.setNonblocking()
+    if (first != "") connection.write(first)
+    connection
+}
+
+val UPGRADE = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+fun pings(bytes: string): int {
+    var count = 0
+    for (i in 0 until bytes.size - 1) if (bytes[i] == 137 && bytes[i + 1] == 0) count += 1
+    count
+}
+
+fun timeouts(): void {
+    val events = server(500, 900, 300)
+    val port = events.listener.localPort()
+    val silent = client(port, "")
+    val slow = client(port, "GET / HTTP/1.1\r\nHost: a\r\nX: ")
+    val refused = client(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    val quiet = client(port, UPGRADE)
+    val closing = client(port, UPGRADE + webSocketEncodeFrame("close", 1, true, "mask"))
+    val alive = client(port, UPGRADE)
+    val start = linuxMonotonicMilliseconds()
+    for (i in 0 until 10) events.step(5)
+    var next = start
+    var atHandshake = -1
+    var atIdle = -1
+    var answered = 0
+    var seen = 0
+    while (linuxMonotonicMilliseconds() - start < 2000) {
+        val now = linuxMonotonicMilliseconds() - start
+        if (linuxMonotonicMilliseconds() >= next) {
+            slow.writeResult("a")
+            next = next + 50
+        }
+        val count = pings(alive.readCompact(65536))
+        if (count > 0) alive.write(webSocketEncodeFrame("", 10, true, "mask"))
+        answered += count
+        seen += pings(quiet.readCompact(65536))
+        if (atHandshake < 0 && now > 750) atHandshake = events.activeConnections()
+        if (atIdle < 0 && now > 1300) atIdle = events.activeConnections()
+        events.step(20)
+    }
+    // (the one being closed was closed as soon as its closing frame was out, and so was the refused one)
+    expect(atHandshake == 2, "$atHandshake connections are open after the handshake timeout, not the 2 that sent a whole request")
+    expect(atIdle == 1, "$atIdle connections are open after the idle timeout, not the 1 that answers pings")
+    expect(events.activeConnections() == 1, "the connection that answers pings was closed")
+    expect(seen == 2, "the quiet client got $seen pings, not 2")
+    expect(answered >= 4 && answered <= 7, "the client that answers got $answered pings in 2 s")
+    alive.write(webSocketEncodeFrame("hello", 1, true, "mask"))
+    for (i in 0 until 10) events.step(5)
+    expect(alive.readCompact(65536).contains("hello"), "the connection that answers pings gets no answer")
+    return
+}
+
+fun off(): void {
+    val events = server(0, 0, 0)
+    val port = events.listener.localPort()
+    val silent = client(port, "")
+    val quiet = client(port, UPGRADE)
+    val start = linuxMonotonicMilliseconds()
+    while (linuxMonotonicMilliseconds() - start < 400) events.step(20)
+    quiet.readCompact(65536)
+    while (linuxMonotonicMilliseconds() - start < 800) events.step(20)
+    expect(events.activeConnections() == 2, "${events.activeConnections()} of 2 connections are open with the timeouts off")
+    expect(quiet.readCompact(65536) == "", "a ping was sent with pings off")
+    return
+}
+
+// The server waits for the time something is due, and not in between.
+fun waits(): void {
+    val events = server(600, 0, 0)
+    val silent = client(events.listener.localPort(), "")
+    val start = linuxMonotonicMilliseconds()
+    while (events.activeConnections() == 0) events.step(20)
+    var passes = 0
+    while (events.activeConnections() > 0 && linuxMonotonicMilliseconds() - start < 5000) {
+        events.step(5000)
+        passes += 1
+    }
+    val took = linuxMonotonicMilliseconds() - start
+    expect(took >= 590 && took < 1500 && passes <= 3, "a silent connection was closed after $took ms and $passes passes, not 600 ms and one or two")
+    return
+}
+
+fun main: int {
+    timeouts()
+    off()
+    waits()
+    if (failures > 0) return 1
+    println("websocket event timeouts ok")
+    0
+}

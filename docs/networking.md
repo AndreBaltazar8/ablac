@@ -1468,6 +1468,12 @@ prevents keep-alive reuse, flushes queued responses up to a configured drain
 deadline, and force-closes stalled peers. The WebSocket event server performs
 the equivalent bounded close-frame drain.
 
+The WebSocket event server (`webSocketEventServer`) closes a connection whose upgrade request is not complete
+`handshakeTimeoutMilliseconds` (10 s) after it was accepted, however its bytes arrive. It pings an open connection that has sent
+nothing for `pingIntervalMilliseconds` (15 s) and closes it after `idleTimeoutMilliseconds` (45 s) without a byte from it. Browsers and
+WebSocket libraries answer pings by themselves; a client written by hand must. These are the last options of
+`WebSocketEventOptions`, with the names, defaults and meaning of `WebSocketServerOptions`; 0 switches one off.
+
 Choose it when connections should persist. `serveHttp`, `serveHttpOnce` and
 `serveHttpOnListener` are blocking and serial: they answer one request per
 connection and always send `Connection: close`, because a persistent

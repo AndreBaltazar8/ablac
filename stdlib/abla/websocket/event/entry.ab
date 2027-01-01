@@ -31,14 +31,23 @@ class WebSocketEventRoute(
 /// Stores ordered path routes for event-driven WebSocket connections.
 class WebSocketEventRouter(val routes: array<WebSocketEventRoute>)
 
-/// Configures connection, buffer and shutdown limits for an event server.
+/// Configures the limits and timeouts of an event server. The timeouts are those of WebSocketServerOptions; 0 switches one off.
 class WebSocketEventOptions(
     val maximumConnections: int,
     val maximumHeaderBytes: int,
     val maximumMessageBytes: int,
     val maximumPendingBytes: int,
-    val drainTimeoutMilliseconds: int
+    val drainTimeoutMilliseconds: int,
+    // The upgrade request must be complete this long after the connection was accepted, however its bytes arrive.
+    val handshakeTimeoutMilliseconds: int = 10000,
+    // An open connection that sends nothing for this long, not even the answer to a ping, is closed.
+    val idleTimeoutMilliseconds: int = 45000,
+    // An open connection that has sent nothing for this long gets a ping, and another after each further interval.
+    val pingIntervalMilliseconds: int = 15000
 )
+
+// A time later than any timeout.
+private val WEB_SOCKET_EVENT_NEVER = 9223372036854775807
 
 /// Owns the listening socket, poller and state of each connected client.
 resource class WebSocketEventServer(
@@ -61,7 +70,14 @@ resource class WebSocketEventServer(
     var stopped: bool,
     // Why the listener is not watched: -1 until a connection closes (the server is full), a time when to try again (accept found no
     // descriptor or memory), 0 when it is watched.
-    var acceptRetryAt: int = 0
+    var acceptRetryAt: int = 0,
+    // When each connection was accepted, last sent something, and was last sent a ping.
+    val accepted: array<int> = [],
+    val lastReceived: array<int> = [],
+    val lastPinged: array<int> = [],
+    // No timeout or ping is due before this time: until then no connection is looked at. It can be early (a connection sent something
+    // since), never late.
+    var timersNext: int = WEB_SOCKET_EVENT_NEVER
 ) {
     /// Closes all active client sockets, the poller and the listener.
     fun drop(): void {
@@ -176,6 +192,9 @@ trusted fun WebSocketEventServer.allocateSlot(descriptor: int): int {
         this.fragmentedOpcodes.append(0)
         this.fragmentedPayloads.append("")
         this.closing.append(false)
+        this.accepted.append(0)
+        this.lastReceived.append(0)
+        this.lastPinged.append(0)
     } else {
         this.descriptors[slot] = descriptor
         this.inputs[slot] = ""
@@ -188,7 +207,49 @@ trusted fun WebSocketEventServer.allocateSlot(descriptor: int): int {
         this.fragmentedPayloads[slot] = ""
         this.closing[slot] = false
     }
+    val now = linuxMonotonicMilliseconds()
+    this.accepted[slot] = now
+    this.lastReceived[slot] = now
+    this.lastPinged[slot] = now
+    this.noteTimers(slot)
     slot
+}
+
+// When the first timeout or ping of a connection is due.
+private fun WebSocketEventServer.slotTimers(slot: int): int {
+    if (this.descriptors[slot] < 0) return WEB_SOCKET_EVENT_NEVER
+    if (!this.upgraded[slot]) return if (this.options.handshakeTimeoutMilliseconds > 0)
+        this.accepted[slot] + this.options.handshakeTimeoutMilliseconds else WEB_SOCKET_EVENT_NEVER
+    var next = WEB_SOCKET_EVENT_NEVER
+    if (this.options.idleTimeoutMilliseconds > 0) next = this.lastReceived[slot] + this.options.idleTimeoutMilliseconds
+    if (this.options.pingIntervalMilliseconds > 0 && !this.closing[slot]) {
+        val last = if (this.lastPinged[slot] > this.lastReceived[slot]) this.lastPinged[slot] else this.lastReceived[slot]
+        if (last + this.options.pingIntervalMilliseconds < next) next = last + this.options.pingIntervalMilliseconds
+    }
+    next
+}
+
+private fun WebSocketEventServer.noteTimers(slot: int): void {
+    val at = this.slotTimers(slot)
+    if (at < this.timersNext) this.timersNext = at
+    return
+}
+
+// Closes the connections whose time ran out, sends the pings that are due and sets timersNext.
+private fun WebSocketEventServer.timers(now: int): void {
+    this.timersNext = WEB_SOCKET_EVENT_NEVER
+    for (slot in 0 until this.descriptors.size) {
+        if (this.slotTimers(slot) <= now) {
+            val idle = this.options.idleTimeoutMilliseconds
+            if (!this.upgraded[slot] || (idle > 0 && now - this.lastReceived[slot] >= idle)) this.closeSlot(slot)
+            else {
+                this.lastPinged[slot] = now
+                this.queue(slot, webSocketEncodeFrame("", 9))
+            }
+        }
+        this.noteTimers(slot)
+    }
+    return
 }
 
 /// Unwatches and closes an active slot, ignoring slots outside the table.
@@ -243,6 +304,7 @@ fun WebSocketEventServer.processHandshake(slot: int): void {
             this.paths[slot] = request.path
             this.routeIndexes[slot] = route
             this.upgraded[slot] = true
+            this.noteTimers(slot)
             this.queue(slot, webSocketUpgradeResponse(request).render())
             this.processFrames(slot)
         }
@@ -391,6 +453,8 @@ fun WebSocketEventServer.readReady(slot: int): void {
         val incoming = connection.readResult(65536)
         connection.release()
         if (incoming.hasData()) {
+            // (what comes after the closing frame does not keep the connection)
+            if (!this.closing[slot]) this.lastReceived[slot] = linuxMonotonicMilliseconds()
             this.inputs[slot] = "${this.inputs[slot]}${incoming.bytes}"
             if (this.inputs[slot].size >
                 this.options.maximumMessageBytes +
@@ -457,6 +521,10 @@ fun WebSocketEventServer.step(timeoutMilliseconds: int = 1000): int {
         val left = retry - linuxMonotonicMilliseconds()
         if (left < timeout) timeout = if (left > 0) left else 0
     }
+    if (this.timersNext != WEB_SOCKET_EVENT_NEVER && timeout > 0 && timeout <= 600000) {
+        val left = this.timersNext - linuxMonotonicMilliseconds()
+        if (left < timeout) timeout = if (left > 0) left else 0
+    }
     val events = this.poller.wait(maximum, timeout)
     if (retry > 0 && linuxMonotonicMilliseconds() >= retry) this.resumeAccept()
     var handled = 0
@@ -480,6 +548,11 @@ fun WebSocketEventServer.step(timeoutMilliseconds: int = 1000): int {
         }
         handled = handled + 1
         index = index + 1
+    }
+    // After the events: what clients sent while a handler kept the server busy counts first.
+    if (this.timersNext != WEB_SOCKET_EVENT_NEVER) {
+        val now = linuxMonotonicMilliseconds()
+        if (now >= this.timersNext) this.timers(now)
     }
     handled
 }
