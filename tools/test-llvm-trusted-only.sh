@@ -10,6 +10,7 @@
 #     that is not trusted reads none of them, nor changes holds through a read (tests/cases/trusted-only/llvm-fields.ab,
 #     a session from a trusted function); status stays readable;
 #   - accepted: the same session calls in a trusted function (tests/cases/trusted-only/llvm-trusted.ab) build and run.
+#   - the LLVM calls that run functions of the program are told from the others (tools/llvm-call-review.tsv).
 # A dependency's use needs the root's trusted.native line: tools/test-package-trusted-grants.sh (case orc).
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -31,6 +32,33 @@ for module in stdlib/abla/llvm/orc/entry.ab stdlib/abla/llvm/aot/entry.ab; do
     marked=$((marked + $(grep -c '^@__abla_trusted_only("error' "$module")))
 done
 [[ $marked -ge 30 ]] || fail "only $marked marked declarations"
+
+# Every LLVM binding is a call known to run functions of the program (the compiler keeps what it holds rooted across it) or one reviewed
+# to run none. A row that fits no binding, and a name in both, fail too.
+grep -rhoE 'extern:"c" fun LLVM[A-Za-z0-9]+' src stdlib --include='*.ab' | sed 's/.* //' | LC_ALL=C sort -u > "$out/bindings"
+sed -n '/^private fun bootstrapLlvmIsCallbackCall/,/^$/p' src/backend/llvm/analysis.ab | grep -oE '"LLVM[A-Za-z0-9]+"' | tr -d '"' > "$out/callbacks"
+[[ $(wc -l < "$out/bindings") -ge 300 && -s $out/callbacks ]] || fail "the LLVM bindings or the list of calls that call back were not found"
+unreviewed=$(awk -F '\t' '
+    FILENAME == ARGV[1] { back[$1] = 1; next }
+    FILENAME == ARGV[2] {
+        if ($0 ~ /^#/ || $0 == "") next
+        if ($2 == "") print "no reason: " $1
+        if ($1 in back) print "in both lists: " $1
+        if (sub(/[*]$/, "", $1)) prefix[$1] = 1; else exact[$1] = 1
+        next
+    }
+    {
+        if ($1 in back) { next }
+        if ($1 in exact) { used[$1] = 1; next }
+        found = 0
+        for (start in prefix) if (index($1, start) == 1) { used[start "*"] = 1; found = 1 }
+        if (!found) print "not reviewed: " $1
+    }
+    END {
+        for (name in exact) if (!(name in used)) print "no such binding: " name
+        for (start in prefix) if (!((start "*") in used)) print "no such binding: " start "*"
+    }' "$out/callbacks" tools/llvm-call-review.tsv "$out/bindings")
+[[ -z $unreviewed ]] || fail "LLVM calls (src/backend/llvm/analysis.ab, tools/llvm-call-review.tsv): $(head -5 <<< "$unreviewed")"
 
 build() {
     status=0
