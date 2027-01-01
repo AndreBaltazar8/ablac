@@ -4010,6 +4010,32 @@ fun bootstrapLlvmStoreNativeResult(
     }
 }
 
+// The C library's functions that only the runtime's thread guard calls (stdlib/abla/runtime/platform/host_os.ab). 0: another function;
+// 1: a weak reference, called when the program is linked with a library that has it; 2: not on this target, no call.
+private fun bootstrapLlvmThreadCleanupNative(backend: BootstrapLlvmBackend, symbol: string): int {
+    if (symbol == "pthread_self") return if (backend.macOS) 0 else 2
+    if (symbol != "_pthread_cleanup_push" && symbol != "_pthread_cleanup_pop") return 0
+    if (bootstrapTextContains(backend.targetTriple, "linux") && !bootstrapTextContains(backend.targetTriple, "android")) 1 else 2
+}
+
+// The function to call for a weak reference: `provided`, or one that does nothing where the library lacks it.
+private fun bootstrapLlvmWeakNative(backend: BootstrapLlvmBackend, provided: i64*, symbol: string, type: i64*): i64* {
+    LLVMSetLinkage(provided, llvmExternalWeakLinkage())
+    val name = "abla.without.$symbol"
+    var none = LLVMGetNamedFunction(backend.module, name)
+    if (pointerIsNull(none)) {
+        val resume = LLVMGetInsertBlock(backend.builder)
+        none = LLVMAddFunction(backend.module, name, type)
+        LLVMSetLinkage(none, llvmPrivateLinkage())
+        LLVMPositionBuilderAtEnd(backend.builder, LLVMAppendBasicBlockInContext(backend.context, none, "entry"))
+        LLVMBuildRetVoid(backend.builder)
+        LLVMPositionBuilderAtEnd(backend.builder, resume)
+    }
+    LLVMBuildSelect(backend.builder, LLVMBuildICmp(
+        backend.builder, llvmIntEqual(), provided, LLVMConstNull(backend.pointerType), "absent"
+    ), none, provided, "function")
+}
+
 fun bootstrapLlvmEmitNativeCall(
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
@@ -4058,6 +4084,7 @@ fun bootstrapLlvmEmitNativeCall(
         // x86-64 Linux and an aarch64 Android or Linux library, release or debug (--fast): the system call, not libc's.
         val compact = runtime && bootstrapLlvmRuntimeKernelIo(instruction.text) &&
             (bootstrapLlvmStackGuardKernel(backend) || bootstrapLlvmAarch64OwnLibrary(backend))
+        val cleanup = if (runtime) bootstrapLlvmThreadCleanupNative(backend, instruction.text) else 0
         // Only the call itself: the arguments' C-string copies are allocated before the thread counts as stopped.
         var held = 0
         for (index in 0 until arguments.size) {
@@ -4070,6 +4097,8 @@ fun bootstrapLlvmEmitNativeCall(
             result = bootstrapLlvmLinuxX64Syscall(
                 backend, if (instruction.text == "write") 1 else 231, arguments
             )
+        } else if (cleanup == 2) {
+            if (resultType != "void") result = LLVMConstNull(backend.type(nativeResultType))
         } else {
             val native = bootstrapLlvmDeclare(
                 backend, instruction.text, backend.type(nativeResultType),
@@ -4094,9 +4123,10 @@ fun bootstrapLlvmEmitNativeCall(
             }
             // The first use declares the symbol. This call can have a different
             // prototype (e.g. the runtime also declares write).
+            val calledType = bootstrapLlvmFunctionType(backend, backend.type(nativeResultType), parameterTypes)
             result = bootstrapLlvmCallTyped(
-                backend, bootstrapLlvmFunctionType(backend, backend.type(nativeResultType), parameterTypes),
-                native, arguments, if (resultType == "void") "" else "native.result"
+                backend, calledType,
+                if (cleanup == 1) bootstrapLlvmWeakNative(backend, native, instruction.text, calledType) else native, arguments, if (resultType == "void") "" else "native.result"
             )
         }
         bootstrapLlvmNativeCallEnd(backend, instruction, entered)

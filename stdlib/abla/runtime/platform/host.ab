@@ -1904,6 +1904,47 @@ trusted fun __ablaRuntimePlatformThreadUnregister(): void {
     return
 }
 
+// C may end a thread of the program in a call (pthread_exit, or pthread_cancel where the thread can be cancelled). Its frames hold roots,
+// and its stack goes away or is written over while the record still says "in native code", so a collector could claim the thread and walk
+// them. The C library therefore calls __ablaRuntimeHostThreadEnded first, on that stack, below the frames and with them whole. It is
+// registered once, for the length of the thread, and costs a C call nothing. Without a C library nothing ends a thread this way.
+/// Has the thread leave the collector's registry if C ends it; `buffer` is 32 bytes of the thread entry's own frame.
+trusted fun __ablaRuntimePlatformThreadGuard(buffer: int): void {
+    __ablaRuntimeOsThreadEndCall(buffer, nativeFunctionAddress(__ablaRuntimeHostThreadEnded))
+    return
+}
+
+/// The thread's function has returned: takes the guard back.
+trusted fun __ablaRuntimePlatformThreadUnguard(buffer: int): void {
+    __ablaRuntimeOsThreadEndForget(buffer)
+    return
+}
+
+// On the ending thread. First it waits for a stop that claimed it (as on the way back from C): that collector may be reading its frames.
+// Then it is a running thread, which no collector walks, until its record is gone. What its frames hold is let go; only the permanent
+// frames, of globals that an export initialized on it, stay roots, as at any other end.
+trusted fun __ablaRuntimeHostThreadEnded(buffer: int): void {
+    val record = __ablaRuntimeHostStwRecord()
+    if (record == 0) return
+    __ablaRuntimePlatformNativeLeave()
+    var frame = ablaRuntimeLoadI64(__ablaRuntimeHostRootFrameAddress())
+    var kept = 0
+    while (frame != 0) {
+        val next = ablaRuntimeLoadI64(frame)
+        if (ablaRuntimeLoadI64(frame + 16) >>> 31 == 1) {
+            ablaRuntimeStoreI64(frame, kept)
+            kept = frame
+        }
+        frame = next
+    }
+    __ablaRuntimeHostRootFrameStore(kept)
+    // Every registration but the thread's own is an export it was in.
+    ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostExportInsideAddress(), 1 - ablaRuntimeLoadI64(record + 32))
+    ablaRuntimeStoreI64(record + 32, 1)
+    __ablaRuntimePlatformThreadUnregister()
+    return
+}
+
 // The calling thread waits for the stop `token` to end, parked.
 private trusted fun __ablaRuntimeHostStwPark(token: int, record: int): void {
     val stw = __ablaRuntimeHostStwAddress()
@@ -2267,7 +2308,8 @@ trusted fun __ablaRuntimeHostStwStop(): int {
                 val state = ablaRuntimeAtomicLoadI64(other + 24)
                 if (state == token) ran = true
                 var isParked = state == token || state == -2 - token
-                // A thread that C ended (pthread_exit inside a C call) took the stack with its frames along: never walk them.
+                // A thread that C ended took the stack with its frames along: never walk them. The program's own threads leave the
+                // registry first (__ablaRuntimeHostThreadEnded); this is for one that is not guarded, and can miss one just ending.
                 if (!isParked && state == -1 && !__ablaRuntimeHostStwEnded(ablaRuntimeLoadI64(other + 64))) {
                     isParked = ablaRuntimeAtomicCompareExchangeI64(other + 24, -1, -2 - token) == -1
                 }

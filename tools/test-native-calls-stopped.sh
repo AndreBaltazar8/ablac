@@ -2,7 +2,7 @@
 # A thread in a C call counts as stopped, so another thread's collections neither wait for it nor are given up
 # (tests/cases/native-calls-stopped, with C functions from its probe.c): C called by name, by address and inside the runtime's own
 # bracket; C that calls back by address and by an exported name; addresses only the call holds, or only a structure it reads; a longjmp and a contained panic past
-# frames; a thread that C ends; a fork, a signal handler and errno in C. Plain, with ABLA_GC_POISON=1 (a collection overwrites what it
+# frames; threads that C ends by pthread_exit and pthread_cancel; a fork, a signal handler and errno in C. Plain, with ABLA_GC_POISON=1 (a collection overwrites what it
 # frees) and with ABLA_GC_STRESS=1 (a collection at every safe point), release and --fast.
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -16,9 +16,7 @@ rm -rf "$out"
 mkdir -p "$out"
 clang -O1 -fPIC -c "$project/probe.c" -o "$out/probe.o"
 llvm-ar rcs "$out/libabla_calls_probe.a" "$out/probe.o"
-cases=(name inside address callback arguments structure jump fork errno signal exported contained regions)
-# Whether a thread has ended can only be asked on Linux; a Mac program whose C code ends a thread is not covered.
-[[ $(uname -s) != Linux ]] || cases+=(thread-exit)
+cases=(name inside address callback arguments structure jump fork errno signal exported contained regions thread-exit)
 limited() {
     if command -v timeout > /dev/null; then timeout 400 "$@"; else ABLA_MAX_SECONDS=400 "$root/tools/run-limited.sh" "$@"; fi
 }

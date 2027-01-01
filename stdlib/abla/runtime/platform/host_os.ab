@@ -5,6 +5,8 @@
 // the collector and the locks, and reaches the system only through these functions. The numbers and the per-architecture
 // differences (x86-64 and a translated AArch64 build use x86-64's; native AArch64 its own) stay here.
 //
+import "abla/runtime/scalar"
+
 // The raw system call and the target's facts, as host.ab used to declare them (private here: a program importing both
 // files must not see two).
 private trusted noescape extern:"intrinsic" fun ablaLinuxSyscall(
@@ -28,6 +30,12 @@ private trusted noescape extern:"intrinsic" fun ablaDarwinSyscall(
 private noescape extern:"intrinsic" fun ablaSimdTargetArch(): int
 private noescape extern:"intrinsic" fun ablaHostOwnsRuntime(): bool
 private noescape extern:"intrinsic" fun ablaHostIsMacOS(): bool
+// The C library's list of functions to run when a thread ends in pthread_exit or is cancelled, as pthread_cleanup_push and
+// pthread_cleanup_pop keep it. The backend (bootstrapLlvmThreadCleanupNative) emits the first two on Linux only and as weak references: a
+// program without a C library has neither, and the calls do nothing. It emits pthread_self here on macOS only.
+private trusted noescape extern:"c" fun _pthread_cleanup_push(buffer: i64*, action: i64*, argument: i64*): void
+private trusted noescape extern:"c" fun _pthread_cleanup_pop(buffer: i64*, execute: i32): void
+private trusted noescape extern:"c" fun pthread_self(): i64*
 
 // ---- locks ----
 
@@ -143,6 +151,34 @@ trusted fun __ablaRuntimeOsThreadId(): int {
     if (arch != 1 && arch != 2 && !ablaHostOwnsRuntime()) return 0
     val id = ablaLinuxSyscall(if (arch == 1 || ablaHostOwnsRuntime()) 186 else 178, 0, 0, 0, 0, 0, 0)
     if (id < 0) 0 else id
+}
+
+// Asks the C library to call `action` with `buffer` when the calling thread ends in pthread_exit or is cancelled, before its stack
+// is used for anything else. `buffer` is 32 bytes of the calling function's stack, above every frame it is to protect: glibc compares
+// its address with theirs. macOS's library has no function for it; its pthread_cleanup_push, a macro and so part of its ABI, links
+// { function, argument, next } into the word after the first of what pthread_self points to.
+/// Has `action` called when C ends the calling thread, until __ablaRuntimeOsThreadEndForget.
+trusted fun __ablaRuntimeOsThreadEndCall(buffer: int, action: int): void {
+    if (ablaHostIsMacOS()) {
+        val list = ablaRuntimePointerAddress(pthread_self()) + 8
+        ablaRuntimeStoreI64(buffer, action)
+        ablaRuntimeStoreI64(buffer + 8, buffer)
+        ablaRuntimeStoreI64(buffer + 16, ablaRuntimeLoadI64(list))
+        ablaRuntimeStoreI64(list, buffer)
+        return
+    }
+    _pthread_cleanup_push(ablaRuntimePointerFromAddress(buffer), ablaRuntimePointerFromAddress(action), ablaRuntimePointerFromAddress(buffer))
+    return
+}
+
+/// Takes back the last __ablaRuntimeOsThreadEndCall of the calling thread.
+trusted fun __ablaRuntimeOsThreadEndForget(buffer: int): void {
+    if (ablaHostIsMacOS()) {
+        ablaRuntimeStoreI64(ablaRuntimePointerAddress(pthread_self()) + 8, ablaRuntimeLoadI64(buffer + 16))
+        return
+    }
+    _pthread_cleanup_pop(ablaRuntimePointerFromAddress(buffer), i32(0))
+    return
 }
 
 // Whether no thread of the process has this kernel id: tgkill with signal 0 says ESRCH. An id is 0 where the system has none.

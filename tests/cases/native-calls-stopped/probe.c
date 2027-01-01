@@ -75,7 +75,30 @@ int64_t probe_jump_over(int64_t (*back)(int64_t), int64_t value) {
     return 0;
 }
 
-void probe_end_thread(void) { pthread_exit(NULL); }
+// Ends the calling thread after `ms` milliseconds, by pthread_exit or by pthread_cancel. The destructor of a thread key runs on the same
+// stack once the frames of the thread's functions are gone: it writes over where they were and stays there for a while.
+static pthread_key_t ending;
+static pthread_once_t ending_once = PTHREAD_ONCE_INIT;
+static int64_t ended;
+__attribute__((noinline)) static void write_over(void *value) {
+    (void)value;
+    volatile unsigned char where_frames_were[65536];
+    for (size_t index = 0; index < sizeof where_frames_were; index++) where_frames_were[index] = 0x5a;
+    wait_ms(60);
+    __atomic_add_fetch(&ended, where_frames_were[7] == 0x5a, __ATOMIC_SEQ_CST);
+}
+static void make_ending(void) { pthread_key_create(&ending, write_over); }
+void probe_end_thread(int64_t ms, int64_t cancel) {
+    pthread_once(&ending_once, make_ending);
+    pthread_setspecific(ending, &ended);
+    wait_ms(ms);
+    if (cancel) {
+        pthread_cancel(pthread_self());
+        for (;;) pthread_testcancel();
+    }
+    pthread_exit(NULL);
+}
+int64_t probe_ended(void) { return __atomic_load_n(&ended, __ATOMIC_SEQ_CST); }
 
 int64_t probe_fork(int64_t ms) { wait_ms(ms); return fork(); }
 

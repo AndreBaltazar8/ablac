@@ -99,8 +99,13 @@ call returns during a collection, the thread waits for the collection to end.
 - **Jumps.** C must not `longjmp` past an Abla callback in a program with
   threads: another thread's collection may still read the skipped frames. It
   also skips the callback's cleanup.
-- **Exits.** C must not end an Abla thread (`pthread_exit`). On Linux the
-  program goes on without collecting; on macOS it can crash.
+- **Exits.** C may end a thread that Abla started, with `pthread_exit` or
+  `pthread_cancel`, while that thread is in a C call. What the thread held is
+  let go and collections go on, but its cleanup does not run: an open file
+  stays open, a mutex stays locked, and awaiting it gives no usable result.
+  Not supported: asynchronous cancellation (`PTHREAD_CANCEL_ASYNCHRONOUS`),
+  ending the main thread, ending a thread that C started while it is in an
+  exported function, and a program that links its C library statically.
 
 Each call costs about 7 ns more in a program that has started a thread, and
 less than 1 ns in one that has not.

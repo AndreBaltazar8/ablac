@@ -26,7 +26,8 @@ extern:"c" fun program_back(value: int): int
 trusted extern:"c" fun probe_contained(value: int, ms: int): int
 trusted extern:"c" fun probe_jump_over(back: i64*, value: int): int
 trusted noescape extern:"c" fun probe_jump(): void
-trusted noescape extern:"c" fun probe_end_thread(): void
+trusted noescape extern:"c" fun probe_end_thread(ms: int, cancel: int): void
+trusted noescape extern:"c" fun probe_ended(): int
 trusted noescape extern:"c" fun probe_fork(ms: int): int
 trusted noescape extern:"c" fun probe_fail(ms: int): int
 trusted noescape extern:"c" fun probe_errno(): int
@@ -228,24 +229,48 @@ trusted fun jump(): int {
     judge(await other, rows) + 30 - jumped
 }
 
-/** C ends the thread: its stack is gone. Collections are given up from then on, as before, and nothing reads that stack. */
-trusted fun ending(): int {
+/** C ends threads, before, during and after other threads' collections. What only their frames held is let go; nothing reads a stack
+    that is gone, and collections go on. Some end in a callback from C, some with a region open. */
+trusted fun endingBack(round: int): int {
     val own = held()
-    probe_end_thread()
+    probe_end_thread(round % 7, round % 2)
+    own.size
+}
+trusted fun ending(round: int): int {
+    val own = held()
+    if (round % 3 == 1) probe_call_back(nativePointerFromAddress(nativeFunctionAddress(endingBack)), round, 1)
+    if (round % 3 == 2) {
+        val size = region {
+            val texts = [made(round), made(round + 1)]
+            probe_end_thread(1, round % 2)
+            texts.size
+        }
+        return size
+    }
+    probe_end_thread(round % 7, round % 2)
     own.size
 }
 trusted fun threadExit(): int {
     val rows = held()
-    val gone = thread { ending() }
-    sleepNanoseconds(100000000)
-    collecting(400)
+    val gone: array<Thread<int>> = []
+    for (round in 0 until 24) {
+        gone.append(thread { ending(round) })
+        collecting(20)
+    }
+    while (probe_ended() < 24) collecting(5)
+    val before = memoryHeapStat(14)
+    val abandoned = memoryHeapStat(8)
+    collecting(200)
     var wrong = 0
     for (index, row in rows) if (row.name != made(index)) wrong += 1
-    if (wrong != 0) println("rows lost $wrong")
-    // The thread never answers: leave without waiting for it.
-    println(if (wrong == 0) "native calls stopped ok: thread-exit" else "failed")
-    _exit(i32(if (wrong == 0) 0 else 1))
-    await gone
+    val ran = memoryHeapStat(14) - before
+    if (wrong != 0 || ran < 1 || abandoned != 0) println("lost $wrong rows, $ran collections afterwards, $abandoned given up")
+    val failed = wrong != 0 || ran < 1 || abandoned != 0
+    // The threads never answer: leave without waiting for them.
+    println(if (failed) "failed" else "native calls stopped ok: thread-exit")
+    _exit(i32(if (failed) 1 else 0))
+    for (worker in move(gone)) wrong += await worker
+    wrong
 }
 
 /** The child comes back from C with a state that a collection of the parent may have claimed. */
