@@ -25,6 +25,16 @@ the edit-build-test loop, not for timing or shipping a program:
 
 Measure and ship release builds. `ablac run` compiles with the `--o1` pipeline.
 
+## Decode JSON into a class
+
+When you know the shape, use `jsonDecodeAs<T>` instead of `jsonParse`. On 1,000
+orders (636 KB) it took 6.9 million cycles against 23.7 million, less than a
+third, and the program peaked at 4.1 MB with the records against 10.0 MB with the
+tree. Writing them back with `jsonEncodeAs` took 2.2 million cycles against about
+8.4 million for `jsonStringify`. (Release builds of the code for v0.2.117 on one
+P-core of a busy machine, medians of 5 to 9 runs, 2027-01-01. The tree's times
+varied by a third or more between runs.) [JSON](json.md) shows both ways.
+
 ## The build cache and the `--fast` runtime
 
 Builds keep their results in a content cache (`build/.abla-cache` under the
