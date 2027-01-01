@@ -297,7 +297,7 @@ trusted fun __ablaRuntimeCellSet(cell: any, value: any): any {
 trusted fun __ablaRuntimeMapPart(map: any, part: int): any =
     __ablaRuntimeArrayGet(map, __ablaRuntimeI64(part))
 
-// MapEmpty makes four boxed cells. Clear and rehash replace cells in place.
+// MapEmpty makes four boxed cells: it fills them with nulls, so the header never becomes an array of addresses. Clear and rehash replace cells in place.
 // Only constant indices into that header use this reader. The arrays inside it
 // can change storage kind and still use the ordinary array operations.
 private @inline trusted fun __ablaRuntimeMapCell(map: any, part: int): any =
@@ -2338,8 +2338,10 @@ trusted fun __ablaRuntimeUtf8EncodeScalar(value: int): any {
 //
 // The capacity word's top byte says how the elements are stored: 0 as boxed
 // 24-byte values, 1 as dense 8-byte words (numbers: tag 2), 2 as dense bools
-// (tag 3). An array whose elements are all numbers or all bools is dense, a
-// third of the memory; storing any other value boxes it first.
+// (tag 3), 6 as the addresses of arrays and maps (tag 7), 7 as the addresses of
+// instances (tag 8): always the elements' tag - 1. An array whose elements all
+// have one of these tags is dense, a third of the memory; storing any other
+// value boxes it first. The collectors and the freeze copy follow 6 and 7.
 @inline
 trusted fun __ablaRuntimeArrayKind(array: int): int =
     ablaRuntimeLoadI64(array + 8) >> 56
@@ -2363,7 +2365,8 @@ trusted fun __ablaRuntimeArraySetCapacity(
 @inline
 trusted fun __ablaRuntimeDenseKind(address: int): int {
     val tag = ablaRuntimeLoadI32(address)
-    if ((tag == 2 || tag == 3 || tag == 8) && ablaRuntimeLoadI32(address + 4) == 0 &&
+    // (An array's second half-word is not 0 when it says which floats the array holds: such a value stays boxed.)
+    if ((tag == 2 || tag == 3 || tag == 7 || tag == 8) && ablaRuntimeLoadI32(address + 4) == 0 &&
         ablaRuntimeLoadI64(address + 16) == 0) tag - 1 else 0
 }
 
@@ -2373,10 +2376,10 @@ trusted fun __ablaRuntimeDenseKind(address: int): int {
 trusted fun __ablaRuntimeIsDenseKind(address: int, kind: int): bool =
     ((ablaRuntimeLoadI32(address) ^ (kind + 1)) | ablaRuntimeLoadI32(address + 4) | ablaRuntimeLoadI64(address + 16)) == 0
 
-// The allocation layout of a separate element buffer: 8 is scanned through its array (boxed values, and the instance
-// addresses of kind 7), 1 holds no pointers.
+// The allocation layout of a separate element buffer: 8 is scanned through its array (boxed values, and the addresses
+// of kinds 6 and 7), 1 holds no pointers.
 @inline
-trusted fun __ablaRuntimeArrayBufferLayout(kind: int): int = if (kind == 0 || kind == 7) 8 else 1
+trusted fun __ablaRuntimeArrayBufferLayout(kind: int): int = if (kind == 0 || kind >= 6) 8 else 1
 
 // Apart from what inlines the create: the allocator is most of its code.
 @noinline
