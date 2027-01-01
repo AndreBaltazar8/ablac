@@ -79,6 +79,39 @@ if ((${#missing[@]})); then
 fi
 echo "debug variables ($debugger): parameters, locals, an instance, a string, an array and the backtrace read as written"
 
+# Arrays read by the kind in their header: instances' addresses, bools, f32s and numbers in 8-byte words, universal values.
+"$compiler" build "$project_root/tests/cases/debug-variables/arrays.ab" --fast -g --no-cache -o "$out/arrays"
+[[ $("$out/arrays" | tail -1) == 2 ]] || { echo 'debug variables: the arrays program did not run' >&2; exit 1; }
+if [[ $debugger == gdb ]]; then
+    limited gdb -q -batch -nx -ex 'set pagination off' -ex 'break arrays.ab:20' -ex run \
+        -ex 'printf "points %d: %ld %ld\n", points.kind, points.data[0].x, points.data[1].y' \
+        -ex 'printf "sparse %d: %ld\n", sparse.kind, sparse.data[0].y' \
+        -ex 'printf "holes %d: %d %d\n", holes.kind, holes.boxed[0].tag, holes.boxed[1].tag' \
+        -ex 'printf "flags %d: %d %d\n", flags.kind, flags.data[0], flags.data[1]' \
+        -ex 'printf "halves %d: %.1f %.1f\n", halves.kind, halves.data[0].value, halves.data[1].value' \
+        -ex 'printf "bytes %d: %ld %ld\n", bytes.kind, bytes.data[0], bytes.data[1]' \
+        -ex 'printf "mixed %d: %ld %ld\n", mixed.kind, mixed.words[0], mixed.words[1]' \
+        -ex 'printf "names %d: %d %ld\n", names.kind, names.data[1].tag, names.data[1].word1' \
+        "$out/arrays" > "$out/arrays.session" 2>&1 || true
+    grep -E '^(points|sparse|holes|flags|halves|bytes|mixed|names) [0-9]+: ' "$out/arrays.session" > "$out/arrays.seen" || true
+    diff -u - "$out/arrays.seen" <<'EXPECTED' || { cat "$out/arrays.session" >&2; exit 1; }
+points 7: 1 4
+sparse 7: 6
+holes 0: 8 1
+flags 2: 1 0
+halves 1: 1.5 2.5
+bytes 1: 200 7
+mixed 1: 41 42
+names 0: 4 3
+EXPECTED
+else
+    limited lldb -b -o 'breakpoint set -f arrays.ab -l 20' -o run -o 'expression -- points->data[1]->y' \
+        -o 'expression -- (int)points->kind' "$out/arrays" > "$out/arrays.session" 2>&1 || true
+    grep -Eq '= 4$' "$out/arrays.session" && grep -Eq '= 7$' "$out/arrays.session" ||
+        { echo 'debug variables (lldb): an array of instances does not read by its kind' >&2; cat "$out/arrays.session" >&2; exit 1; }
+fi
+echo "debug variables ($debugger): arrays of instances, bools, numbers and universal values read by their kind"
+
 # Stop at one non-inlined call per iteration and inspect the caller. The
 # marker calls after the loops must see none of the loop bindings.
 if [[ $debugger == gdb ]]; then

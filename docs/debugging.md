@@ -264,9 +264,14 @@ as Abla wrote them (tools/test-debug-variables.sh):
 | `string` | `{data = "pt=5", length = 4}` (a rope's `data` is null) |
 | an instance of a class | its fields: `{class = …, extension = 0, x = 2, y = 3}` (the first two are its header) |
 | a nullable instance | a pointer to it: `print *maybe` |
-| `array<int>`, `array<float>` | a pointer to `{length, capacity, data}`: `print *items.data@items.length` (gdb), `parray 3 items->data` (lldb) |
-| an array of class instances | each element in `data` is a box with `tag`, `flags`, `word0` and `word1`. To inspect fields, break where a function takes the individual instance as a parameter. |
+| an array | a pointer to `{length, capacity, kind, data, …}`. Its elements: `print *items.data@items.length` (gdb), `parray 3 items->data` (lldb) |
+| `array<Item>`, `array<Item?>` | the same; each element of `data` is a pointer to an instance: `print *items.data[0]`, `print items.data[0].cents` |
 | any other value (a nullable string, a `Map`, ...) | the universal value `{tag, flags, word0, word1}` (`tag` 1 is null), its type named as Abla writes it (`string?`, `Map`) |
+
+An array keeps its elements in one of two forms, which `kind` tells: 0 for universal values, 1 for numbers, 2 for bools, 7 for
+instances. `data` has the form that the type starts with. When `kind` is the other one, read the elements under the second name:
+`print items.boxed[0]` where `kind` is 0 (a null was stored in an `array<Item?>`), `print values.words[0]` where an `array<any>`'s
+is not 0. An `f32` is one field further: `print values.data[0].value`. The top byte of `capacity` is `kind`.
 
 ```text
 (gdb) break probe.ab:18

@@ -634,21 +634,54 @@ fun bootstrapLlvmDebugNamedValueType(var debug: BootstrapLlvmDebug, type: string
     made
 }
 
-// An array's object (stdlib/abla/runtime/self/entry.ab): its length, its capacity (the top byte says how the
-// elements are stored) and its elements, 8-byte words for numbers and bools of a dense array, values otherwise.
-fun bootstrapLlvmDebugArrayType(var debug: BootstrapLlvmDebug, type: string): i64* {
+// An element of an array of instances of `name`, as the array holds it: the instance's address, under a name of its own (a debugger's
+// expressions can then name the type). Null when `name` is no class of the program.
+private fun bootstrapLlvmDebugInstanceReference(var debug: BootstrapLlvmDebug, program: BootstrapIrProgram, name: string): i64* {
+    val key = "reference $name"
+    val known = debug.types.get(key)
+    if (known != null) return known
+    for (irClass in program.classes) {
+        if (irClass.name == name) {
+            val shown = "${name}_ref"
+            val made = LLVMDIBuilderCreateTypedef(debug.builder,
+                bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugClassType(debug, irClass), ""), shown, shown.size,
+                debug.unitFile, i32(0), debug.unitFile, i32(0))
+            if (!debug.typesSealed) debug.types.set(key, made)
+            return made
+        }
+    }
+    nativeNullPointer()
+}
+
+// An array's object (stdlib/abla/runtime/self/entry.ab): its length, its capacity (whose top byte is `kind`) and its elements. How they
+// are stored is known only when the program runs: `kind` is 0 for universal values of 24 bytes, 1 for numbers, 2 for bools and 7 for the
+// addresses of instances, 8 bytes each. `data` has the type that the elements' own type starts with, and a second name for the same
+// pointer has the other one: `boxed` the universal values (a null stored in an array of instances makes it hold those), or `words`
+// the 8-byte elements, where `data` is the universal values.
+fun bootstrapLlvmDebugArrayType(var debug: BootstrapLlvmDebug, program: BootstrapIrProgram, type: string): i64* {
     val known = debug.types.get(type)
     if (known != null) return known
     // `type` is array:T; the structure is named as Abla writes it.
     val element = type.slice(6, type.size)
-    val elementType = if (element == "i64") bootstrapLlvmDebugScalarType(debug, "int")
+    val instance = bootstrapLlvmDebugInstanceReference(debug, program,
+        if (element.startsWith("nullable:")) element.slice(9, element.size) else element)
+    val value = bootstrapLlvmDebugValueType(debug)
+    val word = bootstrapLlvmDebugScalarType(debug, "u64")
+    val elementType = if (element == "u64") word
+        else if (bootstrapIsIntegerScalarType(element)) bootstrapLlvmDebugScalarType(debug, "int")
         else if (element == "f64") bootstrapLlvmDebugScalarType(debug, "float")
-        else bootstrapLlvmDebugValueType(debug)
+        else if (element == "bool") bootstrapLlvmDebugBasicType(debug, "bool_word", 64, 2)
+        else if (element == "f32") bootstrapLlvmDebugStructType(debug, "f32_word", 8, ["value"], [0], [4],
+            [bootstrapLlvmDebugScalarType(debug, "f32")])
+        else if (!pointerIsNull(instance)) instance
+        else value
+    val typed = elementType != value
     val shown = if (element == "i64") "int" else if (element == "f64") "float" else element
-    val made = bootstrapLlvmDebugStructType(debug, "array<$shown>", 24, ["length", "capacity", "data"], [0, 8, 16],
-        [8, 8, 8],
-        [bootstrapLlvmDebugScalarType(debug, "int"), bootstrapLlvmDebugScalarType(debug, "u64"),
-         bootstrapLlvmDebugPointerType(debug, elementType, "")])
+    val made = bootstrapLlvmDebugStructType(debug, "array<$shown>", 24,
+        ["length", "capacity", "kind", "data", if (typed) "boxed" else "words"], [0, 8, 15, 16, 16], [8, 8, 1, 8, 8],
+        [bootstrapLlvmDebugScalarType(debug, "int"), word, bootstrapLlvmDebugScalarType(debug, "u8"),
+         bootstrapLlvmDebugPointerType(debug, elementType, ""),
+         bootstrapLlvmDebugPointerType(debug, if (typed) value else word, "")])
     if (!debug.typesSealed) debug.types.set(type, made)
     made
 }
@@ -712,7 +745,7 @@ fun bootstrapLlvmDebugValuePlace(var debug: BootstrapLlvmDebug, program: Bootstr
     if (type == "string") return BootstrapLlvmDebugPlace(bootstrapLlvmDebugStringType(debug), [35, 8])
     if (type.startsWith("array:")) {
         return BootstrapLlvmDebugPlace(
-            bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugArrayType(debug, type), ""), [35, 8])
+            bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugArrayType(debug, program, type), ""), [35, 8])
     }
     val nullable = type.startsWith("nullable:")
     val name = if (nullable) type.slice(9, type.size) else type
