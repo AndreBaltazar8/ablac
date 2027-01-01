@@ -161,8 +161,21 @@ they don't stop you declassifying.
   The crypto entry points wipe the copies they make of a key in the managed heap: the end of a hashed message (the last block of sha384OfSecret and sha512OfSecret, and the pending bytes of a stream made for a secret: sha256Stream(true), used by HMAC; plain `sha256`, `sha384` and `sha512` of a key are not wiped, a caller hashing a secret uses the `OfSecret` ones), an HMAC's pads and
   inputs, RFC 6979's HMAC inputs, V, K and nonce, Ed25519's expanded hash, scalar and nonce. `tests/cases/crypto-pure/heap-residue.ab` scans the process after 20 operations (AES-GCM,
   ChaCha20-Poly1305, X25519, ML-KEM-768, Ed25519, ECDSA P-256 and P-384, ECDH, HMAC-SHA-256/384/512, HKDF, SHA-2) for 16-byte windows of the key, wiped caller's copy aside, and finds none (and for X25519, of the ladder's own state); a control
-  with nothing wiped is found. What is not covered: the caller's own string (it owns it and wipes it with `cryptoWipeString` when it made it for the purpose), the hash states and message
-  schedules held in managed arrays, and a key that is a slice or a rope of something else.
+  with nothing wiped is found.
+  The results are kept to one copy too. A digest, a shared secret, a derived key, a decrypted or exported key goes from the work area straight into the string that is returned
+  (`cryptoBytesAt`, `cryptoOwnedJoin`), never through an array, a `ByteBuffer` or a `+`, whose copies nothing wipes. `tools/test-secret-copies.sh` runs 54 operations, from
+  SHA-384 to whole TLS 1.3 and 1.2 handshakes at both key sizes, fresh and resumed, wipes what was given and returned, and finds no 8-byte window of those secrets in the process,
+  as bytes, reversed, one byte to an integer or one word to an integer; a control finds one of each.
+
+  What stays, because the library can't or doesn't wipe it:
+  - **Strings the caller holds.** What an entry point returns (`CryptoResult.bytes`, `ed25519Sign`'s seed, `toPkcs8Pem`, an opened key) is one buffer of its own, which its
+    receiver may wipe with `cryptoWipeString`, in trusted code, when nothing else reads it. The PEM text, the password and the key given to an entry point are the caller's as well.
+  - **Strings of the caller's functions.** What a random source set with `cryptoSetRandom` or given to `tlsServerConfig`, `tlsClientConfig` or `tlsTicketKeysNew` returns, and the
+    digests of a hash given to `rsaDecryptOaep`, may be shared: the library wipes its copy, not theirs. The configurations `abla/tls/pure` makes use `tlsPureOwnedRandom`, whose
+    strings are wiped; one made by hand can pass it too.
+  - **Application data.** A record's plaintext is copied with its type byte to be sealed and is a part of a longer string when opened; neither is wiped, as OpenSSL's aren't by default.
+  - **Copies the caller makes.** `+`, an interpolation, `hexEncode`, `base64Encode` or an array of a secret is one more copy. A slice is a view, and is cleared with its parent.
+  - **Plain `sha256`, `sha384`, `sha512`** of a secret longer than a block, as above, and everything computed at compile time.
 - **Code outside the types.** A `string` or `u32` holding a secret has none of this. `.declassify()` ends it
   by design. The types are only as good as the code that puts a secret in them right away.
 - **Compile time.** Under `#` nothing is protected from timing: a secret computed at compile time is a constant of the build.
