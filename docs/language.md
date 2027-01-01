@@ -896,6 +896,8 @@ fun main {
 - A line may start with `?.` or `??`, continuing the expression above.
 - `a?.b` is not a place: `a?.b = x` is `E_PARSE_ASSIGNMENT_TARGET`. Check
   `a != null` on a `val`, then assign through `.`.
+  A call may change its receiver: `a[0]?.append(x)` is allowed where
+  `a[0].append(x)` is.
 - Ownership: `a ?? b` hands `a`'s value on, so a resource on the left must be
   given away, as `move(t) ?? Ticket(0)` (`ownership.move-required` otherwise).
   `a?.b` reads through a parameter or a `val` in place; any other receiver (a

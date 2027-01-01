@@ -69,6 +69,14 @@ fun bootstrapStaticStringValid(expression: BootstrapExpression): bool =
         bootstrapStaticStringValid(expression.children[1]) && bootstrapStaticStringValid(expression.children[0])
     else false
 
+/** `place`, a name, field or element (bootstrapPlaceRootName), with `root` where its name is. */
+fun bootstrapPlaceOn(place: BootstrapExpression, root: BootstrapExpression): BootstrapExpression {
+    if (place.kind == "identifier" || place.children.size == 0) return root
+    val children: array<BootstrapExpression> = []
+    for (child in place.children) children.append(if (children.size == 0) bootstrapPlaceOn(child, root) else child)
+    BootstrapExpression(place.kind, place.text, place.begin, place.end, children)
+}
+
 fun bootstrapPlaceRootName(expression: BootstrapExpression): string {
     var root = ""
     if (expression.kind == "identifier") root = expression.text
@@ -393,7 +401,9 @@ class BootstrapSummaryFields(
     val types: array<string>,
     val stored: BootstrapStringSet,
     val callers: BootstrapCallers,
-    var collecting: int = -1
+    var collecting: int = -1,
+    // What the hidden `val` of each `?.` chain in the body was read from.
+    val chains: Map<string, BootstrapExpression> = Map()
 ) {
     fun ensure(owner: string): void {
         if (this.indexed.contains(owner)) return
@@ -450,6 +460,10 @@ fun bootstrapSummaryReceiverType(
         // A field named without `this.` (a local of its name is the
         // caller's to rule out: bootstrapReceiverPlaceRoot).
         result = bootstrapSummaryFieldType(fields, owner, expression.text)
+    } else if (expression.kind == "identifier" && expression.text.startsWith("__abla_safe_call_")) {
+        val subject = fields.chains.get(expression.text)
+        if (subject != null) result = bootstrapSummaryReceiverType(subject, fields, owner)
+        if (bootstrapIsNullableType(result)) result = bootstrapNullableElementType(result)
     }
     if (expression.kind == "member" && expression.children.size > 0) {
         val receiver = bootstrapSummaryReceiverType(
@@ -834,7 +848,9 @@ fun bootstrapExpressionMayMutateReceiver(
         bootstrapReceiverPlaceRoot(
             expression.children[0], fields, owner, shadowed, aliases
         )
+    // So does the hidden `val` of a `?.` chain on one of its fields.
     val mark = shadowed.size
+    val chainMark = aliases.size
     var child = 0
     val lambda = expression.kind == "lambda" ||
         expression.kind == "lambda.move" ||
@@ -866,11 +882,15 @@ fun bootstrapExpressionMayMutateReceiver(
         aliases.truncate(aliasMark)
         if (expression.kind == "block" &&
             (found.kind == "local.val" || found.kind == "local.var")) {
-            shadowed.append(found.text)
+            val chain = expression.text == "?." && found.children.size > 0
+            if (chain) fields.chains.set(found.text, found.children[0])
+            if (chain && bootstrapReceiverPlaceRoot(found.children[0], fields, owner, shadowed, aliases)) aliases.append(found.text)
+            else shadowed.append(found.text)
         }
         child = child + 1
     }
     shadowed.truncate(mark)
+    aliases.truncate(chainMark)
     mutates
 }
 
@@ -12533,6 +12553,7 @@ class BootstrapAnalyzer(
     // The file of each managed alias (managedAliasBegins), which lowering
     // matches with the offsets.
     val managedAliasFiles: array<string> = [],
+    val safeCallPlaces: Map<string, BootstrapExpression> = Map(),
     // By identifier, call or assignment (bootstrapIdentifierKey): those that
     // named a local or field while a top-level declaration has the same name,
     // recorded while the local's scope was live. A check that runs after the
@@ -18623,11 +18644,12 @@ class BootstrapAnalyzer(
     }
 
     fun validateMutableBorrowArgument(
-        expression: BootstrapExpression,
+        lent: BootstrapExpression,
         expected: string,
         context: string,
         reportedBorrow: bool = false
     ): void {
+        val expression = this.writtenPlace(lent)
         this.validateArrayElementLoan(expression, context)
         if (this.hasVarFlows && expression.kind == "identifier" && !context.startsWith("receiver.")) {
             val i = this.varFlow(expression.text)
@@ -18805,10 +18827,37 @@ class BootstrapAnalyzer(
             this.typeIsBorrowTracked(this.findType(root))) root else ""
     }
 
+    /** The hidden `val` of a `?.` chain was read from `place`: a call that changes its receiver through it is judged as one on `place`. */
+    fun noteSafeCallPlace(name: string, place: BootstrapExpression): void {
+        if (name.startsWith("__abla_safe_call_")) this.safeCallPlaces.set(name, place)
+        return
+    }
+
+    /** At the declaration of the hidden `val`: a part of another chain's receiver is as writable as that one, anything else is not known yet. */
+    fun forgetSafeCallPlace(name: string, type: string, place: BootstrapExpression): void {
+        if (bootstrapIsBorrowType(type) && this.safeCallPlaces.size > 0 &&
+            this.safeCallPlaces.get(bootstrapPlaceRootName(place)) != null) this.safeCallPlaces.set(name, place)
+        else this.safeCallPlaces.remove(name)
+        return
+    }
+
+    /** `place` as the source has it: `a[0].b` for the `b` of `a[0]?.b`, where the hidden `val` of the chain stands. */
+    fun writtenPlace(place: BootstrapExpression): BootstrapExpression {
+        if (this.safeCallPlaces.size == 0) return place
+        val subject = this.safeCallPlaces.get(bootstrapPlaceRootName(place)) ?? return place
+        bootstrapPlaceOn(place, this.writtenPlace(subject))
+    }
+
+    /** Whether the receiver `place` of type `type` is a view that its user keeps. The hidden `val` of a `?.` chain is none. */
+    fun receiverIsBorrowed(type: string, place: BootstrapExpression): bool =
+        bootstrapIsBorrowType(type) && (this.safeCallPlaces.size == 0 ||
+            this.safeCallPlaces.get(bootstrapPlaceRootName(place)) == null)
+
     fun failBorrowMutation(receiver: BootstrapExpression, operation: string): void {
         val root = bootstrapPlaceRootName(receiver)
         val code = "ownership.borrow-mutation:$operation"
-        if (root != "" && this.visibleLocalKind(root) == "val" && bootstrapIsBorrowType(this.findType(root))) {
+        if (root != "" && this.visibleLocalKind(root) == "val" && bootstrapIsBorrowType(this.findType(root)) &&
+            !root.startsWith("__abla_safe_call_")) {
             this.headline("This local alias borrows a value, so it cannot change it.",
                 bootstrapSemanticHelp(code), "Change the original binding directly or make a copy and change that.")
         } else this.headline("This operation needs to change a value borrowed for reading.")
@@ -18816,9 +18865,10 @@ class BootstrapAnalyzer(
     }
 
     fun validateBorrowMutation(
-        receiver: BootstrapExpression,
+        changed: BootstrapExpression,
         context: string
     ): void {
+        val receiver = this.writtenPlace(changed)
         var place = receiver
         while ((place.kind == "member" || place.kind == "index" ||
                 place.kind == "delegate.project") && place.children.size > 0) {
@@ -19331,11 +19381,14 @@ class BootstrapAnalyzer(
     }
 
     fun validateCallAliases(
-        arguments: array<BootstrapExpression>,
+        passed: array<BootstrapExpression>,
         kinds: array<string>,
         types: array<string>,
         context: string
     ): void {
+        val written: array<BootstrapExpression> = []
+        if (this.safeCallPlaces.size > 0) for (argument in passed) written.append(this.writtenPlace(argument))
+        val arguments = if (this.safeCallPlaces.size > 0) written else passed
         var exclusive = 0
         while (exclusive < arguments.size && exclusive < kinds.size &&
                exclusive < types.size) {
@@ -20753,7 +20806,7 @@ class BootstrapAnalyzer(
         }
         if (method == "set" || (method == "addTo" && bootstrapMapHasAddTo(receiver)) || method == "remove" || method == "clear" ||
             method == "take") {
-            if (bootstrapIsBorrowType(rawReceiver)) {
+            if (this.receiverIsBorrowed(rawReceiver, expression.children[0])) {
                 this.failBorrowMutation(expression.children[0], "map.$method")
             }
             this.validateBorrowMutation(expression.children[0], "map.$method")
@@ -25651,7 +25704,7 @@ fun bootstrapInferMemberCall(
     if (expression.text == "append" &&
         bootstrapIsArrayType(receiver)) {
         val untypedArrayLocal = if (receiver == "array:unknown" && expression.children.size == 2) analyzer.untypedArrayLocal(expression.children[0]) else -1
-        if (bootstrapIsBorrowType(rawReceiver)) {
+        if (analyzer.receiverIsBorrowed(rawReceiver, expression.children[0])) {
             analyzer.failBorrowMutation(expression.children[0], "append")
         }
         analyzer.validateBorrowMutation(
@@ -25715,7 +25768,7 @@ fun bootstrapInferMemberCall(
         result = "void"
     } else if (expression.text == "takeAt" && bootstrapIsArrayType(receiver)) {
         bootstrapCheckLoopShrink(analyzer, expression)
-        if (bootstrapIsBorrowType(rawReceiver)) {
+        if (analyzer.receiverIsBorrowed(rawReceiver, expression.children[0])) {
             analyzer.failBorrowMutation(expression.children[0], "takeAt")
         }
         analyzer.validateBorrowMutation(expression.children[0], "takeAt")
@@ -25741,7 +25794,7 @@ fun bootstrapInferMemberCall(
         // Reserve moves storage without dropping elements. Truncate and
         // clear can remove elements, so they also need the loop and
         // ownership checks.
-        if (bootstrapIsBorrowType(rawReceiver)) {
+        if (analyzer.receiverIsBorrowed(rawReceiver, expression.children[0])) {
             analyzer.failBorrowMutation(expression.children[0], "${expression.text}")
         }
         analyzer.validateBorrowMutation(
@@ -25813,7 +25866,7 @@ fun bootstrapInferMemberCall(
             expression.text
         )
         if (receiverKind == "var") {
-            val borrowed = bootstrapIsBorrowType(rawReceiver) &&
+            val borrowed = analyzer.receiverIsBorrowed(rawReceiver, expression.children[0]) &&
                 !analyzer.isExclusiveReceiverChain(expression.children[0])
             if (borrowed) {
                 val target = expression.children[0]
@@ -29253,6 +29306,8 @@ fun bootstrapInferLocal(
             val aliasInitializer = if (expression.children[0].kind == "named.borrow")
             expression.children[0].children[0] else expression.children[0]
             // `val old = q.jobs; q.jobs = []; old` in a `Mutex.with`: `old` leaves with the result, so it is no view of the payload.
+            if (expression.text.startsWith("__abla_safe_call_"))
+                analyzer.forgetSafeCallPlace(expression.text, initializerType, aliasInitializer)
             val leaves = analyzer.mutexCallback != null && analyzer.mutexResultNames.has(expression.text) &&
                 analyzer.mutexResultIsJudged(expression.children[0], initializerType)
             if (leaves) initializerType = bootstrapBorrowElementType(initializerType)
@@ -29268,6 +29323,7 @@ fun bootstrapInferLocal(
                 if (managedSource != "") {
                     initializerType = "borrow:$initializerType"
                     borrowSource = managedSource
+                    analyzer.noteSafeCallPlace(expression.text, aliasInitializer)
                     analyzer.managedAliasBegins.append(expression.begin)
                     analyzer.managedAliasEnds.append(expression.end)
                     analyzer.managedAliasSources.append(managedSource)

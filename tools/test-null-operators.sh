@@ -63,4 +63,33 @@ check invalid-safe-call-assignment 1 "E_PARSE_ASSIGNMENT_TARGET" "a \`?.\` chain
 check invalid-null-default-resource 1 "ownership.move-required" "\`move(a) ?? b\`"
 check invalid-elvis-template 1 "E_PARSE_ELVIS" "as \`??\`"
 
+# A call that changes its receiver through `?.` is refused where the plain call is, with the same error (@ is the access).
+refused() { # name code declarations body
+    local name=$1 code=$2 form access nullable diagnostics
+    for form in plain safe; do
+        if [[ $form == plain ]]; then access=. nullable=; else access='?.' nullable='?'; fi
+        {
+            echo 'class C(var n: int) { fun add(d: int): void { this.n += d; return } }'
+            printf '%s\nfun main {\n%s\n}\n' "$3" "$4"
+        } | sed "s/@/$access/g; s/_N/$nullable/g" > "$output_directory/$name-$form.ab"
+        if diagnostics=$("$compiler" build "$output_directory/$name-$form.ab" -o "$output_directory/$name-$form" 2>&1); then
+            echo "$name-$form: built"; exit 1
+        fi
+        [[ $(grep -c '^error\[' <<<"$diagnostics") == 1 && $diagnostics == *"detail: $code"* && $diagnostics != *"local alias"* ]] ||
+            { echo "$name-$form: expected one $code"; echo "$diagnostics"; exit 1; }
+    done
+}
+
+refused parameter ownership.mutable-borrow:receiver.C.add 'fun f(a: array<C_N>): void { a[0]@add(1); return }' 'f([C(1)])'
+refused parameter-field ownership.mutable-borrow:receiver.C.add 'class H(val one: C_N)
+fun f(h: H): void { h.one@add(1); return }' 'f(H(C(1)))'
+refused parameter-rows ownership.borrow-mutation:append:a 'fun f(a: array<array<int>_N>): void { a[0]@append(1); return }' 'f([[1]])'
+refused method ownership.mutable-borrow:receiver.H.go 'class H(var one: C_N) { fun go(): void { this.one@add(1); return } }
+fun f(h: H): void { h.go(); return }' 'f(H(C(1)))'
+refused method-bare ownership.mutable-borrow:receiver.H.go 'class H(var one: C_N) { fun go(): void { one@add(1); return } }
+fun f(h: H): void { h.go(); return }' 'f(H(C(1)))'
+refused shared ownership.borrow-mutation:append 'resource class R(val rows: array<array<int>_N>) { fun drop(): void { return } }' \
+    'val s = Shared(R([[1]]))
+s.get().rows[0]@append(1)'
+
 echo "null operators: ?. chains, ?? defaults, precedence, leaving defaults, # parity, diagnostics"
