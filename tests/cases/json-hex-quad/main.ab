@@ -1,7 +1,8 @@
 // The four hex digits of a \uXXXX escape: each digit position takes every byte value in turn, the other
 // three being valid digits. A byte decodes iff it is 0-9, A-F or a-f (the bytes next to those ranges
 // must not), and the decoded scalar is the one the digits spell, in its UTF-8 form. Then surrogate pairs, escapes cut short by
-// the closing quote, and UTF-8 sequences as written: read and written back exactly when they are valid.
+// the closing quote, and UTF-8 sequences as written: read and written back exactly when they are valid. Then texts around the
+// 1,024 bytes that are decoded on the stack, with every size of scalar across that edge, limits, and the position of each error.
 import "abla/json"
 import "abla/bytes"
 
@@ -104,6 +105,50 @@ private fun sequencesBad(): int {
     bad
 }
 
+private fun limited(bytes: int): JsonLimits = JsonLimits(1048576, 64, 1000, bytes, 100, true)
+
+private fun fails(source: string, limits: JsonLimits, code: string, offset: int): bool {
+    val parsed = jsonParse(source, limits)
+    !parsed.succeeded && parsed.error.code == code && parsed.error.byteOffset == offset
+}
+
+// Texts that end, grow or break around the stack's 1,024 bytes.
+private fun longBad(): int {
+    var bad = 0
+    val usual = jsonDefaultLimits()
+    val run = byteBuffer()
+    for (index in 0 until 1100) run.appendByteValue(97 + index % 26)
+    val letters = run.toText()
+    for (size in 1012 until 1030) {
+        val start = letters.slice(0, size)
+        for (scalar in [10, 233, 8364, 127757]) {
+            val written = if (scalar < 65536) escape(scalar)
+                else "${escape(55296 + (scalar - 65536) / 1024)}${escape(56320 + (scalar - 65536) % 1024)}"
+            val text = expectedText(scalar)
+            if (!reads("$start$written", "$start$text")) bad += 1
+            if (!reads("$written$start${written}z", "$text$start${text}z")) bad += 1
+            // As written too, but for the newline, which has to be escaped.
+            val raw = if (scalar == 10) written else text
+            if (!reads("\\n$start$raw$written$letters", "\n$start$text$text$letters")) bad += 1
+            // Exactly the limit, and one byte over it.
+            val whole = size + text.size
+            val exact = jsonParse("\"$start$written\"", limited(whole))
+            if (!exact.succeeded || exact.value.asString() != "$start$text") bad += 1
+            if (!fails("\"$start$written\"", limited(whole - 1), "string_limit", 0)) bad += 1
+        }
+        // The source's quote is at 0, \n takes two bytes, so what follows $start is at size + 3.
+        val at = size + 3
+        if (!fails("\"\\n$start", usual, "unexpected_end", at)) bad += 1
+        if (!fails("\"\\n$start\\", usual, "unexpected_end", at + 1)) bad += 1
+        if (!fails("\"\\n$start\\q\"", usual, "invalid_escape", at)) bad += 1
+        if (!fails("\"\\n$start\\u12\"", usual, "invalid_unicode", at + 2)) bad += 1
+        if (!fails("\"\\n$start\\ud83c\"", usual, "invalid_unicode", at + 6)) bad += 1
+        if (!fails("\"\\n$start\\udf0d\"", usual, "invalid_unicode", at + 2)) bad += 1
+        if (!fails("\"\\n$start\n\"", usual, "unexpected_token", at)) bad += 1
+    }
+    bad
+}
+
 fun main: int {
     // The valid digits around the varied position: 0, 0, A, 1 (so no combination is a surrogate).
     val fixed = [48, 48, 65, 49]
@@ -133,5 +178,6 @@ fun main: int {
     if (bad != 0) return 1
     if (pairsBad() != 0) return 2
     if (sequencesBad() != 0) return 3
+    if (longBad() != 0) return 4
     42
 }
