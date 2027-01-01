@@ -691,6 +691,15 @@ private fun HttpsEventServer.h1Paused(slot: int): bool {
     index >= 0 && this.exchanges[index].h1 && this.exchanges[index].paused
 }
 
+// Whether an HTTP/1 connection holds bytes of a later request that must wait: for the answer before it to go out, or for the
+// streaming exchange before it to end. Nothing more is read from it until then, so a client that sends requests and takes no answers holds
+// at most one read beyond its current request.
+private fun HttpsEventServer.h1Waiting(slot: int): bool {
+    if (this.states[slot] != httpsHttp1 || this.inputs[slot].size == 0) return false
+    val index = this.exchangeAt(slot, 0)
+    if (index >= 0) this.exchanges[index].reqEnded else this.outputs[slot].size > 0
+}
+
 private fun HttpsEventServer.setRead(slot: int, read: bool): void {
     if (this.descriptors[slot] >= 0 && this.poller.modifyDescriptor(this.descriptors[slot], read, this.writeWatching[slot])) this.readWatching[slot] = read
     return
@@ -1283,6 +1292,8 @@ private fun HttpsEventServer.serveHttp1(slot: int): void {
             if (live >= 0 && this.exchanges[live].reqEnded && this.exchanges[live].responseDone && this.outputs[slot].size == 0) {
                 val keep = this.exchanges[live].keepAlive
                 this.removeExchange(this.exchanges[live].exchange.id)
+                // (readSlot may have stopped reading while a later request waited for this exchange)
+                if (!this.readWatching[slot]) this.setRead(slot, true)
                 if (!keep) {
                     this.closing[slot] = true
                     this.flush(slot)
@@ -1496,6 +1507,11 @@ fun HttpsEventServer.readSlot(slot: int): void {
             this.handshake(slot)
             return
         }
+        // Read interest comes back when the output is out (watchWrite) or the exchange ends (serveHttp1).
+        if (this.h1Waiting(slot)) {
+            if (this.readWatching[slot]) this.setRead(slot, false)
+            return
+        }
         // The server-wide budget of request bytes (see HttpEventServerOptions.maximumBufferedRequestBytes): an HTTP/1 connection that finds no room is not read (the kernel and the TLS
         // session keep what the peer sent) until budgetEnforce finds room; an HTTP/2 connection is held back by refusing streams and by withheld receive credit instead.
         // Queued bytes (h1TopUp) come before what the socket has, wherever this loop would read it, so the order stays. They are in the budget already, so taking some needs no room.
@@ -1571,7 +1587,7 @@ trusted fun HttpsEventServer.acceptReady(): void {
 /** Whether the slot's TLS session holds decrypted bytes or a peer close (which need not come with a TCP FIN) and the slot can take them (nothing of its own waits to be written). The socket has nothing to
  *  say about them: readSlot reads at most 64 times per event, and what the session had already read from the socket stays in it. */
 private fun HttpsEventServer.buffered(slot: int): bool =
-    this.tls != null && this.descriptors[slot] >= 0 && this.outputs[slot].size == 0 && !this.h1Paused(slot) && !this.budget.paused[slot] &&
+    this.tls != null && this.descriptors[slot] >= 0 && this.outputs[slot].size == 0 && !this.h1Paused(slot) && !this.h1Waiting(slot) && !this.budget.paused[slot] &&
     (this.states[slot] == httpsHttp1 || this.states[slot] == httpsHttp2) &&
     (this.sessions[slot].hasPending() || this.sessions[slot].server.closed())
 
