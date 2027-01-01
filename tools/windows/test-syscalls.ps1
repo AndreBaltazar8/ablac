@@ -19,3 +19,24 @@ foreach ($name in $expected.Keys) {
     $actual = Invoke-TestProgram "$name.exe" -Status $status -Seconds $seconds
     if ($actual.Out -cne $expected[$name]) { throw "unexpected $name output: $($actual.Out) $($actual.Err)" }
 }
+# Directories made with 0700 (private-mkdir.ab): the owner, SYSTEM and the Administrators only, nothing from the directory above, and what is
+# made inside inherits that list. Here the list is the system's own (Wine keeps little of one).
+$private = New-Item -ItemType Directory -Path private-mkdir -Force
+$made = Invoke-TestProgram private-mkdir.exe -Arguments $private.FullName
+if ($made.Out -cne "private-mkdir: ok`n") { throw "private-mkdir: $($made.Out) $($made.Err)" }
+function Get-List { param([string]$Name) (Get-Acl -LiteralPath (Join-Path $private.FullName $Name)).GetSecurityDescriptorSddlForm('Access') }
+$lists = [ordered]@{
+    'mkdir' = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)'
+    'mkdirat' = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)'
+    'mkdir/inner' = 'D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;OW)'
+    'mkdir/inner/file.txt' = 'D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;OW)'
+}
+foreach ($name in $lists.Keys) {
+    $list = Get-List $name
+    # The inherited flag on the list itself (AI) depends on how the system made the entry; the entries do not.
+    if ($list.Replace('D:AI(', 'D:(') -cne $lists[$name].Replace('D:AI(', 'D:(')) { throw "the access list of $name is $list" }
+}
+New-Item -ItemType Directory -Path (Join-Path $private.FullName plain) | Out-Null
+foreach ($name in 'open', 'group') {
+    if ((Get-List $name) -cne (Get-List plain)) { throw "$name has the list $(Get-List $name), a plain directory $(Get-List plain)" }
+}

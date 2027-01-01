@@ -157,4 +157,44 @@ status=0
 timeout 60 tools/windows/wine-run.sh "$out/inherit.exe" > "$out/inherit.out" 2> "$out/inherit.err" || status=$?
 [[ $status == 42 ]] || fail "inherit.exe exited $status: $(head -5 "$out/inherit.out" "$out/inherit.err")"
 [[ "$(cat "$out/inherit.out")" == 'child has the handle: false' ]] || fail "inherit.exe printed (a handle of the parent reached the child): $(cat "$out/inherit.out" "$out/inherit.err")"
-echo "windows-syscalls:the translated numbers are $tested; an untranslated call is refused with status 70 and its number; a program reads its limits, CPUs and own path; abla_setjmp and abla_longjmp jump back from a deeper frame; a fault redirected with abla_windows_redirect jumps back too; a thread's interrupt word ends its wait with EINTR; another thread stops one spinning in executable memory with a CONTEXT redirect and one reading a pipe with CancelSynchronousIo; a child inherits its three streams and no other handle of the parent; a failed Winsock call is a negative errno and a receive timeout waits as long as Linux's; the vectored handler's entry takes $frame bytes of stack"
+# mkdir and mkdirat with no bit for the group or others make a private directory (private-mkdir.ab). The descriptor the runtime makes it
+# with (private-descriptor.ab writes its bytes) is exactly the protected, inherited list of SYSTEM, the Administrators and the owner, as
+# Windows' own converter reads it, and the directories' lists read back (access-list.c) name no one else, where a plain one's names
+# Everyone (WD). Wine keeps of a list what the host's permission bits hold: not the protection, the owner's entry or what is made inside
+# inheriting it. tools/windows/test-syscalls.ps1 reads those back on Windows.
+private_list='D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)'
+for name in private-mkdir private-descriptor; do
+    "$compiler" build "tests/cases/windows/$name.ab" --target x86_64-windows -o "$out/$name.exe" --fast --no-cache --stdlib-internals \
+        > "$out/$name.log" 2>&1 || { cat "$out/$name.log" >&2; fail "$name.ab did not build for Windows"; }
+done
+rm -rf "$out/private"
+mkdir -p "$out/private"
+status=0
+(umask 022; timeout 60 tools/windows/wine-run.sh "$out/private-mkdir.exe" "$out/private") > "$out/private-mkdir.out" 2> "$out/private-mkdir.err" || status=$?
+[[ $status == 0 && "$(tr -d '\r' < "$out/private-mkdir.out")" == 'private-mkdir: ok' ]] ||
+    fail "private-mkdir.exe ($status): $(cat "$out/private-mkdir.out" "$out/private-mkdir.err")"
+for name in mkdir mkdirat open group; do
+    others=$(stat -c %a "$out/private/$name")
+    if [[ $name == mkdir* ]]; then [[ $others == *0 ]] || fail "others can enter $name, made with 0700 (the host's mode $others)"
+    else [[ $others == *5 ]] || fail "$name, made with another mode, is not as a plain directory (the host's mode $others)"; fi
+done
+if command -v clang-cl > /dev/null; then
+    "$compiler" build tools/windows/implib.ab -o "$out/implib" --fast --no-cache > "$out/implib.log" 2>&1 || { cat "$out/implib.log" >&2; fail "implib.ab did not build"; }
+    printf '%s\n' GetStdHandle WriteFile WideCharToMultiByte GetCommandLineW ExitProcess CreateFileW ReadFile > "$out/kernel32.txt"
+    echo CommandLineToArgvW > "$out/shell32.txt"
+    printf '%s\n' GetFileSecurityW ConvertSecurityDescriptorToStringSecurityDescriptorW > "$out/advapi32.txt"
+    for library in kernel32 shell32 advapi32; do "$out/implib" "$out/$library.lib" "$library.dll" x86_64 "$out/$library.txt" || fail "no import library for $library"; done
+    clang-cl /nologo /c /O2 /GS- /Zl --target=x86_64-pc-windows-msvc tests/cases/windows/access-list.c "/Fo$out/access-list.obj" &&
+        lld-link /nologo /subsystem:console /entry:start /nodefaultlib /machine:x64 "/out:$out/access-list.exe" "$out/access-list.obj" \
+            "$out/kernel32.lib" "$out/shell32.lib" "$out/advapi32.lib" || fail "access-list.c did not build"
+    timeout 60 tools/windows/wine-run.sh "$out/private-descriptor.exe" "$out/descriptor.bin" || fail "private-descriptor.exe failed"
+    timeout 60 tools/windows/wine-run.sh "$out/access-list.exe" "@$out/descriptor.bin" "$out/private/mkdir" "$out/private/mkdirat" \
+        "$out/private/open" "$out/private/group" > "$out/lists.out" 2>&1 || fail "the lists were not read: $(cat "$out/lists.out")"
+    [[ $(grep -F "@$out/descriptor.bin " "$out/lists.out") == "@$out/descriptor.bin $private_list" ]] || fail "the private descriptor is not $private_list: $(head -1 "$out/lists.out")"
+    for name in mkdir mkdirat open group; do
+        list=$(grep -F "$out/private/$name D:" "$out/lists.out") || fail "no list for $name: $(cat "$out/lists.out")"
+        if [[ $name == mkdir* ]]; then [[ $list != *';WD)'* ]] || fail "Everyone is in the list of $list"
+        else [[ $list == *';WD)'* ]] || fail "the plain list has no Everyone, so the check above shows nothing: $list"; fi
+    done
+fi
+echo "windows-syscalls:the translated numbers are $tested; an untranslated call is refused with status 70 and its number; a program reads its limits, CPUs and own path; abla_setjmp and abla_longjmp jump back from a deeper frame; a fault redirected with abla_windows_redirect jumps back too; a thread's interrupt word ends its wait with EINTR; another thread stops one spinning in executable memory with a CONTEXT redirect and one reading a pipe with CancelSynchronousIo; a child inherits its three streams and no other handle of the parent; a failed Winsock call is a negative errno and a receive timeout waits as long as Linux's; a directory made with 0700 has an access list of its owner, SYSTEM and the Administrators; the vectored handler's entry takes $frame bytes of stack"

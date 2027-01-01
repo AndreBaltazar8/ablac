@@ -1,0 +1,39 @@
+// Directories whose mode leaves the group and others nothing (0700), made by mkdir and by mkdirat, next to ones of other modes, in the
+// empty directory the first argument names: for tools/test-windows-syscalls.sh (Wine) and tools/windows/test-syscalls.ps1 (Windows),
+// which read their access lists. What is made inside a private one is made as usual and inherits its list.
+import "abla/fs/secure"
+import "abla/io"
+import "abla/process/arguments"
+import "abla/sys/linux"
+import "abla/sys/linux/fs"
+import "abla/unsafe/memory"
+
+trusted fun makeDirectory(path: Path, mode: int): int = linuxSyscall2(83, nativeCStringAddress(path.text), mode)
+
+fun expect(holds: bool, what: string): int {
+    if (!holds) println("FAIL $what")
+    if (holds) 0 else 1
+}
+
+fun main: int {
+    val base = Path(processArgument(0))
+    var failures = 0
+    failures += expect(makeDirectory(base.child("mkdir"), 0o700) == 0, "mkdir 0700")
+    failures += expect(makeDirectory(base.child("mkdir"), 0o700) == -17, "mkdir 0700 of one that is there: EEXIST")
+    failures += expect(makeDirectory(base.child("missing").child("x"), 0o700) == -2, "mkdir 0700 in a missing one: ENOENT")
+    val parent = secureDirectory(base.text)
+    failures += expect(parent.createDirectory("mkdirat", 0o700), "mkdirat 0700")
+    for (name in ["mkdir", "mkdirat"]) {
+        // This user reads, writes, lists and removes in it.
+        val inner = base.child(name).child("inner")
+        failures += expect(makeDirectory(inner, 0o777) == 0 && inner.child("file.txt").writeText("text"), "$name: make a directory and a file inside")
+        failures += expect(inner.child("file.txt").readText() == "text" && base.child(name).entries().size == 1, "$name: read and list")
+        val gone = base.child(name).child("gone")
+        failures += expect(gone.writeText("") && gone.remove(), "$name: remove")
+    }
+    failures += expect(makeDirectory(base.child("open"), 0o755) == 0, "mkdir 0755")
+    failures += expect(parent.createDirectory("group", 0o750), "mkdirat 0750")
+    failures += expect(base.child("open").child("file.txt").writeText("text"), "write in the open one")
+    if (failures == 0) println("private-mkdir: ok")
+    failures
+}
