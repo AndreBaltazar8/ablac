@@ -1435,6 +1435,12 @@ medians of 22 interleaved runs:
 | Searching a 30 MB log | 38.5% less | 29 → 29 MiB |
 | Appending a million integers, 20 times | 37.2% less | 35 → 36 MiB |
 
+Below 8 MiB each 1 MiB chunk after the first is backed by one call
+(`MADV_POPULATE_WRITE`) instead of 256 page faults. Programs that peak at about
+7 MiB took 4% to 8% less time (reading lines, decoding JSON, padded lines), one
+that turns numbers to text took 1% to 2% more, and their peaks grew by 0.5 to
+0.75 MiB.
+
 - **Memory:** the newest huge page counts whole before it is used, so a peak is
   about 2 MiB higher, and so can each allocation of 4 MiB or more be. Programs
   that hold less than 8 MiB keep small pages.
