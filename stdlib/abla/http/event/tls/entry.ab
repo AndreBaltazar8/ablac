@@ -1141,6 +1141,12 @@ fun HttpsEventServer.heldRequestBytes(): int {
 private fun HttpsEventServer.budgetEnforce(): void {
     val limit = this.options.base.maximumBufferedRequestBytes
     if (limit <= 0) return
+    // Bytes come in through readSlot and h1TopUp, which count them, so a count of 0 is exact (it can be high, never low): the connections are walked only when
+    // it is not, or when one waits for room.
+    if (this.budget.held == 0 && !this.budget.waiting) {
+        this.budget.overSince = 0
+        return
+    }
     this.budget.held = this.heldRequestBytes()
     if (this.budget.held < limit) {
         this.budget.overSince = 0
@@ -1161,6 +1167,8 @@ private fun HttpsEventServer.budgetEnforce(): void {
         }
     }
     val full = this.budget.held >= limit
+    // (readSlot below sets it again for a connection that finds no room)
+    this.budget.waiting = full
     for (slot in 0 until this.descriptors.size) {
         if (this.descriptors[slot] < 0) continue
         if (this.states[slot] == httpsHttp2) {
@@ -1547,6 +1555,7 @@ fun HttpsEventServer.readSlot(slot: int): void {
         if (limit > 0 && !queued && this.states[slot] != httpsHttp2) room = this.budget.room(limit, this.slotHeldBytes(slot))
         if (room <= 0) {
             this.budget.paused[slot] = true
+            this.budget.waiting = true
             reading = false
             continue
         }
@@ -1634,9 +1643,9 @@ trusted fun HttpsEventServer.acceptReady(): void {
 /** Whether the slot's TLS session holds decrypted bytes or a peer close (which need not come with a TCP FIN) and the slot can take them (nothing of its own waits to be written). The socket has nothing to
  *  say about them: readSlot reads at most 64 times per event, and what the session had already read from the socket stays in it. */
 private fun HttpsEventServer.buffered(slot: int): bool =
-    this.tls != null && this.descriptors[slot] >= 0 && this.outputs[slot].size == 0 && !this.h1Paused(slot) && !this.h1Waiting(slot) && !this.budget.paused[slot] &&
+    this.tls != null && this.descriptors[slot] >= 0 && (this.sessions[slot].hasPending() || this.sessions[slot].server.closed()) &&
     (this.states[slot] == httpsHttp1 || this.states[slot] == httpsHttp2) &&
-    (this.sessions[slot].hasPending() || this.sessions[slot].server.closed())
+    this.outputs[slot].size == 0 && !this.budget.paused[slot] && !this.h1Paused(slot) && !this.h1Waiting(slot)
 
 /// Polls once for up to the supplied timeout, or less when there is something to do sooner, and returns the number of readiness events handled, of calls made for bytes that a TLS
 /// session holds, of extra calls made for queued bytes, and of connections served for ready exchanges. A connection can be counted more than once.
