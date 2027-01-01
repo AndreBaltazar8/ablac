@@ -106,7 +106,7 @@ fun main {
 
 - A class lists its properties in its constructor: `val` for read-only,
   `var` for mutable. Methods see the properties by name.
-- `array<T>` grows with `append`. `Map<K, V>` maps `string` or `int` keys to
+- `array<T>` grows with `append`. `Map<K, V>` maps `string`, `int` or enum keys to
   values.
 - `T?` may be `null`. After `if (gear != null)`, the compiler knows `gear`
   is an `Item`.

@@ -128,7 +128,6 @@ fun main {
 | `when { a > b -> … }` | `when` matches a value. Between conditions, write `if (a > b) … else if (a == b) … else …`. It gives a value too. |
 | `n.toString()`, `n.toDouble()` | `"$n"` and `f64(n)` |
 | `mutableSetOf<String>()`, `ArrayDeque<Int>()` | `set<string>()` from [`abla/collections/set`](stdlib/arrays.md#hash-sets) and `deque<int>()` from `abla/collections` |
-| `Map<Color, Int>` with an enum key | Use the variant's number: `Map<int, int>`, `counts.set(color.value, n)`. `Color.fromValue(key)` gives the variant back. |
 | `in 200..299` in a `when` | Use `if (status >= 200 && status <= 299)`. |
 | `xs.map { it + 1 }` | Write `xs.mapped { x -> x + 1 }`. Lambda parameters have explicit names. |
 | `xs.sortedByDescending { it.score }` | Import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key) and use `xs.sortedByKey({ x: Row -> x.score }, descending = true)` for an array of `Row`. |

@@ -109,7 +109,7 @@ fun main {
 | `abla/bits` | named functions for 64-bit bit operations |
 | `abla/bytes` | byte buffers, byte encoding, borrowed slices, stable hashing |
 | `abla/array` | Automatic `removeLast`, `removeAt`, `appendAll`, `mapped`, `sortedBy`, `sorted`, `any`, `all`, `contains` on arrays. Import for `getOrNull` and `removeLastOrNull` |
-| `abla/array/count` | [Count occurrences](stdlib/arrays.md#counting-occurrences) with `frequencies()` or group counts by a string or integer key with `countBy` |
+| `abla/array/count` | [Count occurrences](stdlib/arrays.md#counting-occurrences) with `frequencies()` or group counts by a string, integer or enum key with `countBy` |
 | `abla/array/slice` | [Copy a range](stdlib/arrays.md#copy-a-range) or suffix of an array with `slice(begin, end)` or `slice(begin)` |
 | `abla/array/sort` | [Sort by a key](stdlib/arrays.md#sort-by-a-key) with `sortedByKey`, computing each key once |
 | `abla/collections` | ring-buffer double-ended queues |

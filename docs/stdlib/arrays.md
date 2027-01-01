@@ -281,7 +281,7 @@ fun main {
 
 Import `abla/array/count` to count how often each string or integer occurs.
 Use `frequencies()` for the elements themselves, or `countBy` to choose a
-`string` or `int` key for each element. For example, count words and then
+`string`, `int` or enum key for each element. For example, count words and then
 count them by their size in bytes.
 
 ```abla
@@ -481,7 +481,7 @@ fun main {
 
 Import `abla/collections/set` for `Set<K>`. `set<K>()` creates an empty set and
 `setOf(values)` keeps the first occurrence of each array element in order.
-Keys are `int` or `string`, with the same integer and byte equality as `Map`.
+Keys are `int`, `string` or an enum, with the same integer and byte equality as `Map`.
 
 - `add(key)` returns `true` for a new key. A duplicate keeps its position.
 - `has(key)` tests membership. `remove(key)` returns `true` for a key it removes.

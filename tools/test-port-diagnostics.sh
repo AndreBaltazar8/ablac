@@ -864,7 +864,6 @@ expect '`var on: bool = true`'
 expect '`when` needs a value to match'
 expect '4 parser'
 cat >main.ab <<'AB'
-enum Side { Left, Right }
 fun digits(text: string): string {
     var out = ""
     for (c in text) out += c
@@ -879,8 +878,6 @@ fun main {
     var xs = [1]
     xs = xs + [2]
     xs += 3
-    val sides = Map<Side, int>()
-    sides.set(Side.Left, 1)
     val none = xs.size != null
 }
 AB
@@ -892,7 +889,6 @@ expect 'Use `"${3}"` to convert'
 expect 'Use `"${5}"` to convert'
 expect '`xs.appendAll([2])`'
 expect '`xs.append(3)`'
-expect '`Side.fromValue(key)`'
 expect 'This value is never null'
 expect 'gives each byte as an `int`'
 absent '"$c"'

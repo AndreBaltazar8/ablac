@@ -6414,8 +6414,8 @@ async function mapKeyDiagnostics(mode) {
             assert.deepEqual(invalid.map(e => e.message.split('map.key-type:')[1]), keys, detail);
             for (const [i, error] of invalid.entries()) {
                 assert.ok(cli.stderr.includes(error.message), detail);
-                assert.ok(error.help.includes('Map keys must be string or int'), detail);
-                assert.ok(cli.stderr.includes('help: Map keys must be string or int'), detail);
+                assert.ok(error.help.includes('Map keys must be string, int or an enum'), detail);
+                assert.ok(cli.stderr.includes('help: Map keys must be string, int or an enum'), detail);
                 if (!callers[i]) {
                     if (id === 'inferred') {
                         assert.equal(error.related?.length ?? 0, 0, detail);

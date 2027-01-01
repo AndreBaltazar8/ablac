@@ -394,7 +394,7 @@ fun main {
 | `char` | a byte-sized character code |
 | `string` | immutable UTF-8 text, indexed by byte |
 | `array<T>` | a growable sequence |
-| `Map<K, V>` | a hash map with `string` or `int` keys |
+| `Map<K, V>` | a hash map with `string`, `int` or enum keys |
 | `T?` | `T` or `null` |
 | `(A, B) -> R` | a function; see [functions](#functions) |
 | `void` | no value: the type of an empty block |
@@ -701,7 +701,7 @@ concatenate a fixed-width ISO date (`YYYY-MM-DD`) with the shop name.
 The first ten bytes always identify the date, even if the shop name
 contains digits or hyphens.
 
-`Map<K, V>` is a built-in hash map with `string` or `int` keys. Its type
+`Map<K, V>` is a built-in hash map with `string`, `int` or enum keys. Its type
 must be declared where it is created, or named by the constructor:
 `Map<string, int>()` is `Map()` as a `Map<string, int>`:
 
@@ -735,7 +735,7 @@ The objects in `values()` still belong to the map, so a function can't return `m
 For a large read-only loop, take `keys()` and `values()` once each without changing the map between calls, then read both arrays at the same index to avoid allocating a `MapEntry` for every pair.
 A `Map()` with no type takes one from where it goes (`val m: Map<string, int> = Map()`, an argument, a field) or, for a local
 (`var seen = Map()`), from its first `set` or `addTo`. For example, `seen.set("a", true)` makes it a `Map<string, bool>`. Reading one before
-anything types it is `map.untyped` (write `Map<string, int>()`), other key types are
+anything types it is `map.untyped` (write `Map<string, int>()`), other key types (a class, `bool`, a float, another integer type) are
 `map.key-type`, and a constructor type that isn't `Map<K, V>` is `map.type`.
 
 For objects with mutable fields, `entries()` would give each object a second
@@ -995,8 +995,9 @@ fun main {
   (`E_PARSE_ENUM_EMPTY`) and a variant named `fromValue` (`E_PARSE_ENUM_VARIANT`) are errors.
 - **Arithmetic.** An enum is a nominal integer: `Button.Sm + 1` is the `int` 1, as for any nominal type, and a `Button` is accepted
   where its integer type is wanted (`take(Button.Md)` for an `int` parameter). Use `fromValue` to go back.
-- **Limits.** A variant carries no data. An enum is not a `Map` key (no nominal type is yet): use `b.value` as the
-  key of a `Map<int, V>`, and `Button.fromValue(key)` to go back. A value an `extern` function returns
+- **Map keys.** An enum can be the key of a `Map`, a `Set` or `countBy`: `Map<Button, int>`. The map compares the variants' numbers, `keys()` and
+  `entries()` give the variants back in insertion order, and a key of another enum or a plain `int` is an error.
+- **Limits.** A variant carries no data. A value an `extern` function returns
   that is no variant is not checked: read it with `fromValue`.
 
 ```abla error
