@@ -39,7 +39,7 @@ hosts:
 access-log: /dev/null
 error-log: $root/$out/h2o.err
 CONF
-taskset -c "$server_cpus" h2o -c "$out/h2o.conf" > "$out/h2o.log" 2>&1 & pids+=($!)
+taskset -c "$server_cpus" "$root/tools/run-h2o.sh" "$out" "$out/h2o.conf" > "$out/h2o.log" 2>&1 & pids+=($!)
 nghttpd_port=$(free_port)
 taskset -c "$server_cpus" nghttpd -d "$out/docroot" "$nghttpd_port" "$out/key.pem" "$out/cert.pem" > "$out/nghttpd.log" 2>&1 & pids+=($!)
 ours_port=$(free_port)

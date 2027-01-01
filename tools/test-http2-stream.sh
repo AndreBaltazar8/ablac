@@ -55,8 +55,6 @@ wait_listening() {   # wait_listening PORT PID LOG
 
 h2o_tls=$(free_port)
 h2o_plain=$(free_port)
-# Two threads: h2o starts one for each CPU, each with an io_uring in the locked memory all of the user's processes
-# share (8 MiB by default), which leaves none for another h2o on a large machine.
 cat > "$out/h2o.conf" << EOF
 num-threads: 2
 listen:
@@ -72,20 +70,8 @@ hosts:
       /:
         file.dir: $root/$out/docroot
 EOF
-# Other programs of the same user can hold that memory for a moment: h2o then stops at once, and is started again for up to a minute.
-for _ in $(seq 60); do
-    h2o -c "$out/h2o.conf" > "$out/h2o.log" 2>&1 &
-    h2o_pid=$!
-    # wait-ok: only sees an h2o that stops at once; wait_listening below waits for one that is slow.
-    for _ in $(seq 20); do
-        (exec 3<> "/dev/tcp/127.0.0.1/$h2o_plain") 2> /dev/null && break 2
-        kill -0 "$h2o_pid" 2> /dev/null || break
-        sleep 0.1
-    done
-    kill -0 "$h2o_pid" 2> /dev/null && break
-    grep -F 'io_uring_queue_init:Cannot allocate memory' "$out/h2o.log" > /dev/null || break
-    sleep 1
-done
+"$root/tools/run-h2o.sh" "$out" "$out/h2o.conf" > "$out/h2o.log" 2>&1 &
+h2o_pid=$!
 pids+=("$h2o_pid")
 wait_listening "$h2o_plain" "${pids[-1]}" "$out/h2o.log"
 wait_listening "$h2o_tls" "${pids[-1]}" "$out/h2o.log"
