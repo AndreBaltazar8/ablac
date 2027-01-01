@@ -21,10 +21,16 @@ foreach ($name in $expected.Keys) {
 }
 # Directories made with 0700 (private-mkdir.ab): the owner, SYSTEM and the Administrators only, nothing from the directory above, and what is
 # made inside inherits that list. Here the list is the system's own (Wine keeps little of one).
+# From here on every check runs, and what failed is reported together.
+$failures = @()
+trap { if ($failures) { Write-Host ($failures -join "`n") }; break }
 $private = New-Item -ItemType Directory -Path private-mkdir -Force
 $made = Invoke-TestProgram private-mkdir.exe -Arguments $private.FullName
-if ($made.Out -cne "private-mkdir: ok`n") { throw "private-mkdir: $($made.Out) $($made.Err)" }
+if ($made.Out -cne "private-mkdir: ok`n") { $failures += "private-mkdir: $($made.Out) $($made.Err)" }
 function Get-List { param([string]$Name) (Get-Acl -LiteralPath (Join-Path $private.FullName $Name)).GetSecurityDescriptorSddlForm('Access') }
+# The flags and the entries in a fixed order: they all allow, so the order the system gives them in has no meaning. The inherited flag on
+# the list itself (AI) depends on how the system made the entry; the entries do not.
+function Get-SortedList { param([string]$List) $start = $List.IndexOf('('); $List.Substring(0, $start).Replace('AI', '') + ((($List.Substring($start) -split '(?<=\))' | Where-Object { $_ }) | Sort-Object) -join '') }
 $lists = [ordered]@{
     'mkdir' = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)'
     'mkdirat' = 'D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)'
@@ -33,12 +39,11 @@ $lists = [ordered]@{
 }
 foreach ($name in $lists.Keys) {
     $list = Get-List $name
-    # The inherited flag on the list itself (AI) depends on how the system made the entry; the entries do not.
-    if ($list.Replace('D:AI(', 'D:(') -cne $lists[$name].Replace('D:AI(', 'D:(')) { throw "the access list of $name is $list" }
+    if ((Get-SortedList $list) -cne (Get-SortedList $lists[$name])) { $failures += "the access list of $name is $list" }
 }
 New-Item -ItemType Directory -Path (Join-Path $private.FullName plain) | Out-Null
 foreach ($name in 'open', 'group') {
-    if ((Get-List $name) -cne (Get-List plain)) { throw "$name has the list $(Get-List $name), a plain directory $(Get-List plain)" }
+    if ((Get-List $name) -cne (Get-List plain)) { $failures += "$name has the list $(Get-List $name), a plain directory $(Get-List plain)" }
 }
 # removeTree (remove-tree.ab) removes junctions and links themselves, and read-only files as git leaves them; what the links lead to stays.
 $outside = New-Item -ItemType Directory -Path remove-tree-outside -Force
@@ -54,14 +59,15 @@ New-Item -ItemType Directory -Path copy-tree/inner -Force | Out-Null
 Set-Content -LiteralPath copy-tree/inner/readonly.txt -Value text
 Set-ItemProperty -LiteralPath copy-tree/inner/readonly.txt -Name IsReadOnly -Value $true
 $copied = Invoke-TestProgram remove-tree.exe -Arguments (Resolve-Path copy-tree).Path, (Join-Path (Get-Location).Path copy-tree-made)
-if ($copied.Out -cne "copy-tree: 1`n" -or (Get-Content -LiteralPath copy-tree-made/inner/readonly.txt) -cne 'text') { throw "copy-tree: $($copied.Out) $($copied.Err)" }
+if ($copied.Out -cne "copy-tree: 1`n" -or (Get-Content -LiteralPath copy-tree-made/inner/readonly.txt) -cne 'text') { $failures += "copy-tree: $($copied.Out) $($copied.Err)" }
 foreach ($name in 'junction', 'link') {
     New-Item -ItemType Directory -Path "copy-$name" -Force | Out-Null
     $type = if ($name -eq 'link') { 'SymbolicLink' } else { 'Junction' }
     New-Item -ItemType $type -Path "copy-$name/$name" -Target $outside.FullName | Out-Null
     $copied = Invoke-TestProgram remove-tree.exe -Arguments (Resolve-Path "copy-$name").Path, (Join-Path (Get-Location).Path "copy-$name-made")
-    if ($copied.Out -cne "copy-tree: -1`n" -or (Test-Path -LiteralPath "copy-$name-made/$name/kept.txt")) { throw "copy-tree $name`: $($copied.Out) $($copied.Err)" }
+    if ($copied.Out -cne "copy-tree: -1`n" -or (Test-Path -LiteralPath "copy-$name-made/$name/kept.txt")) { $failures += "copy-tree $name`: $($copied.Out) $($copied.Err)" }
 }
 $removed = Invoke-TestProgram remove-tree.exe -Arguments (Resolve-Path remove-tree).Path
-if ($removed.Out -cne "remove-tree: gone`n" -or (Test-Path -LiteralPath remove-tree)) { throw "remove-tree: $($removed.Out) $($removed.Err)" }
-if ((Get-Content -LiteralPath (Join-Path $outside.FullName kept.txt)) -cne 'kept') { throw 'remove-tree removed what a link leads to' }
+if ($removed.Out -cne "remove-tree: gone`n" -or (Test-Path -LiteralPath remove-tree)) { $failures += "remove-tree: $($removed.Out) $($removed.Err)" }
+if ((Get-Content -LiteralPath (Join-Path $outside.FullName kept.txt)) -cne 'kept') { $failures += 'remove-tree removed what a link leads to' }
+if ($failures) { throw ($failures -join "`n") }
