@@ -142,10 +142,12 @@ if [[ $debugger == gdb ]]; then
     say shadowed value; commands+=(-ex 'echo outer:\n' -ex 'info locals')
     at late
     say declared late
+    at ended
+    say last x; say last share; say last kept; say last half; say last never; say last large
     commands+=(-ex 'tbreak values.twice' -ex continue -ex finish)
     limited gdb -q -batch -nx "${commands[@]}" "$out/values" > "$out/values.session" 2>&1 || true
     sed -E 's/0x[0-9a-f]+ </</; s/\((void \*|[A-Za-z]+_ref)\) //' "$out/values.session" | sed -nE \
-        '/^(home|street|work|scores|chain|held|shape|side|found|missing|color|wire|field|ratio|nickname|null|score|ages|rui|visits|total|theme|title|type|calls|label|after|shadowing|shadowed|declared|value) /p; /^(inner|outer):/p; s/^Value returned is \$1 = /finish /p' > "$out/values.seen"
+        '/^(home|street|work|scores|chain|held|shape|side|found|missing|color|wire|field|ratio|nickname|null|score|ages|rui|visits|total|theme|title|type|calls|label|after|shadowing|shadowed|declared|last|value) /p; /^(inner|outer):/p; s/^Value returned is \$1 = /finish /p' > "$out/values.seen"
     diff -u - "$out/values.seen" <<'EXPECTED' || { cat "$out/values.session" >&2; exit 1; }
 home 12
 street "Rua Nova"
@@ -183,14 +185,33 @@ shadowed 3
 outer:
 value = 3
 declared 10
+last 4
+last 3
+last 5
+last 1.5
+last 10
+last true
 finish 42
+EXPECTED
+    # Only an explicit -g keeps values until the return, at a cost: plain --fast has other code, and the cache holds both apart.
+    for asked in plain -g plain; do
+        flags=(--fast)
+        [[ $asked == plain ]] || flags+=("$asked")
+        env -u ABLA_DEBUG "$compiler" build "$source_file" "${flags[@]}" --cache-dir "$out/cache" -o "$out/asked"
+        limited gdb -q -batch -nx -ex "break values.ab:$(line ended)" -ex run -ex 'echo never\040' -ex 'output never' -ex 'echo \n' \
+            "$out/asked" 2>&1 | sed -n "s/^never /$asked /p"
+    done > "$out/asked.seen"
+    diff -u - "$out/asked.seen" <<'EXPECTED'
+plain <optimized out>
+-g 10
+plain <optimized out>
 EXPECTED
     # `next` goes down the statements: none of them has the line of the function's first.
     limited gdb -q -batch -nx -ex 'break values.captured' -ex run -ex next -ex next -ex next "$out/values" > "$out/steps.session" 2>&1 || true
     sed -nE 's/^([0-9]+)[[:space:]].*/\1/p' "$out/steps.session" > "$out/steps.seen"
     [[ $(wc -l < "$out/steps.seen") -ge 4 ]] && sort -n -u -c "$out/steps.seen" ||
         { echo 'debug variables (gdb): next went back to an earlier line' >&2; cat "$out/steps.session" >&2; exit 1; }
-    echo "debug variables (gdb): fields, interfaces, enums, nullables, maps, globals, captured variables, scopes and finish's value read as written"
+    echo "debug variables (gdb): fields, interfaces, enums, nullables, maps, globals, captured variables, scopes, values after their last use and finish's value read as written"
 fi
 
 # Stop at one non-inlined call per iteration and inspect the caller. The

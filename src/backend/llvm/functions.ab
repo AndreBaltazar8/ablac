@@ -9415,6 +9415,66 @@ fun bootstrapLlvmDebugDeclareFunctionVariables(
     return
 }
 
+// A development build optimizes a little, which drops a parameter or a number's local after its last use, and a debugger
+// then shows `<optimized out>`. In one asked for with -g (--fast -g), each return of the program's own functions uses them once more (llvm.fake.use, no code).
+trusted fun bootstrapLlvmDebugKeepVariables(debug: BootstrapLlvmDebug, backend: BootstrapLlvmBackend,
+    function: BootstrapIrFunction, functionId: int, llvmFunction: i64*, storage: BootstrapLlvmFunctionStorage): void {
+    val file = debug.functionFiles[functionId]
+    if (file < 0 || file >= bootstrapIrSourceFiles.size ||
+        bootstrapTextContains(bootstrapIrSourceFiles[file], "stdlib/abla/")) return
+    val kept: array<i64*> = []
+    val begin = (if (bootstrapLlvmDirectResultUsesOutput(function)) 1 else 0) +
+        (if (bootstrapLlvmDirectNeedsArgumentCount(function)) 1 else 0)
+    val direct = bootstrapLlvmDirectParameterCount(function)
+    for (index in 0 until function.parameters.size) {
+        if (index < direct && bootstrapLlvmDebugShownName(function.parameters[index]))
+            kept.append(LLVMGetParam(llvmFunction, i32(bootstrapLlvmDirectParameterOffset(function, index) + begin)))
+    }
+    val parameters = kept.size
+    for (local in function.locals) {
+        if (local.declaration < 0 || local.declaration >= storage.nativeLocals.size ||
+            bootstrapLlvmDebugLocalName(local.name) == "") continue
+        val slot = storage.nativeLocals[local.declaration]
+        if (!pointerIsNull(slot) && int(LLVMGetInstructionOpcode(slot)) == 26) kept.append(slot)
+    }
+    if (kept.size == 0) return
+    // Hundreds of variables times hundreds of returns would show in the build's time: such a function stays as it was.
+    var returns = 0
+    var block = LLVMGetFirstBasicBlock(llvmFunction)
+    while (!pointerIsNull(block)) {
+        var instruction = LLVMGetFirstInstruction(block)
+        while (!pointerIsNull(instruction)) {
+            if (int(LLVMGetInstructionOpcode(instruction)) == 1) returns = returns + 1
+            instruction = LLVMGetNextInstruction(instruction)
+        }
+        block = LLVMGetNextBasicBlock(block)
+    }
+    if (returns * kept.size > 2000) return
+    val type = LLVMFunctionType(backend.voidType, nativeNullPointer(), i32(0), i32(1))
+    var use = LLVMGetNamedFunction(backend.module, "llvm.fake.use")
+    if (pointerIsNull(use)) use = LLVMAddFunction(backend.module, "llvm.fake.use", type)
+    block = LLVMGetFirstBasicBlock(llvmFunction)
+    while (!pointerIsNull(block)) {
+        var instruction = LLVMGetFirstInstruction(block)
+        while (!pointerIsNull(instruction)) {
+            if (int(LLVMGetInstructionOpcode(instruction)) == 1) {
+                LLVMPositionBuilderBefore(backend.builder, instruction)
+                LLVMSetCurrentDebugLocation2(backend.builder, LLVMInstructionGetDebugLoc(instruction))
+                for (index in 0 until kept.size) {
+                    val value = if (index < parameters) kept[index] else
+                        LLVMBuildLoad2(backend.builder, LLVMGetAllocatedType(kept[index]), kept[index], "debug.kept")
+                    val arguments = llvmPointerVector(1)
+                    arguments.set(0, value)
+                    LLVMBuildCall2(backend.builder, type, use, arguments.pointer(), i32(1), "")
+                    arguments.drop()
+                }
+            }
+            instruction = LLVMGetNextInstruction(instruction)
+        }
+        block = LLVMGetNextBasicBlock(block)
+    }
+}
+
 class BootstrapLlvmLoopGlobal(val name: string, val type: i64*, val address: i64*, val slot: i64*)
 
 fun bootstrapLlvmPrepareLoopGlobal(
@@ -11443,6 +11503,8 @@ fun bootstrapLlvmEmitFunction(
     if (addressesValues && errors == 0) {
         bootstrapLlvmFoldValueSlotAddresses(backend, llvmFunction)
     }
+    if (bootstrapLlvmDebugKeep && debug.enabled && debug.variables && errors == 0 && !function.runtimeImplementation)
+        bootstrapLlvmDebugKeepVariables(debug, backend, function, functionId, llvmFunction, storage)
     errors
 }
 

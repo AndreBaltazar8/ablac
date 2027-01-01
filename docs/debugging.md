@@ -340,9 +340,12 @@ What reads how, without the VS Code extension: gdb shows every row above as it i
 as its text, an array as `length N` that expands to its elements, and a null `any` as `null`; a null `string?` shows there
 as its `tag` 1, and a `Map` as its `size`, `keys` and `values`.
 
-`--fast` still optimizes a little (O1), so a local can
-read `<optimized out>` after its last use. The calls through the dispatch
-table appear between frames as `<function>.boxed` (`probe.main.lambda.boxed`,
+`--fast` still optimizes a little (O1), so a variable can read
+`<optimized out>` after its last use: for a debugger, build with `--fast -g`,
+which keeps parameters and number and bool locals readable until the function
+returns and runs up to about 12% slower. (Not in the standard library, nor in a
+function with very many of both locals and returns.)
+The calls through the dispatch table appear between frames as `<function>.boxed` (`probe.main.lambda.boxed`,
 the entry the table calls) without a line, and `step`/`next` pass through
 them. A release build with `-g` has no variables.
 
