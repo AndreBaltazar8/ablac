@@ -21,8 +21,12 @@ in
   devExtraCmakeFlags = [ "-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Xtensa" ];
 }).overrideAttrs (old: {
   doCheck = false;
-  # The fork's pinned commit carries the Xtensa patches; the other two fixes come
+  # The fork's pinned commit carries the Xtensa patches; the remaining fixes come
   # on top as the same nix/ patches llvm.nix applies.
-  patches = (old.patches or [ ]) ++ [ ./llvm-instcombine-fdiv-zero.patch ./llvm-hoist-spills-order.patch ];
+  patches = (old.patches or [ ]) ++ [
+    ./llvm-instcombine-fdiv-zero.patch
+    ./llvm-hoist-spills-order.patch
+    ./llvm-machine-combiner-size.patch
+  ];
   passthru = (old.passthru or { }) // { inherit commit; };
 })

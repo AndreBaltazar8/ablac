@@ -19,6 +19,7 @@ git -C "$work/source" checkout --detach FETCH_HEAD
 test "$(git -C "$work/source" rev-parse HEAD)" = "$commit"
 patch -d "$work/source/llvm" -p1 -F 0 < "$root/nix/llvm-instcombine-fdiv-zero.patch"
 patch -d "$work/source/llvm" -p1 -F 0 < "$root/nix/llvm-hoist-spills-order.patch"
+patch -d "$work/source/llvm" -p1 -F 0 < "$root/nix/llvm-machine-combiner-size.patch"
 
 prefix="$work/install"
 # Linux clang links libclang-cpp when LLVM_LINK_LLVM_DYLIB is on. Both
@@ -63,7 +64,7 @@ test -f "$builtins"
 
 {
     printf '%s\n' "$name" "LLVM fork $commit" "ablac ${ABLA_SOURCE_SHA:-$(git -C "$root" rev-parse HEAD)}"
-    (cd "$root" && sha256sum nix/llvm-instcombine-fdiv-zero.patch nix/llvm-hoist-spills-order.patch)
+    (cd "$root" && sha256sum nix/llvm-instcombine-fdiv-zero.patch nix/llvm-hoist-spills-order.patch nix/llvm-machine-combiner-size.patch)
     getconf GNU_LIBC_VERSION
     gcc-12 -dumpfullversion
 } > "$bundle/SOURCE"

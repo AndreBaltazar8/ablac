@@ -69,7 +69,7 @@ cp "$inputs/llvm-source/llvm/LICENSE.TXT" "$bundle/LICENSE.TXT"
         printf '%s %s\n' "$input" "$(realpath "$inputs/$input")"
     done
     cat "$work/runtime-sources"
-    sha256sum nix/llvm-instcombine-fdiv-zero.patch nix/llvm-hoist-spills-order.patch
+    sha256sum nix/llvm-instcombine-fdiv-zero.patch nix/llvm-hoist-spills-order.patch nix/llvm-machine-combiner-size.patch
 } > "$bundle/SOURCE"
 tar -C "$work" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$name" |
     xz -9 -T2 > "$name.tar.xz"

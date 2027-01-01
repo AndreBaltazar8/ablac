@@ -33,9 +33,10 @@ prepare)
     (cd "$root/nix" && sha256sum -c - <<'HASHES'
 6c5d7db01bf4785d5e84123d3fc416e79567e9f8b36e5e9aa93c5fdd8142b580  llvm-instcombine-fdiv-zero.patch
 4fe5b4a9918884ebc5f48faa2a8e882ba2ebcb342d762ba0cc27381a73340a8b  llvm-hoist-spills-order.patch
+2061ea915de5f0472d8a039e505b6c51795f1996dfdc38f300940d076401a4b2  llvm-machine-combiner-size.patch
 HASHES
     )
-    for fix in instcombine-fdiv-zero hoist-spills-order; do
+    for fix in instcombine-fdiv-zero hoist-spills-order machine-combiner-size; do
         patch -d src/llvm -p1 --fuzz=0 <"$root/nix/llvm-$fix.patch"
     done
     # Only the crash handler needs fortified longjmp. The static runtime lacks
@@ -155,7 +156,7 @@ package)
     {
         printf 'llvm %s\nabla %s\nseed %s\n' "$llvm" "$abla" "$seed"
         cat profile.sha256 "$root/tools/llvm-compiler-pgo-corpus.sha256"
-        (cd "$root" && sha256sum tools/package-llvm-compiler-pgo.sh nix/llvm-{instcombine-fdiv-zero,hoist-spills-order}.patch)
+        (cd "$root" && sha256sum tools/package-llvm-compiler-pgo.sh nix/llvm-{instcombine-fdiv-zero,hoist-spills-order,machine-combiner-size}.patch)
         for tool in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-as llvm-profdata cmake ninja; do
             printf '%s  %s\n' "$(sha256sum <"$(command -v "$tool")" | cut -d' ' -f1)" "$tool"
         done
