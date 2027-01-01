@@ -36,7 +36,7 @@
 # Environment: DOC_EXAMPLES_FILTER (a substring of "doc:line" to run a subset,
 # which also skips the link check), DOC_EXAMPLES_LINKS_ONLY=1 (check links only),
 # DOC_EXAMPLES_KEEP=1 (keep the work directory), DOC_EXAMPLES_JOBS (examples
-# built at once, default the number of CPUs), ABLA_MAX_SECONDS (per program),
+# built at once, default one per usable CPU, at most 8), ABLA_MAX_SECONDS (per program),
 # DOC_EXAMPLES_COMPILE_TIME=1 (only the examples with compile-time code: a `#`
 # site or a `compile` declaration; also skips the link check), DOC_EXAMPLES_WORK
 # (the work directory, default build/doc-examples-work).
@@ -69,7 +69,12 @@ export ABLA_MAX_CPU_SECONDS=${ABLA_MAX_CPU_SECONDS:-$ABLA_MAX_SECONDS}
 # Each example builds in its own directory, whose default cache would go with it.
 export ABLA_CACHE_DIR=${ABLA_CACHE_DIR:-$project_root/build/.abla-cache}
 
-jobs=${DOC_EXAMPLES_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+# One per CPU this process may use (nproc follows taskset), at most 8.
+jobs=${DOC_EXAMPLES_JOBS:-}
+if [[ -z $jobs ]]; then
+    jobs=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || echo 4)
+    ((jobs <= 8)) || jobs=8
+fi
 passed=0
 failed=0
 skipped=0

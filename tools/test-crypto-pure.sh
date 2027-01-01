@@ -22,10 +22,16 @@ unhex() { printf "$(tr -d '[:space:]' < "$1" | sed 's/\(..\)/\\x\1/g')" > "$2"; 
 hex() { od -An -vtx1 "$1" | tr -d ' \n'; }
 random_hex() { head -c "$1" /dev/urandom | od -An -vtx1 | tr -d ' \n'; }
 
-# (At once: each writes only its own files.)
+# (Several at once, each writing only its own files: one per CPU this process may use, at most 8. All sixteen at once held 6 GB.)
+workers=${CRYPTO_BUILD_JOBS:-}
+if [[ -z $workers ]]; then
+    workers=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || echo 4)
+    ((workers <= 8)) || workers=8
+fi
 pids=()
 programs=(vectors edge tool kat-native wycheproof-tls wycheproof-more wycheproof-hashes aead-random rng-safety heap-residue signatures sha3 mlkem p12 p384 wipe-views)
 for program in "${programs[@]}"; do
+    while (($(jobs -pr | wc -l) >= workers)); do sleep 0.1; done
     "$compiler" build "$cases/$program.ab" -o "$out/$program" --no-cache \
         > "$out/$program.build.log" 2>&1 &
     pids+=("$!")

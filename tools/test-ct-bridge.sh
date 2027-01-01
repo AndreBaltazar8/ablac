@@ -152,8 +152,13 @@ while IFS= read -r source; do
 done < <(grep -rlE 'import "abla/compiler|compilerGrant|compileCapabilities' \
     tests/cases --include='*.ab' | grep -v '^tests/cases/capabilities/ambient\.ab$' | sort)
 (( ${#cases[@]} >= 40 ))
-# The cases are independent: CT_BRIDGE_JOBS of them at a time (default: the
-# number of CPUs); xargs exits nonzero when any of them mismatches.
+# The cases are independent: CT_BRIDGE_JOBS of them at a time (default: one per CPU this process may use,
+# at most 8); xargs exits nonzero when any of them mismatches.
+workers=${CT_BRIDGE_JOBS:-}
+if [[ -z $workers ]]; then
+    workers=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || echo 4)
+    ((workers <= 8)) || workers=8
+fi
 long_cases=" $(sed 's/#.*//' tests/cases/ct-bridge/long-loopback.txt | awk 'NF { print $1 }' | tr '\n' ' ') "
 for long_case in $long_cases; do
     [[ -f $long_case ]] || { echo "tests/cases/ct-bridge/long-loopback.txt names $long_case, which is gone" >&2; exit 1; }
@@ -163,7 +168,7 @@ export -f compare_case comparable_err
 mkdir -p "$output_directory/loopback"
 rm -f "$output_directory/loopback/unrouted.txt"
 printf '%s\0' "${cases[@]}" |
-    xargs -0 -n1 -P "${CT_BRIDGE_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}" \
+    xargs -0 -n1 -P "$workers" \
         bash -c 'compare_case "$1"' compare_case
 # The capture case must pass in both tiers, not merely agree: a failed check's text ("check 11: failure=...") is in the output.
 # (A case that makes no routed call has only the bridge tier's output, which is the interpreter's run.)
