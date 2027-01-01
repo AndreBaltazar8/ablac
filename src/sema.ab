@@ -7628,7 +7628,8 @@ fun bootstrapRegionResolvedMemberIsUnsafe(
         val verdict = bootstrapRegionInterfaceMemberVerdict(summary, interfaceOwner, name)
         if (verdict >= 0) return verdict == 1
     }
-    summary.unsafeMembers.contains(name)
+    // (A built-in type's own `get` or `append` is not a class's of that name. Of an unknown receiver it may be.)
+    summary.unsafeMembers.contains(name) && bootstrapBuiltinMemberKey(interfaceOwner, name) == ""
 }
 
 // The implementers of each interface (the classes, and the types an `extend T : I` names, that conform to it, directly or through
@@ -7754,6 +7755,9 @@ fun bootstrapRegionSummaryCallType(
     ""
 }
 
+// The type of a `Map()` whose key and value types aren't looked at.
+val BOOTSTRAP_REGION_SOME_MAP = "map:unknown:unknown"
+
 // The static type of a member call's receiver before inference. Follow
 // declared fields and array elements rooted at `this`, a scoped binding,
 // a uniquely named module value, or a call with a known result type.
@@ -7763,6 +7767,8 @@ fun bootstrapRegionSummaryReceiverType(
     summary: BootstrapRegionCallSummary,
     bindings: BootstrapRegionBindings
 ): string {
+    if (receiver.kind == "string" || receiver.kind == "string.template") return "string"
+    if (receiver.kind == "array") return "array:unknown"
     if (receiver.kind == "identifier") {
         if (receiver.text == "this") return owner
         val local = bootstrapRegionBindingIndex(bindings, receiver.text)
@@ -7777,17 +7783,34 @@ fun bootstrapRegionSummaryReceiverType(
         }
         return ""
     }
-    if (receiver.kind == "call")
+    if (receiver.kind == "call") {
+        if (receiver.text == "filledArray" && bootstrapRegionNameIsBuiltin("filledArray", owner, summary, bindings)) return "array:unknown"
+        if ((receiver.text == "Map" || receiver.text.startsWith("Map<")) &&
+            bootstrapRegionNameIsBuiltin("Map", owner, summary, bindings)) return BOOTSTRAP_REGION_SOME_MAP
         return bootstrapRegionSummaryCallType(receiver.text, owner, summary, bindings)
+    }
     if (receiver.kind == "member" && receiver.children.size == 1) {
         val base = bootstrapRegionSummaryReceiverType(receiver.children[0], owner, summary, bindings)
         if (base != "") return bootstrapBorrowElementType(summary.fieldTypes.get("$base.${receiver.text}") ?? "")
     }
     if (receiver.kind == "index" && receiver.children.size == 2) {
         val base = bootstrapRegionSummaryReceiverType(receiver.children[0], owner, summary, bindings)
-        if (bootstrapIsArrayType(base)) return bootstrapArrayElementType(base)
+        return bootstrapRegionSummaryElementType(base)
     }
     ""
+}
+
+/** Whether `name`, one of the compiler's own, means that in a body of `owner`: nothing the program declares, no local and no field has it.
+ *  (The names of a program's own `Map` or `filledArray` are qualified before this, module.ab; this doesn't rest on it.) */
+fun bootstrapRegionNameIsBuiltin(name: string, owner: string, summary: BootstrapRegionCallSummary, bindings: BootstrapRegionBindings): bool =
+    summary.topLevelNames.find(name) < 0 && bootstrapRegionBindingIndex(bindings, name) < 0 &&
+        (owner == "" || !summary.fieldTypes.has("$owner.$name"))
+
+/** The type of an element of an array of type `type`, "" when it isn't known. */
+fun bootstrapRegionSummaryElementType(type: string): string {
+    if (!bootstrapIsArrayType(type)) return ""
+    val element = bootstrapBorrowElementType(bootstrapArrayElementType(type))
+    if (element == "unknown") "" else element
 }
 
 fun bootstrapRegionFieldIsHeap(
@@ -9197,14 +9220,7 @@ fun bootstrapRegionExpressionCallsUnsafe(
         expression.text != "Shared") {
         unsafe = bootstrapRegionCallIsUnsafe(summary, expression.text)
     }
-    if (expression.kind == "member.call" && summary.unsafeMembers.contains(expression.text) &&
-        expression.text != "append" && expression.text != "slice" &&
-        expression.text != "takeAt" && expression.text != "reserve" && expression.text != "truncate" && expression.text !=
-        "clear" &&
-        expression.text != "clone" && expression.text != "get" &&
-        expression.text != "downgrade" &&
-        expression.text != "upgrade" &&
-        expression.text != "isAlive") {
+    if (expression.kind == "member.call" && summary.unsafeMembers.contains(expression.text)) {
         val receiverType = if (expression.children.size > 0)
             bootstrapRegionSummaryReceiverType(expression.children[0], owner, summary, bindings) else ""
         unsafe = bootstrapRegionResolvedMemberIsUnsafe(
@@ -9229,7 +9245,8 @@ fun bootstrapRegionExpressionCallsUnsafe(
     while (!unsafe && child < expression.children.size) {
         val statement = expression.children[child]
         if (expression.kind == "for" && child == 1)
-            bootstrapRegionBind(bindings, bootstrapForName(expression), "")
+            bootstrapRegionBind(bindings, bootstrapForName(expression), bootstrapRegionSummaryElementType(
+                bootstrapRegionSummaryReceiverType(expression.children[0], owner, summary, bindings)))
         unsafe = bootstrapRegionExpressionCallsUnsafe(
             statement,
             summary,

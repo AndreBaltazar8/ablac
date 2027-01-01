@@ -470,6 +470,7 @@ test-serial: ablac
 	tools/test-region-extension-names.sh $(COMPILER)
 	tools/test-region-interface-implementers.sh $(COMPILER)
 	tools/test-region-member-names.sh $(COMPILER)
+	tools/test-region-builtin-names.sh $(COMPILER)
 	tools/test-null-default-leave.sh $(COMPILER)
 	tools/test-exhaustive-when.sh $(COMPILER)
 	tools/test-character-literals.sh $(COMPILER)
