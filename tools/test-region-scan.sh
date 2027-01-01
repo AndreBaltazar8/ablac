@@ -3,7 +3,7 @@
 # tests/cases/region-scan. What only a region holds stays (in fields, arrays, maps, closures, the region around the one that collects,
 # several pages), and garbage of the ordinary heap goes meanwhile; without the switch nothing is collected then. With a second thread in
 # one long region, the first one's garbage goes too. Plain, with freed memory overwritten (ABLA_GC_POISON=1) and with a collection at every
-# safe point (ABLA_GC_STRESS=1); release and --fast.
+# safe point (ABLA_GC_STRESS=1); release and --fast. The same for AArch64 Linux where qemu-aarch64 is installed, release and with the switch on.
 # Usage: tools/test-region-scan.sh [<compiler>]
 set -euo pipefail
 export LC_ALL=C
@@ -52,4 +52,19 @@ for mode in release fast; do
         fi
     done
 done
+if [[ $(uname -sm) == 'Linux x86_64' ]] && command -v qemu-aarch64 > /dev/null; then
+    for name in main threads storage; do
+        "$compiler" build "tests/cases/region-scan/$name.ab" -o "$out/$name-arm" --target aarch64-linux --no-cache > "$out/$name.log" 2>&1 ||
+            { cat "$out/$name.log" >&2; fail "$name did not build for AArch64"; }
+    done
+    for run in 'main fields' 'main arrays' 'main strings' 'main closures' 'main outer' 'main large' threads storage; do
+        for variant in ABLA_GC_X=0 ABLA_GC_POISON=1; do
+            read -r name case <<< "$run"
+            status=0
+            result=$(ulimit -c 0; env ABLA_GC_REGIONS=1 "$variant" tools/run-limited.sh qemu-aarch64 "$out/$name-arm" ${case:+"$case"} 2>&1) || status=$?
+            [[ $status == 42 && ($name != main || $result == "$case wrong 0 collected true") ]] ||
+                fail "$run (AArch64), $variant: status $status: ${result:0:400}"
+        done
+    done
+fi
 echo 'region scan: what only an open region holds survives a collection, and garbage goes while regions are open; without the switch no collection runs then'
