@@ -11,6 +11,9 @@ class Order(val id: int, val name: string, val price: int)
 class Page(val rows: array<Order>, val next: string?, val ok: bool = true, val tag: string? = "new", val rate: f64 = 0.5)
 class Book(val pages: array<Page>)
 
+class Trip(val from: Order, val to: Order, val via: Order?, val stops: array<Invoice>)
+class Box<T>(val item: T, val other: T?)
+
 // More fields than the duplicate-key table's 16, some of which may be absent.
 class Wide(val a: int? = 1, val b: int, val c: string?, val d: bool = true, val e: int, val f: int, val g: int, val h: int,
     val i: int, val j: int, val k: int, val l: int, val m: int, val n: int, val o: int, val p: int, val q: int, val r: int?, val s: int?)
@@ -192,5 +195,33 @@ fun main: int {
     }
     val without = jsonDecodeAs<Wide>("{\"a\":1,$most}").failureOrNull() ?? return 65
     if (without.code != "json.missing" || !without.message.startsWith("$.b at byte ${most.size + 7} ")) return 66
+    // Records inside rows, two of one class among them, in and out of order, with enough keys for the
+    // duplicate-key table, repeat their keys in the next row, and a row that fails leaves nothing behind.
+    val stop = "{\"line\":{$keys\"n\":1},\"extra\":{\"n\":2},\"lines\":[{\"n\":3},{$keys\"n\":4}]}"
+    val trip = "{\"from\":$pie,\"to\":$wide,\"via\":$order,\"stops\":[$stop,$stop]}"
+    val plain = "{\"from\":$order,\"to\":$pie,\"stops\":[{\"line\":{},\"lines\":[]}]}"
+    for (round in 0 until 2) {
+        val trips = jsonDecodeAs<array<Trip>>("[$trip,$plain,$trip, $plain]")
+        if (trips is Err || trips.value.size != 4) return 67
+        for (i in 0 until 4) {
+            val t = trips.value[i]
+            val full = i % 2 == 0
+            if (t.from.name != (if (full) "pie" else "tea") || t.to.name != (if (full) "jam" else "pie") ||
+                t.via?.name != (if (full) "tea" else null)) return 68
+            if (t.stops.size != (if (full) 2 else 1)) return 69
+            val s = t.stops[t.stops.size - 1]
+            if (s.line.n != (if (full) 1 else -5) || s.extra?.n != (if (full) 2 else null) || s.lines.size != (if (full) 2 else 0)) return 70
+            if (full && s.lines[1].n != 4) return 71
+        }
+        val broken = "[$trip,{\"from\":$pie,\"to\":{\"id\":3,\"\\u0069d\":4}}]"
+        val at = broken.indexOf("\"\\u0069d\"")
+        val failed = jsonDecodeAs<array<Trip>>(broken).failureOrNull() ?? return 72
+        if (failed.code != "json.duplicate" || !failed.message.startsWith("$[1].to.id at byte $at ")) return 73
+    }
+    // A generic class inside itself is two classes, each with its own reader.
+    val inner = "{\"item\":$pie,\"other\":$order}"
+    val boxes = jsonDecodeAs<array<Box<Box<Order>>>>("[{\"item\":$inner},{\"other\":$inner,\"item\":{\"item\":$wide}}]")
+    if (boxes is Err || boxes.value[0].item.other?.name != "tea" || boxes.value[0].other != null ||
+        boxes.value[1].item.item.name != "jam" || boxes.value[1].other?.item.name != "pie") return 74
     0
 }
