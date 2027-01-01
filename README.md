@@ -164,9 +164,9 @@ lists every script's exit status and time. `make test-serial` runs the same
 scripts one after another. Scripts in `tools/test-fast-builds.txt` build at `--fast`
 here; `make test-full`, which a release must pass, builds them for release.
 
-The `abla/math/v8` comparison needs Node **22.14.0** (V8
-`12.4.254.21-node.22`), whose results the test records. Set `MATH_V8_NODE`
-to that executable if it is not installed through nvm at its default path.
+The `abla/math/v8` test compares results with digests recorded using Node
+22.14.0 (V8 `12.4.254.21-node.22`). It uses `MATH_V8_NODE` if set, otherwise
+`node` on `PATH`. If neither is available, the test is skipped.
 Mach-O math checks need a macOS SDK; without `ABLA_MACOS_SDK`, Linux checks
 ELF locally and the macOS release jobs check both Mach-O architectures.
 
