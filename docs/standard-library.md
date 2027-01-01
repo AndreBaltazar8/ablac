@@ -511,6 +511,30 @@ kept, and the longest pause so far. A native program has them always. A WebAssem
 when its program calls `memorySetGcPhaseTiming(true)`, which is what makes it import the host's `clock_ns`; one that
 never does imports nothing for it and reads 0 for the times. tools/test-gc-phases.sh covers both.
 
+### Whole batches of small blocks for each thread
+
+On x86-64 Linux, `ABLA_GC_RUNS=1` in the environment of a program lets each thread take small blocks in whole batches,
+so that threads which allocate at the same time share less. It is off by default and has an effect once the program runs at
+least two threads besides its main one. Results are the same either way. A server with four threads used 18% fewer processor
+cycles of its own per request.
+
+Blocks of up to 1,024 bytes come from runs: 64 KB of blocks of one size. What is different:
+
+- **Sizes round up to 16 bytes.** `memoryLiveBytes()` and `memoryCensus()` count the rounded size for these blocks, so a
+  program shows more live bytes (7.6% in one benchmark, with blocks of up to 512 bytes) and reaches a memory limit earlier.
+- **Batches that a thread has open count as live**, at most 256 KB for each thread.
+- **A memory limit** below 4 MB for each running thread keeps the batches off. Near a limit every collection frees little: leave
+  about 64 MB and a few more above what the program keeps, or it collects many times. Free runs never count as used, and
+  they go back to the system before the limit ends the program.
+- **Memory goes back to the system after a peak.** A run without a live block serves blocks of any size. The program keeps as
+  many runs as the busiest of its last four collections used, and some more. After a peak the rest goes back at the second
+  collection if the program has taken no new batch since the first, and after a few more otherwise. That is so for the collections it
+  asks for with `memoryCollect()` too. `memoryReleaseFree()`, for trusted code, gives
+  back everything that is free at once. One live block keeps the 64 KB around it.
+- **A memory checkpoint** leaves to the collector what the open batches of other threads hand out.
+- **Address space.** The runs reserve 1 GB and 64 MB of addresses, of which only what is used takes memory. Where the system
+  refuses them (a limit on address space), the program goes on without batches and doesn't ask again.
+
 ### Scheduling sweep in a frame loop
 
 `memoryCollectLazily()` marks immediately and returns the tracked bytes the mark
