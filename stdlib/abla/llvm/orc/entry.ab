@@ -102,6 +102,10 @@ private noescape extern:"c" fun LLVMOrcCreateLLJIT(
     outputJit: i64*,
     builder: i64*
 ): i64*
+/// Creates a builder for an LLJIT instance, which LLVMOrcCreateLLJIT consumes.
+private noescape extern:"c" fun LLVMOrcCreateLLJITBuilder(): i64*
+/// Sets the function that makes the instance's object linking layer, called with `context`, the execution session and the triple.
+private noescape extern:"c" fun LLVMOrcLLJITBuilderSetObjectLinkingLayerCreator(builder: i64*, creator: i64*, context: i64*): void
 /// Destroys the JIT and its managed resources and returns a null error on success.
 private noescape extern:"c" fun LLVMOrcDisposeLLJIT(jit: i64*): i64*
 /// Returns the main dylib borrowed from the LLJIT instance.
@@ -371,6 +375,15 @@ class LlvmOrcLookup(
     val address: int
 )
 
+// The address of the C function that makes a session's object linking layer, or 0 for LLJIT's own.
+private var llvmOrcLinkingLayerCreator = 0
+
+// Later sessions take their object linking layer from `creator`, an LLVMOrcLLJITBuilderObjectLinkingLayerCreatorFunction (0: LLJIT's own).
+@__abla_trusted_only("error: abla/llvm/orc compiles and runs native code: call it from a trusted fun (decision #192)")
+trusted fun llvmOrcUseLinkingLayer(creator: int): void {
+    llvmOrcLinkingLayerCreator = creator
+}
+
 // A session owns one LLJIT instance and its process symbol generator. Modules
 // can be added and reclaimed independently through generation trackers.
 @__abla_trusted_only("error: abla/llvm/orc compiles and runs native code: call it from a trusted fun (decision #192)")
@@ -379,8 +392,13 @@ trusted fun llvmOrcCreateSession(): LlvmOrcSession {
     val jit = nativePointerCell(nullPointer)
     val processGenerator = nativePointerCell(nullPointer)
     var status = llvmInitializeNativeTarget()
+    var builder = nullPointer
+    if (status == 0 && llvmOrcLinkingLayerCreator != 0) {
+        builder = LLVMOrcCreateLLJITBuilder()
+        LLVMOrcLLJITBuilderSetObjectLinkingLayerCreator(builder, nativePointerFromAddress(llvmOrcLinkingLayerCreator), nullPointer)
+    }
     if (status == 0) status = llvmConsumeError(
-            LLVMOrcCreateLLJIT(jit.address, nullPointer),
+            LLVMOrcCreateLLJIT(jit.address, builder),
             122
         )
     var dylib = nullPointer

@@ -713,3 +713,21 @@ extern "C" int abla_run_machine(llvm::Module *module, llvm::TargetMachine *machi
     }
     return 0;
 }
+
+#if defined(_WIN32)
+// The object linking layer of the compiler's JIT (src/windows_jit.ab): LLJIT's own for COFF (LLJIT::createObjectLinkingLayer), but with one block
+// of memory per object. RuntimeDyld measures the offsets in .pdata and .xdata (ADDR32NB) from the object's lowest section and stops the process
+// unless the code is below the read-only data and that below the rest; sections allocated one by one land in any order.
+#include "llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h"
+#include "llvm/ExecutionEngine/SectionMemoryManager.h"
+
+extern "C" long long abla_orc_windows_linking_layer(long long session) {
+    auto layer = std::make_unique<llvm::orc::RTDyldObjectLinkingLayer>(
+        *reinterpret_cast<llvm::orc::ExecutionSession *>(session),
+        [](const llvm::MemoryBuffer &) { return std::make_unique<llvm::SectionMemoryManager>(nullptr, true); });
+    layer->setOverrideObjectFlagsWithResponsibilityFlags(true);
+    layer->setAutoClaimResponsibilityForObjectSymbols(true);
+    // LLVM-C's LLVMOrcObjectLayerRef is the ObjectLayer's address.
+    return reinterpret_cast<long long>(static_cast<llvm::orc::ObjectLayer *>(layer.release()));
+}
+#endif
