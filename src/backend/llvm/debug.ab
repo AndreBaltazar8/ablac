@@ -581,6 +581,7 @@ fun bootstrapLlvmDebugBegin(
             for (type in lowered.localTypes) bootstrapLlvmDebugValuePlace(debug, program, type)
         }
         for (type in bootstrapIrDebugVariables.values()) bootstrapLlvmDebugValuePlace(debug, program, type)
+        for (type in program.globalTypes) bootstrapLlvmDebugValuePlace(debug, program, type)
     }
     debug.typesSealed = true
     debug
@@ -1153,6 +1154,32 @@ private trusted fun bootstrapLlvmDebugDescribeGlobal(debug: BootstrapLlvmDebug, 
         name.size, "", 0, file, i32(line), type, i32(1), expression, nativeNullPointer(), i32(0)))
 }
 
+// The program's own top-level variables, by the names their source gave them, for a debugger's `print total`.
+private trusted fun bootstrapLlvmDebugGlobals(var debug: BootstrapLlvmDebug, backend: BootstrapLlvmBackend,
+    program: BootstrapIrProgram): void {
+    val described: Map<string, bool> = Map()
+    for (instruction in program.instructions) {
+        if (instruction.opcode != "global.store" || instruction.text.startsWith("__ablaRuntime") ||
+            described.has(instruction.text)) continue
+        described.set(instruction.text, true)
+        val global = LLVMGetNamedGlobal(backend.module, bootstrapLlvmGlobalSymbol(instruction.text))
+        val index = bootstrapLlvmGlobalIndex(program, instruction.text, program.globalTypes.size)
+        if (pointerIsNull(global) || index < 0 || LLVMIsDeclaration(global) != 0) continue
+        val file = bootstrapIrSourcePositionFile(instruction.position)
+        if (file < 0 || file >= debug.files.size) continue
+        val declared = bootstrapIrDebugVariables.get("global:${instruction.text}")
+        val scalar = bootstrapLlvmGlobalScalarType(program, instruction.text)
+        val place = if (scalar != "") BootstrapLlvmDebugPlace(if (declared != null)
+            bootstrapLlvmDebugEnumType(debug, declared) else bootstrapLlvmDebugScalarType(debug, scalar), [])
+            else bootstrapLlvmDebugValuePlace(debug, program, declared ?? program.globalTypes[index])
+        if (pointerIsNull(place.type)) continue
+        val line = bootstrapLlvmDebugLine(debug.lineStarts[file],
+            debug.rewrites[file].original(bootstrapIrSourcePositionOffset(instruction.position)))
+        bootstrapLlvmDebugDescribeGlobal(debug, global, bootstrapSourceVisibleType(instruction.text), debug.files[file], line,
+            place.type, place.operations)
+    }
+}
+
 private trusted fun bootstrapLlvmDebugSignature(debug: BootstrapLlvmDebug, result: i64*): i64* {
     val types = llvmPointerVector(1)
     types.set(0, result)
@@ -1298,6 +1325,7 @@ fun bootstrapLlvmDebugFinish(
 ): void {
     if (!debug.enabled) return
     LLVMSetCurrentDebugLocation2(backend.builder, nativeNullPointer())
+    if (debug.variables) bootstrapLlvmDebugGlobals(debug, backend, program)
     val wasm = bootstrapTextContains(backend.targetTriple, "wasm")
     val optimized: i32 = if (bootstrapLlvmDebugOptimized) 1 else 0
     // A function's value-ABI wrapper, which the dispatch table calls, keeps its hashed symbol (it is not internal:

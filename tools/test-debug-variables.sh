@@ -130,6 +130,7 @@ if [[ $debugger == gdb ]]; then
     say color color; say wire wire; say field customer.color.value; say ratio customer.ratio
     text nickname nickname.value; say null noName.tag; say score score.value
     say ages ages.size; say rui 'ages.values.data[1]'; say visits 'customer.visits.table.values.data[0]'
+    say total total; say theme theme; text title title
     commands+=(-ex 'echo type\040' -ex 'whatis box' -ex 'echo type\040' -ex 'whatis ages')
     at lambda
     say calls calls; text label label
@@ -166,6 +167,9 @@ score 9
 ages 2
 rui 42
 visits 3
+total 12
+theme Green
+title "second 12"
 type type = struct Box<string>
 type type = struct Map<string, int>
 calls 41
@@ -186,7 +190,7 @@ EXPECTED
     sed -nE 's/^([0-9]+)[[:space:]].*/\1/p' "$out/steps.session" > "$out/steps.seen"
     [[ $(wc -l < "$out/steps.seen") -ge 4 ]] && sort -n -u -c "$out/steps.seen" ||
         { echo 'debug variables (gdb): next went back to an earlier line' >&2; cat "$out/steps.session" >&2; exit 1; }
-    echo "debug variables (gdb): fields, interfaces, enums, nullables, maps, captured variables, scopes and finish's value read as written"
+    echo "debug variables (gdb): fields, interfaces, enums, nullables, maps, globals, captured variables, scopes and finish's value read as written"
 fi
 
 # Stop at one non-inlined call per iteration and inspect the caller. The

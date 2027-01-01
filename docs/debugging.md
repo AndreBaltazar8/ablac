@@ -274,7 +274,8 @@ as Abla wrote them (tools/test-debug-variables.sh):
 
 A local shows from its declaration to the end of its block, so one that hides another shows alone, and the hidden one
 shows again after the block. A variable that a lambda captured shows its current value, in the lambda and in the
-function that declared it. `finish` prints the number that a function returned.
+function that declared it. `finish` prints the number that a function returned. The program's top-level variables print by their
+names too: `print total`.
 
 An array keeps its elements in one of two forms, which `kind` tells: 0 for universal values, 1 for numbers, 2 for bools, 6 for
 arrays and maps, 7 for instances. `data` has the form that the type starts with. When `kind` is the other one, read the elements under the second name:
