@@ -48,7 +48,7 @@ set +e
 output=$("$output_directory/early-return-cast")
 status=$?
 set -e
-[[ $status -eq 42 && $output == $'ok: s\n3 in sum 5 -1 why.not - 40 -2 3 200\n1 20 300 -1 4 5' ]] ||
+[[ $status -eq 42 && $output == $'ok: s\n3 in sum 5 -1 why.not - 40 -2 3 200\n1 20 300 -1 4 5\nb 6 false true 3' ]] ||
     { echo "is expression: early-return-cast ($status): $output" >&2; exit 1; }
 # There the class's extension and overload are the ones called (tests/cases/modules/remaining-class-extension.ab; interp/jit/auto rows in
 # expected-pass.txt), in a release and a --fast build.

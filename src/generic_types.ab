@@ -622,8 +622,9 @@ fun bootstrapGenericParameterNames(declaration: BootstrapDeclaration): array<str
 
 /** A generic class that conforms to a sealed generic interface (`class Ok<T>(...) : Result<T>`), kept past the generics pass, which replaces
  *  the generics by the instances the program makes: a `when` over `Result<int>` needs an `Ok<int>` arm whether or not an `Ok<int>` is
- *  ever made. `argumentFor[k]` is the place in the interface's type arguments that fills the class's type parameter `k`, or -1. */
-class BootstrapSealedImplementor(val interfaceName: string, val className: string, val argumentFor: array<int>)
+ *  ever made. `argumentFor[k]` is the place in the interface's type arguments that fills the class's type parameter `k`, or -1;
+ *  `interfaceArguments` is how many the interface has. */
+class BootstrapSealedImplementor(val interfaceName: string, val className: string, val argumentFor: array<int>, val interfaceArguments: int)
 
 var bootstrapSealedImplementors: array<BootstrapSealedImplementor> = []
 
@@ -647,7 +648,7 @@ fun bootstrapNoteSealedImplementors(templates: array<BootstrapDeclaration>, tabl
                     }
                     argumentFor.append(place)
                 }
-                found.append(BootstrapSealedImplementor(interfaceTemplate.name, candidate.name, argumentFor))
+                found.append(BootstrapSealedImplementor(interfaceTemplate.name, candidate.name, argumentFor, pattern.arguments.size))
             }
         }
     }
@@ -672,6 +673,30 @@ fun bootstrapSealedImplementorInstances(subject: string): array<string> {
         if (complete && own.size > 0) instances.append(bootstrapGenericInstanceName(implementor.className, own))
     }
     instances
+}
+
+/** The classes a value may still be once it is not `tested` (`r is Err<int>`, its arguments written out): the instances of the sealed
+ *  interface's generic classes, for its type arguments. None when `tested`'s own arguments don't tell all of the interface's. */
+fun bootstrapSealedSiblingInstances(tested: string): array<string> {
+    val siblings: array<string> = []
+    val generic = bootstrapGenericInstanceGeneric(tested)
+    if (generic == "") return siblings
+    val own = bootstrapGenericInstanceArguments(tested)
+    for (implementor in bootstrapSealedImplementors) {
+        if (implementor.className != generic || implementor.argumentFor.size != own.size) continue
+        val arguments: array<string> = []
+        var complete = true
+        for (place in 0 until implementor.interfaceArguments) {
+            var found = -1
+            for (parameter in 0 until own.size) if (implementor.argumentFor[parameter] == place) found = parameter
+            if (found < 0) complete = false else arguments.append(own[found])
+        }
+        if (!complete || arguments.size == 0) continue
+        for (instance in bootstrapSealedImplementorInstances(bootstrapGenericInstanceName(implementor.interfaceName, arguments))) {
+            if (instance != tested) siblings.append(instance)
+        }
+    }
+    siblings
 }
 
 /** A type parameter's name, without its bounds (`T:Shape` is `T`). */
@@ -1902,6 +1927,8 @@ fun bootstrapGenericBareCast(
     }
     val name = bootstrapGenericInstanceName("${analyzer.generics.ids[template]}", bindings)
     analyzer.genericRequests.append(name)
+    // Where the test does not hold the value may have the type of the one class left, which nothing else may make.
+    for (sibling in bootstrapSealedSiblingInstances(name)) analyzer.genericRequests.append(sibling)
     analyzer.genericResolutions.append(BootstrapOverloadResolution(
         analyzer.currentSourceIdentity, expression.begin, expression.end,
         expression.kind, expression.text, expression.kind, name
