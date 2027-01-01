@@ -82,5 +82,5 @@ cmp "$out/first.dll" "$out/optimized/library.dll" || fail 'the same source gave 
 cmp "$out/first.lib" "$out/optimized/library.dll.lib" || fail 'the same source gave another import library'
 library "$out/arm64/library.dll" --target aarch64-windows
 check "$out/arm64/library.dll"
-llvm-readobj --file-headers "$out/arm64/library.dll.lib" | grep -q 'aarch64\|ARM64' || fail 'the ARM64 import library is not for ARM64'
+llvm-readobj --file-headers "$out/arm64/library.dll.lib" | grep 'aarch64\|ARM64' > /dev/null || fail 'the ARM64 import library is not for ARM64'
 echo "windows-dll: x86-64 and ARM64 libraries export what the source does and need no C runtime; $ran of 2 run under Wine, one thread and several"
