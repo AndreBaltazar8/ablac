@@ -232,7 +232,7 @@ importable. The functions named on the task pages are the supported API.
 
 ## Architecture notes
 
-`ByteBuffer` currently uses immutable chunks and `ByteSlice` is a checked view.
+`ByteBuffer` currently uses one stage it writes in place, then immutable chunks, and `ByteSlice` is a checked view.
 That representation is portable and works in both `#` evaluation and native
 code; a target backend may specialize it to contiguous storage while preserving
 the source API. Bytes are one-byte strings at this layer so no integer-to-Unicode

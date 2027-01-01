@@ -17,5 +17,9 @@ for mode in release fast; do
     [[ $result == 'text-native ok' ]] || { echo "text-native ($mode): $result" >&2; exit 1; }
     "$compiler" build tests/cases/text-native/flat.ab -o "$out/flat.$mode" "${flags[@]}"
     ABLA_GC_POISON=1 "$out/flat.$mode" || { echo "text-native ($mode): padding and join" >&2; exit 1; }
+    "$compiler" build tests/cases/text-native/short.ab -o "$out/short.$mode" "${flags[@]}"
+    for stress in 0 1; do
+        ABLA_GC_POISON=1 ABLA_GC_STRESS=$stress "$out/short.$mode" || { echo "text-native ($mode, stress $stress): short texts of byte buffers" >&2; exit 1; }
+    done
 done
 echo "ok   uppercase, lowercase, codePointCount, percentEncode, percentDecode and lastIndexOf against the previous loops, release and --fast"

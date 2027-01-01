@@ -18,6 +18,10 @@ noescape extern:"intrinsic" fun ablaByteChunksJoin(
 // range. Unlike UTF-8 scalar encoding, values above 127 remain one byte.
 fun byteEncode(value: int): string = ablaByteEncode(value)
 
+// The full stages and large texts of a buffer. Most buffers have none, so this is made with the first of them, but at once for a
+// buffer made while a region is active: it then also says where the buffer lives (stageStorage).
+private class ByteChunks(val list: array<string>)
+
 // Small appends are copied into `stage`, a string the buffer alone owns and
 // writes in place; a full stage becomes a chunk as it is. Stages grow with the
 // buffer, from BYTE_BUFFER_FIRST bytes to BYTE_BUFFER_STAGE, so a buffer that
@@ -31,7 +35,7 @@ fun byteEncode(value: int): string = ablaByteEncode(value)
 @__abla_trusted_only("error: make one with byteBuffer() or bytes(text); its trusted writers write at its stage's address plus `staged`")
 @__abla_trusted_fields("stage")
 class ByteBuffer(
-    val chunks: array<string>,
+    var sealed: ByteChunks?,
     var byteCount: int,
     var stage: string = "",
     var staged: int = 0
@@ -68,7 +72,8 @@ class ByteSlice(
 }
 
 // Creates an empty byte buffer.
-trusted fun byteBuffer(): ByteBuffer = ByteBuffer([], 0)
+trusted fun byteBuffer(): ByteBuffer =
+    if (!ablaAtCompileTime() && runtimeMemoryRegionActive()) ByteBuffer(ByteChunks([]), 0) else ByteBuffer(null, 0)
 
 // Creates a buffer initialized with the bytes of `text`.
 fun bytes(text: string): ByteBuffer {
@@ -120,6 +125,16 @@ private @inline trusted fun ByteBuffer.tryStageText(text: string): bool {
 private val BYTE_BUFFER_MAXIMUM = 4611686018427387904
 
 
+// Keeps `text` after the earlier chunks. A buffer with no list yet was made outside any region, so the list goes there too.
+private trusted fun ByteBuffer.addChunk(text: string): void {
+    val held = this.sealed
+    if (held == null) {
+        val left = if (ablaAtCompileTime()) 0 else runtimeMemoryRegionSuspend()
+        this.sealed = ByteChunks([text])
+        if (left != 0) runtimeMemoryRegionResume(left)
+    } else held.list.append(text)
+}
+
 // Appends nonempty `text` as a separate chunk after sealing existing staged bytes.
 trusted fun ByteBuffer.appendChunk(text: string): void {
     if (text.size > 0) {
@@ -127,7 +142,7 @@ trusted fun ByteBuffer.appendChunk(text: string): void {
         // hostless WebAssembly take no host imports, and a count that wrapped would size the join's output wrongly).
         if (text.size <= BYTE_BUFFER_MAXIMUM - this.byteCount) {
             this.seal()
-            this.chunks.append(text)
+            this.addChunk(text)
             this.byteCount = this.byteCount + text.size
         }
     }
@@ -148,12 +163,19 @@ trusted fun ByteBuffer.stageText(text: string): void {
     }
 }
 
-// `size` bytes for a new stage, made where the buffer lives (beside its chunks): a buffer made before a region and
+// `size` bytes for a new stage, made where the buffer lives (beside its list; a buffer without one was made outside any region):
+// a buffer made before a region and
 // grown inside it would otherwise hold a stage the region frees (X12). At compile time the evaluator answers
 // ablaUnsafeAllocate itself and has no regions of the runtime's, so the stage is an ordinary allocation there.
-private trusted fun ByteBuffer.stageStorage(size: int): int =
-    if (runtimeMemoryRegionActive()) runtimeMemoryAllocateBeside(this.chunks, size)
-    else ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+private trusted fun ByteBuffer.stageStorage(size: int): int {
+    if (!runtimeMemoryRegionActive()) return ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+    val held = this.sealed
+    if (held != null) return runtimeMemoryAllocateBeside(held.list, size)
+    val left = runtimeMemoryRegionSuspend()
+    val address = ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+    runtimeMemoryRegionResume(left)
+    address
+}
 
 // The address where `bytes` more bytes can be written into the stage, which
 // the caller then counts in `staged` and `byteCount`. A `staged` outside the stage (not one this module wrote: below 0 or past
@@ -207,7 +229,7 @@ trusted fun ByteBuffer.stageReserve(bytes: int): int {
 
 // Moves the staged bytes into a chunk of their own.
 trusted fun ByteBuffer.seal(): void {
-    if (this.staged > 0) this.chunks.append(this.stagedText())
+    if (this.staged > 0) this.addChunk(this.stagedText())
     this.stage = ""
     this.staged = 0
     return
@@ -314,11 +336,11 @@ private fun byteFixedText(value: int, decimals: int): string {
 
 // The buffer's pieces in order: its chunks, then the staged bytes.
 fun ByteBuffer.pieceCount(): int =
-    this.chunks.size + (if (this.staged > 0) 1 else 0)
+    (this.sealed?.list.size ?? 0) + (if (this.staged > 0) 1 else 0)
 
 // Returns sealed chunk `index` if it precedes the staged tail, or the staged text for later indices. A negative index panics. Iterate over 0 until pieceCount for the actual pieces.
 fun ByteBuffer.piece(index: int): string =
-    if (index < this.chunks.size) this.chunks[index]
+    if (index < (this.sealed?.list.size ?? 0)) (this.sealed?.list ?? [])[index]
     else this.stagedText()
 
 // A byte is represented by a one-byte string at the portable language layer.
@@ -384,7 +406,7 @@ fun ByteBuffer.appendBuffer(other: ByteBuffer): void {
 fun ByteBuffer.byteAt(index: int): int {
     if (index < 0 || index >= this.byteCount) return -1
     var offset = index
-    for (chunk in this.chunks) {
+    for (chunk in this.sealed?.list ?? []) {
         if (offset < chunk.size) return chunk[offset]
         offset = offset - chunk.size
     }
@@ -395,12 +417,40 @@ fun ByteBuffer.byteAt(index: int): int {
 fun ByteBuffer.slice(begin: int, end: int): borrow(this) ByteSlice =
     ByteSlice(this, begin, end)
 
+// The staged bytes as a string. A slice keeps the whole stage alive, so a list of short texts held 64 bytes and more for each:
+// when at most half the first stage is used, the text gets a block of its own size.
+private trusted fun ByteBuffer.stagedCopy(): string {
+    val length = this.staged
+    if (length < 1 || length > BYTE_BUFFER_FIRST / 2 || length > this.stage.size / 2) return this.stagedText()
+    // Text from the start: a native block that becomes text enters the allocator twice. The block is read by nothing before
+    // it is adopted, and nothing between here and there can collect.
+    val address = __ablaRuntimeAllocateLayout(length + 1, 1)
+    val source = ablaUnsafeStringAddress(this.stage)
+    // Both moves stay inside the text, and overlap.
+    if (length >= 16) {
+        ablaUnsafeCopyMemory(address, source, 16)
+        ablaUnsafeCopyMemory(address + length - 16, source + length - 16, 16)
+    } else if (length >= 8) {
+        ablaUnsafeCopyMemory(address, source, 8)
+        ablaUnsafeCopyMemory(address + length - 8, source + length - 8, 8)
+    } else if (length >= 4) {
+        ablaUnsafeCopyMemory(address, source, 4)
+        ablaUnsafeCopyMemory(address + length - 4, source + length - 4, 4)
+    } else {
+        ablaUnsafeCopyMemory(address, source, 1)
+        ablaUnsafeCopyMemory(address + length / 2, source + length / 2, 1)
+        ablaUnsafeCopyMemory(address + length - 1, source + length - 1, 1)
+    }
+    ablaUnsafeAdoptString(nativePointerFromAddress(address), length)
+}
+
 // Returns all stored bytes in order as a string. Bytes are preserved even when they are invalid UTF-8.
 fun ByteBuffer.toText(): string {
-    if (this.chunks.size == 0) return this.stagedText()
-    if (this.staged == 0) return ablaByteChunksJoin(this.chunks, this.byteCount)
+    val held = this.sealed?.list
+    if (held == null || held.size == 0) return this.stagedCopy()
+    if (this.staged == 0) return ablaByteChunksJoin(held, this.byteCount)
     val pieces: array<string> = []
-    for (chunk in this.chunks) pieces.append(chunk)
+    for (chunk in held) pieces.append(chunk)
     pieces.append(this.stagedText())
     ablaByteChunksJoin(pieces, this.byteCount)
 }
