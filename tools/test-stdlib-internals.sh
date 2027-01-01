@@ -25,6 +25,11 @@ fun main: int {
     0
 }
 ABLA
+# The one way to an RSA key that is not checked (the TLS identity's own signer uses it).
+cat > "$out/unchecked-key.ab" <<'ABLA'
+import "abla/crypto/rsa"
+fun main: int = if (rsaPrivateUnpack("", "", "", 0, 0).ok()) 1 else 0
+ABLA
 cp "$out/wipe.ab" "$out/flat-package/main.ab"
 printf 'visibility = "flat"\n' > "$out/flat-package/abla.toml"
 cat > "$out/dependency/main.ab" <<'ABLA'
@@ -67,6 +72,7 @@ rejected() {
 
 rejected strict 'E_NAME_NOT_IMPORTED' "$out/wipe.ab"
 grep -F '`aesWipe` is internal to the standard library' "$out/strict.err" > /dev/null || fail "strict: not the internal-file diagnostic" "$out/strict.err"
+rejected unchecked-key 'E_NAME_NOT_IMPORTED' "$out/unchecked-key.ab"
 rejected flat-flag 'E_NAME_NOT_IMPORTED' "$out/wipe.ab" --flat-imports
 rejected flat-package 'E_NAME_NOT_IMPORTED' "$out/flat-package/main.ab"
 rejected flat-dependency 'E_NAME_NOT_IMPORTED' "$out/dependency/main.ab"

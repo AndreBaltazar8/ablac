@@ -95,6 +95,7 @@ fun main: int {
     ownership(directory)
     if (processArgumentCount() > 1) badCertificateContainer(processArgument(1))
     damagedKeys(directory)
+    renewingThreads(directory)
     val mismatchRsa = tlsIdentityFromPem(read("$directory/p256.pem"), read("$directory/rsa.key"))
     if (mismatchRsa.ok()) fail("an RSA key for an EC certificate was accepted")
     if (tlsIdentityFromPem("", read("$directory/rsa.key")).ok()) fail("no certificate was accepted")
@@ -165,16 +166,23 @@ fun damagedKeys(directory: string): void {
     if (tlsIdentityFromPem(ed25519, rePem("PRIVATE KEY", ed25519Der + "\x00")).ok()) fail("an Ed25519 key with a byte after it was loaded")
     val rsaDer = pemBase64Decode(pemBody(rsaAlt, pemLabel(rsaAlt)))
     if (tlsIdentityFromPem(rsa, rePem("RSA PRIVATE KEY", rsaDer + "\x00")).ok()) fail("a PKCS#1 key with a byte after it was loaded")
+    // an RSA key whose numbers do not belong together, one bit changed from the last number back to the first prime: refused when it is loaded, because its signer
+    // does not check it again
+    for (back in [1, 130, 260, 400, 530]) {
+        val at = rsaDer.size - back
+        val damaged = rsaDer.slice(0, at) + byteEncode(int(rsaDer[at]) ^ 2) + rsaDer.slice(at + 1, rsaDer.size)
+        if (tlsIdentityFromPem(rsa, rePem("RSA PRIVATE KEY", damaged)).ok()) fail("an RSA key changed $back bytes before its end was loaded")
+    }
     // and the undamaged ones still load
     if (!tlsIdentityFromPem(p256, rePem("EC PRIVATE KEY", sec1Der)).ok()) fail("the undamaged SEC1 key does not load")
     if (!tlsIdentityFromPem(p256, changed(p256Pkcs8, "\x02\x01\x00", "\x02\x01\x00")).ok()) fail("the undamaged PKCS#8 key does not load")
     return
 }
 
-/** An EC identity's scalar is a buffer of its own: wiping the key's DER (its keys' `key`) does not change what it signs with, and
+/** An EC identity's scalar and an RSA identity's numbers (`scalar` too) are a buffer of their own: wiping the key's DER (its keys' `key`) does not change what it signs with, and
  *  wiping the scalar (`scalar`) makes it sign nothing. (The scalar used to be a slice of the DER, so wiping the DER zeroed it.) */
 fun ownership(directory: string): void {
-    for (kind in ["p256", "p384"]) {
+    for (kind in ["p256", "p384", "rsa"]) {
         val identity = tlsIdentityFromPem(read("$directory/$kind.pem"), read("$directory/$kind.key"))
         if (!identity.ok() || identity.keys.key == "" || identity.keys.scalar == "") {
             fail("$kind: the identity has no key DER or no scalar: ${identity.error}")
@@ -186,6 +194,35 @@ fun ownership(directory: string): void {
         testTlsWipe(identity.keys.scalar)
         if (identity.sign(scheme, "after the scalar is wiped").size != 0) fail("$kind: an identity with a wiped scalar still signed")
     }
+    return
+}
+
+/** Signs with one identity while it loads the same key again, signs with that one and wipes it, as a server that renews its certificate. The number of failures.
+ *  (A thread captures no closures, so each has identities of its own.) */
+fun renewing(certificate: string, key: string, rounds: int): int {
+    var wrong = 0
+    val kept = tlsIdentityFromPem(certificate, key)
+    val leaf = x509ParseDer(kept.chain[0])
+    for (round in 0 until rounds) {
+        val fresh = tlsIdentityFromPem(certificate, key)
+        for (identity in [kept, fresh]) {
+            val signature = identity.sign(TLS_SIG_RSA_PSS_RSAE_SHA256, "round $round")
+            if (tlsVerifySignature(leaf, TLS_SIG_RSA_PSS_RSAE_SHA256, "round $round", signature) != "") wrong = wrong + 1
+        }
+        fresh.wipe()
+        if (fresh.sign(TLS_SIG_RSA_PSS_RSAE_SHA256, "x") != "") wrong = wrong + 1
+    }
+    wrong
+}
+
+fun renewingThreads(directory: string): void {
+    val certificate = read("$directory/rsa.pem")
+    val key = read("$directory/rsa.key")
+    val first = thread { renewing(certificate, key, 20) }
+    val second = thread { renewing(certificate, key, 20) }
+    val third = thread { renewing(certificate, key, 20) }
+    val wrong = renewing(certificate, key, 20) + (await first) + (await second) + (await third)
+    if (wrong != 0) fail("$wrong wrong signatures while four threads loaded and wiped keys")
     return
 }
 
