@@ -109,7 +109,16 @@ wasm_output=$("$wasm_runner" "$project_root/tests/cases/generator-wasm/run.mjs" 
     "$output_directory/generator-wasm.wasm" 20)
 [[ $wasm_output == 2481402 ]] || { echo "generator-wasm: output '$wasm_output'"; exit 1; }
 
+# Each thread's generators are its own, in both builds and in memory.
+for flag in "" --fast; do
+    "$compiler" build "$project_root/tests/cases/generator-threads/main.ab" $flag -o "$output_directory/generator-threads"
+    output=$("$output_directory/generator-threads") || { echo "generator-threads $flag: failed, output '$output'"; exit 1; }
+    [[ $output == 0 ]] || { echo "generator-threads $flag: $output wrong values"; exit 1; }
+done
+output=$("$compiler" run "$project_root/tests/cases/generator-threads/main.ab" 2>&1) || { echo "generator-threads (run): failed, output '$output'"; exit 1; }
+[[ $output == 0 ]] || { echo "generator-threads (run): output '$output'"; exit 1; }
+
 reject invalid-generator-yield-position "generator.yield-position"
 reject task-array-borrow "ownership.await-borrow:each"
 reject task-array-borrow-move "move.local"
-echo "generators and tasks: laziness, closing, nesting, WebAssembly, yield precedence, borrowed task elements"
+echo "generators and tasks: laziness, closing, nesting, WebAssembly, threads, yield precedence, borrowed task elements"

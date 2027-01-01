@@ -1,0 +1,57 @@
+// Generators on several threads at the same time: each `yield` reaches the loop of its own thread. Prints the wrong values, 0 when right.
+import "abla/io"
+import "abla/process/arguments"
+
+fun steps(seed: int, count: int): Generator<int> = generator {
+    for (i in 0 until count) yield seed * 1000000 + i
+}
+
+// One generator that runs another.
+fun pairs(seed: int, count: int): Generator<int> = generator {
+    for (value in steps(seed, count)) { yield value; yield 0 - value }
+}
+
+// A generator that computes each value in a task of its own.
+fun tasked(seed: int, count: int): Generator<int> = generator {
+    for (i in 0 until count) yield await task { seed * 1000000 + i }
+}
+
+fun texts(seed: int, count: int): Generator<string> = generator {
+    for (i in 0 until count) yield "${seed}-${i}"
+}
+
+fun wrong(seed: int, count: int): int {
+    var bad = 0
+    var at = 0
+    for (value in steps(seed, count)) { if (value != seed * 1000000 + at) bad += 1; at += 1 }
+    if (at != count) bad += 1
+    at = 0
+    for (value in pairs(seed, count)) {
+        val wanted = seed * 1000000 + at / 2
+        if (value != (if (at % 2 == 0) wanted else 0 - wanted)) bad += 1
+        at += 1
+    }
+    if (at != count * 2) bad += 1
+    at = 0
+    for (value in tasked(seed, count)) { if (value != seed * 1000000 + at) bad += 1; at += 1 }
+    if (at != count) bad += 1
+    at = 0
+    for (value in texts(seed, count)) { if (value != "${seed}-${at}") bad += 1; at += 1 }
+    if (at != count) bad += 1
+    // Left early: closing runs on this thread too.
+    for (round in 0 until count / 10) {
+        at = 0
+        for (value in pairs(seed, 100)) { if (at == 5) break; at += 1 }
+        if (at != 5) bad += 1
+    }
+    bad
+}
+
+fun main {
+    val count = processArgument(0).parseInt() ?? 20000
+    val all: array<Thread<int>> = []
+    for (seed in 1 until 5) all.append(thread { wrong(seed, count) })
+    var bad = wrong(5, count)
+    for (one in move(all)) bad += await one
+    println("$bad")
+}
