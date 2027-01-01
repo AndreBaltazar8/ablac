@@ -1485,8 +1485,12 @@ handlers; `options` sets the connection ceiling (1023), header and body
 limits (16 KiB, 1 MiB), the requests allowed on one connection (1000), the idle
 timeout (30 s), the gzip threshold (256 bytes; a huge value turns gzip off)
 and the drain time at SIGTERM. For HTTP/1, exceeding `maximumBodyBytes`
-(default 1 MiB) gives a plain 400 `bad request` before dispatch. The HTTP/2
-server returns 413 for an oversized buffered request.
+(default 1 MiB) gives a 413 before dispatch when the head's `Content-Length`
+says so, and a plain 400 when a chunked body grows past it. After the 413 the
+server sends nothing more; it reads and throws away what the client still sends,
+for up to 5 s, so that the client can find the answer, and then closes. A client
+that is still sending after that has its connection reset.
+The HTTP/2 server returns 413 for an oversized buffered request.
 Handlers still run on the one loop thread, so
 a handler that blocks holds every connection, as it does in the blocking
 server.
@@ -1508,8 +1512,8 @@ them differently. HTTP/1.1 connections persist unless the request says
 `Connection: close`; HTTP/1.0 connections close unless it says
 `Connection: keep-alive`. A request line that is not `method target HTTP/1.x`
 with a target starting `/` or `*`, a `Content-Length` together with
-`Transfer-Encoding` (RFC 9112 6.1), an invalid chunk, or a body over the limit
-is answered `400` and the connection closes. So is any framing that two readers
+`Transfer-Encoding` (RFC 9112 6.1), an invalid chunk, or a chunked body over
+the limit is answered `400` and the connection closes. So is any framing that two readers
 could read differently: an empty or non-numeric `Content-Length`, two that
 differ, a `Transfer-Encoding` other than exactly `chunked` (`identity`, `gzip`,
 `chunked, gzip`, or given twice), whitespace before a header's colon, a folded

@@ -1,0 +1,136 @@
+// A request whose Content-Length is over the limit gets a 413 from every HTTP/1 server, also when its client sends the whole body before it reads:
+// the server throws the rest away until the client ends, or for HTTP_EVENT_LINGER_MILLISECONDS. Anything else wrong with the head is a 400 as before.
+// With a certificate and key as arguments it serves over TLS for too-large.mjs. Prints "http-event too large ok".
+import "abla/io"
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/tls"
+import "abla/net"
+import "abla/process/arguments"
+import "abla/sys/linux/process"
+
+var failures = 0
+var handled = 0
+
+fun expect(condition: bool, what: string): void {
+    if (!condition) {
+        println("FAIL $what")
+        failures += 1
+    }
+    return
+}
+
+fun answer(request: HttpRequest): HttpResponse {
+    handled += 1
+    httpText("got ${request.body.size}")
+}
+
+noescape fun answerNoEscape(request: HttpRequest): HttpResponse = httpText("got ${request.body.size}")
+
+fun options(header: int, body: int): HttpEventServerOptions = HttpEventServerOptions(10, header, body, 2097152, 1000, 30000, 1000000000, 1000)
+
+resource class Server(val name: string, val plain: HttpEventServer, val https: HttpsEventServer, val secure: bool) {
+    fun port(): int = if (this.secure) this.https.port() else this.plain.localPort()
+    fun step(): int = if (this.secure) this.https.step(1) else this.plain.step(1)
+    fun open(): int = if (this.secure) this.https.activeConnections() else this.plain.activeConnections()
+    fun held(): int = if (this.secure) this.https.heldRequestBytes() else this.plain.heldRequestBytes()
+}
+
+fun server(kind: int, header: int, body: int): Server = Server(
+    ["handler", "no-escape handler", "HTTPS server"][kind],
+    if (kind == 1) httpEventServerNoEscapeHandler(answerNoEscape, ipv4Loopback(0), options(header, body))
+        else httpEventServerHandler(answer, ipv4Loopback(0), options(header, body)),
+    httpsEventServerHandler(answer, ipv4Loopback(0), null, HttpsEventServerOptions(options(header, body))), kind == 2
+)
+
+// Sends `request` and then `rest` bytes of body, whatever the server says meanwhile, and only then reads: the whole answer.
+fun upload(var server: Server, request: string, rest: int): string {
+    val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    client.setNonblocking()
+    client.write(request)
+    val piece = "b".repeat(65536)
+    var left = rest
+    val start = linuxMonotonicMilliseconds()
+    while (left > 0 && linuxMonotonicMilliseconds() - start < 4000) {
+        val sent = client.writeResult(if (left < piece.size) piece.slice(0, left) else piece)
+        left -= sent.written
+        if (sent.failed() && sent.errorCode != 11) return "the connection broke with $left bytes left"
+        server.step()
+    }
+    var got = ""
+    for (i in 0 until 50) {
+        server.step()
+        got = got + client.readCompact(65536)
+    }
+    client.close()
+    for (i in 0 until 10) server.step()
+    expect(server.open() == 0, "${server.name}: the connection is open after its client closed")
+    expect(server.held() == 0, "${server.name}: ${server.held()} request bytes are held for a closed connection")
+    if (left > 0) "$left bytes were not taken" else got
+}
+
+fun sizes(kind: int): void {
+    val server = server(kind, 16384, 100000)
+    val name = server.name
+    for (size in [100001, 200000, 20000000]) {
+        val got = upload(server, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: $size\r\n\r\n", size)
+        expect(got.startsWith("HTTP/1.1 413 ") && got.endsWith("request body too large"), "$name: a body of $size bytes: $got")
+    }
+    val fits = upload(server, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n", 100000)
+    expect(fits.startsWith("HTTP/1.1 200 ") && fits.endsWith("got 100000"), "$name: a body of the limit: $fits")
+    // The request before it is answered, the bytes after it are not a request.
+    val second = upload(server, "GET / HTTP/1.1\r\nHost: a\r\n\r\nPOST / HTTP/1.1\r\nHost: a\r\nContent-Length: 100001\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", 0)
+    expect(second.contains("got 0HTTP/1.1 413 ") && second.endsWith("request body too large"), "$name: after another request: $second")
+    for (head in ["Content-Length: 200000\r\nContent-Length: 200000", "Content-Length: 200000\r\nTransfer-Encoding: chunked", "Content-Length: 20x"]) {
+        val got = upload(server, "POST / HTTP/1.1\r\nHost: a\r\n$head\r\n\r\n", 0)
+        expect(got.startsWith("HTTP/1.1 400 "), "$name: $head: $got")
+    }
+    return
+}
+
+// Head and body in one read, longer than both limits together.
+fun small(kind: int): void {
+    val server = server(kind, 1000, 1000)
+    val got = upload(server, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5000\r\n\r\n" + "b".repeat(5000), 0)
+    expect(got.startsWith("HTTP/1.1 413 "), "${server.name}: in one read: $got")
+    return
+}
+
+// A client that never stops sending is cut off after the time, holds nothing meanwhile, and others are answered.
+fun endless(kind: int): void {
+    val server = server(kind, 16384, 100000)
+    val name = server.name
+    val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    client.setNonblocking()
+    client.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4000000000000\r\n\r\n")
+    val piece = "b".repeat(65536)
+    val start = linuxMonotonicMilliseconds()
+    var most = 0
+    for (i in 0 until 10) server.step()
+    while (server.open() > 0 && linuxMonotonicMilliseconds() - start < 9000) {
+        client.writeResult(piece)
+        server.step()
+        if (server.held() > most) most = server.held()
+    }
+    val took = linuxMonotonicMilliseconds() - start
+    expect(took >= HTTP_EVENT_LINGER_MILLISECONDS - 100 && took < HTTP_EVENT_LINGER_MILLISECONDS + 1500, "$name: an endless upload was cut off after $took ms")
+    expect(most == 0, "$name: $most bytes of an endless upload were held")
+    return
+}
+
+fun main: int {
+    if (processArgumentCount() == 2) {
+        val server = httpsEventServerHandler(answer, ipv4Loopback(0), httpsEventServerTls(processArgument(0), processArgument(1)), HttpsEventServerOptions(options(16384, 100000)))
+        println("listening ${server.port()}")
+        while (true) server.step(100)
+    }
+    for (kind in 0 until 3) {
+        sizes(kind)
+        small(kind)
+    }
+    endless(0)
+    endless(2)
+    if (failures > 0) return 1
+    println("http-event too large ok")
+    0
+}

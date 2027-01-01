@@ -741,6 +741,7 @@ private fun HttpsEventServer.startH1Exchange(slot: int, request: HttpRequest, he
         this.outputs[slot] = httpText(if (tooLarge) "request body too large" else "bad request", if (tooLarge) 413 else 400).render()
         this.outputOffsets[slot] = 0
         this.closing[slot] = true
+        if (tooLarge) this.deadlines.lingerUntil[slot] = -1
         this.flush(slot)
         return true
     }
@@ -1224,6 +1225,36 @@ private fun HttpsEventServer.receive(slot: int, var into: HttpsRead, room: int):
     return
 }
 
+// Ends the server's side of a connection and leaves the other open.
+private trusted fun httpsEventEndOutput(descriptor: int): void {
+    linuxSyscall6(48, descriptor, 1, 0, 0, 0, 0)
+    return
+}
+
+// Reads what a connection has, up to 1 MiB, and throws it away: false when more may wait.
+private fun httpsEventDiscard(descriptor: int): bool {
+    val result = SocketReceiveResult("", 0)
+    for (i in 0 until 16) {
+        httpsEventReceive(descriptor, 65536, result)
+        if (result.status <= 0) return true
+    }
+    false
+}
+
+// As HttpEventServer.linger: the answer to a request with too large a body is out. Over TLS the end of the server's side is a close_notify, and what
+// comes after it is not decrypted.
+private fun HttpsEventServer.linger(slot: int): void {
+    this.deadlines.lingerUntil[slot] = this.pass + HTTP_EVENT_LINGER_MILLISECONDS
+    this.inputs[slot] = ""
+    if (this.tails[slot].size() > 0) this.tails[slot] = byteBuffer()
+    this.needs[slot] = 0
+    this.budget.paused[slot] = false
+    if (this.tls != null) this.sessions[slot].closeOutput()
+    else httpsEventEndOutput(this.descriptors[slot])
+    this.setRead(slot, true)
+    return
+}
+
 // Writes what is queued for the slot until the socket would block; closes the slot when a closing connection is done.
 private fun HttpsEventServer.flush(slot: int): void {
     var writing = this.descriptors[slot] >= 0
@@ -1240,6 +1271,7 @@ private fun HttpsEventServer.flush(slot: int): void {
                 this.watchWrite(slot, false)
                 writing = false
                 if (this.states[slot] == httpsHttp2 && this.h2[slot].finished()) this.closeSlot(slot)
+                else if (this.closing[slot] && this.deadlines.lingerUntil[slot] != 0) this.linger(slot)
                 else if (this.closing[slot]) this.closeSlot(slot)
                 continue
             }
@@ -1344,6 +1376,7 @@ private fun HttpsEventServer.serveHttp1(slot: int): void {
                 }
             }
         }
+        val assembling = this.chunkStates[slot].head != null
         val frame = this.chunkStates[slot].assemble(this.inputs[slot], base.maximumHeaderBytes, base.maximumBodyBytes, this.peers[slot])
         val length = frame.length
         this.needs[slot] = if (length == 0) frame.need else 0
@@ -1353,7 +1386,9 @@ private fun HttpsEventServer.serveHttp1(slot: int): void {
             this.inputs[slot] = this.inputs[slot].slice(frame.trim, this.inputs[slot].size)
         }
         if (length < 0) {
-            this.outputs[slot] = httpText("bad request", 400).render()
+            val tooLarge = !assembling && httpEventBodyTooLarge(this.inputs[slot], base.maximumHeaderBytes, base.maximumBodyBytes)
+            this.outputs[slot] = (if (tooLarge) httpText("request body too large", 413) else httpText("bad request", 400)).render()
+            if (tooLarge) this.deadlines.lingerUntil[slot] = -1
             this.outputOffsets[slot] = 0
             this.closing[slot] = true
             processing = false
@@ -1478,7 +1513,8 @@ private fun HttpsEventServer.onBytes(slot: int, data: string): void {
             this.tails[slot] = byteBuffer()
         } else this.inputs[slot] = this.inputs[slot] + data
         if (this.chunkStates[slot].head == null && this.inputs[slot].size > this.options.base.maximumHeaderBytes + this.options.base.maximumBodyBytes &&
-            httpEventRequestLength(this.inputs[slot], this.options.base.maximumHeaderBytes, this.options.base.maximumBodyBytes) <= 0) this.closeSlot(slot)
+            httpEventRequestLength(this.inputs[slot], this.options.base.maximumHeaderBytes, this.options.base.maximumBodyBytes) <= 0 &&
+            !httpEventBodyTooLarge(this.inputs[slot], this.options.base.maximumHeaderBytes, this.options.base.maximumBodyBytes)) this.closeSlot(slot)
         else this.serveHttp1(slot)
     }
     return
@@ -1535,7 +1571,7 @@ fun HttpsEventServer.readSlot(slot: int): void {
     var reading = slot >= 0 && this.descriptors[slot] >= 0
     var result = HttpsRead("", 0)
     var rounds = 0
-    while (reading && this.descriptors[slot] >= 0 && rounds < 64 && !this.h1Paused(slot)) {
+    while (reading && this.descriptors[slot] >= 0 && rounds < 64 && !this.h1Paused(slot) && this.deadlines.lingerUntil[slot] == 0) {
         rounds = rounds + 1
         if (this.states[slot] == httpsHandshaking) {
             this.handshake(slot)
@@ -1591,7 +1627,7 @@ fun HttpsEventServer.writeSlot(slot: int): void {
             if (this.http2Ready(slot)) this.answerHttp2(slot)
         }
         // An answer that was waiting for the socket lets the next request in the input run.
-        if (this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp1 && this.outputs[slot].size == 0) this.serveHttp1(slot)
+        if (this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp1 && this.outputs[slot].size == 0 && this.deadlines.lingerUntil[slot] == 0) this.serveHttp1(slot)
     }
     return
 }
@@ -1645,7 +1681,7 @@ trusted fun HttpsEventServer.acceptReady(): void {
 private fun HttpsEventServer.buffered(slot: int): bool =
     this.tls != null && this.descriptors[slot] >= 0 && (this.sessions[slot].hasPending() || this.sessions[slot].server.closed()) &&
     (this.states[slot] == httpsHttp1 || this.states[slot] == httpsHttp2) &&
-    this.outputs[slot].size == 0 && !this.budget.paused[slot] && !this.h1Paused(slot) && !this.h1Waiting(slot)
+    this.outputs[slot].size == 0 && this.deadlines.lingerUntil[slot] == 0 && !this.budget.paused[slot] && !this.h1Paused(slot) && !this.h1Waiting(slot)
 
 /// Polls once for up to the supplied timeout, or less when there is something to do sooner, and returns the number of readiness events handled, of calls made for bytes that a TLS
 /// session holds, of extra calls made for queued bytes, and of connections served for ready exchanges. A connection can be counted more than once.
@@ -1706,7 +1742,9 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
         } else {
             val slot = this.slotOf(descriptor)
             if (slot >= 0) {
-                if (error || hangup) this.closeSlot(slot)
+                if (this.deadlines.lingerUntil[slot] > 0) {
+                    if (httpsEventDiscard(this.descriptors[slot]) && (error || closed)) this.closeSlot(slot)
+                } else if (error || hangup) this.closeSlot(slot)
                 else {
                     // A half-closed peer may still have sent a request: read before giving up on it.
                     if (readable || closed) this.readSlot(slot)
@@ -1885,6 +1923,10 @@ private fun HttpsEventServer.timers(): void {
     val now = this.pass
     for (slot in 0 until this.descriptors.size) {
         if (this.descriptors[slot] < 0) continue
+        if (this.deadlines.lingerUntil[slot] > 0) {
+            if (now >= this.deadlines.lingerUntil[slot]) this.closeSlot(slot)
+            continue
+        }
         if (this.states[slot] == httpsHandshaking && now - this.started[slot] >= this.options.handshakeTimeoutMilliseconds) {
             this.closeSlot(slot)
         } else if (this.states[slot] == httpsHttp2) {

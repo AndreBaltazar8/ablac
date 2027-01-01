@@ -89,8 +89,14 @@ class HttpEventDeadlines(
     // list of ready slots. next is a lower bound (0 until the first accept).
     val touched: array<int> = [],
     var next: int = 0,
-    var checked: int = 0
+    var checked: int = 0,
+    // A connection whose request body was refused for its size (413), by slot: -1 until the answer is out, then the time at which it closes
+    // at the latest (see HttpEventServer.linger); 0 for any other.
+    val lingerUntil: array<int> = []
 )
+
+// How long a refused upload is still read, and thrown away, for its client to find the answer.
+val HTTP_EVENT_LINGER_MILLISECONDS = 5000
 
 // Creates the clocks of a server with no connection slots.
 fun httpEventDeadlines(): HttpEventDeadlines = HttpEventDeadlines([], [], [], [])
@@ -101,6 +107,7 @@ fun HttpEventDeadlines.deadlineGrow(): void {
     this.requestStamp.append(0)
     this.headSeen.append(0)
     this.outputStarted.append(0)
+    this.lingerUntil.append(0)
     return
 }
 
@@ -110,6 +117,7 @@ fun HttpEventDeadlines.deadlineReset(slot: int): void {
     this.requestStamp[slot] = 0
     this.headSeen[slot] = 0
     this.outputStarted[slot] = 0
+    this.lingerUntil[slot] = 0
     return
 }
 
@@ -576,6 +584,30 @@ fun httpEventRequestLength(
         }
     }
     result
+}
+
+// Whether `input` starts with a valid request head whose Content-Length is over `maximumBody`, and nothing else is wrong with it.
+fun httpEventBodyTooLarge(input: string, maximumHeader: int, maximumBody: int): bool {
+    val headerEnd = httpHeaderEnd(input)
+    if (headerEnd < 0 || headerEnd > maximumHeader) return false
+    val request = httpParseRequest(input.slice(0, headerEnd))
+    val version = httpRequestLineVersion(input, request, headerEnd)
+    version >= 0 && httpRequestFraming(request, version == 0, 4611686018427387903) > maximumBody
+}
+
+// Ends the server's side of a connection and leaves the other open.
+private trusted fun httpEventEndOutput(descriptor: int): void {
+    linuxSyscall6(48, descriptor, 1, 0, 0, 0, 0)
+    return
+}
+
+// Reads what a connection has, up to 1 MiB, and throws it away: false when more may wait.
+private fun httpEventDiscard(descriptor: int): bool {
+    for (i in 0 until 16) {
+        val size = region { httpEventRead(descriptor, 65536).size }
+        if (size == 0) return true
+    }
+    false
 }
 
 private fun httpEventRequest(
@@ -1051,6 +1083,37 @@ fun HttpEventServer.dispatchNoEscape(slot: int, request: HttpRequest, http10: bo
     return
 }
 
+// Queues the answer to a request that cannot be taken, after which the connection closes: 413 for a body over the limit, otherwise 400.
+private fun HttpEventServer.refuse(slot: int, tooLarge: bool): void {
+    this.outputs[slot] = memoryPromoteString((if (tooLarge) httpText("request body too large", 413) else httpText("bad request", 400)).render())
+    this.outputOffsets[slot] = 0
+    this.closing[slot] = true
+    if (tooLarge) this.deadlines.lingerUntil[slot] = -1
+    return
+}
+
+// The answer to a request with too large a body is out, and the client may still be sending it. Closing now would reset the connection, which
+// can destroy the answer: the server ends its side, and reads and throws away what comes (lingerRead) until the client ends its own or
+// HTTP_EVENT_LINGER_MILLISECONDS have passed (RFC 9112 9.6).
+private fun HttpEventServer.linger(slot: int): void {
+    val closeAt = this.passMilliseconds + HTTP_EVENT_LINGER_MILLISECONDS
+    this.deadlines.lingerUntil[slot] = closeAt
+    if (closeAt < this.deadlines.next) this.deadlines.next = closeAt
+    this.inputs[slot] = ""
+    if (this.tails[slot].size() > 0) httpEventDiscardTail(this.tails[slot])
+    this.needs[slot] = 0
+    this.budget.paused[slot] = false
+    httpEventEndOutput(this.descriptors[slot])
+    this.poller.modifyDescriptor(this.descriptors[slot], true, false)
+    this.writeWatching[slot] = false
+    return
+}
+
+private fun HttpEventServer.lingerRead(slot: int, ended: bool): void {
+    if (httpEventDiscard(this.descriptors[slot]) && ended) this.closeSlot(slot)
+    return
+}
+
 // Frames one request from a slot's input inside the caller's region, runs the no-escape handler on it and queues the response; returns the bytes consumed, 0 when more input is needed, -3 (nothing consumed) when a chunked request is being assembled and the caller must continue with processNoEscapeChunked outside the region, or another negative value for a malformed request (answered with 400, then closed).
 fun HttpEventServer.processNoEscapeInputInRegion(
     slot: int,
@@ -1085,11 +1148,7 @@ fun HttpEventServer.processNoEscapeInputInRegion(
     this.needs[slot] = if (length == 0) frame.need else 0
     if (length == 0 && (frame.need > 0 || frame.head != null)) this.deadlines.deadlineHeadSeen(slot, this.requestCounts[slot])
     if (length < 0) {
-        this.outputs[slot] = memoryPromoteString(
-            httpText("bad request", 400).render()
-        )
-        this.outputOffsets[slot] = 0
-        this.closing[slot] = true
+        this.refuse(slot, httpEventBodyTooLarge(input, maximumHeader, maximumBody))
         readyToWrite = true
     } else if (length > 0) {
         val framed = if (length < input.size) input.slice(0, length)
@@ -1123,6 +1182,7 @@ fun HttpEventServer.processNoEscapeChunked(slot: int): void {
     var processing = slot >= 0 && slot < this.descriptors.size &&
         this.descriptors[slot] >= 0 && this.outputs[slot].size == 0
     while (processing) {
+        val assembling = this.chunkStates[slot].head != null
         val frame = this.chunkStates[slot].assemble(
             this.inputs[slot], this.options.maximumHeaderBytes, this.options.maximumBodyBytes, this.peerAddresses[slot]
         )
@@ -1133,9 +1193,7 @@ fun HttpEventServer.processNoEscapeChunked(slot: int): void {
             this.inputs[slot] = this.inputs[slot].slice(frame.trim, this.inputs[slot].size)
         }
         if (length < 0) {
-            this.outputs[slot] = httpText("bad request", 400).render()
-            this.outputOffsets[slot] = 0
-            this.closing[slot] = true
+            this.refuse(slot, !assembling && httpEventBodyTooLarge(this.inputs[slot], this.options.maximumHeaderBytes, this.options.maximumBodyBytes))
             processing = false
             if (this.writeOutput(slot)) this.processNoEscapeSlot(slot)
         } else if (length == 0) processing = false
@@ -1196,6 +1254,7 @@ fun HttpEventServer.processSlot(slot: int): void {
     var processing = slot >= 0 && slot < this.descriptors.size &&
         this.descriptors[slot] >= 0 && this.outputs[slot].size == 0
     while (processing) {
+        val assembling = this.chunkStates[slot].head != null
         val frame = this.chunkStates[slot].assemble(this.inputs[slot], this.options.maximumHeaderBytes, this.options.maximumBodyBytes, this.peerAddresses[slot])
         val length = frame.length
         if (length == 0 && frame.trim > 0) {
@@ -1205,9 +1264,7 @@ fun HttpEventServer.processSlot(slot: int): void {
         this.needs[slot] = if (length == 0) frame.need else 0
         if (length == 0 && (frame.need > 0 || frame.head != null)) this.deadlines.deadlineHeadSeen(slot, this.requestCounts[slot])
         if (length < 0) {
-            this.outputs[slot] = httpText("bad request", 400).render()
-            this.outputOffsets[slot] = 0
-            this.closing[slot] = true
+            this.refuse(slot, !assembling && httpEventBodyTooLarge(this.inputs[slot], this.options.maximumHeaderBytes, this.options.maximumBodyBytes))
             processing = false
             // Written now, as the answer to a good request is: without this it
             // waited for a writable event nothing had asked for, and the
@@ -1387,7 +1444,8 @@ fun HttpEventServer.readReady(slot: int): void {
                             this.options.maximumBodyBytes &&
                             httpEventRequestLength(input,
                                 this.options.maximumHeaderBytes,
-                                this.options.maximumBodyBytes) <= 0) {
+                                this.options.maximumBodyBytes) <= 0 &&
+                            !httpEventBodyTooLarge(input, this.options.maximumHeaderBytes, this.options.maximumBodyBytes)) {
                             this.closeSlot(slot)
                         } else {
                             var consumed = 0
@@ -1411,7 +1469,7 @@ fun HttpEventServer.readReady(slot: int): void {
                             if (offset == input.size) {
                                 clearInput = true
                             } else {
-                                pending = if (!handoff && this.descriptors[slot] >= 0 && offset < input.size) {
+                                pending = if (!handoff && this.descriptors[slot] >= 0 && offset < input.size && this.deadlines.lingerUntil[slot] == 0) {
                                     input.slice(offset, input.size)
                                 } else ""
                                 accumulating = offset == 0 && consumed == 0 &&
@@ -1422,7 +1480,7 @@ fun HttpEventServer.readReady(slot: int): void {
                         }
                         }
                         continueReading = incoming.size == receiveMaximum &&
-                            this.descriptors[slot] >= 0 && this.outputs[slot].size == 0
+                            this.descriptors[slot] >= 0 && this.outputs[slot].size == 0 && this.deadlines.lingerUntil[slot] == 0
                     }
                 }
                 if (!clearInput && this.descriptors[slot] >= 0 && pending.size > 0) {
@@ -1465,11 +1523,12 @@ fun HttpEventServer.readReady(slot: int): void {
                     this.options.maximumBodyBytes &&
                     httpEventRequestLength(this.inputs[slot],
                         this.options.maximumHeaderBytes,
-                        this.options.maximumBodyBytes) <= 0) {
+                        this.options.maximumBodyBytes) <= 0 &&
+                    !httpEventBodyTooLarge(this.inputs[slot], this.options.maximumHeaderBytes, this.options.maximumBodyBytes)) {
                     this.closeSlot(slot)
                 } else this.processSlot(slot)
                 reading = incoming.size == plainRead &&
-                    this.descriptors[slot] >= 0 && this.outputs[slot].size == 0
+                    this.descriptors[slot] >= 0 && this.outputs[slot].size == 0 && this.deadlines.lingerUntil[slot] == 0
                 }
             } else reading = false
         }
@@ -1520,7 +1579,8 @@ fun HttpEventServer.writeOutput(slot: int): bool {
             this.outputOffsets[slot] = 0
             // The next pipelined response may queue in this very pass.
             this.deadlines.outputStarted[slot] = 0
-            if (this.closing[slot]) this.closeSlot(slot)
+            if (this.closing[slot] && this.deadlines.lingerUntil[slot] != 0) this.linger(slot)
+            else if (this.closing[slot]) this.closeSlot(slot)
             else if (this.descriptors[slot] >= 0) {
                 if (this.writeWatching[slot]) {
                     this.poller.modifyDescriptor(
@@ -1643,7 +1703,8 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
         } else {
             val slot = this.findDescriptor(descriptor)
             if (slot >= 0) {
-                if (error || closed) this.closeSlot(slot)
+                if (this.deadlines.lingerUntil[slot] > 0) this.lingerRead(slot, error || closed || ended)
+                else if (error || closed) this.closeSlot(slot)
                 else if (ended) this.peerEnded(slot, writable)
                 else {
                     if (readable) this.readReady(slot)
@@ -1693,6 +1754,12 @@ private @inline fun HttpEventServer.slotDeadlineCheck(slot: int): int {
     if (slot < 0 || slot >= this.descriptors.size || this.descriptors[slot] < 0) return HTTP_EVENT_NEVER
     this.deadlines.checked = this.deadlines.checked + 1
     val now = this.passMilliseconds
+    val linger = this.deadlines.lingerUntil[slot]
+    if (linger > 0) {
+        if (now < linger) return linger
+        this.closeSlot(slot)
+        return HTTP_EVENT_NEVER
+    }
     val idle = this.options.idleTimeoutMilliseconds
     val lastActivity = if (idle > 0) this.lastActivityMilliseconds[slot] else 0
     if (idle > 0 && now - lastActivity >= idle) {
