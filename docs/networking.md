@@ -1238,7 +1238,9 @@ Memory of the HTTP/2 server, measured with `tools/measure-http2-memory.sh` (x86-
 about **3 KB per open stream** (a request whose HEADERS arrived and that is not finished), and about **280 KB of RSS per concurrent TLS connection** under h2load: most of that is the
 handshake's garbage in the collector's heap (a second wave of 500 connections after the first closed grew RSS by 3 MB, so nothing leaks, and the live part per connection is far smaller;
 size a TLS server by its peak concurrent handshakes, not by idle connections). The worst case one client can force, by the bounds above, is its own 100 streams, up to 8 MiB of request bodies,
-768 KiB of unread output and a 128 KiB header block in progress: under 10 MiB per connection, which `maximumConnections` (1023 by default) multiplies.
+768 KiB of unread output and a 128 KiB header block in progress: under 10 MiB per connection, which `maximumConnections` (1023 by default) multiplies. Answers come on top:
+`HttpsEventServer` runs the handler for a connection's next request only while the connection's unsent answers are under `maximumPendingBytes` (2 MiB by default), so a client that takes
+none holds less than that plus one answer. Its other requests wait and are not refused.
 
 ### Streaming bodies (HTTP/1.1 and HTTP/2 client, HTTP/2 server)
 
@@ -1542,12 +1544,18 @@ and over TLS 1.3 (`close_notify`). The server sends finished answers in full, su
 A streaming handler of `HttpsEventServer` still working on its answer hears `onAbort` immediately. A reset or full hangup ends the connection at once.
 TLS 1.2 requires an immediate reply to `close_notify`, so a response still in progress can be cut short.
 
+A client that sends requests without taking the answers is not read while an answer waits: `HttpsEventServer` holds about one read of its later requests until the answer is out.
+
+At `maximumConnections` the event servers stop watching the listener, and clients wait in the system's queue until a connection closes. When the process or the system is out of
+descriptors or memory for a new connection, `HttpEventServer`, `HttpsEventServer`, `WebSocketEventServer` and `WebSocketServer` try again after a short pause or when a connection closes.
+Connections already open are served meanwhile, and waiting costs no processor time. (`WebSocketServer` at its own limit accepts a client and closes it.)
+
 The per-connection limits bound one connection, and a server takes `maximumConnections` of them. `HttpEventServerOptions.maximumBufferedRequestBytes` (default 256 MiB,
 0 = no limit) bounds them together: the request bytes the server holds for requests whose handler has not run (heads and buffered bodies, over all connections, plain,
 HTTPS and HTTP/2), and request bytes that connections hold otherwise, also after a handler has started, such as unused or queued ones and the header bytes of an HTTP/2 request until its stream is removed. At the limit a new HTTP/2 stream is refused (`REFUSED_STREAM`, which a client retries) and HTTP/2 receive credit is withheld, and an HTTP/1 connection
 that holds request bytes is not read until room opens (its request waits; nothing fails), though bytes it has queued can still be taken. A connection that holds none can still send a request head (up to 16 KiB over the
 limit each), so a small request is answered while the budget is full of waiting bodies. If the server stays at the limit for `idleTimeoutMilliseconds` (30 s when that
-is 0), it closes the connection idle longest among those holding request bytes, one per timeout (queued bytes don't count for this choice, see `tests/cases/http-event/stuck-output.ab`). A buffered HTTP/1 request is released before its handler runs, but a no-escape handler of `HttpEventServer` can run while its request still counts. A streaming one's head is released before its handler starts, and the rest as it is used. The buffered body of an HTTP/2 request is released when it is complete, when the request is answered before that, or when its stream or connection ends; the request's header bytes count until its stream is removed. Queued bytes leave the queue when they are taken; what is not used of them then is input, which counts until it is used. What a stream or
+is 0), it closes the connection idle longest among those holding request bytes, one per timeout (queued bytes don't count for this choice, see `tests/cases/http-event/stuck-output.ab`). A buffered HTTP/1 request is released before its handler runs, but a no-escape handler of `HttpEventServer` can run while its request still counts. A streaming one's head is released before its handler starts, and the rest as it is used. The buffered body of an HTTP/2 request is released when its handler is about to run, when the request is answered before that, or when its stream or connection ends; the request's header bytes count until its stream is removed. Queued bytes leave the queue when they are taken; what is not used of them then is input, which counts until it is used. What a stream or
 connection holds is released when it ends for any reason. `heldRequestBytes()` reports the current total. `tests/cases/http-event/budget.ab` runs some of these cases, without the queue.
 
 The steady-state HTTP path keeps only readable interest registered. A response
