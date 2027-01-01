@@ -923,85 +923,87 @@ trusted fun jsonParseEscapedNative(var state: JsonParserState, begin: int): stri
     // The bits of the bytes copied as written (128 or more: one was from 128 up): escapes give valid
     // UTF-8 by construction (no surrogate), and ASCII is valid, so only copied high bytes need the check.
     var copiedBits = 0
-    while (valid && offset < end) {
-        if (written > room) {
-            // Past the stack's size, or past the limit in a block of its own.
-            val most = if (destination == stacked) jsonEscapedRoom(sourceAddress, offset, end, written, maximum) else -1
-            if (most < 0) {
-                valid = false
+    while (true) {
+        // Growing stays outside this loop, so that the code for a plain byte is in one piece.
+        while (valid && offset < end && written <= room) {
+            val byte = ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset))
+            offset = offset + 1
+            if (byte == 34) {
+                closed = true
                 break
             }
-            room = most
-            destination = ablaUnsafePointerAddress(ablaUnsafeAllocate(most + 5))
-            ablaUnsafeCopyMemory(destination, stacked, written)
-        }
-        val byte = ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset))
-        offset = offset + 1
-        if (byte == 34) {
-            closed = true
-            break
-        }
-        if (byte == 92) {
-            if (offset >= end) valid = false
-            else {
-                val escaped = ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset))
-                offset = offset + 1
-                if (escaped == 117) {
-                    var scalar = if (offset + 4 <= end) jsonHexQuad(source, offset) else -1
-                    offset = offset + 4
-                    if (scalar >= 55296 && scalar <= 56319) {
-                        if (offset + 6 <= end &&
-                            ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset)) ==
-                            92 &&
-                            ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset +
-                                1)) == 117) {
-                            val low = jsonHexQuad(source, offset + 2)
-                            if (low >= 56320 && low <= 57343) {
-                                scalar = 65536 + (scalar - 55296) * 1024 + low - 56320
-                                offset = offset + 6
+            if (byte == 92) {
+                if (offset >= end) valid = false
+                else {
+                    val escaped = ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset))
+                    offset = offset + 1
+                    if (escaped == 117) {
+                        var scalar = if (offset + 4 <= end) jsonHexQuad(source, offset) else -1
+                        offset = offset + 4
+                        if (scalar >= 55296 && scalar <= 56319) {
+                            if (offset + 6 <= end &&
+                                ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset)) ==
+                                92 &&
+                                ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + offset +
+                                    1)) == 117) {
+                                val low = jsonHexQuad(source, offset + 2)
+                                if (low >= 56320 && low <= 57343) {
+                                    scalar = 65536 + (scalar - 55296) * 1024 + low - 56320
+                                    offset = offset + 6
+                                } else valid = false
                             } else valid = false
-                        } else valid = false
-                    } else if (scalar < 0 || (scalar >= 56320 && scalar <= 57343)) valid = false
-                    if (valid) {
-                        val length = if (scalar < 128) 1 else if (scalar < 2048) 2
-                            else if (scalar < 65536) 3 else 4
-                        val at = destination + written
-                        if (length == 1) ablaUnsafeStoreU8(nativePointerFromAddress(at), scalar)
-                        else {
-                            var last = at + 1
-                            if (length == 2) ablaUnsafeStoreU8(nativePointerFromAddress(at), 192 | (scalar >> 6))
+                        } else if (scalar < 0 || (scalar >= 56320 && scalar <= 57343)) valid = false
+                        if (valid) {
+                            val length = if (scalar < 128) 1 else if (scalar < 2048) 2
+                                else if (scalar < 65536) 3 else 4
+                            val at = destination + written
+                            if (length == 1) ablaUnsafeStoreU8(nativePointerFromAddress(at), scalar)
                             else {
-                                if (length == 3) ablaUnsafeStoreU8(nativePointerFromAddress(at), 224 | (scalar >> 12))
+                                var last = at + 1
+                                if (length == 2) ablaUnsafeStoreU8(nativePointerFromAddress(at), 192 | (scalar >> 6))
                                 else {
-                                    ablaUnsafeStoreU8(nativePointerFromAddress(at), 240 | (scalar >> 18))
-                                    ablaUnsafeStoreU8(nativePointerFromAddress(at + 1), 128 | ((scalar >> 12) & 63))
-                                    last = at + 2
+                                    if (length == 3) ablaUnsafeStoreU8(nativePointerFromAddress(at), 224 | (scalar >> 12))
+                                    else {
+                                        ablaUnsafeStoreU8(nativePointerFromAddress(at), 240 | (scalar >> 18))
+                                        ablaUnsafeStoreU8(nativePointerFromAddress(at + 1), 128 | ((scalar >> 12) & 63))
+                                        last = at + 2
+                                    }
+                                    ablaUnsafeStoreU8(nativePointerFromAddress(last), 128 | ((scalar >> 6) & 63))
+                                    last = last + 1
                                 }
-                                ablaUnsafeStoreU8(nativePointerFromAddress(last), 128 | ((scalar >> 6) & 63))
-                                last = last + 1
+                                ablaUnsafeStoreU8(nativePointerFromAddress(last), 128 | (scalar & 63))
                             }
-                            ablaUnsafeStoreU8(nativePointerFromAddress(last), 128 | (scalar & 63))
+                            written = written + length
                         }
-                        written = written + length
-                    }
-                } else {
-                    val decoded = if (escaped == 34 || escaped == 92 || escaped == 47) escaped
-                        else if (escaped == 98) 8 else if (escaped == 102) 12
-                        else if (escaped == 110) 10 else if (escaped == 114) 13
-                        else if (escaped == 116) 9 else -1
-                    if (decoded < 0) valid = false
-                    else {
-                        ablaUnsafeStoreU8(nativePointerFromAddress(destination + written), decoded)
-                        written = written + 1
+                    } else {
+                        val decoded = if (escaped == 34 || escaped == 92 || escaped == 47) escaped
+                            else if (escaped == 98) 8 else if (escaped == 102) 12
+                            else if (escaped == 110) 10 else if (escaped == 114) 13
+                            else if (escaped == 116) 9 else -1
+                        if (decoded < 0) valid = false
+                        else {
+                            ablaUnsafeStoreU8(nativePointerFromAddress(destination + written), decoded)
+                            written = written + 1
+                        }
                     }
                 }
+            } else if (byte < 32) valid = false
+            else {
+                ablaUnsafeStoreU8(nativePointerFromAddress(destination + written), byte)
+                written = written + 1
+                copiedBits = copiedBits | byte
             }
-        } else if (byte < 32) valid = false
-        else {
-            ablaUnsafeStoreU8(nativePointerFromAddress(destination + written), byte)
-            written = written + 1
-            copiedBits = copiedBits | byte
         }
+        if (closed || !valid || offset >= end) break
+        // Past the stack's size, or past the limit in a block of its own.
+        val most = if (destination == stacked) jsonEscapedRoom(sourceAddress, offset, end, written, maximum) else -1
+        if (most < 0) {
+            valid = false
+            break
+        }
+        room = most
+        destination = ablaUnsafePointerAddress(ablaUnsafeAllocate(most + 5))
+        ablaUnsafeCopyMemory(destination, stacked, written)
     }
     if (valid && closed && written <= maximum) {
         if (destination == stacked) {
