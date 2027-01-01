@@ -33,6 +33,8 @@ for mode in interp jit; do
     ABLA_MEMORY_RESET_POISON=1 ABLA_GC_STRESS=1 "$out/stress" || fail "allocation or collection ($mode)"
     "$compiler" build $flag "$cases/kinds.ab" -o "$out/kinds"
     "$out/kinds" || fail "reserved room is stored differently from appended elements ($mode)"
+    "$compiler" build $flag "$cases/copies.ab" -o "$out/copies"
+    ABLA_GC_POISON=1 "$out/copies" || fail "known-size copies ($mode)"
     for bad in negative huge; do
         n=-1
         if [[ $bad == huge ]]; then n=72057594037927936; fi
