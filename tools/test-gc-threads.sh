@@ -15,6 +15,7 @@
 # `region-pages` (--stdlib-internals; release and --fast) has threads place blocks in their regions without the heap lock: nested and
 # large regions, all of a memory limit used while others hold room, frees by another thread, regions left by a panic, a suspend or their thread's
 # end, forks, and regions a thread keeps for the next one, also across C calls.
+# `thread-closure`: what a thread captured lives as long as the thread runs, with a handle or without one, in a program and a library.
 # tools/test-gc-runs.sh has the blocks that threads take in whole batches.
 set -euo pipefail
 
@@ -98,6 +99,30 @@ for mode in release fast; do
         done
     done
 done
+for mode in release fast; do
+    "$compiler" build tests/cases/gc-threads/thread-closure.ab -o "$output_directory/thread-closure" $([[ $mode == release ]] || echo --fast) --stdlib-internals --no-cache \
+        2> "$output_directory/thread-closure.log" || { cat "$output_directory/thread-closure.log" >&2; fail "thread-closure did not build"; }
+    for case in dropped kept joined nested many early tasks forking refused panicking; do
+        # A child is told from its parent, and address space is limited, only on Linux.
+        [[ $case != forking && $case != refused || $(uname -s) == Linux ]] || continue
+        expected=42; [[ $case != panicking ]] || expected=101
+        for setting in ABLA_GC_STRESS=0 ABLA_GC_STRESS=1 ABLA_GC_WORKERS=4; do
+            rounds=20000; [[ $setting != ABLA_GC_STRESS=1 ]] || rounds=400
+            status=0
+            ( ulimit -c 0; export "$setting"; limited "$output_directory/thread-closure" "$case" "$rounds" ) \
+                > "$output_directory/thread-closure.out" 2>&1 < /dev/null || status=$?
+            [[ $status -eq $expected ]] || { cat "$output_directory/thread-closure.out" >&2; fail "thread-closure $case $mode under $setting: status $status"; }
+        done
+    done
+done
+if [[ "$(uname -sm)" == "Linux x86_64" ]]; then
+    "$compiler" build tests/cases/gc-threads/thread-closure-library.ab --emit shared-library -o "$output_directory/thread-closure.so" --no-cache \
+        2> "$output_directory/library.log" || { cat "$output_directory/library.log" >&2; fail "the library did not build"; }
+    clang tests/cases/android-run/driver.c -o "$output_directory/driver" -ldl -lpthread -Wl,--export-dynamic || fail "the driver did not build"
+    status=0
+    limited "$output_directory/driver" "$PWD/$output_directory/thread-closure.so" abla_run_library 4 > "$output_directory/library.out" 2>&1 < /dev/null || status=$?
+    [[ $status -eq 0 ]] || { cat "$output_directory/library.out" >&2; fail "threads of a library: status $status"; }
+fi
 if [[ $(uname -s) == Linux ]]; then
     "$compiler" build tests/cases/gc-threads/census-fork.ab -o "$output_directory/census-fork" --fast --no-cache \
         || fail "census-fork did not build"

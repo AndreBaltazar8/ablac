@@ -1809,6 +1809,7 @@ trusted fun __ablaRuntimeExportInitEnd(): int {
 // that stopped threads  40 stops abandoned  48 the collector's record  56 the threshold before the stop  64 frames
 // of exited threads (the permanent global-roots frames)  72 stop-threshold lock  96 number scratch (32)
 // 128 no stop starts before this time (milliseconds), after one was abandoned  136 the debug hold  144 free records
+// 152 the control blocks of started threads that are not done with their closures (__ablaRuntimeHostThreadKeep)
 // 160 the path of a thread's stat file (48)  208 what was read from it (256)  464 the pause after the last stop a region made
 // fail (milliseconds), 0 once a stop succeeds  472 threads that wait to stop the others for a census or a freeze  480 the record of the thread whose
 // stop ended last  488 how often one of those was parked for another thread's stop (memoryHeapStat 15)  496 when the stop under way began, or
@@ -1942,6 +1943,9 @@ trusted fun __ablaRuntimeHostThreadEnded(buffer: int): void {
     // Every registration but the thread's own is an export it was in.
     ablaRuntimeAtomicFetchAddI64(__ablaRuntimeHostExportInsideAddress(), 1 - ablaRuntimeLoadI64(record + 32))
     ablaRuntimeStoreI64(record + 32, 1)
+    val control = ablaRuntimeLoadI64(__ablaRuntimePlatformWorkerSignals() + 32)
+    ablaRuntimeStoreI64(__ablaRuntimePlatformWorkerSignals() + 32, 0)
+    if (control != 0) __ablaRuntimeHostThreadLet(control)
     __ablaRuntimePlatformThreadUnregister()
     return
 }
@@ -2506,6 +2510,10 @@ trusted fun __ablaRuntimeHostStwForkReset(): void {
     ablaRuntimeStoreI64(stw + 16, 0)
     ablaRuntimeStoreI64(stw + 472, 0)
     ablaRuntimeStoreI64(stw + 504, 0)
+    // The blocks of threads that are not here are no roots any more.
+    val control = ablaRuntimeLoadI64(__ablaRuntimePlatformWorkerSignals() + 32)
+    if (control != 0) ablaRuntimeStoreI64(control + 56, 0)
+    ablaRuntimeStoreI64(stw + 152, control)
     if (record != 0) {
         ablaRuntimeStoreI64(record, 0)
         ablaRuntimeStoreI64(stw + 16, record)
@@ -2554,14 +2562,48 @@ trusted fun __ablaRuntimeHostHeapUnlock(mutex: int): void {
 }
 
 // Program-owned TLS (also with a prebuilt heap): bits to release on exec,
-// the set and previous mask for pthread_create, and active program watches.
+// the set and previous mask for pthread_create, and active program watches; then the control block of a thread that the
+// program started, until it is done with its closure (0 on any other thread).
 trusted fun __ablaRuntimePlatformWorkerSignals(): int =
-    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 
 /// Install the inherited exec mask before dispatching the closure.
 trusted fun __ablaRuntimePlatformWorkerEnter(control: int): void {
     ablaRuntimeStoreI64(__ablaRuntimePlatformWorkerSignals(), ablaRuntimeLoadI64(control + 88))
+    ablaRuntimeStoreI64(__ablaRuntimePlatformWorkerSignals() + 32, control)
     __ablaRuntimeHostWaitsEnter()
+}
+
+// The program may keep no handle of a thread it starts, and the thread itself knows its control block only as a number.
+// From before the thread exists until it has released its closure, the block is on this list, whose entries are roots:
+// else a collection in between frees the closure and what it holds while the thread uses them.
+// Word 56 of a control block is the next one, word 64 is 1 while it is listed. In a forked child only the block of the
+// thread that forked stays (__ablaRuntimeHostStwForkReset).
+/// Makes the control block of a thread about to start a root.
+private @noinline @runtimeImplementation trusted fun __ablaRuntimeHostThreadKeep(control: int): void {
+    val stw = __ablaRuntimeHostStwAddress()
+    __ablaRuntimeFutexLock(stw + 8)
+    ablaRuntimeStoreI64(control + 56, ablaRuntimeLoadI64(stw + 152))
+    ablaRuntimeStoreI64(control + 64, 1)
+    ablaRuntimeAtomicStoreI64(stw + 152, control)
+    __ablaRuntimeFutexUnlock(stw + 8)
+}
+
+/// Ends that: the thread is done with its closure, could not start, or C ended it.
+private @noinline @runtimeImplementation trusted fun __ablaRuntimeHostThreadLet(control: int): void {
+    val stw = __ablaRuntimeHostStwAddress()
+    __ablaRuntimeFutexLock(stw + 8)
+    if (ablaRuntimeLoadI64(control + 64) == 1) {
+        var at = stw + 152
+        var seen = ablaRuntimeLoadI64(at)
+        while (seen != 0 && seen != control) {
+            at = seen + 56
+            seen = ablaRuntimeLoadI64(at)
+        }
+        if (seen == control) ablaRuntimeAtomicStoreI64(at, ablaRuntimeLoadI64(control + 56))
+        ablaRuntimeStoreI64(control + 64, 0)
+    }
+    __ablaRuntimeFutexUnlock(stw + 8)
 }
 
 // Block before pthread_create so even a worker that hasn't run yet cannot
@@ -2577,8 +2619,12 @@ trusted fun __ablaRuntimePlatformStartWorker(control: int, entry: int): bool {
     val inherited = ablaRuntimeLoadI64(state) | (ablaRuntimeLoadI64(state + 24) & 16387)
     ablaRuntimeStoreI64(control + 88, inherited | added)
     __ablaRuntimeHostWaitsStarting(1)
+    __ablaRuntimeHostThreadKeep(control)
     val created = __ablaRuntimePlatformThreadCreate(control + 72, entry, control)
-    if (!created) __ablaRuntimeHostWaitsStarting(-1)
+    if (!created) {
+        __ablaRuntimeHostThreadLet(control)
+        __ablaRuntimeHostWaitsStarting(-1)
+    }
     if (added != 0) {
         ablaRuntimeStoreI64(set, added)
         if (!__ablaRuntimeOsWorkerMask(1, set, 0)) ablaRuntimeTrap()
@@ -2612,7 +2658,7 @@ trusted fun __ablaRuntimePlatformThreadCreate(
     created
 }
 
-/// Waits for a tracked thread and returns whether it joined successfully.
+/// Waits for a tracked thread and returns whether it joined successfully. `handle` is word 72 of its control block.
 trusted fun __ablaRuntimePlatformThreadJoin(handle: int): bool {
     __ablaRuntimePlatformNativeEnter()
     val joined = pthread_join(
@@ -2621,6 +2667,8 @@ trusted fun __ablaRuntimePlatformThreadJoin(handle: int): bool {
     ) == 0
     __ablaRuntimePlatformNativeLeave()
     if (joined) {
+        // Only one that C ended unnoticed is still listed.
+        if (ablaRuntimeLoadI64(handle - 8) != 0) __ablaRuntimeHostThreadLet(handle - 72)
         val mutex = __ablaRuntimeHostHeapLock()
         if (__ablaRuntimeHostActiveThreads <= 0) ablaRuntimeTrap()
         __ablaRuntimeHostActiveThreads = __ablaRuntimeHostActiveThreads - 1
@@ -2643,9 +2691,14 @@ trusted fun __ablaRuntimePlatformConditionPause(condition: int, mutex: int): boo
 @inline
 trusted fun __ablaRuntimePlatformWaitEnd(): void = __ablaRuntimeHostWaitEnd()
 
-/// Notes that a thread's closure returned: true when every other thread waits for ever.
-@inline
-trusted fun __ablaRuntimePlatformWaitFinished(control: int): bool = __ablaRuntimeHostWaitFinished(control)
+/// Notes that a thread's closure returned and was released: true when every other thread waits for ever. The thread must not
+/// use its control block after this, which a collection may free now.
+trusted fun __ablaRuntimePlatformWaitFinished(control: int): bool {
+    val stuck = __ablaRuntimeHostWaitFinished(control)
+    ablaRuntimeStoreI64(__ablaRuntimePlatformWorkerSignals() + 32, 0)
+    __ablaRuntimeHostThreadLet(control)
+    stuck
+}
 
 // What the runtime's transactions (self/entry.ab) need from the platform.
 
@@ -5638,6 +5691,11 @@ private trusted fun __ablaRuntimeHostMarkThreadRoots(): void {
         other = ablaRuntimeLoadI64(other)
     }
     __ablaRuntimeHostMarkRootChain(ablaRuntimeLoadI64(stw + 64))
+    var control = ablaRuntimeLoadI64(stw + 152)
+    while (control != 0) {
+        __ablaRuntimeHostMarkPointer(control)
+        control = ablaRuntimeLoadI64(control + 56)
+    }
 }
 
 /// Drains the mark worklist transitively through reachable allocations.

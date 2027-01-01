@@ -1,0 +1,221 @@
+// What a running thread captured stays alive and unchanged whatever becomes of its handle. thread-closure CASE ROUNDS
+import "abla/channel"
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/process/exit"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native/function-address"
+
+noescape extern:"c" fun fork(): i32
+noescape extern:"c" fun waitpid(pid: i32, status: i64*, options: i32): i32
+noescape extern:"c" fun alarm(seconds: i32): i32
+noescape extern:"c" fun _exit(status: int): void
+noescape extern:"c" fun getrlimit(which: i32, limits: i64*): i32
+noescape extern:"c" fun setrlimit(which: i32, limits: i64*): i32
+
+// 50 parts made at run time, so the text is a block of the heap.
+fun text(seed: int): string {
+    val parts: array<string> = []
+    for (i in 0 until 50) parts.append("${seed * 1000 + i}")
+    parts.join(",")
+}
+
+// Allocates enough for collections, then looks at the captured text: 1 when it is as it was.
+fun work(held: string, seed: int, rounds: int): int {
+    var total = 0
+    for (index in 0 until rounds) total += "${seed}-${index}".size
+    if (total > 0 && held == text(seed)) 1 else 0
+}
+
+// No handle is kept.
+fun dropped(rounds: int): int {
+    val n = rounds
+    val results = Channel<int>(4)
+    for (part in 0 until 4) { val held = text(part); thread { results.send(work(held, part, n)) } }
+    var good = 0
+    for (part in 0 until 4) good += results.receive() ?? 0
+    good
+}
+
+// Handles are kept and awaited.
+fun kept(rounds: int): int {
+    val n = rounds
+    val all: array<Thread<int>> = []
+    for (part in 0 until 4) { val held = text(part); all.append(thread { work(held, part, n) }) }
+    var good = 0
+    for (one in move(all)) good += await one
+    good
+}
+
+// Handles are kept and never awaited: the end of the block joins them.
+fun joined(rounds: int): int {
+    val n = rounds
+    val results = Channel<int>(4)
+    for (part in 0 until 2) {
+        val held = text(part)
+        val one = thread { results.send(work(held, part, n)) }
+        val two = thread { results.send(work(held, part, n)) }
+    }
+    var good = 0
+    for (part in 0 until 4) good += results.receive() ?? 0
+    good
+}
+
+// A thread starts others and ends before them.
+fun nested(rounds: int): int {
+    val n = rounds
+    val results = Channel<int>(4)
+    for (part in 0 until 2) thread {
+        for (inner in 0 until 2) {
+            val seed = part * 2 + inner
+            val held = text(seed)
+            thread { results.send(work(held, seed, n)) }
+        }
+    }
+    var good = 0
+    for (part in 0 until 4) good += results.receive() ?? 0
+    good
+}
+
+// Many short threads, so that collections come while threads start and end.
+fun many(rounds: int): int {
+    val n = rounds / 100
+    val results = Channel<int>(64)
+    var good = 0
+    for (wave in 0 until 100) {
+        for (part in 0 until 8) { val held = text(part); thread { results.send(work(held, part, n)) } }
+        for (part in 0 until 8) good += results.receive() ?? 0
+    }
+    good / 200
+}
+
+// The starting thread collects at once, so that often the new one has not run yet.
+fun early(rounds: int): int {
+    val n = rounds / 100
+    val results = Channel<int>(4)
+    var good = 0
+    for (wave in 0 until 400) {
+        val held = text(wave)
+        thread { results.send(work(held, wave, n)) }
+        memoryCollect()
+        good += results.receive() ?? 0
+    }
+    good / 100
+}
+
+// A background task holds what it captured while it runs, here four at the same time.
+class Node(val name: string, val values: array<string>)
+fun node(seed: int): Node = Node("node-${seed}", [text(seed), text(seed + 1)])
+fun later(held: Node, seed: int, rounds: int): Task<int> = task {
+    if (work(held.values[0], seed, rounds) == 1 && held.values[1] == text(seed + 1) && held.name == "node-${seed}") 1 else 0
+}
+fun tasks(rounds: int): int {
+    val n = rounds
+    val results = Channel<int>(4)
+    for (part in 0 until 4) thread { results.send(await later(node(part), part, n)) }
+    var good = 0
+    for (part in 0 until 4) good += results.receive() ?? 0
+    good
+}
+
+// A forked child keeps nothing for a thread that it does not have, here the two megabytes that the thread captured. A child of
+// that thread still has them. Two threads in all: a child of a program whose threads keep their own free blocks never collects.
+fun large(seed: int): string = "${seed}-abcdefg".repeat(220000)
+trusted fun finished(process: i32): int {
+    val status = nativeStackAllocate(8)
+    ablaRuntimeStoreI64(status, 0)
+    val waited = waitpid(process, nativePointerFromAddress(status), 0)
+    if (process > 0 && waited == process) ablaRuntimeLoadI64(status) & 4294967295 else -1
+}
+// 0 when the collections ran and left what was asked for, else 1.
+@noinline
+trusted fun leftInChild(captured: bool): int {
+    alarm(20)
+    val before = __ablaRuntimeHostCollections
+    for (i in 0 until 3) memoryCollect()
+    val live = memoryLiveBytes()
+    if (__ablaRuntimeHostCollections > before && (if (captured) live > 1900000 else live < 1000000)) 0 else 1
+}
+// The text is made in a call of its own, so that the thread alone holds it.
+@noinline
+fun holder(seed: int, ready: Channel<int>, go: Channel<int>, results: Channel<int>): void {
+    val held = large(seed)
+    val part = seed
+    val started = ready
+    val wait = go
+    val done = results
+    thread { done.send(holding(held, part, started, wait)) }
+    return
+}
+trusted fun holding(held: string, seed: int, ready: Channel<int>, go: Channel<int>): int {
+    ready.send(1)
+    go.receive()
+    val process = fork()
+    if (process == 0) _exit(if (leftInChild(true) == 0 && held == large(seed)) 0 else 1)
+    if (finished(process) == 0 && held == large(seed)) 1 else 0
+}
+trusted fun forking(rounds: int): int {
+    var good = 0
+    for (part in 0 until 2) {
+        val results = Channel<int>(1)
+        val ready = Channel<int>(1)
+        val go = Channel<int>(1)
+        holder(part, ready, go, results)
+        ready.receive()
+        memoryCollect()
+        val before = memoryLiveBytes()
+        val process = fork()
+        if (process == 0) _exit(leftInChild(false))
+        val child = finished(process)
+        go.send(1)
+        val inside = results.receive() ?? 0
+        println("live before $before, child $child, child of the thread ${1 - inside}")
+        if (child == 0 && inside == 1 && before > 1900000) good += 2
+    }
+    good
+}
+
+// A thread that could not start leaves no root behind: there is no address space for its stack.
+trusted fun never(control: int): int = control
+trusted fun refused(rounds: int): int {
+    __ablaRuntimePlatformThreadsEnable()
+    val limits = nativeStackAllocate(16)
+    if (getrlimit(9, nativePointerFromAddress(limits)) != 0) return 0
+    val before = ablaRuntimeLoadI64(limits)
+    var good = 0
+    for (round in 0 until 4) {
+        val control = __ablaRuntimePlatformAllocateLayout(96, 11)
+        for (at in 0 until 12) ablaRuntimeStoreI64(control + at * 8, 0)
+        ablaRuntimeStoreI64(limits, 4096)
+        setrlimit(9, nativePointerFromAddress(limits))
+        val started = __ablaRuntimePlatformStartWorker(control, nativeFunctionAddress(never))
+        ablaRuntimeStoreI64(limits, before)
+        setrlimit(9, nativePointerFromAddress(limits))
+        if (!started && ablaRuntimeLoadI64(control + 64) == 0) good += 1
+    }
+    memoryCollect()
+    if (good == 4) dropped(rounds) else good
+}
+
+// A panic in such a thread ends the program with its message.
+fun panicking(rounds: int): int {
+    val n = rounds
+    val results = Channel<int>(4)
+    for (part in 0 until 4) { val held = text(part); thread { if (work(held, part, n) == 1) panic("thread gives up"); results.send(0) } }
+    results.receive() ?? 0
+}
+
+fun main: int {
+    val which = processArgument(0)
+    val rounds = processArgument(1).parseInt() ?? 20000
+    val good = if (which == "dropped") dropped(rounds) else if (which == "kept") kept(rounds)
+        else if (which == "joined") joined(rounds) else if (which == "nested") nested(rounds)
+        else if (which == "many") many(rounds) else if (which == "tasks") tasks(rounds)
+        else if (which == "early") early(rounds) else if (which == "forking") forking(rounds)
+        else if (which == "refused") refused(rounds) else if (which == "panicking") panicking(rounds) else -1
+    println("$which $good")
+    if (good == 4) 42 else 1
+}
