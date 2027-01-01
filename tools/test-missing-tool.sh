@@ -171,3 +171,28 @@ if grep -qF 'clang ran' "$output_directory/given"; then fail "a release WebAssem
 grep -qxE 'BINARYEN_CORES=\[[1-9][0-9]?\]' "$output_directory/given" && ! grep -qF '[77]' "$output_directory/given" ||
     fail "wasm-opt got $(grep BINARYEN "$output_directory/given")"
 echo "missing tool: wasm-opt gets its variable with no \`env\` on PATH, and clang is not run"
+
+# The cache holds the object before the link, never the finished module: with the same cache, a build without wasm-opt does not leave its
+# larger module for one that has it, nor the other way round.
+mkdir "$output_directory/wasm-project"
+printf 'name = "app"\nversion = "0.1.0"\nentry = "main.ab"\n' > "$output_directory/wasm-project/abla.toml"
+cp "$output_directory/hello.ab" "$output_directory/wasm-project/main.ab"
+cached_size() { # PATH ARGUMENTS...: the size of the release module built with that PATH and the shared cache
+    local path=$1
+    shift
+    rm -f "$output_directory/cached.wasm"
+    env PATH="$path" ABLA_CACHE_DIR="$output_directory/wasm-cache" "$compiler" build "$@" --target wasm32-wasi \
+        -o "$output_directory/cached.wasm" > "$output_directory/log" 2>&1 || fail "a cached WebAssembly build failed"
+    wc -c < "$output_directory/cached.wasm" | tr -d ' '
+}
+for source in "$output_directory/hello.ab" "--project $output_directory/wasm-project"; do
+    rm -rf "$output_directory/wasm-cache"
+    large=$(cached_size "$output_directory/wasm-path" $source)
+    small=$(cached_size "$stand_ins" $source)
+    again=$(cached_size "$output_directory/wasm-path" $source)
+    ((small < large && again == large)) || fail "the cache kept a module: $large bytes without wasm-opt, $small with it, $again without"
+    rm -rf "$output_directory/wasm-cache"
+    [[ $(cached_size "$stand_ins" $source) == "$small" && $(cached_size "$output_directory/wasm-path" $source) == "$large" ]] ||
+        fail "the cache kept the module of a build with wasm-opt"
+done
+echo "missing tool: a cached WebAssembly build follows the wasm-opt of its own PATH"
