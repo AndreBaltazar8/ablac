@@ -391,6 +391,10 @@ negative values or a value below current live usage, and fails before asking
 the platform allocator for memory. Native resource allocations are pinned
 until explicit ownership drop or region reset.
 
+A collection stops the other threads. After one that stopped a running thread, `memoryCollect()` waits before it starts the next:
+until the threads have run for as long as they were stopped, at least 0.2 ms and at most 100 ms. So a thread that collects in a loop
+slows the others down but doesn't keep them from running. Collections that the program doesn't ask for start at once.
+
 While other threads run, a `region { }` reserves up to 64 KB of the limit at a
 time for the blocks it places next. With at most 16 threads running, a thread
 that ends a small region keeps its memory, one megabyte with up to 192 KB of the

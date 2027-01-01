@@ -1,0 +1,57 @@
+// Threads that call memoryCollect() in a loop leave the others time. `work`: three threads that make small arrays get through many for
+// each collection of a fourth, and of a fourth and a fifth that take turns. `freeze`: with three such threads no freeze is refused.
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/process/time"
+import "abla/runtime/memory"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+// 0 over, 1 to 3 what each worker made
+trusted fun word(index: int): int = nativeStaticAllocate(256) + index * 64
+trusted fun over(): bool = ablaRuntimeAtomicLoadI64(word(0)) != 0
+
+@noinline
+fun piece(seed: int): int {
+    val one: array<int> = []
+    for (step in 0 until 6) one.append(seed + step)
+    one[3] - seed
+}
+
+trusted fun work(index: int): int {
+    var seed = 0
+    while (!over()) {
+        if (piece(seed) != 3) return 1
+        seed += 1
+        ablaRuntimeAtomicStoreI64(word(index), seed)
+    }
+    0
+}
+
+trusted fun collect(): int {
+    while (!over()) memoryCollect()
+    0
+}
+
+trusted fun main: int {
+    val freezing = processArgument(0) == "freeze"
+    val collectors = processArgument(1).parseInt() ?? 1
+    val threads: array<Thread<int>> = []
+    if (!freezing) for (index in 1 until 4) threads.append(thread { work(index) })
+    for (index in 0 until collectors) threads.append(thread { collect() })
+    sleep(20)
+    var refused = 0
+    val before = memoryHeapStat(14)
+    val from = ablaRuntimeAtomicLoadI64(word(1)) + ablaRuntimeAtomicLoadI64(word(2)) + ablaRuntimeAtomicLoadI64(word(3))
+    if (freezing) for (index in 0 until 200) { Frozen([index, index + 1]); if (memoryHeapStat(12) != 0) refused += 1 }
+    else sleep(500)
+    val made = ablaRuntimeAtomicLoadI64(word(1)) + ablaRuntimeAtomicLoadI64(word(2)) + ablaRuntimeAtomicLoadI64(word(3)) - from
+    val collections = memoryHeapStat(14) - before
+    ablaRuntimeAtomicStoreI64(word(0), 1)
+    var bad = 0
+    for (one in move(threads)) bad += await one
+    println("bad $bad refused $refused collections $collections pieces for each ${made / (collections + 1)}")
+    // Without the rule about 1 to 160 for each, with it 1,600 and more.
+    if (bad + refused == 0 && collections > 0 && (freezing || made / (collections + 1) >= 500)) 42 else 1
+}

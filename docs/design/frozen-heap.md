@@ -53,7 +53,7 @@ the ordinary rules when its last reference does.
   bytes once summed past 2^64 to a few bytes, so the copy wrote past the group's pages (`tests/cases/frozen/huge.ab`).
 - **Roots on the stack.** Frames hold values the shadow stack describes exactly; they keep pointing at the originals until the
   code stores the copy. Nothing is conservative about the stack here, so there is nothing to pin. The copy itself runs under
-  the heap lock with the other threads stopped (the same stop a collection uses), so it sees one consistent graph, and
+  the heap lock with the other threads stopped (the same stop a collection uses, for which it waits its turn up to a second), so it sees one consistent graph, and
   no thread holds a pointer into a half-built group.
 - **Stop-the-world and threads.** Groups are immutable once sealed and the group table is written only under the stop and the
   heap lock, so threads read frozen objects without synchronisation. A freeze inside a `region` is refused (region pages are

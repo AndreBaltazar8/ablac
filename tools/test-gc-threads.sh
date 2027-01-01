@@ -9,6 +9,7 @@
 # `census` counts the heap (memoryCensus) while other threads make objects, take censuses, sleep and loop; it also runs on one
 # CPU, where a thread is most often interrupted between an object's allocation and its first store. `census-fork` does it in
 # forked children (Linux).
+# `fair`: threads that collect in a loop leave others time to work and to freeze values.
 # `manual-bare` is a manual program with threads and no growth call.
 # `region-pages` (--stdlib-internals; release and --fast) has threads place blocks in their regions without the heap lock: nested and
 # large regions, all of a memory limit used while others hold room, frees by another thread, regions left by a panic, a suspend or their thread's
@@ -63,6 +64,14 @@ for growth in "" 1048576; do
         [[ $status -eq 1 ]] || break
     done
     [[ $status -eq 42 ]] || { cat "$output_directory/regions.out" >&2; fail "regions with growth '${growth:-default}': status $status"; }
+done
+"$compiler" build tests/cases/gc-threads/fair.ab -o "$output_directory/fair" --stdlib-internals --no-cache \
+    2> "$output_directory/fair.log" || { cat "$output_directory/fair.log" >&2; fail "fair did not build"; }
+# Under stress collections don't wait for each other, so there only the freeze's own wait for its turn helps it.
+for case in "0 work 1" "0 work 2" "0 freeze 3" "1 freeze 1" "1 freeze 2"; do
+    status=0
+    ( export ABLA_GC_STRESS=${case%% *}; limited "$output_directory/fair" ${case#* } ) > "$output_directory/fair.out" 2>&1 < /dev/null || status=$?
+    [[ $status -eq 42 ]] || { cat "$output_directory/fair.out" >&2; fail "fair $case: status $status"; }
 done
 for mode in release fast; do
     flags=(); [[ $mode == fast ]] && flags=(--fast)
