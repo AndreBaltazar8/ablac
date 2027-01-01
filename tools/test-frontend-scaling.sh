@@ -48,10 +48,11 @@ generate() {
 }
 
 # cpu <directory>: the build's CPU seconds (user + system), in hundredths.
+# No collection: only the larger graph reached the compiler's first one, which alone took it from 1.9 to 2.8 times.
 cpu() {
     local directory=$1 status=0
     (cd "$directory" &&
-        "${ABLA_TIME:-$(type -P time)}" -p "$compiler" build main.ab -o program --fast --no-cache \
+        ABLA_COMPILER_COLLECT_GROWTH_MB=4096 "${ABLA_TIME:-$(type -P time)}" -p "$compiler" build main.ab -o program --fast --no-cache \
             >build.out 2>build.err) || status=$?
     [[ $status -ne 0 ]] || { echo "frontend scaling: $directory built despite its error" >&2; exit 1; }
     grep -q 'identifier:missingName' "$directory/build.err" ||
