@@ -1,8 +1,10 @@
 # Coming from Go
 
 A `thread` starts immediately. Keep its handle to collect the result with
-`await`. Leaving the scope also joins any remaining threads. A `task` waits
-until you await it. See [Threads](concurrency.md#threads).
+`await`. The block that keeps the handle waits for the thread at its end.
+`thread { ... }` without a handle runs on like a goroutine, and like one it
+stops when `main` returns. A `task` waits until you await it. See
+[Threads](concurrency.md#threads).
 
 ## Channels and a bounded pool
 

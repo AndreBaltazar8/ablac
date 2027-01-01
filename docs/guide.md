@@ -304,8 +304,9 @@ fun main {
 ```
 
 - `task { }` is a cooperative coroutine that `await` runs to completion.
-- `thread { }` is an OS thread, joined by `await`. A thread can only share
-  state through `Shared`, `Mutex` and `Weak` handles.
+- `thread { }` is an OS thread, joined by `await`. Threads share state
+  through `Shared`, `Mutex` and `Weak` handles, or a `TVar` changed inside
+  `atomic`. A `Channel` passes values from one to another.
 
 See [concurrency.md](concurrency.md).
 

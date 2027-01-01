@@ -52,8 +52,9 @@ bind it to `val _ignored`.
 ## Threads
 
 `thread { ... }` starts an operating-system thread immediately. You can do
-other work before joining it with `await`. Leaving the scope joins any
-remaining threads, so none outlives the scope that started it.
+other work before joining it with `await`. A block that keeps the handle
+waits at its end for a thread you didn't await. So does one that keeps it in
+an array.
 
 ```abla
 import "abla/io"
@@ -74,6 +75,38 @@ Save the result if you need it twice. For an array of handles use
 [borrowed element](ownership.md#collections-of-resources). Neither kind
 of work can return a borrowed view or an affine value. If an await never
 returns, see [My program never finishes](debugging.md#my-program-never-finishes).
+
+### A thread whose handle you don't keep
+
+Nothing waits for a thread written as a statement of its own, `thread { ... }`.
+It runs on after the block that started it. When `main` returns, the program
+ends and stops the thread where it is. If its work must finish, have it say so
+on a [channel](#channels):
+
+```abla
+import "abla/channel"
+import "abla/io"
+
+fun save(done: Channel<string>) {
+    val out = done
+    thread { out.send("saved") }
+}
+
+fun main {
+    val done = Channel<string>(1)
+    save(done)
+    println(done.receive() ?? "nothing")
+}
+// output:
+// saved
+```
+
+With `val worker = thread { ... }` instead, `save` would return only once the
+thread has ended. `val _ignored = thread { ... }` waits too.
+
+In 0.2.117 each thread without a handle leaves about 12 KB of memory and its
+stack's address space behind when it ends. Don't start one for every request
+of a server.
 
 ### C calls and garbage collection
 
