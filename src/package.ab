@@ -2,6 +2,7 @@ import "abla/sys/linux/fs"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "manifest_grammar.ab"
+import "native_tool.ab"
 import "cli_arguments.ab"
 import "diagnostic_positions.ab"
 import "abla/sys/linux/process"
@@ -943,6 +944,11 @@ fun bootstrapPackageRawAttributes(gitDirectory: string): bool =
     Path("$gitDirectory/info").createDirectories() &&
         Path("$gitDirectory/info/attributes").writeText("* -text -eol -ident -filter -working-tree-encoding\n")
 
+// Why a git command failed, when there is no git; else `other`. Asked only after a failure.
+fun bootstrapPackageGitFailure(other: string): string =
+    if (bootstrapToolMissing("git")) "Git was not found. Install it from https://git-scm.com/downloads and make sure `git` is on PATH."
+    else other
+
 fun bootstrapPackageGit(): LinuxCommand {
     val command = linuxCommand("git")
     for (name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
@@ -1041,6 +1047,8 @@ fun bootstrapPackageResolveRevision(
         "", bootstrapPackageGitTimeout(dependency, "ls-remote", seconds)
     )
     val revision = if (resolved.status == 0) bootstrapPackageFirstRevision(resolved.output) else ""
+    val missing = if (resolved.status != 0) bootstrapPackageGitFailure("") else ""
+    if (missing != "") return BootstrapPackageRevision("", "error[E_PACKAGE_RESOLVE]: dependency '${dependency.name}', source '${dependency.source}': $missing\n")
     if (revision == "" && dependency.selectorKind == "tag") {
         val help = if (resolved.status != 0) "Check that Git can read this repository."
             else "Check the exact tag spelling, including any leading v. In the source checkout, run `git tag --list`."
@@ -1519,8 +1527,9 @@ fun bootstrapPackageFetch(
     if (status != 0) {
         bootstrapPackageRemoveTree(temporary)
         if (diagnostic == "") {
-            diagnostic =
-                "error[E_PACKAGE_FETCH]: dependency '${dependency.name}', selector ${dependency.selectorKind}='${dependency.selector}', revision '$revision', source '${dependency.source}' could not be fetched and validated\n"
+            val missing = bootstrapPackageGitFailure("")
+            diagnostic = if (missing != "") "error[E_PACKAGE_FETCH]: dependency '${dependency.name}', source '${dependency.source}': $missing\n"
+                else "error[E_PACKAGE_FETCH]: dependency '${dependency.name}', selector ${dependency.selectorKind}='${dependency.selector}', revision '$revision', source '${dependency.source}' could not be fetched and validated\n"
         }
     }
     BootstrapPackageResult(status, diagnostic)
@@ -1616,6 +1625,8 @@ fun bootstrapPackagePublishContent(
     }
     if (status != 0) {
         bootstrapPackageRemoveTree(temporary)
+        val missing = if (diagnostic == "") bootstrapPackageGitFailure("") else ""
+        if (missing != "") diagnostic = "error[E_IMPORT_PROVIDER_RESOLUTION]: dependency '${dependency.name}': $missing\n"
         if (diagnostic == "") diagnostic =
             "error[E_IMPORT_PROVIDER_RESOLUTION]: provider '${dependency.identity}' returned invalid, duplicate, oversized, or unpublishable source files for dependency '${dependency.name}'\n"
     }
@@ -2358,7 +2369,7 @@ private fun bootstrapPackageDigestGit(command: LinuxCommand, step: string, direc
     val errors = bootstrapPackageTrim(result.errors)
     val detail = if (errors == "") "" else "\n$errors"
     if (result.launchError != "") {
-        val reason = if (result.status == 127) "check git on PATH and access to the working directory" else result.launchError
+        val reason = if (result.status == 127) bootstrapPackageGitFailure("check git on PATH and access to the working directory") else result.launchError
         return bootstrapPackageCheckFailure(directory, "git $step failed to start (status ${result.status}): $reason$detail")
     }
     if (result.status != 0) {

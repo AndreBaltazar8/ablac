@@ -38,6 +38,27 @@ env PATH="$output_directory/empty-path" ABLA_LINK_INPROCESS=0 ABLA_LINK_DIRECT=0
 
 fail() { echo "missing tool: $1" >&2; cat "$output_directory/log" >&2; exit 1; }
 
+# A release WebAssembly build that stops for a missing tool says what builds without it.
+status=0
+env PATH="$output_directory/empty-path" "$compiler" build "$output_directory/hello.ab" --target wasm32-wasi -o "$output_directory/hello.wasm" --no-cache \
+    >"$output_directory/log" 2>&1 || status=$?
+[[ $status == 1 ]] && grep -qF 'help: `--fast` builds this target without clang and wasm-opt' "$output_directory/log" ||
+    fail "no way out for a WebAssembly build without its tools"
+
+# Each package command that needs Git says that Git is missing, not that the repository is wrong.
+mkdir -p "$output_directory/project"
+printf 'name = "app"\nversion = "0.1.0"\nentry = "main.ab"\n' > "$output_directory/project/abla.toml"
+printf 'import github("owner/dep")\n\nfun main {}\n' > "$output_directory/project/main.ab"
+for arguments in "update --project $output_directory/project" "info owner/dep" "add owner/dep --project $output_directory/project" \
+    "add owner/dep --tag v1 --project $output_directory/project"; do
+    status=0
+    env PATH="$output_directory/empty-path" ABLA_PACKAGE_CACHE="$output_directory/packages" "$compiler" package $arguments \
+        >"$output_directory/log" 2>&1 || status=$?
+    [[ $status == 1 ]] && grep -qF 'Git was not found. Install it from https://git-scm.com/downloads' "$output_directory/log" ||
+        fail "package $arguments does not say that git is missing"
+done
+echo "missing tool: a missing git and the tools of a WebAssembly build are named with what to do"
+
 # linuxExecutablePath passes explicit paths through, even for a missing program.
 # Force the external route even for a compiler carrying its own opt and llc.
 tools="$output_directory/llvm"

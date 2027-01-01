@@ -4,6 +4,11 @@ import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 import "abla/unsafe/memory"
 
+// Whether no program `name` (no path) can be started. Windows searches beside the compiler too, and its own way: only a start tells there.
+fun bootstrapToolMissing(name: string): bool =
+    if (linuxHostIsWindows()) linuxPipelineStart([linuxCommand(name).argument("--version")], false, true, true).wait().launchError.contains("PATH lookup")
+    else linuxExecutablePath(name) == ""
+
 // Only diagnose lookup failures. A tool we successfully started can itself return 126 or 127.
 private trusted fun bootstrapToolLookupError(program: string): string {
     val explicit = program.contains("/")
@@ -39,13 +44,19 @@ private trusted fun bootstrapToolLookupError(program: string): string {
     ": `$program` was not found ($where)\nhelp: this compiler runs `$program`; $remedy\n"
 }
 
+// Where a Windows user gets a tool the compiler does not bring.
+private fun bootstrapToolInstallHelp(program: string): string =
+    if (program == "wasm-opt") "install Binaryen (https://github.com/WebAssembly/binaryen/releases) and put `wasm-opt` on PATH"
+    else "install LLVM (https://github.com/llvm/llvm-project/releases) and put `$program` on PATH"
+
 private fun bootstrapToolFailure(command: LinuxCommand, status: int): string {
     if (status != 126 && status != 127) return ""
     val args = command.arguments
     if (args.size == 0) return ""
-    // Windows also searches beside the compiler and adds .exe. The status alone
-    // cannot distinguish a failed start from an exit from the tool.
-    if (linuxHostIsWindows()) return " while running `${args[0]}`\n"
+    if (linuxHostIsWindows()) {
+        if (args[0].contains("/") || args[0].contains("\\") || !bootstrapToolMissing(args[0])) return " while running `${args[0]}`\n"
+        return ": `${args[0]}` was not found\nhelp: ${bootstrapToolInstallHelp(args[0])}\n"
+    }
     bootstrapToolLookupError(args[0])
 }
 
