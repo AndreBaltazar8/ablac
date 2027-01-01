@@ -152,6 +152,16 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
         done
     done
 fi
+# A thread stopped while it lets a census go first keeps what only its caller holds.
+for mode in "" --fast; do
+    "$compiler" build tests/cases/gc-threads/give-way.ab $mode -o "$output_directory/give-way" --no-cache || fail "give-way did not build"
+    for runs in 0 1; do
+        status=0
+        ( export ABLA_GC_STRESS=1 ABLA_GC_POISON=1 ABLA_GC_RUNS=$runs; limited "$output_directory/give-way" ) \
+            > "$output_directory/give-way.out" 2>&1 < /dev/null || status=$?
+        [[ $status -eq 42 ]] || { cat "$output_directory/give-way.out" >&2; fail "give-way $mode, runs $runs: status $status"; }
+    done
+done
 # Random work against a model, with threads that own whole batches of blocks (ABLA_GC_RUNS=1, for now off by default) and without.
 "$compiler" build tests/cases/gc-threads/runs.ab -o "$output_directory/runs" --stdlib-internals --no-cache \
     2> "$output_directory/runs.log" || { cat "$output_directory/runs.log" >&2; fail "runs did not build"; }

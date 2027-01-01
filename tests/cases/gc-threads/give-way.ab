@@ -1,0 +1,67 @@
+// A thread that lets a waiting census go first (ABLA_GC_STRESS=1, ABLA_GC_POISON=1) is stopped inside an allocation's safe point. What
+// only its caller holds must survive a collection that another thread makes meanwhile: new objects that are an operand of the
+// expression that allocates, or a local that the code after it reads. One thread takes censuses and one collects garbage of its own.
+import "abla/io"
+import "abla/memory"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+class Held(val name: string, val values: array<int>)
+
+trusted fun stopWord(): int = nativeStaticAllocate(8)
+
+@noinline
+fun build(seed: int): Held = Held("held-$seed-${seed * 7}", [seed, seed + 1, seed + 2])
+
+@noinline
+fun garbage(seed: int): int = "g$seed-${seed + 1}".size
+
+@noinline
+fun wrong(held: Held, seed: int, size: int): int =
+    if (size > 0 && held.name == "held-$seed-${seed * 7}" && held.values.size == 3 && held.values[2] == seed + 2) 0 else 1
+
+@noinline
+fun operand(seed: int): int = wrong(build(seed), seed, garbage(seed))
+
+@noinline
+fun local(seed: int): int {
+    val held = build(seed)
+    val size = garbage(seed)
+    wrong(held, seed, size)
+}
+
+trusted fun hold(rounds: int): int {
+    var bad = 0
+    for (round in 0 until rounds) bad += operand(round) + local(round + 100000)
+    bad
+}
+
+trusted fun litter(): int {
+    var seed = 0
+    while (ablaRuntimeAtomicLoadI64(stopWord()) == 0) {
+        garbage(seed)
+        seed += 1
+    }
+    0
+}
+
+trusted fun count(): int {
+    var taken = 0
+    while (ablaRuntimeAtomicLoadI64(stopWord()) == 0) {
+        memoryCensus()
+        taken += 1
+    }
+    taken
+}
+
+trusted fun main: int {
+    val littering = thread { litter() }
+    val counting = thread { count() }
+    val holding = thread { hold(1500) }
+    val bad = hold(1500) + await holding
+    ablaRuntimeAtomicStoreI64(stopWord(), 1)
+    await littering
+    val taken = await counting
+    println("bad=$bad censuses=$taken")
+    if (bad == 0 && taken > 0) 42 else 1
+}
