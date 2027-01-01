@@ -81,7 +81,7 @@ status=0
 [[ $status == 42 ]] || exit 1
 
 # A loop that appends to the array it reads keeps reading its current header (tests/cases/arrays-dense/append-reading.ab),
-# and the boxed reader (strings, never stored densely) gives each element, while arrays, a type parameter, any and a
+# and the boxed reader (strings, never stored densely) gives each element, while a type parameter, any and a
 # nullable keep the general reader (boxed-reader.ab): every profile, with and without collector stress, and a boxed
 # read out of bounds still panics.
 for profile in release fast o1; do
@@ -103,10 +103,10 @@ for profile in release fast o1; do
 done
 "$compiler" --emit-llvm "$project_root/tests/cases/arrays-dense/boxed-reader.ab" > "$output_directory/boxed-reader.ll"
 # Each reader of strings calls the boxed reader, and each reader of class instances and interface values the one for
-# addresses (tools/test-object-arrays.sh), not the general one. Readers of arrays and maps keep the general one.
+# addresses (tools/test-object-arrays.sh); each reader of arrays and maps calls the one for those (tools/test-row-arrays.sh).
 cat > "$output_directory/boxed-reader.awk" <<'AWK'
 BEGIN { want["joined"]; want["sumRows"]; want["areas"]; want["sides"]; want["counts"]
-        use["joined"] = "boxed"; use["areas"] = use["sides"] = "object"; use["sumRows"] = use["counts"] = "general" }
+        use["joined"] = "boxed"; use["areas"] = use["sides"] = "object"; use["sumRows"] = use["counts"] = "row" }
 NR == FNR {
     if (match($0, /^attributes #[0-9]+ = /)) {
         id = substr($0, 13, RLENGTH - 15)
@@ -122,6 +122,7 @@ NR == FNR {
 inside {
     if (index($0, "@abla_array_get_boxed(") && !index(found, "boxed")) found = found "boxed"
     if (index($0, "@abla_array_get_object(") && !index(found, "object")) found = found "object"
+    if (index($0, "@abla_array_get_row(") && !index(found, "row")) found = found "row"
     if (index($0, "@abla_array_get(") && !index(found, "general")) found = found "general"
     if ($0 == "}") {
         inside = 0
@@ -138,7 +139,7 @@ END {
 AWK
 awk -f "$output_directory/boxed-reader.awk" "$output_directory/boxed-reader.ll" "$output_directory/boxed-reader.ll" ||
     { echo "arrays dense: an array is read by another reader than its element type's" >&2; exit 1; }
-echo "dense arrays: reads while appending, the boxed reader for strings, the general one for arrays and maps"
+echo "dense arrays: reads while appending, a reader each for strings, instances, and arrays and maps"
 
 # Native scalar stores and boxed-storage fallback preserve every payload bit.
 for profile in release fast o1; do
