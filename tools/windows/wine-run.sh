@@ -18,16 +18,17 @@ unset DISPLAY WAYLAND_DISPLAY
 export WINEPREFIX=${ABLA_WINE_PREFIX:-$root/build/wine-prefix}
 export WINEARCH=win64 WINEDEBUG=-all
 export WINEDLLOVERRIDES='mscoree,mshtml='
-stop() { [[ -z $wineserver ]] || "$wineserver" -k > /dev/null 2>&1 || true; }
+stop() { [[ -z $wineserver ]] || "$wineserver" -k > /dev/null 2>&1 9>&- || true; }
 # One run at a time per prefix: the suite runs several Wine tests at once, and a run that ended killed the shared
 # wineserver, with it another test's program (empty output, status 0). The lock outlives the trap's kill.
+# Wine gets no copy of it (9>&-): a process that outlived the kill kept the lock, and the next run waited for it.
 mkdir -p "$(dirname -- "$WINEPREFIX")"
 exec 9> "$WINEPREFIX.lock"
 flock -w 900 9 || { echo "wine-run: another run held $WINEPREFIX for 15 minutes" >&2; exit 124; }
 trap stop EXIT
 if [[ ! -f $WINEPREFIX/system.reg ]]; then
     mkdir -p "$WINEPREFIX"
-    timeout 240 "$wine" wineboot -i > /dev/null 2>&1 || { echo "wine-run: the prefix did not initialise" >&2; exit 124; }
-    "$wineserver" -w > /dev/null 2>&1 || true
+    timeout 240 "$wine" wineboot -i > /dev/null 2>&1 9>&- || { echo "wine-run: the prefix did not initialise" >&2; exit 124; }
+    "$wineserver" -w > /dev/null 2>&1 9>&- || true
 fi
-timeout "${ABLA_WINE_TIMEOUT:-120}" "$wine" "$@"
+timeout "${ABLA_WINE_TIMEOUT:-120}" "$wine" "$@" 9>&-
