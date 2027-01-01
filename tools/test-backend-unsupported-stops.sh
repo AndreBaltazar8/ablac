@@ -296,12 +296,15 @@ done
 # A warning must remain visible, and must not prevent execution. A program from
 # an earlier run of this test would start without assembling it again.
 sed 's/no_such_operation/.warning \\"assembly warning\\"/' "$output_directory/invalid-asm.ab" >"$output_directory/warn.ab"
-ABLA_CACHE_DIR="$output_directory/warn-cache" "$compiler" run "$output_directory/warn.ab" >"$output_directory/out" 2>"$err"
-if ! grep -Fxq executed "$output_directory/out" || ! grep -Fq 'assembly warning' "$err"; then
-    echo "expected an assembly warning and a running program" >&2
-    cat "$err" >&2
-    exit 1
-fi
+# The static compiler generates the code in several processes when it has several jobs.
+for jobs in 1 4; do
+    ABLA_CODEGEN_JOBS=$jobs ABLA_CACHE_DIR="$output_directory/warn-cache-$jobs" "$compiler" run "$output_directory/warn.ab" >"$output_directory/out" 2>"$err"
+    if ! grep -Fxq executed "$output_directory/out" || [[ $(grep -Fc 'warning: <inline asm>' "$err") != 1 ]]; then
+        echo "expected one assembly warning and a running program with $jobs code generation jobs" >&2
+        cat "$err" >&2
+        exit 1
+    fi
+done
 
 # A function value can be called, but the dispatcher needs the named
 # declaration to emit its interrupt entry point.
