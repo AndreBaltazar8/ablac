@@ -62,6 +62,18 @@ fun bootstrapLlvmNeedsHostImports(program: BootstrapIrProgram): bool {
 fun bootstrapLlvmIsLlvmCall(instruction: BootstrapInstruction): bool =
     instruction.opcode == "extern.c" && instruction.text.size >= 4 && instruction.text.slice(0, 4) == "LLVM"
 
+// The calls of LLVM's C API that run functions the program gave it: compiling or linking a module reports to its diagnostic handler
+// (LLVMContextSetDiagnosticHandler), and a session's lookup compiles what it finds and hands each object to the transform (abla/llvm/orc).
+// A new binding whose call runs such a function belongs here.
+private fun bootstrapLlvmIsCallbackCall(name: string): bool =
+    name == "LLVMOrcLLJITLookup" || name == "LLVMRunPasses" || name == "LLVMTargetMachineEmitToFile" ||
+        name == "LLVMTargetMachineEmitToMemoryBuffer" || name == "LLVMLinkModules2"
+
+// Whether the instruction is a C call that may run Abla code before it returns: any but the rest of LLVM's C API.
+fun bootstrapLlvmCallsBack(instruction: BootstrapInstruction): bool =
+    instruction.opcode == "extern.c" &&
+        (!bootstrapLlvmIsLlvmCall(instruction) || bootstrapLlvmIsCallbackCall(instruction.text))
+
 // Whether the program calls LLVM's C API: the program links libLLVM for it. A declaration nothing calls asks for nothing (a compiler
 // built without its LLVM emitter, the browser's, still has the bindings' declarations in its module graph).
 fun bootstrapLlvmNeedsLlvm(program: BootstrapIrProgram): bool {
@@ -590,8 +602,8 @@ fun bootstrapLlvmInstructionMayCollect(
         instruction.opcode == "call.indirect.once") result = true
     // A C call may call back into Abla code (a function pointer from nativeFunctionAddress, an exported function): the callee may allocate and
     // collect while this function holds values in temporaries across the call, so they are rooted like any value live across a call of a
-    // function that collects, and so are the variables read after it. (LLVM's own C API does not call back.)
-    if (instruction.opcode == "extern.c" && !bootstrapLlvmIsLlvmCall(instruction)) result = true
+    // function that collects, and so are the variables read after it.
+    if (bootstrapLlvmCallsBack(instruction)) result = true
     // So may a C function called through its address: a graphics or compute API's entry point runs the callbacks it was given.
     if (bootstrapLlvmCallsThroughAddress(instruction)) result = true
     // The thread counts as stopped in a native call (bootstrapLlvmNativeCallBegin): another thread may collect meanwhile, so what is
@@ -979,8 +991,7 @@ fun bootstrapLlvmCollectingFunctions(
                     val callback = functionIndex.find(candidate.text)
                     if (callback >= 0) callbackTaken[callback] = true
                 }
-                if (candidate.opcode == "extern.c" && !bootstrapLlvmIsLlvmCall(candidate) ||
-                    bootstrapLlvmCallsThroughAddress(candidate)) native = true
+                if (bootstrapLlvmCallsBack(candidate) || bootstrapLlvmCallsThroughAddress(candidate)) native = true
             }
             instruction = instruction + 1
         }

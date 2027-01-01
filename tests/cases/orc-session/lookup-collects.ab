@@ -1,0 +1,40 @@
+// A session's lookup compiles the module it finds and hands the object to the session's transform, which is Abla code: here it
+// collects and reuses what was freed, while LLVM still holds the C copy of the name. The copy is the caller's until the lookup
+// returns: without a root the collection freed it, and freeing it again took another value's memory or ended the program.
+import "abla/llvm/orc"
+import "abla/runtime/memory"
+import "abla/sys/linux/process"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native"
+
+private noescape extern:"c" fun LLVMOrcLLJITGetObjTransformLayer(jit: i64*): i64*
+private noescape extern:"c" fun LLVMOrcObjectTransformLayerSetTransform(layer: i64*, transform: int, context: i64*): void
+
+val kept: array<string> = []
+var calls = 0
+
+fun expected(index: int): string = "m${1000 + index % 9000}"
+
+trusted fun transform(context: int, object: int): int {
+    runtimeMemoryCollect()
+    for (index in 0 until 20000) kept.append(expected(index))
+    calls += 1
+    0
+}
+
+trusted fun main: int {
+    val session = llvmOrcCreateSession()
+    LLVMOrcObjectTransformLayerSetTransform(
+        LLVMOrcLLJITGetObjTransformLayer(session.jit), nativeFunctionAddress(transform), nativeNullPointer()
+    )
+    if (session.addFile(linuxArgument(0)).status != 0) return 3
+    val found = session.lookup("main")
+    if (found.status != 0 || calls == 0) return 4
+    // The next blocks would take the name's place had it been freed twice.
+    val later: array<string> = []
+    for (index in 0 until 20000) later.append("n${1000 + index % 9000}")
+    var wrong = 0
+    for (index in 0 until kept.size) if (kept[index] != expected(index)) wrong += 1
+    if (wrong != 0) return 5
+    callNativeMain(found.address)
+}

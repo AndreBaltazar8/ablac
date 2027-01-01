@@ -50,4 +50,11 @@ status=$?
 set -e
 [[ $status -eq 42 ]] || exit 1
 
+# A collection in the callback of a lookup keeps the name LLVM still reads.
+collects="$project_root/build/orc-session-lookup-collects"
+"$compiler" build "$project_root/tests/cases/orc-session/lookup-collects.ab" -o "$collects"
+status=0
+"$collects" "$first_ir" || status=$?
+[[ $status -eq 41 ]] || { echo "orc-session: a lookup whose callback collects exited $status, not 41" >&2; exit 1; }
+
 printf '%s\n' 'persistent ORC session: load 41 -> reclaim -> load 42'
