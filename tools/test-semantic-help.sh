@@ -314,7 +314,7 @@ fun main: int = 0
 ABLA
     if "$compiler" --emit-llvm "$output_directory/$scope.ab" >/dev/null 2>"$output_directory/$scope.log"; then exit 1; fi
     expect "$scope" 'error[E_SEMANTIC]: No method called `nativeAddres` is visible on `FileMap`.'
-    expect "$scope" 'help: Members of `ByteBuffer` include `chunks`, `byteCount`, `staged`.'
+    expect "$scope" 'help: Members of `ByteBuffer` include `sealed`, `byteCount`, `staged`.'
 done
 expect trusted 'help: Did you mean `stage`?'
 absent ordinary '`stage`'
