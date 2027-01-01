@@ -7744,6 +7744,30 @@ tests.shared_symbol_ranges = async () => {
     } finally { await s.close(); }
 };
 
+// The editor generates no code: whatever a program starts, its runtime comes with the short forms of the files that only
+// threads use (src/frontend.ab), and an opened full one is still checked, as a file outside the program.
+async function runtimeForms(mode) {
+    const p = fixture('runtime-forms-' + mode, { 'main.ab': 'fun work(n: int): int = n + 1\nfun main: int {\n    val job = thread { work(1) }\n    await job\n}\n' });
+    const s = await start(p, { mode });
+    try {
+        const answer = await s.analyze();
+        noErrors(answer);
+        const loaded = answer.documents.map(document => document.uri.split('/abla/runtime/platform/')[1]).filter(Boolean);
+        for (const name of ['thread-blocks', 'waits']) {
+            assert.ok(loaded.includes(name + '-idle.ab') && !loaded.includes(name + '.ab'), loaded.join(' '));
+        }
+        const full = answer.documents.find(document => document.uri.endsWith('/platform/host.ab')).uri.replace('host.ab', 'waits.ab');
+        await succeeded(s, 'document/open', { uri: full, version: 1, text: fs.readFileSync(fileURLToPath(full), 'utf8') });
+        await s.analyze();
+        // (Typed on its own once the editor is idle.)
+        const opened = await s.analyze();
+        noErrors(opened);
+        assert.ok(opened.documents.find(document => document.uri === full)?.symbols.length > 10);
+    } finally { await s.close(); }
+}
+tests.runtime_forms = () => runtimeForms('graph-v1');
+tests.runtime_forms_v2 = () => runtimeForms('graph-v2');
+
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
 // ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n parts that take about the same time. The tests go, longest first, to
