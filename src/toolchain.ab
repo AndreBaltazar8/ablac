@@ -8028,9 +8028,15 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     }
     val windowsLibrary = target.linkerFlavor == "lld-link" && target.hosted && artifact == "shared-library"
     if (status == 0 && windowsLibrary) {
-        status = bootstrapLinkWindowsExecutable(target, objectPath, publishPath,
-            library = true, exports = bootstrapNativeAbiExportSymbols(abiManifest))
+        val exports = bootstrapNativeAbiExportSymbols(abiManifest)
+        status = bootstrapLinkWindowsExecutable(target, objectPath, publishPath, library = true, exports = exports)
         if (status != 0) failureKind = "reported"
+        // What another linker takes to call the DLL, under the name it will be loaded by: <output>.lib.
+        else if (exports.size > 0 && !Path("$publishPath.lib").writeText(bootstrapCoffImportLibrary(
+            Path(outputPath).name(), bootstrapTripleArchitecture(target.llvmTriple), exports))) {
+            status = 153
+            failureKind = "io"
+        }
     }
     if (status == 0 && !rawTarget && artifact == "static-library") {
         val archive = bootstrapOwnOrPathToolCommand("llvm-ar")
@@ -8438,7 +8444,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     if (status == 0) {
         val sidecar = if (fastRuntime.objectPath != "") combinedObjectPath else objectPath
         if (sidecarKept && !bootstrapPublishBuildFile(sidecar, "$outputPath.o", published)) status = 143
-        for (suffix in [".ll", ".host.o", ".debug", ".dSYM", ".debug.wasm", ".map"]) {
+        for (suffix in [".ll", ".host.o", ".debug", ".dSYM", ".debug.wasm", ".map", ".lib"]) {
             if (status == 0 && !(suffix == ".ll" && staleLlvm) &&
                 !bootstrapPublishBuildFile("$publishPath$suffix", "$outputPath$suffix", published)) status = 143
         }
@@ -8459,6 +8465,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         // (`.runtime.o`: what earlier compilers named the runtime's object.)
         Path("$outputPath.runtime.o").remove()
         if (!published.has("$outputPath.host.o")) Path("$outputPath.host.o").remove()
+        if (windowsLibrary && !published.has("$outputPath.lib")) Path("$outputPath.lib").remove()
         // A module without debug information, or without a map (no llvm-dwarfdump), must not sit beside an earlier one's.
         if (target.objectFormat == "wasm" && artifact == "module") {
             for (stale in ["$outputPath.map", "$outputPath.debug.wasm"]) if (!published.has(stale)) Path(stale).remove()
