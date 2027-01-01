@@ -518,7 +518,8 @@ External cross targets run a bounded
 validate unreachable host-only runtime assembly. It still runs the complete
 frontend, compile-time evaluator, verifier, object emitter, and linker; it is
 not a cached or partial build. The default output is a native executable under
-`build/`.
+`build/`: `build/<name>` for a project, `build/abla-out` for a file, with `.exe`
+added for a Windows target. A name given with `-o` is used as written.
 
 Native objects are cached under `build/.abla-cache` in the working directory,
 or in the directory `--cache-dir <dir>` (on `build`, `test` and `run`) or

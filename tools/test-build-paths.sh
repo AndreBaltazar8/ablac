@@ -198,6 +198,10 @@ blocked() {
 }
 blocked build main.ab
 grep -F 'build/abla-out' log >/dev/null || fail "missing default output path" log
+if command -v lld-link >/dev/null; then
+    blocked build main.ab --target x86_64-windows
+    grep -F "'build/abla-out.exe'" log >/dev/null || fail "missing default Windows output path" log
+fi
 blocked build main.ab -o demo/app
 blocked build --fast main.ab -o demo/app
 blocked run main.ab
