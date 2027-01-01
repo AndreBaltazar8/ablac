@@ -233,11 +233,44 @@ fun ByteBuffer.appendFixed(value: int, decimals: int): void {
     else this.stageFixed(value, decimals)
 }
 
+// Count four digits at a time, then write pairs backwards into the exact
+// reservation. Keep the magnitude negative so the minimum int fits too.
+private trusted fun ByteBuffer.stageInteger(value: int): void {
+    val sign = if (value < 0) 1 else 0
+    var number = if (value > 0) -value else value
+    var rest = number
+    var digits = 1
+    while (rest <= -10000) {
+        rest = rest / 10000
+        digits += 4
+    }
+    if (rest <= -1000) digits += 3
+    else if (rest <= -100) digits += 2
+    else if (rest <= -10) digits += 1
+    val length = sign + digits
+    val address = this.stageReserve(length)
+    if (sign == 1) ablaUnsafeStoreU8(nativePointerFromAddress(address), 45)
+    var end = length
+    while (end - sign >= 2) {
+        val quotient = number / 100
+        val pair = quotient * 100 - number
+        val tens = pair / 10
+        end -= 2
+        ablaUnsafeStoreU8(nativePointerFromAddress(address + end), 48 + tens)
+        ablaUnsafeStoreU8(nativePointerFromAddress(address + end + 1), 48 + pair - tens * 10)
+        number = quotient
+    }
+    if (end > sign) ablaUnsafeStoreU8(nativePointerFromAddress(address + sign), 48 - number)
+    this.staged += length
+    this.byteCount += length
+}
+
 // Appends the signed integer as a fixed-point decimal with the requested number of fractional digits.
 trusted fun ByteBuffer.stageFixed(value: int, fraction: int): void {
     // As appendFixed: a count of decimals near 2^63 wraps the length. Fewer than none writes the integer, as byteFixedText does.
     if (fraction > BYTE_BUFFER_MAXIMUM) return
-    val decimals = if (fraction < 0) 0 else fraction
+    if (fraction <= 0) return this.stageInteger(value)
+    val decimals = fraction
     var digits = 1
     var rest = value / 10
     while (rest != 0) {
@@ -246,8 +279,8 @@ trusted fun ByteBuffer.stageFixed(value: int, fraction: int): void {
     }
     val sign = if (value < 0) 1 else 0
     val whole = if (digits > decimals) digits - decimals else 1
-    val point = if (decimals > 0) sign + whole else -1
-    val length = sign + whole + (if (decimals > 0) 1 + decimals else 0)
+    val point = sign + whole
+    val length = point + 1 + decimals
     val address = this.stageReserve(length)
     if (sign == 1) ablaUnsafeStoreU8(nativePointerFromAddress(address), 45)
     var remaining = value
