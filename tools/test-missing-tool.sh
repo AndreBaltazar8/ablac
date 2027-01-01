@@ -29,8 +29,7 @@ grep -qF "help: this compiler runs \`$tool\`; run it inside \`nix-shell\`" "$out
     { echo "missing tool: no help for \`$tool\`:" >&2; cat "$output_directory/log" >&2; exit 1; }
 echo "missing tool: the missing \`$tool\` is named with the PATH searched and a way out"
 
-# env exists but the compiler driver it should start does not.
-ln -s "$(command -v env)" "$output_directory/empty-path/env"
+# The compiler driver is missing, and so is `env`: the variables a tool needs are set by the compiler (Windows has no `env`).
 status=0
 env PATH="$output_directory/empty-path" ABLA_LINK_INPROCESS=0 ABLA_LINK_DIRECT=0 "$compiler" build --fast \
     "$output_directory/hello.ab" -o "$output_directory/hello" --no-cache >"$output_directory/log" 2>&1 || status=$?
@@ -73,10 +72,6 @@ import "abla/sys/linux/process"
 
 fun main {
     val cmd = linuxCommand(processArgument(0))
-    if (processArgument(0) == "env") {
-        cmd.argument("ZERO_AR_DATE=1")
-        cmd.argument(processArgument(1))
-    }
     if (processArgument(0) == "gcc" || processArgument(0) == "xcrun" || processArgument(0) == "llvm-config") {
         print(bootstrapToolQuery(cmd))
         return
@@ -93,11 +88,10 @@ missing_path() {
     grep -qF "\`$name\` was not found (PATH is \`$output_directory/empty-path\`)" "$output_directory/log" ||
         fail "missing PATH error for $name"
 }
-for tool in opt llc clang ld.lld lld-link wasm-ld llvm-extract llvm-ar llvm-objcopy \
+for tool in opt llc clang ld.lld lld-link wasm-ld wasm-opt llvm-extract llvm-ar llvm-objcopy \
             dsymutil strip codesign xcodebuild cp llvm-config gcc xcrun; do
     missing_path "$tool" "$tool"
 done
-missing_path wasm-opt env wasm-opt
 env ABLA_MACOS_CLANG="$tools/clang" "$output_directory/driver" "$tools/clang" >"$output_directory/log" 2>&1
 grep -qF ABLA_MACOS_CLANG "$output_directory/log" || fail "missing macOS clang override hint"
 for name in opt llc llvm-objcopy clang; do
@@ -105,8 +99,8 @@ for name in opt llc llvm-objcopy clang; do
     grep -qF "\`$tools/$name\` was not found" "$output_directory/log" || fail "missing path for $name"
 done
 touch "$output_directory/empty-path/clang"
-env PATH="$output_directory/empty-path" "$output_directory/driver" env clang >"$output_directory/log" 2>&1
-grep -qF '126: `clang` is not executable' "$output_directory/log" || fail "non-executable clang through env"
+env PATH="$output_directory/empty-path" "$output_directory/driver" clang >"$output_directory/log" 2>&1
+grep -qF '127: `clang` is not executable' "$output_directory/log" || fail "non-executable clang"
 # A real tool can return either status itself. Do not invent a lookup failure.
 for code in 126 127; do
     printf '#!/bin/sh\nexit %s\n' "$code" >"$tools/opt"
@@ -114,3 +108,33 @@ for code in 126 127; do
     env PATH="$tools" "$output_directory/driver" opt >"$output_directory/log" 2>&1
     grep -qx "$code" "$output_directory/log" || fail "tool exit $code mistaken for a lookup failure"
 done
+
+# A release WebAssembly module goes through clang and wasm-opt, each with a variable of its own. With no `env` on PATH both must start
+# and get it. Stand-ins note what they were given, then run the real tool.
+real_clang=$(command -v clang || true)
+real_opt=$(command -v wasm-opt || true)
+if [[ -z $real_clang || -z $real_opt ]]; then
+    echo "missing tool: the tools' variables are not checked (clang or wasm-opt is not installed)"
+    exit 0
+fi
+shell=$(command -v bash)
+stand_ins="$output_directory/stand-ins"
+mkdir "$stand_ins"
+for tool in opt llc ld.lld wasm-ld llvm-extract llvm-ar cp; do
+    found=$(command -v "$tool" || true)
+    [[ -z $found ]] || ln -s "$found" "$stand_ins/$tool"
+done
+stand_in() {
+    printf '#!%s\nprintf "%%s\\n" "%s=[${%s-unset}]" >> "%s"\nexport PATH="%s"\nexec "%s" "$@"\n' \
+        "$shell" "$2" "$2" "$output_directory/given" "$PATH" "$3" > "$stand_ins/$1"
+    chmod +x "$stand_ins/$1"
+}
+stand_in clang NIX_HARDENING_ENABLE "$real_clang"
+stand_in wasm-opt BINARYEN_CORES "$real_opt"
+env PATH="$stand_ins" NIX_HARDENING_ENABLE=fortify BINARYEN_CORES=77 "$compiler" build "$output_directory/hello.ab" \
+    --target wasm32-wasi -o "$output_directory/hello.wasm" --no-cache > "$output_directory/log" 2>&1 ||
+    fail "a release WebAssembly build without \`env\` on PATH failed"
+grep -qxF 'NIX_HARDENING_ENABLE=[]' "$output_directory/given" || fail "clang got $(grep NIX "$output_directory/given")"
+grep -qxE 'BINARYEN_CORES=\[[1-9][0-9]?\]' "$output_directory/given" && ! grep -qF '[77]' "$output_directory/given" ||
+    fail "wasm-opt got $(grep BINARYEN "$output_directory/given")"
+echo "missing tool: clang and wasm-opt get their variables with no \`env\` on PATH"

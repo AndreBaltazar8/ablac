@@ -243,9 +243,8 @@ private fun bootstrapLinkTool(program: string): LinuxCommand {
 // image's LC_UUID and so its code signature; ZERO_AR_DATE=1 records 0 instead.
 // (ELF links record no times.)
 fun bootstrapLinkCommand(linker: string): LinuxCommand {
-    val command = bootstrapLinkTool("env")
-    command.argument("ZERO_AR_DATE=1")
-    command.argument(linker)
+    val command = bootstrapLinkTool(linker)
+    command.environment("ZERO_AR_DATE", "1")
     command
 }
 
@@ -262,16 +261,16 @@ fun bootstrapClangHasFile(name: string): bool {
 // pass-throughs, input files and -o). The fixed part is what the driver prints for them (`ld.lld [-EL] --hash-style=gnu --eh-frame-hdr -m <emulation> -static -pie
 // --no-dynamic-linker -z text -o <output>`, then the rest in the order it was given); the test (tools/test-builtin-link.sh) holds it to the driver's own command
 // and executables. Empty when anything else is asked (a library, -pthread, LTO, a sysroot, another target): the link then goes the way it always went.
-// `arguments` is the command: env, ZERO_AR_DATE=1, clang, then the arguments.
+// `arguments` is the command: clang, then the arguments.
 fun bootstrapBuiltinLinkArguments(arguments: array<string>, outputPath: string): array<string> {
     val none: array<string> = []
-    if (arguments.size < 4 || arguments[0] != "env" || arguments[1] != "ZERO_AR_DATE=1" || arguments[2] != "clang") return none
+    if (arguments.size < 2 || arguments[0] != "clang") return none
     var emulation = "elf_x86_64"
     var little = false
     var staticPie = false
     var noStdlib = false
     val rest: array<string> = []
-    var index = 3
+    var index = 1
     while (index < arguments.size) {
         val argument = arguments[index]
         if (argument == "-o") {
@@ -500,7 +499,7 @@ fun bootstrapRunHostLink(link: LinuxCommand, objectPath: string, outputPath: str
             val builtinStatus = bootstrapRunLinker(own)
             // A static package can run lld without clang. Keep its unresolved
             // symbols for the hosted retry instead of overwriting them with
-            // env's failure to start the missing driver.
+            // the failure to start the missing driver.
             if (builtinStatus != 0 && link.errorPath != "" && link.errorPath != builtinErrors &&
                 linuxExecutablePath("clang") == "" &&
                 Path(builtinErrors).moveTo(Path(link.errorPath))) return builtinStatus
@@ -967,7 +966,7 @@ fun bootstrapLinkReadsEnvironment(entry: string): bool =
 
 // Parse the single command printed by the host driver, without running it.
 fun bootstrapHostLinkWords(link: LinuxCommand, outputPath: string): array<string> {
-    val probe = bootstrapLinkTool(link.arguments[0])
+    val probe = bootstrapLinkCommand(link.arguments[0])
     var index = 1
     while (index < link.arguments.size) {
         probe.argument(link.arguments[index])
@@ -2918,6 +2917,8 @@ trusted fun bootstrapCopyFileInProcess(source: string, destination: string): boo
 
 fun bootstrapCopyNativeObject(source: string, destination: string): int {
     if (bootstrapCopyFileInProcess(source, destination)) return 0
+    // Windows has no `cp`.
+    if (linuxHostIsWindows()) return if (Path(source).copyTo(Path(destination))) 0 else 1
     val copy = linuxCommand("cp")
     copy.argument("--")
     copy.argument(source)
@@ -7506,12 +7507,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         bootstrapCollectAndRelease()
     }
     if (status == 0 && ltoEligible && !linkLlvm && !wholeProgram && !ltoReused) {
-        val compileLtoProgram = if (macTarget) linuxCommand(macClang)
-            else linuxCommand("env")
-        if (!macTarget) {
-            compileLtoProgram.argument("NIX_HARDENING_ENABLE=")
-            compileLtoProgram.argument("clang")
-        }
+        val compileLtoProgram = linuxCommand(if (macTarget) macClang else "clang")
+        if (!macTarget) compileLtoProgram.environment("NIX_HARDENING_ENABLE", "")
         // The Wasm module already went through LLVM preparation, and wasm-ld
         // will optimize across the whole module at O3.
         compileLtoProgram.argument(if (wasmLtoEligible) "-O$bootstrapWasmOptLevel" else "-O2")
@@ -8300,12 +8297,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
                 failureKind = "reported"
             }
         }
-        val optimizeModule = linuxCommand("env")
+        val optimizeModule = linuxCommand("wasm-opt")
         // Binaryen otherwise sizes its worker pool from every visible host
         // CPU, which can deadlock in constrained build sandboxes with a very
         // large reported CPU count: a few workers (bootstrapWasmOptCores).
-        optimizeModule.argument("BINARYEN_CORES=${bootstrapWasmOptCores()}")
-        optimizeModule.argument("wasm-opt")
+        optimizeModule.environment("BINARYEN_CORES", "${bootstrapWasmOptCores()}")
         // LLVM's generic wasm32 CPU emits sign-extension, saturating
         // float-to-int (f64ToInt), and bulk-memory instructions, and LLVM 23's
         // wasm-ld exports the mutable __stack_pointer under --export-dynamic.
