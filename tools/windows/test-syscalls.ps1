@@ -40,3 +40,15 @@ New-Item -ItemType Directory -Path (Join-Path $private.FullName plain) | Out-Nul
 foreach ($name in 'open', 'group') {
     if ((Get-List $name) -cne (Get-List plain)) { throw "$name has the list $(Get-List $name), a plain directory $(Get-List plain)" }
 }
+# removeTree (remove-tree.ab) removes junctions and links themselves, and read-only files as git leaves them; what the links lead to stays.
+$outside = New-Item -ItemType Directory -Path remove-tree-outside -Force
+Set-Content -LiteralPath (Join-Path $outside.FullName kept.txt) -Value kept
+$tree = New-Item -ItemType Directory -Path remove-tree/inner -Force
+New-Item -ItemType Junction -Path remove-tree/inner/junction -Target $outside.FullName | Out-Null
+New-Item -ItemType SymbolicLink -Path remove-tree/inner/link -Target $outside.FullName | Out-Null
+New-Item -ItemType SymbolicLink -Path remove-tree/inner/file -Target (Join-Path $outside.FullName kept.txt) | Out-Null
+Set-Content -LiteralPath remove-tree/inner/readonly.txt -Value text
+Set-ItemProperty -LiteralPath remove-tree/inner/readonly.txt -Name IsReadOnly -Value $true
+$removed = Invoke-TestProgram remove-tree.exe -Arguments (Resolve-Path remove-tree).Path
+if ($removed.Out -cne "remove-tree: gone`n" -or (Test-Path -LiteralPath remove-tree)) { throw "remove-tree: $($removed.Out) $($removed.Err)" }
+if ((Get-Content -LiteralPath (Join-Path $outside.FullName kept.txt)) -cne 'kept') { throw 'remove-tree removed what a link leads to' }

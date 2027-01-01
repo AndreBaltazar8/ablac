@@ -933,6 +933,28 @@ trusted fun __ablaRuntimeWindowsPrivateAttributes(page: int): void {
     return
 }
 
+// unlink of the UTF-16 path `wide`, as Linux does it where DeleteFileW refuses. A link to a directory (a junction or a symbolic link) goes
+// itself, by RemoveDirectoryW, and what it leads to stays. A read-only file goes too: on Linux removing a name asks nothing of the file.
+// (The attribute is the file's: its other hard links lose it as well. A file that still cannot be removed gets it back.)
+private trusted fun __ablaRuntimeWindowsUnlink(wide: int): int {
+    if (int(DeleteFileW(wide)) != 0) return 0
+    val error = __ablaRuntimeWindowsErrno()
+    val attributes = int(GetFileAttributesW(wide)) & 4294967295
+    if (attributes == 4294967295) return error
+    if ((attributes & 1040) == 1040) {
+        if (int(RemoveDirectoryW(wide)) == 0) return __ablaRuntimeWindowsErrno()
+        return 0
+    }
+    if ((attributes & 17) != 1) return error
+    // Without READONLY (1); none left is NORMAL (0x80).
+    val writable = if (attributes == 1) 128 else attributes - 1
+    if (int(SetFileAttributesW(wide, writable)) == 0) return error
+    if (int(DeleteFileW(wide)) != 0) return 0
+    val again = __ablaRuntimeWindowsErrno()
+    int(SetFileAttributesW(wide, attributes))
+    again
+}
+
 // open(path, flags, mode) as CreateFileW: the access, disposition and attributes from the Linux flags (O_WRONLY 1, O_RDWR 2, O_CREAT
 // 0x40, O_EXCL 0x80, O_TRUNC 0x200, O_APPEND 0x400, O_DIRECTORY 0x10000, O_NOFOLLOW 0x20000); a directory gets a descriptor that
 // getdents64 lists. A descriptor, or -errno.
@@ -1291,8 +1313,8 @@ private trusted fun __ablaRuntimeWindowsFileCall(number: int, a0: int, a1: int, 
         if (a0 != -100) {
             val joined = __ablaRuntimeWindowsAnchoredWide(a0, a1, 16384)
             if (joined < 0) return joined
-            val removed = if ((a2 & 512) != 0) int(RemoveDirectoryW(joined)) else int(DeleteFileW(joined))
-            if (removed == 0) return __ablaRuntimeWindowsErrno()
+            if ((a2 & 512) == 0) return __ablaRuntimeWindowsUnlink(joined)
+            if (int(RemoveDirectoryW(joined)) == 0) return __ablaRuntimeWindowsErrno()
             return 0
         }
         return __ablaRuntimeWindowsFileCall(if ((a2 & 512) != 0) 84 else 87, a1, 0, 0, 0)
