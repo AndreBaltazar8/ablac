@@ -39,6 +39,7 @@ import "lexer.ab"
 import "generic_types.ab"
 import "abla/sys/linux"
 import "ct_lift.ab"
+import "ct_identity.ab"
 import "ct_global_graph.ab"
 import "ct_global_nodes.ab"
 import "subparser.ab"
@@ -4298,30 +4299,54 @@ class BootstrapEvaluator(
         found
     }
 
+    /** Whether `value`, which is no array, map or delegate, has to be dropped. */
+    fun partIsAffine(value: BootstrapEvalValue): bool =
+        value.kind == "object" && bootstrapAffineNamesContain(this.affineTypes, value.owner) ||
+        value.kind == "shared" || value.kind == "weak" ||
+        value.kind == "closure" && (value.owner == "mut" || value.owner == "once") ||
+        value.kind == "generator" || value.kind == "task" || value.kind == "thread"
+
+    /** The same for any value. An array is as affine as its elements, a map as its values and a delegate as what it holds. They may hold
+     *  themselves (`array<any>`) or be nested without limit, so those still to look at wait in a list. */
     fun valueIsAffine(value: BootstrapEvalValue): bool {
-        var affine = value.kind == "object" &&
-            bootstrapAffineNamesContain(this.affineTypes, value.owner)
-        if (value.kind == "shared") affine = true
-        if (value.kind == "weak") affine = true
-        if (value.kind == "closure" &&
-            (value.owner == "mut" || value.owner == "once")) affine = true
-        if (value.kind == "generator" || value.kind == "task" ||
-            value.kind == "thread") affine = true
-        if (value.kind == "array") {
-            var element = 0
-            while (element < value.elements.size && !affine) {
-                affine = this.valueIsAffine(value.elements[element])
-                element = element + 1
+        if (value.kind != "array" && value.kind != "map" && value.kind != "delegate") return this.partIsAffine(value)
+        var current = value
+        var waiting: array<BootstrapEvalValue>? = null
+        // Those with an array, map or delegate inside: only they can lead back to themselves. After the first few, the ones looked at are
+        // remembered, and each counts as 8 steps, its cost: this is asked at every use of a name, so a deep value used in a loop must meet the limit.
+        var holders = 0
+        var seen: BootstrapIdentityMap? = null
+        while (true) {
+            val map = current.kind == "map"
+            val size = current.elements.size
+            var at = if (map) 1 else 0
+            val end = if (map) (if (size > 1) 2 else 0) else size
+            var nested = false
+            while (at < end) {
+                val part = current.elements[at]
+                at = at + 1
+                if (part.kind != "array" && part.kind != "map" && part.kind != "delegate") {
+                    if (this.partIsAffine(part)) return true
+                    continue
+                }
+                if (part.elements.size == 0) continue
+                if (!nested) {
+                    nested = true
+                    holders = holders + 1
+                    if (holders > 8) {
+                        val known = seen ?? BootstrapIdentityMap()
+                        if (known.get(current) != null) break
+                        known.set(current, 1)
+                        seen = known
+                        this.steps = this.steps + 8
+                    }
+                }
+                if (waiting == null) waiting = [part] else waiting.append(part)
             }
+            if (waiting == null || waiting.size == 0) return false
+            current = waiting.takeAt(waiting.size - 1)
         }
-        if (value.kind == "delegate" && value.elements.size == 1) {
-            affine = this.valueIsAffine(value.elements[0])
-        }
-        // A map is as affine as its values.
-        if (value.kind == "map" && value.elements.size > 1) {
-            affine = this.valueIsAffine(value.elements[1])
-        }
-        affine
+        false
     }
 
     /** A fresh resource that is only a temporary (the receiver of a method or of a field read, an argument to a
