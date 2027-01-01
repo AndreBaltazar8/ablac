@@ -245,9 +245,11 @@ echo 'import "abla/uint256" as other' > "$wide/side.ab"
 sed -e '1c\
 import "side.ab"\
 import "abla/uint256"' -e 's/big\.//g' -e 's/if (check())/if (#check() \&\& check())/' "$wide/main.ab" > "$wide/plain.ab"
+# An empty cache: a program `run` has kept from an earlier run of this test prints no trace of its compile.
+rm -rf "$wide/cache"
 for mode in interp jit; do
     status=0
-    ABLA_COMPILE_EVAL=$mode ABLA_COMPILE_EVAL_TRACE=1 "$compiler" run --fast "$wide/plain.ab" > "$wide/$mode.log" 2>&1 || status=$?
+    ABLA_CACHE_DIR="$wide/cache" ABLA_COMPILE_EVAL=$mode ABLA_COMPILE_EVAL_TRACE=1 "$compiler" run --fast "$wide/plain.ab" > "$wide/$mode.log" 2>&1 || status=$?
     [[ $status == 42 ]] || { cat "$wide/$mode.log"; echo "plain uint256 beside an alias ($mode) exited with $status"; exit 1; }
 done
 grep -Fq 'note[ct-jit]: native at ' "$wide/jit.log" || { cat "$wide/jit.log"; exit 1; }
