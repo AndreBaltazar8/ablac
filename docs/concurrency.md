@@ -105,7 +105,8 @@ call returns during a collection, the thread waits for the collection to end.
   stays open, a mutex stays locked, and awaiting it gives no usable result.
   Not supported: asynchronous cancellation (`PTHREAD_CANCEL_ASYNCHRONOUS`),
   ending the main thread, ending a thread that C started while it is in an
-  exported function, and a program that links its C library statically.
+  exported function, a program that links its C library statically, and
+  Android, iOS and Windows.
 
 Each call costs about 7 ns more in a program that has started a thread, and
 less than 1 ns in one that has not.

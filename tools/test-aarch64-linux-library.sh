@@ -4,7 +4,7 @@
 # take from the C library of the process that loads them only the pthread functions of the threads they start.
 # Checks, on tests/cases/aarch64-linux-library (release and --fast):
 #   - the shared library is an AArch64 ELF with no DT_NEEDED and no PT_INTERP, whose undefined dynamic symbols are only
-#     pthread_create and pthread_join, and whose relocations are of the kinds a C library's loader applies;
+#     pthread_create, pthread_join and two weak names (undefined_names), and whose relocations are of the kinds a C library's loader applies;
 #   - the static library's object leaves undefined only those two too (no malloc, write, memmove, _longjmp, ...);
 #   - with ABLA_AARCH64_GLIBC (an AArch64 glibc's lib directory: shell.nix sets it) and an AArch64 runner
 #     (tools/aarch64-test-runner.sh), a glibc host (host.c) loads the shared library by dlopen, and another links the static
@@ -31,9 +31,12 @@ fail() {
     echo "aarch64 library: $*" >&2
     exit 1
 }
-# The undefined symbols of a shared library's dynamic table or of an archive, one per line, sorted.
-undefined_dynamic() { "$nm" -D --undefined-only "$1" | awk '{ print $NF }' | sed 's/@.*//' | sort -u; }
-undefined_archive() { "$nm" --undefined-only "$1" | awk 'NF == 2 && $1 == "U" { print $2 }' | sort -u; }
+# The undefined symbols in nm's output, one per line, sorted, but for the two weak ones that a library with threads asks the C library
+# for when its host has one: without it they stay null and the runtime doesn't call them. A strong reference to either one counts.
+undefined_names() { awk 'NF == 2 && !($1 == "w" && $2 ~ /^_pthread_cleanup_(push|pop)(@.*)?$/) { print $2 }' | sed 's/@.*//' | sort -u; }
+# Those of a shared library's dynamic table, and the strong ones of an archive.
+undefined_dynamic() { "$nm" -D --undefined-only "$1" | undefined_names; }
+undefined_archive() { "$nm" --undefined-only "$1" | awk '$1 == "U"' | undefined_names; }
 check_symbols() { # LABEL FILE-WITH-SYMBOLS
     local extra
     extra=$(grep -vxF -f <(printf '%s\n' "$allowed") "$2" || true)
@@ -107,6 +110,13 @@ done
 # The control: the symbol check rejects what the libc runtime path left undefined before (#811), next to the two allowed.
 printf '%s\n' malloc pthread_create write > "$out/undefined-control.txt"
 if (check_symbols control "$out/undefined-control.txt") 2> /dev/null; then fail 'the control with malloc and write passed the symbol check'; fi
+# A strong reference to the two names a thread's end needs, and another weak one, are rejected too; only those two as weak pass.
+printf '%s\n' ' U _pthread_cleanup_push' | undefined_names > "$out/undefined-control.txt"
+if (check_symbols control "$out/undefined-control.txt") 2> /dev/null; then fail 'a strong _pthread_cleanup_push passed the symbol check'; fi
+printf '%s\n' ' w malloc' | undefined_names > "$out/undefined-control.txt"
+if (check_symbols control "$out/undefined-control.txt") 2> /dev/null; then fail 'a weak malloc passed the symbol check'; fi
+printf '%s\n' ' w _pthread_cleanup_push' ' w _pthread_cleanup_pop@GLIBC_2.17' | undefined_names > "$out/undefined-control.txt"
+check_symbols 'the control with the two weak names' "$out/undefined-control.txt"
 
 if ((run)); then
     echo 'aarch64 library: shared and static, release and --fast: no NEEDED, only pthread_create/join undefined; ran from a glibc host (dlopen and static link)'
