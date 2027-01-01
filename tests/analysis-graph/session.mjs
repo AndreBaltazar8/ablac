@@ -7746,16 +7746,30 @@ tests.shared_symbol_ranges = async () => {
 
 
 const filter = process.env.ANALYSIS_TEST_FILTER ? process.env.ANALYSIS_TEST_FILTER.split(',') : null;
-// ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n alternating parts of Object.keys(tests), so each test is in
-// exactly one part and a new one lands in one of them without anyone listing it.
+// ANALYSIS_TEST_SHARD=i/n (tools/test-analysis-graph.sh COMPILER i/n): the i-th of n parts that take about the same time. The tests go, longest first, to
+// the part with the least to do so far, by case-times.tsv; a test it doesn't list counts as 3 s, so each test is in exactly one part and a new one
+// lands in one of them without anyone listing it. ANALYSIS_TEST_LIST=1 prints the names of the part instead of running it.
 const shard = process.env.ANALYSIS_TEST_SHARD ? process.env.ANALYSIS_TEST_SHARD.split('/').map(Number) : null;
 if (shard && !(shard.length === 2 && shard[0] >= 1 && shard[1] >= 1 && shard[0] <= shard[1])) throw new Error('ANALYSIS_TEST_SHARD is i/n');
-let position = -1;
-for (const [name, test] of Object.entries(tests)) {
-    position++;
-    if (shard && position % shard[1] !== shard[0] - 1) continue;
-    if (filter && !filter.includes(name)) continue;
-    await test();
-    console.log('ok', name);
+const chosen = new Set(Object.keys(tests));
+if (shard) {
+    const times = new Map(fs.readFileSync(new URL('case-times.tsv', import.meta.url), 'utf8').split('\n').filter(line => line && !line.startsWith('#'))
+        .map(line => line.split('\t')).map(([name, seconds]) => [name, Number(seconds)]));
+    for (const [name, seconds] of times) if (!(name in tests) && name !== 'quiet' || !(seconds > 0)) throw new Error(`case-times.tsv: ${name} is no test, or has no time`);
+    const cost = (name) => times.get(name) ?? 3;
+    const load = Array(shard[1]).fill(0);
+    load[0] = times.get('quiet') ?? 0;
+    for (const name of Object.keys(tests).sort((a, b) => cost(b) - cost(a))) {
+        const lightest = load.indexOf(Math.min(...load));
+        load[lightest] += cost(name);
+        if (lightest !== shard[0] - 1) chosen.delete(name);
+    }
 }
-console.log('analysis graph: protocol fixtures passed');
+for (const [name, test] of Object.entries(tests)) {
+    if (!chosen.has(name) || filter && !filter.includes(name)) continue;
+    if (process.env.ANALYSIS_TEST_LIST) { console.log(name); continue; }
+    const started = performance.now();
+    await test();
+    console.log('ok', name, ((performance.now() - started) / 1000).toFixed(1), 's');
+}
+if (!process.env.ANALYSIS_TEST_LIST) console.log('analysis graph: protocol fixtures passed');
