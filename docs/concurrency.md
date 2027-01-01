@@ -4,6 +4,7 @@ Use a **task** for work you want to run later on the current thread. Start a
 **thread** when work must proceed while the caller does something else.
 `await` gets the result of either.
 
+- [Which tool for what](#which-tool-for-what)
 - [Tasks](#tasks) and [threads](#threads)
 - [Sharing data](#sharing-data) and [two workers, ordered results](#two-workers-ordered-results)
 - [Channels](#channels), [closing a results queue](#closing-a-results-queue) and
@@ -13,9 +14,28 @@ Use a **task** for work you want to run later on the current thread. Start a
 - [`defer`](#defer) and [generators](#generators)
 - [At compile time](#at-compile-time) and [diagnostics](#diagnostics)
 
-Tasks and threads need a hosted target such as Linux or macOS.
+Tasks and threads need a hosted target such as Linux, macOS or Windows.
 See [WebAssembly threads](wasm-threads.md) for the threaded Wasm target.
 Generators and `defer` work everywhere.
+
+## Which tool for what
+
+| You want to | Use |
+|---|---|
+| do work at the same time as the caller, or while it waits | a [thread](#threads) |
+| prepare work now and run it later on the same thread | a [task](#tasks) |
+| hand jobs, results or events from one thread to another | a [`Channel`](#channels) |
+| let several threads change one list, map or object | a resource class in a [`Mutex`](#a-counter-with-a-mutex) |
+| let several threads read one object that stays the same | a resource class in a [`Shared`](ownership.md#sharing-cell-shared-weak-mutex) |
+| share a counter, a flag or a few small values that change together | a [`TVar`](language.md#transactions) changed inside `atomic` |
+
+Two tasks never run at the same time. To use more processors, or to go on
+while a file or a server is slow, you need threads.
+
+With a `Mutex`, take what you need and do slow work after `with` returns,
+because the other threads wait for the lock. An `atomic` block can run more
+than once, so it can't print, touch files or the network, or send on a
+channel. Use `retry` in it to wait until a value changes.
 
 ## Tasks
 
