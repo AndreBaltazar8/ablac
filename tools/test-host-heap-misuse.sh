@@ -25,7 +25,7 @@ for kind in release fast; do
     status=0
     timeout 60 "$out/heap-$kind" control > /dev/null 2>&1 || status=$?
     [[ $status == 0 ]] || fail "$kind control: status $status (50 + n: __ablaRuntimeHostHeapVerify found problem n)"
-    for mode in double large interior unsafe; do
+    for mode in double large interior unsafe listed between; do
         status=0
         timeout 60 "$out/heap-$kind" "$mode" > /dev/null 2>&1 || status=$?
         [[ $status == 132 ]] || fail "$kind $mode: status $status, not the heap's trap (132): 30/35/60 mean the block was handed out twice, 41/61 the free was accepted"
