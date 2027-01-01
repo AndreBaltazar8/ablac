@@ -57,7 +57,10 @@ done
 # `build` says so in the compiler's trace, and the module of `--emit-llvm` (loaded as `run` loads it) has none of its functions.
 printf 'import "abla/io"\n// no thread here\nfun main: int { println("hello"); 0 }\n' > "$out/none.ab"
 printf 'fun main: int { val worker = thread { 41 }\n    await worker - 41 }\n' > "$out/one.ab"
-for program in none one; do
+# Here only a module that the program imports starts one.
+printf 'fun workerAnswer(): int { val worker = thread { 41 }\n    await worker }\n' > "$out/worker.ab"
+printf 'import "./worker.ab"\nfun main: int = workerAnswer() - 41\n' > "$out/imported.ab"
+for program in none one imported; do
     for mode in release fast; do
         flags=(--no-cache)
         [[ $mode == fast ]] && flags+=(--fast)
@@ -75,6 +78,17 @@ for program in none one; do
 done
 if grep -F '"__ablaRuntimeHostCacheRefill"' "$out/none.ll" > /dev/null; then
     echo 'native array cache: --emit-llvm gave a program without threads their blocks' >&2
+    exit 1
+fi
+# What a collection leaves the other threads (the end of thread-blocks.ab) comes with them, wherever the thread is.
+for program in one imported; do
+    grep -F '__ablaRuntimeHostStwEndPause' "$out/$program.ll" > /dev/null || {
+        echo "native array cache: $program has a thread, and its collections leave it no time" >&2
+        exit 1
+    }
+done
+if grep -F '__ablaRuntimeHostStwEndPause' "$out/none.ll" > /dev/null; then
+    echo 'native array cache: a program without threads got the waits for them' >&2
     exit 1
 fi
 # The same for waits.ab, which finds threads that wait for each other for ever.

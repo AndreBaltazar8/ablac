@@ -1450,3 +1450,51 @@ private @noinline @runtimeImplementation trusted fun hostRunsCheck(): void {
         slot = slot + 1
     }
 }
+
+// What a collection leaves the other threads.
+
+/// At the end of a stop (`stw`: __ablaRuntimeHostStwAddress) that parked a running thread, says from when a collection that the program asks
+/// for may start: the others run for as long as they were stopped first, at least 0.2 ms, as each needs some tens of microseconds to wake,
+/// and at most 100 ms.
+trusted fun __ablaRuntimeHostStwShare(stw: int): void {
+    val began = ablaRuntimeLoadI64(stw + 496)
+    if (began == 0) return
+    val now = __ablaRuntimeHostGcNanoseconds()
+    val took = now - began
+    ablaRuntimeAtomicStoreI64(stw + 504, now + (if (took < 200000) 200000 else if (took > 100000000) 100000000 else took))
+}
+
+// Before a collection that the program asks for: the pause after a stop that was given up ends early if no other thread runs, as when the
+// late one has ended or blocks in the system. Then there is nothing left to wait for, and the program would not learn that
+// memoryCollect() did nothing. A thread that wakes meanwhile can hold up the next stop, which then gives up in its turn.
+private @noinline trusted fun __ablaRuntimeHostStwEndPause(stw: int): void {
+    val me = __ablaRuntimeHostStwRecord()
+    __ablaRuntimeFutexLock(stw + 8)
+    var other = ablaRuntimeLoadI64(stw + 16)
+    while (other != 0 && (other == me || ablaRuntimeAtomicLoadI64(other + 24) == -1 &&
+        !__ablaRuntimeHostStwEnded(ablaRuntimeLoadI64(other + 64)) && !__ablaRuntimeHostRegionBars(ablaRuntimeLoadI64(other + 8)))) {
+        other = ablaRuntimeLoadI64(other)
+    }
+    if (other == 0) ablaRuntimeStoreI64(stw + 128, 0)
+    __ablaRuntimeFutexUnlock(stw + 8)
+}
+
+/// Before a collection that the program asks for (not one for pressure, nor under stress): the threads that the last stop parked get their share
+/// of the time first, whoever made it. Otherwise a thread that calls memoryCollect() in a loop leaves the others next to nothing. It waits
+/// stopped. True when another thread collected meanwhile, as in __ablaRuntimeHostStwGiveWay.
+@noinline trusted fun __ablaRuntimeHostStwLetRun(stw: int): bool {
+    if (ablaRuntimeLoadI64(stw + 128) != 0) __ablaRuntimeHostStwEndPause(stw)
+    if (__ablaRuntimeHostGcStress) return false
+    val start = ablaRuntimeAtomicLoadI64(stw + 504)
+    if (start == 0) return false
+    val me = __ablaRuntimeHostStwRecord()
+    if (me == 0 || __ablaRuntimeHostGcNanoseconds() >= start) return false
+    val token = ablaRuntimeAtomicLoadI64(stw)
+    val before = __ablaRuntimeHostCollections
+    __ablaRuntimePlatformNativeEnter()
+    while (ablaRuntimeAtomicLoadI64(stw) == token && __ablaRuntimeHostGcNanoseconds() < start) __ablaRuntimeHostStwSleep()
+    __ablaRuntimePlatformNativeLeave()
+    if (__ablaRuntimeHostCollections == before) return false
+    ablaRuntimeStoreI64(me + 48, 1)
+    true
+}
