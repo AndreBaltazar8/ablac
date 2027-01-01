@@ -6,6 +6,7 @@
 #   - `--fast` builds and runs the same program twice using one cache;
 #   - `ablac run` runs it, in process and built (--built);
 #   - `ablac new` makes a project, which `ablac run` runs;
+#   - a bad memory access and a stack overflow under `ablac run` are named;
 #   - compile-time code past the interpreter's trial runs as native code in the compiler;
 #   - a program that imports a project module builds and runs;
 #   - `--backtrace` builds (the packaged llvm-objcopy.exe is found beside ablac.exe, with no PATH to find it by);
@@ -23,6 +24,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 function Fail([string]$message) { throw "windows toolchain: $message" }
 function Run([string]$exe, [string[]]$arguments, [string]$step) {
+    Write-Host "step: $step"
     $output = & $exe @arguments 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) { Fail "$step failed ($LASTEXITCODE):`n$output" }
     $output
@@ -127,6 +129,51 @@ fun main { println("total ${total}, again ${count(200000)}") }
     finally { Remove-Item Env:ABLA_COMPILE_EVAL }
     $said = (Run (Join-Path $work 'native.exe') @() "$label run native compile-time code").Trim()
     if ($said -cne 'total 153175, again 153175') { Fail "$label native compile-time code printed '$said'" }
+    # The same under `ablac run`, whose own settings must not reach the compile-time code: asked for, and by itself
+    # after enough steps. A panic in it is a compile error, not the end of the compiler.
+    $spin = @'
+import "abla/io"
+fun spin(n: int): int {
+    var sum = 0
+    for (i in 0 until n) sum += i % 3
+    sum
+}
+fun pick(n: int): int = [1, 2][spin(n)]
+'@
+    Set-Content -Path spin.ab -Encoding ascii -Value "$spin`nval spun = #spin(2000000)`nfun main { println(`"spun `${spun}`") }"
+    Set-Content -Path pick.ab -Encoding ascii -Value "$spin`nval picked = #pick(2000000)`nfun main { println(`"picked `${picked}`") }"
+    foreach ($eval in 'jit', 'auto') {
+        $env:ABLA_COMPILE_EVAL = $eval
+        try {
+            $said = (Run $ablac @('run', 'native.ab') "$label run native.ab, compile-time code $eval").Trim()
+            if ($said -cne 'total 153175, again 153175') { Fail "$label run native.ab ($eval) printed '$said'" }
+            $said = (Run $ablac @('run', 'spin.ab') "$label run spin.ab, compile-time code $eval").Trim()
+            if ($said -cne 'spun 1999999') { Fail "$label run spin.ab ($eval) printed '$said'" }
+            Write-Host "step: $label run pick.ab, compile-time code $eval"
+            $said = & $ablac run pick.ab 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 1 -or -not $said.Contains('E_EVAL_OUT_OF_BOUNDS') -or -not $said.Contains('compile-time evaluation failed')) {
+                Fail "$label run pick.ab ($eval) ended with $LASTEXITCODE and printed '$said'"
+            }
+        }
+        finally { Remove-Item Env:ABLA_COMPILE_EVAL }
+    }
+    # A program that fails under `ablac run` names its failure, as a built one does.
+    Set-Content -Path fault.ab -Encoding ascii -Value @'
+import "abla/io"
+import "abla/unsafe/memory/raw"
+trusted fun bad(at: int): int = ablaUnsafeLoadI64(nativePointerFromAddress(at))
+fun main { println("${bad(16)}") }
+'@
+    Set-Content -Path overflow.ab -Encoding ascii -Value @'
+import "abla/io"
+@noinline fun down(n: int): int = if (n < 0) 0 else 1 + down(n + 1)
+fun main { println("${down(1)}") }
+'@
+    foreach ($case in @('fault.ab', 'a bad memory access at 0x0000000000000010'), @('overflow.ab', 'panic: stack overflow')) {
+        Write-Host "step: $label run $($case[0])"
+        $said = & $ablac run $case[0] 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -or -not $said.Contains($case[1])) { Fail "$label run $($case[0]) ended with $LASTEXITCODE and printed '$said'" }
+    }
     Set-Content -Path helper.ab -Encoding ascii -Value 'fun answer(): int = 41 + 1'
     Set-Content -Path project.ab -Encoding ascii -Value @'
 import "abla/io"
