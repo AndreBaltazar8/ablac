@@ -73,7 +73,9 @@ class ByteSlice(
 
 // Creates an empty byte buffer.
 trusted fun byteBuffer(): ByteBuffer =
-    if (!ablaAtCompileTime() && runtimeMemoryRegionActive()) ByteBuffer(ByteChunks([]), 0) else ByteBuffer(null, 0)
+    if (ablaAtCompileTime()) ByteBuffer(null, 0)
+    else if (runtimeMemoryRegionActive()) ByteBuffer(ByteChunks([]), 0)
+    else ByteBuffer(null, 0)
 
 // Creates a buffer initialized with the bytes of `text`.
 fun bytes(text: string): ByteBuffer {
@@ -129,9 +131,13 @@ private val BYTE_BUFFER_MAXIMUM = 4611686018427387904
 private trusted fun ByteBuffer.addChunk(text: string): void {
     val held = this.sealed
     if (held == null) {
-        val left = if (ablaAtCompileTime()) 0 else runtimeMemoryRegionSuspend()
-        this.sealed = ByteChunks([text])
-        if (left != 0) runtimeMemoryRegionResume(left)
+        // (native compile-time code for another target has no regions to suspend)
+        if (ablaAtCompileTime()) this.sealed = ByteChunks([text])
+        else {
+            val left = runtimeMemoryRegionSuspend()
+            this.sealed = ByteChunks([text])
+            runtimeMemoryRegionResume(left)
+        }
     } else held.list.append(text)
 }
 
@@ -167,8 +173,12 @@ trusted fun ByteBuffer.stageText(text: string): void {
 // a buffer made before a region and
 // grown inside it would otherwise hold a stage the region frees (X12). At compile time the evaluator answers
 // ablaUnsafeAllocate itself and has no regions of the runtime's, so the stage is an ordinary allocation there.
-private trusted fun ByteBuffer.stageStorage(size: int): int {
-    if (!runtimeMemoryRegionActive()) return ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+private trusted fun ByteBuffer.stageStorage(size: int): int =
+    if (ablaAtCompileTime()) ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+    else if (runtimeMemoryRegionActive()) this.stageStorageInRegion(size)
+    else ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+
+private trusted fun ByteBuffer.stageStorageInRegion(size: int): int {
     val held = this.sealed
     if (held != null) return runtimeMemoryAllocateBeside(held.list, size)
     val left = runtimeMemoryRegionSuspend()
@@ -447,7 +457,10 @@ private trusted fun ByteBuffer.stagedCopy(): string {
 // Returns all stored bytes in order as a string. Bytes are preserved even when they are invalid UTF-8.
 fun ByteBuffer.toText(): string {
     val held = this.sealed?.list
-    if (held == null || held.size == 0) return this.stagedCopy()
+    if (held == null || held.size == 0) {
+        // Native compile-time code for another target may not adopt a block.
+        return if (ablaAtCompileTime()) this.stagedText() else this.stagedCopy()
+    }
     if (this.staged == 0) return ablaByteChunksJoin(held, this.byteCount)
     val pieces: array<string> = []
     for (chunk in held) pieces.append(chunk)
