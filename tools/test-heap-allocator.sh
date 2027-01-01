@@ -33,5 +33,14 @@ for mode in release fast; do
         exit 1
     }
     [[ $result == 'huge pages ok' ]] || { echo "heap allocator, huge pages ($mode): '$result'" >&2; exit 1; }
+    if [[ $(uname -s) == Linux ]]; then
+        sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" "$project_root/tests/cases/heap-allocator/registry.ab" > "$out/registry.ab"
+        "$compiler" build "$out/registry.ab" -o "$out/registry.$mode" "${flags[@]}" --stdlib-internals
+        result=$(${runner[@]+"${runner[@]}"} "$out/registry.$mode") || {
+            echo "heap allocator, old registries ($mode): $result" >&2
+            exit 1
+        }
+        [[ $result == "old registries go back" ]] || { echo "heap allocator, old registries ($mode): $result" >&2; exit 1; }
+    fi
 done
 echo 'heap allocator ok'

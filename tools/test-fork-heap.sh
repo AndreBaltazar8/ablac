@@ -5,6 +5,7 @@
 #   - an Abla program on x86-64 with its own libc fork, release and --fast;
 #   - the same with the fork system call (what an AArch64 Linux program has), x86-64 and, under qemu-aarch64,
 #     AArch64;
+#   - children forked while the registry of three allocating threads doubles (registry.ab);
 #   - children that start threads while the parent's other threads start and join theirs (x86-64, runs of 3000 forks);
 #   - a shared library whose C host forks while one of the host's threads allocates in the library (x86-64).
 set -euo pipefail
@@ -72,6 +73,8 @@ for mode in release fast; do
         ((abandoned < 30)) || fail "libc fork with background freeing ($mode): $abandoned collection stops were abandoned (a forked child waited for threads that are gone)"
         "$compiler" build tests/cases/fork-heap/syscall.ab -o "$out/syscall-$mode" "${flags[@]}"
         run "fork system call ($mode)" "$out/syscall-$mode"
+        "$compiler" build tests/cases/fork-heap/registry.ab -o "$out/registry-$mode" "${flags[@]}"
+        run "forks while the registry grows ($mode)" "$out/registry-$mode"
         "$compiler" build tests/cases/fork-heap/starting.ab -o "$out/starting-$mode" "${flags[@]}"
         run "children that start threads ($mode)" "$out/starting-$mode"
     fi

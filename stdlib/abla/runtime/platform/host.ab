@@ -1361,6 +1361,19 @@ trusted fun __ablaRuntimeHostHeapFree(address: int): void {
     return
 }
 
+// Frees a block whose size is not wanted again: a mapping of its own goes back to the system at once, where __ablaRuntimeHostHeapFree
+// keeps it for a later request (up to __ablaRuntimeHostHeapCacheEach bytes). Nothing may still read the block. Any other
+// block is freed as usual.
+trusted fun __ablaRuntimeHostHeapFreeNow(address: int): void {
+    if (address == 0) return
+    if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeapChunk(address)
+    if ((ablaRuntimeLoadI64(address - 8) & 2) == 0) {
+        __ablaRuntimeHostHeapFree(address)
+        return
+    }
+    __ablaRuntimeHostHeapUnmap(address - 16, __ablaRuntimeHostHeapFreeing(address) & __ablaRuntimeHostHeapMapMask)
+}
+
 // The block resized to `size` bytes, its contents kept up to the smaller size; 0 (the old block
 // untouched) when memory is short.
 trusted fun __ablaRuntimeHostHeapResize(address: int, size: int): int {
@@ -3510,7 +3523,10 @@ trusted fun __ablaRuntimeHostRegistryGrow(): void {
     if (old != 0) ablaUnsafeCopyMemory(registry, old, oldBytes)
     __ablaRuntimeHostRegistry = registry
     __ablaRuntimeHostRegistryCapacity = capacity - held
-    if (old != 0) __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(old))
+    // Not kept by the heap: each registry is twice the last, so no later one fits in it. Nothing reads the old one any more: who
+    // holds the registry's address in a local holds the heap's lock or runs while the world is stopped, and does not get here.
+    if (ablaHostOwnsRuntime()) __ablaRuntimeHostHeapFreeNow(old)
+    else if (old != 0) __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(old))
     return
 }
 

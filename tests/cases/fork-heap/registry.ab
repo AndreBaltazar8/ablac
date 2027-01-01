@@ -1,0 +1,71 @@
+// Forks while the collector's registry doubles again and again: three threads build lists of objects, and the thread that forks
+// is one of them. An old registry leaves memory as soon as the new one is in use, so a child, or a collection in any thread,
+// that still read the old one would crash. Each child checks every object its thread had made and makes more.
+import "abla/io"
+import "abla/memory"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/runtime/scalar"
+
+noescape extern:"c" fun fork(): i32
+noescape extern:"c" fun waitpid(pid: i32, status: i64*, options: i32): i32
+noescape extern:"c" fun alarm(seconds: i32): i32
+noescape extern:"c" fun _exit(status: int): void
+
+class Node(val value: int, val next: Node?)
+
+fun grown(from: Node?, begin: int, end: int): Node? {
+    var last = from
+    for (i in begin until end) last = Node(i, last)
+    last
+}
+
+fun intact(list: Node?, count: int): bool {
+    var node = list
+    var i = count
+    while (node != null) {
+        i = i - 1
+        if (node.value != i) return false
+        node = node.next
+    }
+    i == 0
+}
+
+fun build(): int {
+    val list = grown(null, 0, 400000)
+    if (intact(list, 400000)) 1 else 0
+}
+
+trusted fun main: int {
+    val status = nativeStaticAllocate(8)
+    val first = thread { build() }
+    val second = thread { build() }
+    var failures = 0
+    var list: Node? = null
+    val step = 4000
+    for (forks in 0 until 100) {
+        val count = (forks + 1) * step
+        list = grown(list, count - step, count)
+        val process = fork()
+        if (process == 0) {
+            alarm(20)
+            if (!intact(list, count)) _exit(1)
+            if (!intact(grown(list, count, count + 3000), count + 3000)) _exit(2)
+            _exit(0)
+        }
+        if (process < 0) return 4
+        ablaRuntimeStoreI64(status, 0)
+        val waited = waitpid(process, nativePointerFromAddress(status), 0)
+        val code = ablaRuntimeLoadI64(status) & 4294967295
+        if (waited != process || code != 0) {
+            failures = failures + 1
+            println("child $forks: waited $waited status $code")
+        }
+        if (forks % 20 == 19) memoryCollect()
+    }
+    val left = await first
+    val right = await second
+    if (left + right != 2 || !intact(list, 100 * step)) failures = failures + 1
+    println("failures $failures")
+    if (failures == 0) 0 else 1
+}
