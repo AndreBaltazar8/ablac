@@ -4507,9 +4507,10 @@ async function quickFixes() {
     const size = await fixedBuilds('fun name(): string? = null\nfun main: int = name().size ?? 0\n',
         (fixes) => fixes.find((f) => f.title === 'Use `?.size`'), 'nullable size');
     assert.match(size.fixed, /name\(\)\?\.size/);
-    const several = await analyze('fun main: int = if (sqrt(4.0) > 1.0) 0 else 1\n');
-    const imports = several.diagnostics.flatMap((d) => d.fixes ?? []).filter((f) => f.kind === 'import');
-    assert.ok(imports.length >= 2, `one import fix per module: ${JSON.stringify(several.diagnostics)}`);
+    // abla/math/fast and abla/math/v8 declare `sqrt` too, for programs that choose their results: only abla/math is offered.
+    const rooted = await analyze('fun main: int = if (sqrt(4.0) > 1.0) 0 else 1\n');
+    const imports = rooted.diagnostics.flatMap((d) => d.fixes ?? []).filter((f) => f.kind === 'import').map((f) => f.title);
+    assert.deepEqual(imports, ['Add import "abla/math"'], JSON.stringify(rooted.diagnostics));
     await fixedBuilds('fun main: int = if (sqrt(4.0) > 1.0) 0 else 1\n', (fixes) => fixes.find((f) => f.title === 'Add import "abla/math"'), 'sqrt');
     const rewrite = await fixedBuilds('fun main: int {\n    var t = 0\n    t = t + 1\n    t\n}\n', (fixes) => fixes.find((f) => f.kind === 'rewrite'), 'compound');
     assert.ok(!rewrite.after.diagnostics.some((d) => d.code === 'W_COMPOUND_ASSIGNMENT'));
