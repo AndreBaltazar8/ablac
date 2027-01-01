@@ -3,6 +3,9 @@
 //   driver <library> -b <milliseconds>                      an export blocked in the host (abla_test_host_block) on one
 //                                                           pthread while another calls abla_run_churn: collections must
 //                                                           stop it (abla_run_stops) and abandon nothing (abla_run_abandoned)
+//   driver <library> -e                                     threads that the host ends (pthread_exit) inside an export, its own and the
+//                                                           library's (abla_run_ended, abla_run_ended_worker): all of 20
+//                                                           collections run afterwards (abla_run_collections), none waits for them
 //   driver <library> -t <threads> <export> <expected>       one export from <threads> pthreads the library did not
 //                                                           start (JNI-style), each passing its own number 1..N
 //   driver <library> -n <export> <expected>                 without installing the host table first (a plain dlopen): the
@@ -47,6 +50,12 @@ __attribute__((visibility("default"))) int64_t abla_test_host_block(int64_t mill
     struct timespec request = { milliseconds / 1000, (milliseconds % 1000) * 1000000 };
     nanosleep(&request, 0);
     return nested_function && nested_function(0) == 77 ? 1 : 0;
+}
+
+// What abla_run_ended calls: the thread ends here, inside the library's export.
+__attribute__((visibility("default"))) int64_t abla_test_host_end(int64_t value) {
+    if (value >= 0) pthread_exit(0);
+    return value;
 }
 
 #ifdef __ANDROID__
@@ -207,6 +216,32 @@ int main(int argc, char **argv) {
         if (stopped < 1 || gave_up != 0) failed = 1;
         printf("blocked in the host: %lld collections stopped it, %lld abandoned %s\n",
                (long long)stopped, (long long)gave_up, failed ? "failed" : "ok");
+        return failed;
+    }
+    if (strcmp(argv[2], "-e") == 0) {
+        export_function ended = (export_function)dlsym(library, "abla_run_ended");
+        export_function worker = (export_function)dlsym(library, "abla_run_ended_worker");
+        export_function collections = (export_function)dlsym(library, "abla_run_collections");
+        export_function churn = (export_function)dlsym(library, "abla_run_churn");
+        if (!ended || !worker || !collections || !churn) { printf("dlsym: %s\n", dlerror()); return 3; }
+        int64_t before = collections(0);
+        for (int round = 0; round < 3; round++) {
+            struct job job = { ended, 40 + round, 1 };
+            pthread_t thread;
+            if (pthread_create(&thread, 0, run_job, &job) != 0) { printf("pthread_create failed\n"); return 4; }
+            pthread_join(thread, 0);
+            // The export did not return.
+            if (job.result != 1) failed = 1;
+        }
+        int64_t own = collections(0);
+        if (worker(40) != 3) failed = 1;
+        struct timespec wait = { 1, 0 };
+        nanosleep(&wait, 0);
+        int64_t workers = collections(0);
+        if (churn(1) != 1) failed = 1;
+        if (before != 20 || own != 20 || workers != 20) failed = 1;
+        printf("ended by the host: %lld, %lld and %lld of 20 collections ran %s\n", (long long)before, (long long)own,
+               (long long)workers, failed ? "failed" : "ok");
         return failed;
     }
     if (strcmp(argv[2], "-t") == 0) {

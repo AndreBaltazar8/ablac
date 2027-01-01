@@ -156,6 +156,13 @@ for stress in 0 1; do
     fi
 done
 done
+# Threads that the host ends inside an export, the host's own and the library's: a collection waits for none of them.
+for stress in 0 1; do
+    status=0
+    ABLA_GC_STRESS=$stress run_android driver 120 "$library" -e > "$out/ended.out" 2> "$out/ended.err" < /dev/null || status=$?
+    [[ $status -eq 0 ]] && grep -qx 'ended by the host: 20, 20 and 20 of 20 collections ran ok' "$out/ended.out" ||
+        { cat "$out/ended.out" >&2; grep -v 'linkerconfig' "$out/ended.err" >&2; fail "threads that the host ends (GC stress $stress): status $status"; }
+done
 # Every worker starts from the barrier as a foreign caller. The interposed key creator pauses
 # while the library's first-use state is in progress, giving the other workers time to observe it.
 "$clang" -DTEST_DELAY_KEY -I "$out/lib/src/main/cpp" tests/cases/android-run/driver.c -o "$out/driver-delayed-key" -ldl -Wl,--export-dynamic ||

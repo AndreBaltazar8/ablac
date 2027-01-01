@@ -55,9 +55,17 @@ private @runtimeImplementation trusted fun androidEmutlsUnmap(address: int, leng
 // mmap and munmap round that count to the kernel's page size.
 private @runtimeImplementation trusted fun androidEmutlsTableBytes(capacity: int): int = 32 + 8 * (capacity + 1)
 
-// Runs when a thread that used a thread-local ends: the table and the chunks go back to the system.
-private @runtimeImplementation trusted fun androidEmutlsDestroy(table: int): void {
-    if (table == 0) return
+// Runs when a thread that used a thread-local ends: the table and the chunks go back to the system. C may have ended it in a call of the
+// library's (pthread_exit), with frames that a collector would still walk, so the runtime hears of it first, as it does on Linux from the
+// C library's cleanup list, which bionic keeps in another way. bionic runs this on the thread's own stack, below those frames, and has
+// cleared the key's value: the runtime's own thread-locals need the table, which may move while they are used.
+private @runtimeImplementation trusted fun androidEmutlsDestroy(ended: int): void {
+    if (ended == 0) return
+    val key = i32(androidEmutlsKey())
+    if (pthread_setspecific(key, ended) != 0) ablaRuntimeTrap()
+    __ablaRuntimeHostThreadEnded(0)
+    val table = pthread_getspecific(key)
+    pthread_setspecific(key, 0)
     var chunk = ablaRuntimeLoadI64(table + 8)
     while (chunk != 0) {
         val previous = ablaRuntimeLoadI64(chunk)
