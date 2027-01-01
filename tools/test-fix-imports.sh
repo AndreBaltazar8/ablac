@@ -4,7 +4,8 @@
 #              mid.ab imports): one run adds the three imports, exits 0, and the program then builds and runs; a
 #              second run adds nothing;
 #   --dry-run  lists the first round's additions and changes no file;
-#   ambiguous  sqrt (the math modules): no import, the name listed, exit 1;
+#   ambiguous  sqrt, with a standard library that has one more module declaring it: no import, the name listed, exit 1;
+#   maths      sqrt, with the library as it is: abla/math is added, not abla/math/fast or /v8, and the program builds;
 #   outside    the program imports ../shared/util.ab, which uses println: a file outside the program's directory is
 #              not changed, the name is listed, exit 1.
 set -euo pipefail
@@ -63,12 +64,28 @@ run dry --dry-run "$work/app/main.ab"
 grep -q 'would add import "./lib.ab"' "$work/dry.log" || fail "--dry-run: the missing import is not listed" "$work/dry.log"
 diff -r "$project_root/tests/cases/fix-imports/app" "$work/app" > /dev/null || fail "--dry-run changed a file" "$work/dry.log"
 
+# No function of the library is declared by two unrelated modules, so this copy of it gets one.
 fresh ambiguous
-run ambiguous "$work/ambiguous/main.ab"
+cp -r "$project_root/stdlib" "$work/stdlib"
+mkdir "$work/stdlib/abla/surveying"
+printf '// public: a second sqrt\nfun sqrt(value: f64): f64 = value\n' > "$work/stdlib/abla/surveying/entry.ab"
+ABLA_STDLIB="$work/stdlib" run ambiguous "$work/ambiguous/main.ab"
 [[ $status -eq 1 ]] || fail "ambiguous: exit $status, expected 1" "$work/ambiguous.log"
 grep -q '`sqrt` declared in several standard modules' "$work/ambiguous.log" ||
     fail "ambiguous: sqrt is not listed" "$work/ambiguous.log"
-grep -q '^import' "$work/ambiguous/main.ab" && fail "ambiguous: an import was added" "$work/ambiguous.log"
+grep 'declared in several standard modules' "$work/ambiguous.log" | grep -qF abla/surveying ||
+    fail "ambiguous: the other module is not listed" "$work/ambiguous.log"
+cmp -s "$project_root/tests/cases/fix-imports/ambiguous/main.ab" "$work/ambiguous/main.ab" ||
+    fail "ambiguous: main.ab was changed" "$work/ambiguous.log"
+rm -rf "$work/stdlib"
+
+fresh ambiguous
+run maths "$work/ambiguous/main.ab"
+[[ $status -eq 0 ]] || fail "maths: exit $status, expected 0" "$work/maths.log"
+[[ $(grep '^import' "$work/ambiguous/main.ab") == 'import "abla/math"' ]] ||
+    fail "maths: the only import added should be abla/math" "$work/maths.log"
+"$compiler" build "$work/ambiguous/main.ab" -o "$work/maths" --fast > "$work/maths-build.log" 2>&1 && "$work/maths" ||
+    fail "maths: the fixed program does not build and run" "$work/maths-build.log"
 
 fresh outside
 run outside "$work/outside/app/main.ab"
@@ -159,7 +176,7 @@ refuse_edit --prune
 "$compiler" build tests/cases/fix-imports/import-line.ab -o "$work/import-line" --fast > "$work/import-line-build.log" 2>&1 ||
     fail "import-line: the test program does not build" "$work/import-line-build.log"
 [[ $("$work/import-line") == "import lines ok" ]] || fail "import-line: $("$work/import-line")"
-echo "fix-imports: a program missing project and standard imports builds after one run; reruns, --dry-run, an ambiguous name and a file outside the project change nothing; nothing is written through another user's scratch directory; a linked temporary directory works; only plain import lines are written"
+echo "fix-imports: a program missing project and standard imports builds after one run; sqrt gets abla/math; reruns, --dry-run, an ambiguous name and a file outside the project change nothing; nothing is written through another user's scratch directory; a linked temporary directory works; only plain import lines are written"
 
 # Replacement needs a writable parent even when the file is writable.
 if [[ $(id -u) != 0 ]]; then
