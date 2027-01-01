@@ -321,17 +321,12 @@ private trusted fun PbeHash.hmac(address: int, size: int, var budget: PbeBudget)
     this.update(m + 480, pbeDigestSize(this.kind), budget); this.finish(m + 512, budget)
 }
 /** An owned copy of the `size` bytes at `address` as a string (a buffer of its own: wipe it with cryptoWipeString). */
-private trusted fun pbeOwnedBytes(address: int, size: int): string {
-    val buffer = nativeByteBuffer(size + 1)
-    pbeCopy(ablaUnsafePointerAddress(buffer.address), address, size)
-    ablaUnsafeStoreU8(buffer.pointerAt(size), 0)
-    buffer.adoptString(size)
-}
+private trusted fun pbeOwnedBytes(address: int, size: int): string = cryptoBytesAt(address, size)
 private fun pbeHmacWide(kind: int, key: string, message: string): string = if (kind == 384) hmacSha384(key, message) else hmacSha512(key, message)
 private fun pbeHashWide(kind: int, value: string): string = if (kind == 384) sha384OfSecret(value) else sha512OfSecret(value)
 
 /** PBKDF2 with HMAC-SHA-384 or -512, on abla/crypto's HMAC (its pads are buffers of their own that it wipes): the password is a buffer of
- *  its own too, wiped at the end; the digests of the rounds are strings that stay until they are collected. */
+ *  its own too, wiped at the end, and so is the digest of each round once the next is made. */
 private trusted fun pbeDeriveWide(password: CryptoPassword, salt: string, iterations: int, kind: int,
     var output: NativeByteBuffer, var budget: PbeBudget): bool {
     val key = pbeOwnedBytes(password.passwordMemory, password.passwordSize)
@@ -349,11 +344,14 @@ private trusted fun pbeDeriveWide(password: CryptoPassword, salt: string, iterat
         var round = 1
         while (round < iterations && budget.error == "") {
             if (budget.spend(2)) {
-                u = pbeHmacWide(kind, key, u)
+                val next = pbeHmacWide(kind, key, u)
+                cryptoWipeString(u)
+                u = next
                 for (i in 0 until digest) pbeByteStore(base + i, pbeByte(base + i) ^ secretU32(u32(int(u[i]))))
             }
             round += 1
         }
+        cryptoWipeString(u)
         val take = if (output.capacity - at < digest) output.capacity - at else digest
         pbeCopy(ablaUnsafePointerAddress(output.address) + at, base, take)
         at += take; block += 1

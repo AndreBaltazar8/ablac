@@ -461,13 +461,8 @@ private trusted fun mlkemWipe(address: int, size: int): void {
     for (i in 0 until size >> 3) ablaUnsafeVolatileStoreU64(address + i * 8, 0)
 }
 
-private trusted fun mlkemBytes(address: int, count: int): string {
-    // Straight into the string's own buffer: an array on the way would be a copy of the secret that nothing wipes.
-    val buffer = nativeByteBuffer(count + 1)
-    ablaUnsafeCopyMemory(ablaUnsafePointerAddress(buffer.pointerAt(0)), address, count)
-    ablaUnsafeStoreU8(buffer.pointerAt(count), 0)
-    buffer.adoptString(count)
-}
+// Straight into the string's own buffer (cryptoBytesAt).
+private trusted fun mlkemBytes(address: int, count: int): string = cryptoBytesAt(address, count)
 
 /** SHA3-512 (G) of the `count` bytes at `input` into `out` (64 bytes). */
 private trusted fun mlkemG(input: int, count: int, out: int): void {
@@ -655,9 +650,11 @@ fun mlkem768KeyGenFromSeeds(d: string, z: string): CryptoResult {
 
 /** A new key pair: the decapsulation key (2400 bytes, whose bytes 1152 to 2336 are the encapsulation key). */
 fun mlkem768GenerateKey(): CryptoResult {
-    val seeds = cryptoRandomBytes(64)
+    val seeds = cryptoRandomOwned(64)
     if (seeds.size != 64) return cryptoFailed("ml-kem: no random source here: call cryptoSetRandom")
-    mlkem768KeyGenFromSeeds(seeds.slice(0, 32), seeds.slice(32, 64))
+    val result = mlkem768KeyGenFromSeeds(seeds.slice(0, 32), seeds.slice(32, 64))
+    mlkemWipeOwned(seeds)
+    result
 }
 
 /** The encapsulation key inside a decapsulation key. */
@@ -716,9 +713,11 @@ fun mlkem768EncapsulateWithMessage(encapsulationKey: string, m: string): MlkemEn
 
 /** ML-KEM-768.Encaps: a fresh message from the random source (see cryptoSetRandom). */
 fun mlkem768Encapsulate(encapsulationKey: string): MlkemEncapsulation {
-    val m = cryptoRandomBytes(32)
+    val m = cryptoRandomOwned(32)
     if (m.size != 32) return MlkemEncapsulation(false, "", "", "ml-kem: no random source here: call cryptoSetRandom")
-    mlkem768EncapsulateWithMessage(encapsulationKey, m)
+    val result = mlkem768EncapsulateWithMessage(encapsulationKey, m)
+    mlkemWipeOwned(m)
+    result
 }
 
 private @noinline trusted fun mlkemDecapsulateBody(dk: string, c: string): string {
@@ -752,3 +751,6 @@ fun mlkem768Decapsulate(decapsulationKey: string, ciphertext: string): CryptoRes
     ctScrubStack4096()
     result
 }
+
+/** Wipes `secret`, a string this module made (cryptoWipeString, which only trusted code may call). */
+private trusted fun mlkemWipeOwned(secret: string): void = cryptoWipeString(secret)

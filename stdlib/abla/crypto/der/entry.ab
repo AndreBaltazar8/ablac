@@ -5,6 +5,9 @@
 import "abla/ct"
 import "abla/bytes"
 import "abla/process/exit"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/mmio"
 
 /// Holds a DER tag and its content byte range, or indicates a parse failure.
 class DerItem(val tag: int, val start: int, val end: int, val ok: bool)
@@ -280,8 +283,65 @@ fun pemLabel(text: string): string {
         ctEq(c, secretU32(u32(43))) | ctEq(c, secretU32(u32(47))))
 
 /** Decodes base 64, skipping line breaks and spaces (a public fact), with no branch or table on a character.
- *  "" for anything else, or padding in the wrong place. */
-fun pemBase64Decode(body: string): string {
+ *  "" for anything else, or padding in the wrong place. The result is a buffer of its own, and the only copy made: it can be a key. */
+fun pemBase64Decode(body: string): string = if (ablaAtCompileTime()) pemBase64DecodeStaged(body) else pemBase64DecodeNative(body)
+
+private trusted fun pemBase64DecodeNative(body: string): string {
+    val out = nativeByteBuffer(body.size / 4 * 3 + 4)
+    val to = ablaUnsafePointerAddress(out.pointerAt(0))
+    var size = 0
+    var bad = secretU32(u32(0))
+    var pending = secretU32(u32(0))
+    var count = 0
+    var padding = 0
+    var misplaced = false
+    for (at in 0 until body.size) {
+        val raw = int(body[at])
+        if (raw == 10 || raw == 13 || raw == 32 || raw == 9) continue
+        if (raw == 61) {
+            padding = padding + 1
+            continue
+        }
+        if (padding > 0) {
+            misplaced = true
+            break
+        }
+        val c = secretU32(u32(raw))
+        bad = bad | ctBase64Valid(c)
+        pending = (pending << 6) | ctBase64Value(c)
+        count = count + 1
+        if (count % 4 == 0) {
+            pemStore(to + size, pending >> 16)
+            pemStore(to + size + 1, pending >> 8)
+            pemStore(to + size + 2, pending)
+            size = size + 3
+            pending = secretU32(u32(0))
+        }
+    }
+    val left = count % 4
+    if (misplaced || bad.declassify() != u32(0) || (left + padding) % 4 != 0 || left == 1 || padding > 2) {
+        for (i in 0 until size) ablaUnsafeVolatileStoreU8(to + i, 0)
+        out.close()
+        return ""
+    }
+    if (left == 2) {
+        pemStore(to + size, pending >> 4)
+        size = size + 1
+    }
+    if (left == 3) {
+        pemStore(to + size, pending >> 10)
+        pemStore(to + size + 1, pending >> 2)
+        size = size + 2
+    }
+    ablaUnsafeStoreU8(nativePointerFromAddress(to + size), 0)
+    out.adoptString(size)
+}
+
+private @inline trusted fun pemStore(address: int, byte: secretU32): void =
+    ablaUnsafeStoreU8(nativePointerFromAddress(address), int(byte.declassify() & u32(255)))
+
+// The compile-time evaluator has no native buffers.
+private fun pemBase64DecodeStaged(body: string): string {
     var out = byteBuffer()
     var bad = secretU32(u32(0))
     var pending = secretU32(u32(0))

@@ -83,6 +83,13 @@ fun cryptoRandomBytes(count: int): string {
     if (made.succeeded) made.bytes else ""
 }
 
+/** cryptoRandomBytes for a secret this library uses up: the string is a buffer of its own, for the caller to wipe (cryptoWipeString). What an installed source gave stays
+ *  the source's, which may hold it: that one is copied. */
+trusted fun cryptoRandomOwned(count: int): string {
+    val given = cryptoRandomBytes(count)
+    if (cryptoRandomClaimed() && cryptoRandomHook.installed) cryptoOwnedCopy(given) else given
+}
+
 private val RSA_NO_RANDOM = "no random source here: call cryptoSetRandom"
 private val RSA_VALUE_SIZE = "the value is longer than the RSA modulus"
 private val rsaMinimumBits = 2048
@@ -298,16 +305,14 @@ trusted fun rsaPrivateFromNumbers(
     val words = (largest + 3) / 4
     if (words * 2 < (modulus.size + 3) / 4) return rsaPrivateFailed(RSA_CHECK_FAILED)
     if (privateExponent.size > modulus.size) return rsaPrivateFailed(RSA_CHECK_FAILED)
-    val rejectionDigest = if (privateExponent != "") {
-        sha256("\x00".repeat(modulus.size - privateExponent.size) + privateExponent)
-    } else {
+    // The hash's input holds the key: one buffer, wiped.
+    val width = words * 4
+    val rejectionInput = if (privateExponent != "") rsaOwnedFixed([privateExponent], modulus.size, "")
         // Number-only keys do not contain d. Fixed-width, domain-separated secret material
         // gives them deterministic rejection without claiming OpenSSL byte compatibility.
-        val width = words * 4
-        sha256("abla rsa implicit rejection without d\x00" +
-            "\x00".repeat(width - p.size) + p + "\x00".repeat(width - q.size) + q +
-            "\x00".repeat(width - dp.size) + dp + "\x00".repeat(width - dq.size) + dq)
-    }
+        else rsaOwnedFixed([p, q, dp, dq], width, "abla rsa implicit rejection without d\x00")
+    val rejectionDigest = sha256(rejectionInput)
+    cryptoWipeString(rejectionInput)
     // Parsed/generated keys retain d in the same wiped allocation. Number-only
     // keys have no d, indicated by the shorter allocation.
     val total = words * 5 + 8 + (if (privateExponent != "") words * 2 else 0)
@@ -321,6 +326,7 @@ trusted fun rsaPrivateFromNumbers(
     bnFromBytes(key.exponentQ(), words, ablaUnsafeStringAddress(dq), dq.size)
     bnFromBytes(key.inverseQ(), words, ablaUnsafeStringAddress(qInverse), qInverse.size)
     bnFromBytes(key.rejectionKey(), 8, ablaUnsafeStringAddress(rejectionDigest), 32)
+    cryptoWipeString(rejectionDigest)
     if (privateExponent != "") bnFromBytes(
         memory + (words * 5 + 8) * 4, words * 2,
         ablaUnsafeStringAddress(privateExponent), privateExponent.size
@@ -403,9 +409,12 @@ private @noinline trusted fun rsaPrivateKeyFromPemWork(pem: string): RsaPrivateK
     if (bodyHasHeaders(body)) return rsaPrivateFailed("unsupported legacy PEM Proc-Type encryption")
     val der = pemBase64Decode(body)
     if (der == "") return rsaPrivateFailed(unreadable)
-    if (label == "PRIVATE KEY") return rsaPrivateFromPkcs8(der, unreadable)
-    if (label == "RSA PRIVATE KEY") return rsaPrivateFromPkcs1(der, 0, der.size, unreadable)
-    rsaPrivateFailed(if (label == "EC PRIVATE KEY") "not an RSA key" else unreadable)
+    val key = if (label == "PRIVATE KEY") rsaPrivateFromPkcs8(der, unreadable)
+        else if (label == "RSA PRIVATE KEY") rsaPrivateFromPkcs1(der, 0, der.size, unreadable)
+        else rsaPrivateFailed(if (label == "EC PRIVATE KEY") "not an RSA key" else unreadable)
+    // The key has its numbers in memory of its own by now.
+    cryptoWipeString(der)
+    key
 }
 
 // Internal until key generation exposes export. Export deliberately creates
@@ -422,16 +431,26 @@ private fun rsaExportLength(length: int): string {
     byteEncode(128 + bytes.size) + bytes
 }
 
-private fun rsaExportItem(tag: int, contents: string): string =
-    byteEncode(tag) + rsaExportLength(contents.size) + contents
+// A DER item of `parts`, in a buffer of its own; the parts, which the export made, are wiped.
+private trusted fun rsaExportItem(tag: int, parts: array<string>): string {
+    var size = 0
+    for (part in parts) size = size + part.size
+    val header = byteEncode(tag) + rsaExportLength(size)
+    val pieces = [header]
+    for (part in parts) pieces.append(part)
+    val item = cryptoOwnedJoin(pieces, header.size + size)
+    for (part in parts) cryptoWipeString(part)
+    item
+}
 
-private fun rsaExportInteger(raw: string): string {
+// An INTEGER of `raw`, which the export made: it is wiped.
+private trusted fun rsaExportInteger(raw: string): string {
     var first = 0
     while (first + 1 < raw.size && int(raw[first]) == 0) first = first + 1
-    val number = raw.slice(first, raw.size)
-    val positive = if (number == "") "\x00"
-        else if ((int(number[0]) & 128) != 0) "\x00" + number else number
-    rsaExportItem(2, positive)
+    val sign = if (raw.size == 0 || (int(raw[first]) & 128) != 0) "\x00" else ""
+    val number = cryptoOwnedJoin([sign, raw.slice(first, raw.size)], sign.size + raw.size - first)
+    cryptoWipeString(raw)
+    rsaExportItem(2, [number])
 }
 
 private trusted fun rsaExportLimbs(address: int, words: int): string {
@@ -445,31 +464,49 @@ private @noinline trusted fun rsaPrivateExportDer(key: RsaPrivateKey): CryptoRes
     val words = key.primeWords
     if (key.fieldWords == words * 5 + 8) return cryptoFailed("RSA private exponent is unavailable")
     val d = key.memory + (words * 5 + 8) * 4
-    val pkcs1 = rsaExportItem(48, "\x02\x01\x00" +
-        rsaExportInteger(key.modulus) + rsaExportInteger(key.publicExponent) +
-        rsaExportInteger(rsaExportLimbs(d, words * 2)) +
-        rsaExportInteger(rsaExportLimbs(key.primeP(), words)) +
-        rsaExportInteger(rsaExportLimbs(key.primeQ(), words)) +
-        rsaExportInteger(rsaExportLimbs(key.exponentP(), words)) +
-        rsaExportInteger(rsaExportLimbs(key.exponentQ(), words)) +
-        rsaExportInteger(rsaExportLimbs(key.inverseQ(), words)))
-    val algorithm = rsaExportItem(48, rsaExportItem(6, OID_RSA) + "\x05\x00")
-    CryptoResult(rsaExportItem(48, "\x02\x01\x00" + algorithm +
-        rsaExportItem(4, pkcs1)), true, "")
+    // Every string here is a buffer of its own, wiped once it is in the next one: only the result is left, which is the caller's.
+    val pkcs1 = rsaExportItem(48, [cryptoOwnedCopy("\x02\x01\x00"),
+        rsaExportInteger(cryptoOwnedCopy(key.modulus)), rsaExportInteger(cryptoOwnedCopy(key.publicExponent)),
+        rsaExportInteger(rsaExportLimbs(d, words * 2)),
+        rsaExportInteger(rsaExportLimbs(key.primeP(), words)),
+        rsaExportInteger(rsaExportLimbs(key.primeQ(), words)),
+        rsaExportInteger(rsaExportLimbs(key.exponentP(), words)),
+        rsaExportInteger(rsaExportLimbs(key.exponentQ(), words)),
+        rsaExportInteger(rsaExportLimbs(key.inverseQ(), words))])
+    val algorithm = rsaExportItem(48, [rsaExportItem(6, [cryptoOwnedCopy(OID_RSA)]), cryptoOwnedCopy("\x05\x00")])
+    CryptoResult(rsaExportItem(48, [cryptoOwnedCopy("\x02\x01\x00"), algorithm, rsaExportItem(4, [pkcs1])]), true, "")
 }
 
 private @noinline trusted fun rsaPrivateExportPem(key: RsaPrivateKey): CryptoResult {
     val der = rsaPrivateExportDer(key)
     if (!der.ok) return der
     val encoded = base64Encode(der.bytes)
-    var body = ""
+    cryptoWipeString(der.bytes)
+    val lines = ["-----BEGIN PRIVATE KEY-----\n"]
+    var size = lines[0].size
     var at = 0
     while (at < encoded.size) {
         val end = if (at + 64 < encoded.size) at + 64 else encoded.size
-        body = body + encoded.slice(at, end) + "\n"
+        lines.append(encoded.slice(at, end))
+        lines.append("\n")
+        size = size + end - at + 1
         at = end
     }
-    CryptoResult("-----BEGIN PRIVATE KEY-----\n" + body + "-----END PRIVATE KEY-----\n", true, "")
+    val last = "-----END PRIVATE KEY-----\n"
+    lines.append(last)
+    val pem = cryptoOwnedJoin(lines, size + last.size)
+    cryptoWipeString(encoded)
+    CryptoResult(pem, true, "")
+}
+
+// `label`, then each of `numbers` with zeros in front up to `width` bytes, in a buffer of its own for the caller to wipe.
+private trusted fun rsaOwnedFixed(numbers: array<string>, width: int, label: string): string {
+    val parts = [label]
+    for (number in numbers) {
+        parts.append("\x00".repeat(width - number.size))
+        parts.append(number)
+    }
+    cryptoOwnedJoin(parts, label.size + numbers.size * width)
 }
 
 // Returns true if the PEM body contains a legacy Proc-Type header.
@@ -531,11 +568,13 @@ private trusted fun rsaBlindingFactors(key: RsaPrivateKey, modulus: BnModulus, f
     var tries = 0
     while (!done && tries < 16) {
         tries = tries + 1
-        val r = cryptoRandomBytes(key.modulus.size)
-        val t = cryptoRandomBytes(key.modulus.size)
+        val r = cryptoRandomOwned(key.modulus.size)
+        val t = cryptoRandomOwned(key.modulus.size)
         if (r == "" || t == "") break
         bnFromBytes(factor, nWords, ablaUnsafeStringAddress(r), r.size)
         bnFromBytes(mask, nWords, ablaUnsafeStringAddress(t), t.size)
+        cryptoWipeString(r)
+        cryptoWipeString(t)
         // Reduced by a Montgomery multiplication by 2^2k mod n, then back out: each below n.
         bnEncode(modulus, factor, factor)
         bnDecode(modulus, factor, factor)
@@ -682,44 +721,55 @@ fun RsaPublicKey.verifyPkcs1Sha1Legacy(message: string, signature: string): bool
 
 // Returns the requested number of MGF1 mask bytes, or "" when the digest function returns an empty block or blocks of
 // different sizes (the hash is the caller's: an empty one would never fill the mask). Callers check the mask's size.
-fun rsaMgf1(seed: string, size: int, hash: (string) -> string): string {
-    var out = ""
+// The mask is a buffer of its own; the hash's blocks are the caller's hash's, and stay.
+trusted fun rsaMgf1(seed: string, size: int, hash: (string) -> string): string {
+    val blocks: array<string> = []
+    var made = 0
     var counter = 0
     var block = -1
-    while (out.size < size) {
+    while (made < size) {
         val c =
             "${rsaByte(counter >> 24)}${rsaByte(counter >> 16)}${rsaByte(counter >> 8)}${rsaByte(counter)}"
-        val digest = hash(seed + c)
+        val input = cryptoOwnedJoin([seed, c], seed.size + 4)
+        val digest = hash(input)
+        cryptoWipeString(input)
         if (digest.size == 0 || (block >= 0 && digest.size != block)) return ""
         block = digest.size
-        out = out + digest
+        blocks.append(digest)
+        made = made + digest.size
         counter = counter + 1
     }
-    out.slice(0, size)
+    cryptoOwnedJoin(blocks, size)
 }
 
 // Returns the low eight bits as a one-byte string.
 fun rsaByte(value: int): string = byteEncode(value & 255)
 
 // Returns OAEP ciphertext or an error if the hash size is not the hash's output size, the plaintext cannot fit, randomness is
-// unavailable, or the public operation fails.
-fun rsaEncryptOaep(key: RsaPublicKey, plaintext: string, hash: (string) -> string,
+// unavailable, or the public operation fails. What holds the plaintext on the way is wiped.
+trusted fun rsaEncryptOaep(key: RsaPublicKey, plaintext: string, hash: (string) -> string,
     hashSize: int): CryptoResult {
     val label = hash("")
     if (hashSize <= 0 || label.size != hashSize) return cryptoFailed("the hash size is not the hash's output size")
     val size = key.modulus.size
     if (plaintext.size + 2 * hashSize + 2 >
         size) return cryptoFailed("the input is too long for this key")
-    val seed = cryptoRandomBytes(hashSize)
+    val seed = cryptoRandomOwned(hashSize)
     if (seed == "") return cryptoFailed(RSA_NO_RANDOM)
-    val block = label + "\x00".repeat(size - plaintext.size - 2 * hashSize - 2) + "\x01" +
-        plaintext
+    val block = cryptoOwnedJoin([label, "\x00".repeat(size - plaintext.size - 2 * hashSize - 2), "\x01", plaintext], size - hashSize - 1)
     val blockMask = rsaMgf1(seed, block.size, hash)
     val maskedBlock = binaryXor(block, blockMask)
     val seedMask = rsaMgf1(maskedBlock, hashSize, hash)
+    cryptoWipeString(block)
     if (blockMask.size != block.size || seedMask.size != hashSize) return cryptoFailed("the hash size is not the hash's output size")
     val maskedSeed = binaryXor(seed, seedMask)
-    val encrypted = rsaPublicOperation(key, "\x00" + maskedSeed + maskedBlock)
+    cryptoWipeString(seed)
+    cryptoWipeString(blockMask)
+    // The masked values are the plaintext again to whoever has both.
+    val encoded = cryptoOwnedJoin(["\x00", maskedSeed, maskedBlock], size)
+    cryptoWipeString(maskedBlock)
+    val encrypted = rsaPublicOperation(key, encoded)
+    cryptoWipeString(encoded)
     if (encrypted ==
         "") cryptoFailed("the input is too long for this key") else CryptoResult(encrypted, true,
             "")
@@ -741,7 +791,7 @@ fun RsaPublicKey.encryptOaepSha1Legacy(plaintext: string): CryptoResult {
 
 /** RSAES-PKCS1-v1_5, which AT's clients use for the WS-Security Nonce. Use it only where the protocol leaves
  *  no choice; exposing decryption success can create a padding oracle. Randomized. */
-fun RsaPublicKey.encryptPkcs1Legacy(plaintext: string): CryptoResult {
+trusted fun RsaPublicKey.encryptPkcs1Legacy(plaintext: string): CryptoResult {
     if (!this.ok()) return cryptoFailed(this.error)
     if (this.bits < rsaLegacyMinimumBits) return cryptoFailed("the key has under 1024 bits")
     val size = this.modulus.size
@@ -756,7 +806,9 @@ fun RsaPublicKey.encryptPkcs1Legacy(plaintext: string): CryptoResult {
                 at + 1)
         }
     }
-    val encrypted = rsaPublicOperation(this, "\x00\x02" + filler + "\x00" + plaintext)
+    val encoded = cryptoOwnedJoin(["\x00\x02", filler, "\x00", plaintext], size)
+    val encrypted = rsaPublicOperation(this, encoded)
+    cryptoWipeString(encoded)
     if (encrypted ==
         "") cryptoFailed("the input is too long for this key") else CryptoResult(encrypted, true,
             "")
@@ -793,16 +845,25 @@ trusted fun rsaDecryptOaep(key: RsaPrivateKey, ciphertext: string, hash: (string
     val decrypted = rsaDecryptBlock(key, ciphertext)
     if (!decrypted.ok) return decrypted
     val encoded = decrypted.bytes
-    val maskedSeed = encoded.slice(1, 1 + hashSize)
-    val maskedBlock = encoded.slice(1 + hashSize, encoded.size)
-    val seed = binaryXor(maskedSeed, rsaMgf1(maskedBlock, hashSize, hash))
-    val block = binaryXor(maskedBlock, rsaMgf1(seed, maskedBlock.size, hash))
+    val top = u8(encoded[0])
+    val maskedSeed = cryptoOwnedCopy(encoded.slice(1, 1 + hashSize))
+    val maskedBlock = cryptoOwnedCopy(encoded.slice(1 + hashSize, encoded.size))
+    cryptoWipeString(encoded)
+    val seedMask = rsaMgf1(maskedBlock, hashSize, hash)
+    val seed = binaryXor(maskedSeed, seedMask)
+    val blockMask = rsaMgf1(seed, maskedBlock.size, hash)
+    val block = binaryXor(maskedBlock, blockMask)
+    var result = cryptoFailed(RSA_DECRYPT_FAILED)
     // The masks are the caller's hash's: one that came back short would make the block shorter than the label check reads.
-    if (seed.size != hashSize || block.size != maskedBlock.size) return cryptoFailed("the hash size is not the hash's output size")
-    val delimiter = rsaOaepDelimiter(ablaUnsafeStringAddress(block), block.size,
-        ablaUnsafeStringAddress(expected), hashSize, u8(encoded[0])).declassify()
-    if (delimiter == u32(0)) return cryptoFailed(RSA_DECRYPT_FAILED)
-    CryptoResult(block.slice(int(delimiter) + 1, block.size), true, "")
+    if (seed.size != hashSize || block.size != maskedBlock.size) result = cryptoFailed("the hash size is not the hash's output size")
+    else {
+        val delimiter = rsaOaepDelimiter(ablaUnsafeStringAddress(block), block.size,
+            ablaUnsafeStringAddress(expected), hashSize, top).declassify()
+        // The plaintext is a buffer of its own, the caller's; the block it was in is wiped with the rest.
+        if (delimiter != u32(0)) result = CryptoResult(cryptoOwnedCopy(block.slice(int(delimiter) + 1, block.size)), true, "")
+    }
+    for (used in [maskedSeed, maskedBlock, seedMask, seed, blockMask, block]) cryptoWipeString(used)
+    result
 }
 
 /** RSAES-OAEP with SHA-256 and an empty label, on a key of at least 2048 bits. */
@@ -835,17 +896,20 @@ private @noinline trusted fun rsaPrivateDecryptOaepSha1LegacyWork(receiver: RsaP
 
 // draft-irtf-cfrg-rsa-guidance-10 section 7: OpenSSL-compatible IRPRF,
 // HMAC-SHA256(KDK, uint16(counter) || label || uint16(bits)).
-fun rsaImplicitPrf(kdk: string, label: string, size: int): string {
+trusted fun rsaImplicitPrf(kdk: string, label: string, size: int): string {
     val bits = size * 8
-    var output = ""
+    val blocks: array<string> = []
     var counter = 0
-    while (output.size < size) {
+    while (blocks.size * 32 < size) {
         val input = rsaByte(counter >> 8) + rsaByte(counter) + label + rsaByte(bits >> 8) +
             rsaByte(bits)
-        output = output + hmacSha256(kdk, input)
+        blocks.append(hmacSha256(kdk, input))
         counter = counter + 1
     }
-    output.slice(0, size)
+    // A buffer of its own, for the caller to wipe.
+    val output = cryptoOwnedJoin(blocks, size)
+    for (block in blocks) cryptoWipeString(block)
+    output
 }
 
 
@@ -866,7 +930,9 @@ private @noinline trusted fun rsaPrivateDecryptPkcs1LegacyWork(receiver: RsaPriv
     val size = receiver.modulus.size
     val digest = nativeByteBuffer(33)
     bnToBytes(ablaUnsafePointerAddress(digest.pointerAt(0)), 32, receiver.rejectionKey())
-    val kdk = hmacSha256(digest.adoptString(32), ciphertext)
+    val rejection = digest.adoptString(32)
+    val kdk = hmacSha256(rejection, ciphertext)
+    cryptoWipeString(rejection)
     val synthetic = rsaImplicitPrf(kdk, "message", size)
     val lengths = rsaImplicitPrf(kdk, "length", 256)
     val syntheticLength = rsaImplicitLength(ablaUnsafeStringAddress(lengths), size)
@@ -875,7 +941,10 @@ private @noinline trusted fun rsaPrivateDecryptPkcs1LegacyWork(receiver: RsaPriv
         ablaUnsafeStringAddress(decrypted.bytes), ablaUnsafeStringAddress(synthetic), size,
         syntheticLength)
     val output = out.adoptString(size)
-    CryptoResult(output.slice(int(start.declassify()), size), true, "")
+    // The message is a buffer of its own, the caller's; the block it was in is wiped with the rest.
+    val message = cryptoOwnedCopy(output.slice(int(start.declassify()), size))
+    for (used in [decrypted.bytes, kdk, synthetic, lengths, output]) cryptoWipeString(used)
+    CryptoResult(message, true, "")
 }
 
 // BEGIN RSA SECRET BIGNUM PRIMITIVES
@@ -1423,9 +1492,10 @@ private trusted fun rsaGeneratePrime(bits: int, other: string): string {
     // prime with probability about 2/ln(2^bits): about one draw in 1,200 for 1024 bits, in 2,400 for 2048, so a cap of 10 * bits
     // draws expected 8 primes and failed (e^-8.4) once in 4,500 keys (#816). 100 * bits expects 84: never.
     while (attempts < bits * 100) {
-        val random = cryptoRandomBytes(count)
-        if (random.size != count) return ""
-        val candidate = random.slice(0, count - 1) + byteEncode(int(random[count - 1]) | 1)
+        // A buffer of its own (the kept prime is wiped by rsaGeneratePrivateKeyWork), made odd where it is.
+        val candidate = cryptoRandomOwned(count)
+        if (candidate.size != count) return ""
+        ablaUnsafeStoreU8(nativePointerFromAddress(ablaUnsafeStringAddress(candidate) + count - 1), int(candidate[count - 1]) | 1)
         attempts = attempts + 1
         if (!rsaBytesLess(candidate, floor) && rsaCandidateSieve(candidate) &&
             (other == "" || rsaPrimeDistance(candidate, other))) {
@@ -1511,9 +1581,10 @@ private trusted fun rsaBuildGeneratedKey(pBytes: string, qBytes: string): RsaPri
     bnMultiplyPlain(product, p, w, q, w)
     var result = rsaPrivateFailed(RSA_CHECK_FAILED)
     if (good.declassify() != u32(0)) {
+        val numbers = [rsaExportLimbs(dp, w), rsaExportLimbs(dq, w), rsaExportLimbs(qInverse, w), rsaExportLimbs(d, wide)]
         result = rsaPrivateFromNumbers(rsaExportLimbs(product, wide), "\x01\x00\x01",
-            pBytes, qBytes, rsaExportLimbs(dp, w), rsaExportLimbs(dq, w),
-            rsaExportLimbs(qInverse, w), rsaExportLimbs(d, wide))
+            pBytes, qBytes, numbers[0], numbers[1], numbers[2], numbers[3])
+        for (number in numbers) cryptoWipeString(number)
     }
     bnRelease(p, w)
     bnRelease(q, w)
@@ -1556,6 +1627,8 @@ private @noinline trusted fun rsaGeneratePrivateKeyWork(bits: int = 2048): RsaPr
         if (q ==
             "") return rsaPrivateFailed("RSA prime generation failed: random source or retry limit")
         val key = rsaBuildGeneratedKey(p, q)
+        cryptoWipeString(p)
+        cryptoWipeString(q)
         // The consistency check can run the collector several frames down.
         // Wipe below this worker before its stack frame is released.
         ctScrubStack8192()

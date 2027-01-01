@@ -161,14 +161,12 @@ private trusted fun bigNewNumber(data: Shared<BigModulusData>, words: int): BigN
     BigNumber(data.clone(), move(storage), words)
 }
 
-private fun bigReversed(bytes: string): string {
-    val out: array<int> = []
-    var at = bytes.size - 1
-    while (at >= 0) {
-        out.append(int(bytes[at]))
-        at = at - 1
-    }
-    cryptoByteString(out)
+// In a buffer of its own: the caller wipes what it makes of a secret number.
+private trusted fun bigReversed(bytes: string): string {
+    val out = nativeByteBuffer(bytes.size + 1)
+    for (i in 0 until bytes.size) ablaUnsafeStoreU8(out.pointerAt(i), int(bytes[bytes.size - 1 - i]))
+    ablaUnsafeStoreU8(out.pointerAt(bytes.size), 0)
+    out.adoptString(bytes.size)
 }
 
 /// The modulus whose value is `bytes` (big-endian unless `bigEndian` is false), or null: the size must be a multiple of 4 from 4 to 512 bytes and the value odd. The modulus is public.
@@ -218,6 +216,7 @@ trusted fun BigModulus.number(bytes: string, bigEndian: bool = true): BigNumber?
     val result = bigNewNumber(this.data, words)
     val value = nativePointerAddress(result.storage.address)
     bnFromBytes(value, words, nativeStringAddress(ordered), ordered.size)
+    if (!bigEndian) cryptoWipeString(ordered)
     // Below the modulus: the borrow of value - modulus is set, found over all the limbs.
     if (bigBelowBody(value, block, words).declassify() == u32(0)) return null
     bigMultiply(value, value, bigSquareAddress(block, words), block, words, bigScratchAddress(value, words))
@@ -232,6 +231,7 @@ trusted fun BigModulus.reduce(bytes: string, bigEndian: bool = true): BigNumber?
     val ordered = if (bigEndian) bytes else bigReversed(bytes)
     val wide = bnAllocate(words * 2)
     bnFromBytes(wide, words * 2, nativeStringAddress(ordered), ordered.size)
+    if (!bigEndian) cryptoWipeString(ordered)
     val result = bigNewNumber(this.data, words)
     val value = nativePointerAddress(result.storage.address)
     val scratch = bigScratchAddress(value, words)
@@ -360,13 +360,14 @@ trusted fun BigNumber.bitMask(index: int): secretU32 {
 trusted fun BigNumber.toBytes(bigEndian: bool = true): string {
     val words = this.words
     val work = bigPlain(this)
-    val out: array<int> = []
+    val out = nativeByteBuffer(words * 4 + 1)
     for (i in 0 until words * 4) {
         val at = if (bigEndian) words * 4 - 1 - i else i
-        out.append(int((bnLoad(work + (at / 4) * 4) >> ((at % 4) * 8)).declassify() & u32(255)))
+        ablaUnsafeStoreU8(out.pointerAt(i), int((bnLoad(work + (at / 4) * 4) >> ((at % 4) * 8)).declassify() & u32(255)))
     }
+    ablaUnsafeStoreU8(out.pointerAt(words * 4), 0)
     bnRelease(work, bigTemporaryWords(words))
-    cryptoByteString(out)
+    out.adoptString(words * 4)
 }
 
 // --- In place: the same steps into a number that exists already ----------------------------------------------------

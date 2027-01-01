@@ -161,7 +161,6 @@ private fun cryptoSha2LongArray(value: string, initial: array<int>, digestBytes:
         state.append(initial[index])
         index = index + 1
     }
-    // The evaluator takes only the first branch, and counts only its effects.
     if (ablaAtCompileTime()) {
         val constants = cryptoSha512Constants()
         var offset = 0
@@ -224,8 +223,6 @@ private fun cryptoSha2LongArray(value: string, initial: array<int>, digestBytes:
             state[7] = state[7] + h
             offset = offset + 128
         }
-    } else {
-        cryptoSha512Run(state, cryptoByteString(input))
     }
     val output: array<int> = []
     index = 0
@@ -238,12 +235,14 @@ private fun cryptoSha2LongArray(value: string, initial: array<int>, digestBytes:
 }
 
 // The run-time path: the whole blocks of the message are hashed where they are (no copy of the message into an array, a byte at a time), and only the last one or two, the pending
-// bytes with the padding, are built. The compile-time evaluator keeps the array version above.
+// bytes with the padding, are built. The state is native memory, wiped, and the digest goes from it into its string: a digest can be a key (HKDF's outputs, HMAC's), and an
+// array on the way would be a copy that nothing wipes. The compile-time evaluator keeps the array version above.
 private trusted fun cryptoSha2LongNative(value: string, initial: array<int>, digestBytes: int, secret: bool): string {
-    val state: array<int> = []
-    for (index in 0 until 8) state.append(initial[index])
+    val memory = ablaUnsafeAllocate(704)
+    val base = ablaUnsafePointerAddress(memory)
+    for (k in 0 until 8) sha2Store64(base + k * 8, secretU64(u64(initial[k])))
     val whole = value.size / 128
-    cryptoSha512RunAt(state, ablaUnsafeStringAddress(value), whole)
+    sha512CoreBlocks(base, ablaUnsafeStringAddress(value), whole, base + 64)
     val rest = value.size - whole * 128
     val zeros = if (rest <= 111) 111 - rest else 239 - rest
     val bitLength = value.size * 8
@@ -258,14 +257,19 @@ private trusted fun cryptoSha2LongNative(value: string, initial: array<int>, dig
     val lengthText = cryptoByteString(length)
     val tail = if (secret) cryptoOwnedJoin([value.slice(whole * 128, value.size), "\x80", zeroText, lengthText], rest + 1 + zeros + lengthText.size)
         else "${value.slice(whole * 128, value.size)}\x80${zeroText}${lengthText}"
-    cryptoSha512RunAt(state, ablaUnsafeStringAddress(tail), tail.size / 128)
+    sha512CoreBlocks(base, ablaUnsafeStringAddress(tail), tail.size / 128, base + 64)
     if (secret) cryptoWipeOwned(tail)
-    val output: array<int> = []
-    for (index in 0 until digestBytes / 8) {
-        cryptoAppendU32Big(output, (state[index] >>> 32) & 4294967295)
-        cryptoAppendU32Big(output, state[index] & 4294967295)
+    // The digest's big-endian words: a state word is stored low half first.
+    val output = nativeByteBuffer(digestBytes + 1)
+    val to = ablaUnsafePointerAddress(output.pointerAt(0))
+    for (k in 0 until digestBytes / 8) {
+        sha2Store(to + k * 8, sha2Big(base + k * 8 + 4))
+        sha2Store(to + k * 8 + 4, sha2Big(base + k * 8))
     }
-    cryptoByteString(output)
+    ablaUnsafeStoreU8(output.pointerAt(digestBytes), 0)
+    cryptoWipe(base, 704)
+    ablaUnsafeFree(memory)
+    output.adoptString(digestBytes)
 }
 
 // Returns the 64 raw SHA-512 digest bytes of `value`.
@@ -297,7 +301,71 @@ fun sha384(value: string): string = cryptoSha2Long(value, [
 // WebSocket opening handshake. Use SHA-256 for new authentication or storage
 // designs.
 // Returns the 20 raw SHA-1 digest bytes of `value`.
-fun sha1(value: string): string {
+fun sha1(value: string): string =
+    if (ablaCompileTimeNativeHost()) cryptoSha1Native(value)
+    else if (ablaAtCompileTime()) cryptoSha1Array(value)
+    else cryptoSha1Native(value)
+
+// The run-time path, over native memory that is wiped: HMAC-SHA-1's inputs hold a key, and its digest can be one. Additions, rotations and logic only, as SHA-256's core.
+private trusted fun cryptoSha1Native(value: string): string {
+    val base = nativeStackAllocate(472)
+    val initial = [1732584193, 4023233417, 2562383102, 271733878, 3285377520]
+    for (k in 0 until 5) sha2Store(base + k * 4, secretU32(u32(initial[k])))
+    val from = ablaUnsafeStringAddress(value)
+    val whole = value.size / 64
+    sha1Blocks(base, from, whole, base + 24)
+    // The message's end with its padding: the 1 bit, zeros, the length in bits (64 bits, big-endian).
+    val tail = base + 344
+    val rest = value.size - whole * 64
+    val size = if (rest < 56) 64 else 128
+    for (i in 0 until size) ablaUnsafeStoreU8(nativePointerFromAddress(tail + i), 0)
+    for (i in 0 until rest) ablaUnsafeStoreU8(nativePointerFromAddress(tail + i), ablaUnsafeLoadU8(nativePointerFromAddress(from + whole * 64 + i)))
+    ablaUnsafeStoreU8(nativePointerFromAddress(tail + rest), 128)
+    for (i in 0 until 8) ablaUnsafeStoreU8(nativePointerFromAddress(tail + size - 1 - i), ((value.size * 8) >>> (i * 8)) & 255)
+    sha1Blocks(base, tail, size / 64, base + 24)
+    val output = nativeByteBuffer(21)
+    val to = ablaUnsafePointerAddress(output.pointerAt(0))
+    for (k in 0 until 5) sha2Store(to + k * 4, sha2Big(base + k * 4))
+    ablaUnsafeStoreU8(output.pointerAt(20), 0)
+    cryptoWipe(base, 472)
+    output.adoptString(20)
+}
+
+// SHA-1 over `blocks` 64-byte blocks at `input`: the state (5 words at `state`) is updated; `words` is 320 bytes of scratch for the schedule.
+private trusted fun sha1Blocks(state: int, input: int, blocks: int, words: int): void {
+    for (block in 0 until blocks) {
+        for (i in 0 until 16) sha2Store(words + i * 4, sha2Big(input + block * 64 + i * 4))
+        for (i in 16 until 80) {
+            sha2Store(words + i * 4, (sha2Load(words + (i - 3) * 4) ^ sha2Load(words + (i - 8) * 4) ^
+                sha2Load(words + (i - 14) * 4) ^ sha2Load(words + (i - 16) * 4)).rotr(31))
+        }
+        var a = sha2Load(state)
+        var b = sha2Load(state + 4)
+        var c = sha2Load(state + 8)
+        var d = sha2Load(state + 12)
+        var e = sha2Load(state + 16)
+        for (i in 0 until 80) {
+            val mixed = if (i < 20) ((b & c) | (~b & d)) + secretU32(u32(1518500249))
+                else if (i < 40) (b ^ c ^ d) + secretU32(u32(1859775393))
+                else if (i < 60) ((b & c) | (b & d) | (c & d)) + secretU32(u32(2400959708))
+                else (b ^ c ^ d) + secretU32(u32(3395469782))
+            val next = a.rotr(27) + mixed + e + sha2Load(words + i * 4)
+            e = d
+            d = c
+            c = b.rotr(2)
+            b = a
+            a = next
+        }
+        sha2Store(state, sha2Load(state) + a)
+        sha2Store(state + 4, sha2Load(state + 4) + b)
+        sha2Store(state + 8, sha2Load(state + 8) + c)
+        sha2Store(state + 12, sha2Load(state + 12) + d)
+        sha2Store(state + 16, sha2Load(state + 16) + e)
+    }
+    return
+}
+
+private fun cryptoSha1Array(value: string): string {
     val input: array<int> = []
     cryptoAppendText(input, value)
     val bitLength = input.size * 8
@@ -378,7 +446,20 @@ fun sha1(value: string): string {
 }
 
 // XORs corresponding bytes of `left` and `right` and returns a string as long as the shorter input.
-fun binaryXor(left: string, right: string): string {
+fun binaryXor(left: string, right: string): string =
+    if (ablaAtCompileTime()) cryptoXorArray(left, right) else cryptoXorNative(left, right)
+
+// Into the string's own buffer: an OAEP block or a PBKDF2 round is a secret, and an array would be a copy of it.
+private trusted fun cryptoXorNative(left: string, right: string): string {
+    val count = if (right.size < left.size) right.size else left.size
+    if (count == 0) return ""
+    val output = nativeByteBuffer(count + 1)
+    for (i in 0 until count) ablaUnsafeStoreU8(output.pointerAt(i), int(left[i]) ^ int(right[i]))
+    ablaUnsafeStoreU8(output.pointerAt(count), 0)
+    output.adoptString(count)
+}
+
+private fun cryptoXorArray(left: string, right: string): string {
     val output: array<int> = []
     var index = 0
     var count = left.size
@@ -593,6 +674,17 @@ trusted fun cryptoOwnedCopy(value: string): string {
     buffer.adoptString(value.size)
 }
 
+/** The `count` bytes at `address` as a string, straight into its own buffer: how a secret leaves native memory. An array or a ByteBuffer on the way would be a
+ *  copy of the secret that nothing wipes. */
+@__abla_trusted_only("error: read only memory this code owns, from a trusted function")
+trusted fun cryptoBytesAt(address: int, count: int): string {
+    if (count <= 0) return ""
+    val buffer = nativeByteBuffer(count + 1)
+    ablaUnsafeCopyMemory(ablaUnsafePointerAddress(buffer.pointerAt(0)), address, count)
+    ablaUnsafeStoreU8(buffer.pointerAt(count), 0)
+    buffer.adoptString(count)
+}
+
 /** The first `length` bytes of the concatenation of `parts`, in a buffer of its own (exactly `length` bytes; no rope, no slice): what an
  *  HKDF or PRF output is made into, so that the blocks it came from can be wiped and the output wiped on its own. */
 trusted fun cryptoOwnedJoin(parts: array<string>, length: int): string {
@@ -621,8 +713,7 @@ trusted fun cryptoOwnedJoin(parts: array<string>, length: int): string {
 @__abla_trusted_only("error: wipe only a string this code made, from a trusted function; any other string's bytes may be shared")
 trusted fun cryptoWipeString(secret: string): void {
     if (secret.size == 0) return
-    val address = ablaUnsafeStringAddress(secret)
-    for (i in 0 until secret.size) ablaUnsafeVolatileStoreU8(address + i, 0)
+    cryptoWipe(ablaUnsafeStringAddress(secret), secret.size)
     return
 }
 
@@ -733,23 +824,6 @@ private trusted fun cryptoSha256Run(var state: array<int>, input: string, offset
     sha256Blocks(base, ablaUnsafeStringAddress(input) + offset, blocks, base + 32)
     for (k in 0 until 8) state[k] = int(sha2Load(base + k * 4).declassify())
     cryptoWipe(base, 288)
-    return
-}
-
-/** SHA-512's core over the padded message `text` (whole 128-byte blocks), on `state`. */
-private trusted fun cryptoSha512Run(var state: array<int>, text: string): void {
-    cryptoSha512RunAt(state, ablaUnsafeStringAddress(text), text.size / 128)
-}
-
-/** SHA-512's core over `blocks` whole 128-byte blocks at `address`, on `state`. */
-private trusted fun cryptoSha512RunAt(var state: array<int>, address: int, blocks: int): void {
-    val memory = ablaUnsafeAllocate(704)
-    val base = ablaUnsafePointerAddress(memory)
-    for (k in 0 until 8) sha2Store64(base + k * 8, secretU64(u64(state[k])))
-    sha512CoreBlocks(base, address, blocks, base + 64)
-    for (k in 0 until 8) state[k] = int(sha2Load64(base + k * 8).declassify())
-    cryptoWipe(base, 704)
-    ablaUnsafeFree(memory)
     return
 }
 
@@ -873,7 +947,8 @@ private trusted fun Sha256Stream.finishNative(): string {
     for (k in 0 until 8) sha2Store(base + k * 4, secretU32(u32(this.state[k])))
     val size = this.pending.size
     cryptoSha256End(base, ablaUnsafeStringAddress(this.pending), size, this.total - size)
-    for (k in 0 until 8) this.state[k] = int(sha2Load(base + k * 4).declassify())
+    // The state ends as the digest's words: a secret stream's is cleared, as its pending bytes are.
+    for (k in 0 until 8) this.state[k] = if (this.secret) 0 else int(sha2Load(base + k * 4).declassify())
     val digest = cryptoSha256Digest(base)
     cryptoWipe(base, 416)
     cryptoPendingWipe(this.pending, this.secret)
@@ -952,20 +1027,23 @@ private trusted fun cryptoHmacPadOwned(key: string, blockBytes: int, mask: int):
     buffer.adoptString(blockBytes)
 }
 
-private fun cryptoHmacLongHash(bits: int, value: string): string = if (bits == 384) sha384OfSecret(value) else sha512OfSecret(value)
+private fun cryptoHmacLongHash(bits: int, value: string): string =
+    if (bits == 384) sha384OfSecret(value) else if (bits == 512) sha512OfSecret(value) else sha1(value)
 
-// HMAC over a hash of 128-byte blocks (SHA-384, SHA-512): at run time the inputs that hold the key's pad are buffers of their own, wiped after the call.
+// HMAC over SHA-384, SHA-512 (blocks of 128 bytes) or SHA-1 (160 bits, blocks of 64): at run time the inputs that hold the key's pad are buffers of their own, wiped after
+// the call.
 private fun cryptoHmacLong(key: string, message: string, bits: int): string {
-    val hashedKey = key.size > 128
+    val block = if (bits == 160) 64 else 128
+    val hashedKey = key.size > block
     val normalized = if (hashedKey) cryptoHmacLongHash(bits, key) else key
-    if (ablaAtCompileTime()) return cryptoHmacLongHash(bits, cryptoHmacPad(normalized, 128, 92) + cryptoHmacLongHash(bits, cryptoHmacPad(normalized, 128, 54) + message))
-    val innerPad = cryptoHmacPad(normalized, 128, 54)
-    val outerPad = cryptoHmacPad(normalized, 128, 92)
-    val innerInput = cryptoOwnedJoin([innerPad, message], 128 + message.size)
+    if (ablaAtCompileTime()) return cryptoHmacLongHash(bits, cryptoHmacPad(normalized, block, 92) + cryptoHmacLongHash(bits, cryptoHmacPad(normalized, block, 54) + message))
+    val innerPad = cryptoHmacPad(normalized, block, 54)
+    val outerPad = cryptoHmacPad(normalized, block, 92)
+    val innerInput = cryptoOwnedJoin([innerPad, message], block + message.size)
     val innerDigest = cryptoHmacLongHash(bits, innerInput)
     cryptoWipeOwned(innerInput)
     cryptoWipeOwned(innerPad)
-    val outerInput = cryptoOwnedJoin([outerPad, innerDigest], 128 + innerDigest.size)
+    val outerInput = cryptoOwnedJoin([outerPad, innerDigest], block + innerDigest.size)
     val digest = cryptoHmacLongHash(bits, outerInput)
     cryptoWipeOwned(outerInput)
     cryptoWipeOwned(outerPad)
@@ -977,10 +1055,7 @@ private fun cryptoHmacLong(key: string, message: string, bits: int): string {
 // HMAC-SHA-1 stands: HMAC doesn't rest on SHA-1's collision resistance. It's here for
 // protocols that require it; new designs use hmacSha256.
 // Returns the 20 raw HMAC-SHA-1 bytes for `message` with `key`.
-fun hmacSha1(key: string, message: string): string {
-    val normalized = if (key.size > 64) sha1(key) else key
-    sha1(cryptoHmacPad(normalized, 64, 92) + sha1(cryptoHmacPad(normalized, 64, 54) + message))
-}
+fun hmacSha1(key: string, message: string): string = cryptoHmacLong(key, message, 160)
 
 // Returns the 48 raw HMAC-SHA-384 bytes for `message` with `key`.
 fun hmacSha384(key: string, message: string): string = cryptoHmacLong(key, message, 384)

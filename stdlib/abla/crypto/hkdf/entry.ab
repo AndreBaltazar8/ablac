@@ -46,8 +46,7 @@ fun hkdfExtract(hash: int, salt: string, ikm: string): string =
 
 /** HKDF-Expand: `length` bytes of output keying material from a pseudorandom key and context information. The output is a buffer of
  *  its own, exactly `length` bytes (not a slice of the blocks it was made from: wiping it leaves nothing of the output behind, and
- *  wiping the blocks, which this function does, cannot zero it). The strings the computation built on the way (each block with the info
- *  that follows it) are not wiped: a string cannot be told to be unshared. */
+ *  wiping the blocks, which this function does, cannot zero it). */
 fun hkdfExpand(hash: int, prk: string, info: string, length: int): CryptoResult {
     val hashLength = hkdfHashLength(hash)
     if (length < 0 || length > 255 * hashLength) return cryptoFailed("hkdf: length out of range")
@@ -57,7 +56,9 @@ fun hkdfExpand(hash: int, prk: string, info: string, length: int): CryptoResult 
     var total = 0
     var counter = 1
     while (total < length) {
-        block = hkdfHmac(hash, prk, block + info + cryptoByteString([counter]))
+        val input = cryptoOwnedJoin([block, info, cryptoByteString([counter])], block.size + info.size + 1)
+        block = hkdfHmac(hash, prk, input)
+        hkdfWipeOwned(input)
         blocks.append(block)
         total = total + block.size
         counter = counter + 1
@@ -69,8 +70,12 @@ fun hkdfExpand(hash: int, prk: string, info: string, length: int): CryptoResult 
 
 
 /** Extract and Expand together, RFC 5869 section 2. */
-fun hkdf(hash: int, salt: string, ikm: string, info: string, length: int): CryptoResult =
-    hkdfExpand(hash, hkdfExtract(hash, salt, ikm), info, length)
+fun hkdf(hash: int, salt: string, ikm: string, info: string, length: int): CryptoResult {
+    val prk = hkdfExtract(hash, salt, ikm)
+    val output = hkdfExpand(hash, prk, info, length)
+    hkdfWipeOwned(prk)
+    output
+}
 
 // Public data: the structure TLS 1.3 hashes into its labels (RFC 8446 section 7.1).
 private fun hkdfLabel(label: string, context: string, length: int): string {
