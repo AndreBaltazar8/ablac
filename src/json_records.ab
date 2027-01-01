@@ -336,15 +336,19 @@ private class RecordWriter(
             else this.lines.append("var $local: $target? = null")
         }
         // Give each object its own prefix, including children in arrays.
-        // A compact prefix in constructor order cannot contain duplicates.
-        // On the first mismatch restore those names before next() sees the
-        // new key (it might be an escaped duplicate), then stay on next().
-        val ordered = row.parameters.size > 0 && row.parameters.size <= 8
+        // Compact keys in constructor order cannot contain duplicates, and
+        // a field that may be absent can be passed over. At the first other
+        // key restore the matched names before next() sees it (it might be
+        // an escaped duplicate), then stay on next().
+        val ordered = row.parameters.size > 0 && row.parameters.size <= 32
         if (ordered) {
             var longest = 0
-            for (key in row.parameters) {
-                if (key.size > longest) longest = key.size
+            var skips = false
+            for (i in 0 until row.parameters.size) {
+                if (row.parameters[i].size > longest) longest = row.parameters[i].size
+                if (types[i].head == "nullable" || row.parameterDefaults[i].kind != "missing") skips = true
             }
+            if (skips) this.lines.append("var seen$id = 0")
             this.lines.append("var prefix$id = if (limits.maximumStringBytes >= $longest && limits.maximumObjectMembers >= ${row.parameters.size}) 0 else -1")
             this.lines.append("while (!$n.done) {\nval pos$id = state.offset\nvar key$id = \"\"")
             this.lines.append("if (prefix$id >= 0) {")
@@ -354,9 +358,19 @@ private class RecordWriter(
                 val key = row.parameters[i]
                 this.lines.append("if (prefix$id == $i) end = ablaJsonMatchCompactObjectField(source, pos$id, \"$key\", ${i > 0})")
             }
+            if (skips) {
+                this.lines.append("if (end < 0) {\nvar next = prefix$id")
+                for (i in 0 until row.parameters.size - 1) {
+                    if (types[i].head != "nullable" && row.parameterDefaults[i].kind == "missing") continue
+                    this.lines.append("if (end < 0 && next == $i) { next = ${i + 1}; end = ablaJsonMatchCompactObjectField(source, pos$id, \"${row.parameters[i + 1]}\", !$n.first) }")
+                }
+                this.lines.append("if (end >= 0) prefix$id = next\n}")
+                this.lines.append("if (end >= 0) seen$id = seen$id | (1 << prefix$id)")
+            }
             this.lines.append("if (end >= 0) { state.offset = end; $n.first = false; $n.expectingValue = true; prefix$id += 1 } else {")
             for (i in 0 until row.parameters.size) {
-                this.lines.append("if (prefix$id > $i) $n.keys.append(\"${row.parameters[i]}\")")
+                val matched = if (skips) "(seen$id & ${1 << i}) != 0" else "prefix$id > $i"
+                this.lines.append("if ($matched) $n.keys.append(\"${row.parameters[i]}\")")
             }
             this.lines.append("prefix$id = -1\n}\n}\nif (prefix$id < 0) key$id = $n.next()")
         } else this.lines.append("while (!$n.done) {\nval pos$id = state.offset\nval key$id = $n.next()")
