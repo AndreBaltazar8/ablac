@@ -25194,7 +25194,8 @@ fun bootstrapInferMember(
             if (receiver == "bool" && !specific && privateField == "" &&
                 (bootstrapCollectSentences || analyzer.display != null) &&
                 bootstrapWriteMemberError(analyzer, expression)) return "unknown"
-            if (expression.text == "Length" && receiver == "string")
+            if (receiver == "unknown" && bootstrapUntypedListHeadline(analyzer, expression.children[0], 0)) {
+            } else if (expression.text == "Length" && receiver == "string")
                 analyzer.headline("A string's `.size` counts bytes. It has no `Length` field.")
             else if ((expression.text == "Count" || expression.text == "Length") && bootstrapIsArrayType(receiver))
                 analyzer.headline("Use `.size` for the number of elements in an array.")
@@ -25292,6 +25293,27 @@ fun bootstrapInferEnumFromValue(var analyzer: BootstrapAnalyzer, expression: Boo
     bootstrapNormalizeType("${owner.text}?")
 }
 
+/** When `value` is an item of a local made by an empty `[]` that nothing has typed (`rows`, or `rows[0]` at any depth), the next error
+ *  names that local and the type to give it, with `further` more array levels than `value` itself reads. `otherHelp` is a help line the
+ *  caller adds itself, which this one replaces. False for anything else. */
+private fun bootstrapUntypedListHeadline(var analyzer: BootstrapAnalyzer, value: BootstrapExpression, further: int, otherHelp: string = ""): bool {
+    if (!bootstrapCollectSentences && analyzer.display == null) return false
+    var list = value
+    var levels = further
+    while (list.kind == "index" && levels < 8) {
+        list = list.children[0]
+        levels += 1
+    }
+    if (levels == 0 || analyzer.untypedArrayLocal(list) < 0) return false
+    var type = "int"
+    for (level in 0 until levels) type = "array<$type>"
+    val keyword = if (analyzer.localIsMutable(list.text)) "var" else "val"
+    val help = "Give it a type where it is declared, for example `$keyword ${list.text}: $type = []`."
+    if (otherHelp == "") bootstrapPendingTypedHelp = help
+    analyzer.headline("The type of the items in `${list.text}` is unknown, because it starts as an empty `[]`.", otherHelp, help)
+    true
+}
+
 /** How a help line shows the receiver or key of `m[k]`: a name, a literal, or `fallback` for anything longer. */
 @noinline
 fun bootstrapInferIndex(
@@ -25349,6 +25371,7 @@ fun bootstrapInferIndex(
             val subject = if (name != "") "`$name`" else if (nullableArray) "This array" else "This string"
             analyzer.headline("$subject is `${bootstrapShownCodeType(receiver)}` and may be null.",
                 bootstrapPendingTypedHelp, checked ?? "Handle `null` before indexing the array.")
+        } else if (receiver == "unknown" && bootstrapUntypedListHeadline(analyzer, expression.children[0], 1)) {
         } else if (!bootstrapDiagnosticTypeUnavailable(receiver))
             analyzer.headline("You cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`.",
                 "you cannot index `${bootstrapShownCodeType(receiver)}` with `[ ]`. Use an array or a string.", "Use an array or a string.")
@@ -25437,6 +25460,7 @@ fun bootstrapInferIndexAssign(
             val element = bootstrapArrayElementType(receiver)
             if (!bootstrapDiagnosticTypeUnavailable(element) && !bootstrapDiagnosticTypeUnavailable(value))
                 analyzer.headline("This array holds `${bootstrapShownCodeType(element)}` values, but the value assigned here is `${bootstrapShownCodeType(value)}`.")
+        } else if (receiver == "unknown" && bootstrapUntypedListHeadline(analyzer, expression.children[0], 1)) {
         } else if (!bootstrapDiagnosticTypeUnavailable(receiver))
             analyzer.headline("A value of type `${bootstrapShownCodeType(receiver)}` does not support indexed assignment.")
         analyzer.fail("index.assign-value")
@@ -25930,7 +25954,9 @@ fun bootstrapInferMemberCall(
             if (checked != null) analyzer.headline("The field `${bootstrapShownCodeType(receiver)}.${expression.text}` may still be null here.")
             else if (bootstrapIsNullableFunctionType(fieldType)) analyzer.headline(
                 "The field `${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
-            else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) {
+            else if (receiver == "unknown" && bootstrapUntypedListHeadline(analyzer, expression.children[0], 0,
+                bootstrapUnknownMethodHelp(receiver, expression.text))) {
+            } else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) {
                 val repair = bootstrapMissingMethodRepair(analyzer, receiver, expression)
                 val methods = if (repair == "Check its spelling and any extension imports.") bootstrapMethodList(analyzer, receiver, expression.text) else ""
                 analyzer.headline("No method called `${bootstrapShortDiagnosticCode(expression.text)}` is visible on `${bootstrapShownCodeType(receiver)}`.",
@@ -30337,7 +30363,8 @@ fun bootstrapInferFor(
     if (elementType == "unknown" && !failedSource) {
         if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
             bootstrapForSourceHelp(analyzer, expression.children[0], sourceType)
-        if (bootstrapIsLibraryJson(analyzer, sourceType))
+        if (bootstrapUntypedListHeadline(analyzer, expression.children[0], 1)) {
+        } else if (bootstrapIsLibraryJson(analyzer, sourceType))
             analyzer.headline("A `for` loop cannot iterate over `Json`.", bootstrapPendingTypedHelp,
                 "For an array of records, use `jsonArrayReader` on the original text. For an existing `Json` array, loop over indices with `.size()` and `.at`.")
         else if (!bootstrapDiagnosticTypeUnavailable(sourceType) && !bootstrapIsArrayType(sourceType) && !bootstrapIsGeneratorType(sourceType))

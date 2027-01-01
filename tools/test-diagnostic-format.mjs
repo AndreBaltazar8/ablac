@@ -203,6 +203,25 @@ for (const [name, source, headline] of [
     const message = invoke(1, emit, fixture(name, source + '\n'));
     assert.ok(message.startsWith(error + headline), message);
 }
+// A list made by an empty `[]` that nothing has typed: each use names the list and a type that makes that use valid.
+for (const [name, keyword, use, type, code] of [
+    ['index', 'var', 'println("${rows[0][1]}")', 'array<array<int>>', 'index.receiver:unknown'],
+    ['assign', 'var', 'rows[0][1] = 3', 'array<array<int>>', 'index.assign-value'],
+    ['loop', 'val', 'for (row in rows) println("$row")', 'array<int>', 'for.source'],
+    ['field', 'var', 'println("${rows[0].size}")', 'array<int>', 'member:unknown.size'],
+    ['method', 'var', 'rows[0].trim()', 'array<int>', 'method.unknown:unknown.trim']
+]) {
+    const program = (declared) => `import "abla/io"\nfun main {\n    ${keyword} ${declared} = []\n    ${use}\n}\n`;
+    const file = fixture('untyped-' + name, program('rows'));
+    const message = invoke(1, emit, file);
+    assert.ok(message.startsWith(error + 'The type of the items in `rows` is unknown, because it starts as an empty `[]`.\n'), message);
+    assert.deepEqual(payloads(message, 'help: '), [`Give it a type where it is declared, for example \`${keyword} rows: ${type} = []\`.`]);
+    assert.ok(payloads(message, 'detail: ')[0].startsWith(code), message);
+    assert.ok(invoke(1, old, emit, file).startsWith(error + code));
+    if (type !== 'array<int>' || name === 'loop') invoke(0, 'check', fixture('typed-' + name, program('rows: ' + type)));
+}
+// The first value appended gives the list its type.
+invoke(0, 'check', fixture('appended', 'import "abla/io"\nfun main {\n    val rows = []\n    rows.append([1])\n    println("${rows[0][0]}")\n}\n'));
 const interpolation = invoke(1, emit, 'tests/cases/semantic-help/class-print.ab');
 assert.match(interpolation, /This template cannot turn `Point` into text\./);
 assert.match(interpolation, /implements `Text`/);
