@@ -7,6 +7,7 @@ import "abla/text"
 import "abla/fs"
 import "./prng.ab"
 import "./gen.ab"
+import "./gen_rows.ab"
 import "./modes.ab"
 import "./verdict.ab"
 
@@ -54,7 +55,7 @@ fun FuzzGen.taskCheck(index: int): FuzzCheck {
 }
 
 val FUZZ_PANIC_NAMES: array<string> = ["array index", "string index", "string slice", "division", "remainder",
-    "i8 division", "filledArray", "truncate", "panic", "dense index", "dense store"]
+    "i8 division", "filledArray", "truncate", "panic", "dense index", "dense store", "row index"]
 val FUZZ_PANIC_BODIES: array<string> = [
     "val xs = [1, 2, 3]\n    val i = 3 + zero\n    println(\"before\")\n    println(\"\${xs[i]}\")",
     "val s = \"héllo\"\n    println(\"before\")\n    println(\"\${s[10 + zero]}\")",
@@ -79,11 +80,13 @@ fun fuzzPanicProgram(kind: int): string =
 
 /** One panic program, native and Wasm: they agree, and each prints `before` and not `after`, ends with status 101 (the
  * language's panic status) and reports the panic on standard error. "" when it holds. */
-fun fuzzRunPanic(runner: FuzzRunner, seed: int, keep: bool): string {
-    val kind = seed % FUZZ_PANIC_NAMES.size
+fun fuzzRunPanic(runner: FuzzRunner, seed: int, keep: bool, focus: string = ""): string {
+    // The last kind is a random program of its own (fuzzRowsPanic): every seed's with --focus rows_check.
+    val kind = if (focus == "rows_check") FUZZ_PANIC_NAMES.size - 1 else seed % FUZZ_PANIC_NAMES.size
+    val random = if (kind == FUZZ_PANIC_NAMES.size - 1) fuzzRowsPanic(seed) else null
     val directory = "build/fuzz-abla/panic$seed"
     Path("${runner.root}/$directory").createDirectories()
-    Path("${runner.root}/$directory/program.ab").fuzzWrite(fuzzPanicProgram(kind))
+    Path("${runner.root}/$directory/program.ab").fuzzWrite(if (random == null) fuzzPanicProgram(kind) else random.program)
     val results = runner.modesOf(directory, "$directory/program.ab", "", true)
     val absolute: array<string> = []
     val comparable: array<FuzzResult> = []
@@ -91,7 +94,7 @@ fun fuzzRunPanic(runner: FuzzRunner, seed: int, keep: bool): string {
         var status = result.status
         if (result.built) {
             val wasiTrap = result.mode == "wasm32-wasi" && FUZZ_PANIC_NAMES[kind] != "panic"
-            val reported = result.errors.size > 0 && result.errors[0].startsWith("panic")
+            val reported = result.errors.size > 0 && result.errors[0].startsWith(if (random == null) "panic" else random.message)
             // Built-in panics trap on WASI without a guest message. The
             // explicit panic function writes its message and calls proc_exit.
             val stopped = if (wasiTrap) result.status == 134 &&

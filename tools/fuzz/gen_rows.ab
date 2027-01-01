@@ -1,0 +1,139 @@
+// rows_check: the LLVM backend checks a list of rows once before a loop that reads row[k] * rows[k][j] (bootstrapLlvmPlanRow in
+// src/backend/llvm/functions.ab). A check makes lists of rows of uneven lengths and runs a few such loops: the list is a parameter, a local
+// or an element of a longer list; the loop reads one or two lists, also at an index that does not move, and may replace its list by
+// another one. Numbers are eighths, so the sums are exact; the generator adds the same numbers as integers. Every index is in range:
+// tools/test-arrays-dense.sh has the panics.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+/** Rows of eighths: `least` rows or more, each of `width` numbers or more. */
+fun FuzzGen.rwRows(least: int, width: int): array<array<int>> {
+    val rows: array<array<int>> = []
+    for (i in 0 until least + this.r.below(3)) {
+        val row: array<int> = []
+        for (j in 0 until width + this.r.below(4)) row.append(this.r.range(-400, 400))
+        rows.append(row)
+    }
+    rows
+}
+
+fun rwText(rows: array<array<int>>): string {
+    val out: array<string> = []
+    for (row in rows) {
+        val numbers: array<string> = []
+        for (value in row) {
+            val size = if (value < 0) 0 - value else value
+            val digits = ["0", "125", "25", "375", "5", "625", "75", "875"]
+            numbers.append("${if (value < 0) "-" else ""}${size / 8}.${digits[size % 8]}")
+        }
+        out.append("[" + numbers.join(", ") + "]")
+    }
+    "[" + out.join(", ") + "]"
+}
+
+fun FuzzGen.rowsCheck(index: int): FuzzCheck {
+    val lines: array<string> = []
+    val body: array<string> = ["fun c$index(): string {", "    var out = \"\""]
+    var expected = ""
+    for (loop in 0 until this.r.range(1, 3)) {
+        val count = this.r.pickInt([0, 1, 2, 3, 4, 7, 12])
+        val j = this.r.below(3)
+        val left = this.rwRows(1, count)
+        // Read at `at` too, with the counter as the column: every row is long enough for both.
+        val rows = this.rwRows(if (count > 0) count else 1, if (count > 3) count else 3)
+        val other = this.rwRows(if (count > 0) count else 1, 3)
+        val at = this.r.below(rows.size)
+        val source = this.r.below(3)
+        val second = this.r.chance(0.3)
+        val still = this.r.chance(0.3)
+        val replace = source == 1 && this.r.chance(0.4)
+        val name = "rw${index}_$loop"
+        val cube = source == 2
+        lines.append("@noinline fun $name(left: array<array<f64>>, ${if (cube) "cube: array<array<array<f64>>>" else "given: array<array<f64>>"}, other: array<array<f64>>, count: int, j: int, at: int): f64 {")
+        lines.append("    val size = count")
+        lines.append("    val row = left[0]")
+        lines.append("    val fixed = at")
+        if (source == 1) {
+            lines.append("    var rows = ${rwText(rows)}")
+            if (replace) lines.append("    val spare = ${rwText(other)}")
+        } else if (cube) lines.append("    val rows = cube[1]")
+        val list = if (source == 0) "given" else "rows"
+        lines.append("    var sum = 0.0")
+        lines.append("    var k = 0")
+        lines.append("    while (k < size) {")
+        lines.append("        sum = sum + row[k] * $list[k][j]${if (second) " + other[k][j]" else ""}${if (still) " - $list[fixed][j]" else ""}")
+        if (replace) lines.append("        rows = spare")
+        lines.append("        k = k + 1")
+        lines.append("    }")
+        lines.append("    sum")
+        lines.append("}")
+        var total = 0
+        for (k in 0 until count) {
+            val read = if (replace && k > 0) other else rows
+            total += left[0][k] * read[k][j]
+            if (second) total += other[k][j] * 8
+            if (still) total -= (if (replace && k > 0) other[at % other.size] else rows[at])[j] * 8
+        }
+        // After the replacement `fixed` must be in range of the spare list as well.
+        val place = if (replace && at >= other.size) -1 else at
+        if (place < 0 && still) { lines.truncate(0); return this.rowsCheck(index) }
+        val given = if (cube) "[${rwText(other)}, ${rwText(rows)}]" else rwText(rows)
+        body.append("    out += \"\${int($name(${rwText(left)}, $given, ${rwText(other)}, $count, $j, $at) * 64.0)};\"")
+        expected += "$total;"
+    }
+    body.append("    if (out != \"$expected\") return \"FUZZ_ORACLE_FAILURE:\" + out")
+    body.append("    out")
+    body.append("}")
+    for (line in body) lines.append(line)
+    FuzzCheck(lines, "c$index()", "str", index)
+}
+
+/** A program whose guarded loop reads past the end of a list or of a row, at a random element, and the panic it must report. */
+class FuzzRowsPanic(val program: string, val message: string)
+
+/** Kinds: the left row too short, the list too short, one row of the list too short, a list read at an index that does not move, a list
+ * replaced by a shorter one in the loop. The loop ends at the first of them, so the generator walks it in the program's order. */
+fun fuzzRowsPanic(seed: int): FuzzRowsPanic {
+    val gen = fuzzGen(seed, false, "rows_check")
+    val kind = gen.r.below(5)
+    val count = gen.r.range(2, 9)
+    val j = gen.r.below(3)
+    val left: array<array<int>> = [[]]
+    for (k in 0 until (if (kind == 0) gen.r.below(count) else count)) left[0].append(gen.r.range(-40, 40))
+    val rows: array<array<int>> = []
+    for (i in 0 until (if (kind == 1) gen.r.below(count) else count)) rows.append([1, 2, 3, i])
+    if (kind == 2) {
+        val short = gen.r.below(count)
+        rows[short] = []
+        for (i in 0 until gen.r.below(j + 1)) rows[short].append(i)
+    }
+    val at = if (kind == 3) rows.size + gen.r.below(3) else 0
+    val spare: array<array<int>> = []
+    for (i in 0 until gen.r.below(count)) spare.append([4, 5, 6])
+    if (spare.size == 0) spare.append([4, 5, 6])
+    val local = kind == 4 || gen.r.chance(0.4)
+    val list = if (local) "rows" else "given"
+    val read = if (kind == 3) "$list[fixed][j]" else "$list[k][j]"
+    var index = 0
+    var size = 0
+    for (k in 0 until count) {
+        val now = if (kind == 4 && k > 0) spare else rows
+        val place = if (kind == 3) at else k
+        if (k >= left[0].size) { index = k; size = left[0].size; break }
+        if (place >= now.size) { index = place; size = now.size; break }
+        if (j >= now[place].size) { index = j; size = now[place].size; break }
+    }
+    val lines: array<string> = ["import \"abla/io\"", "import \"abla/float/text\"", "",
+        "@noinline fun walk(left: array<array<f64>>, given: array<array<f64>>, count: int, j: int, at: int): f64 {", "    val size = count",
+        "    val row = left[0]", "    val fixed = at"]
+    if (local) lines.append("    var rows = ${rwText(rows)}")
+    if (kind == 4) lines.append("    val spare = ${rwText(spare)}")
+    for (line in ["    var sum = 0.0", "    var k = 0", "    while (k < size) {", "        sum = sum + row[k] * $read"]) lines.append(line)
+    if (kind == 4) lines.append("        rows = spare")
+    for (line in ["        k = k + 1", "    }", "    sum", "}", "", "@export(\"run\")", "fun run(): int {", "    println(\"before\")",
+        "    println(\"\${walk(${rwText(left)}, ${rwText(rows)}, $count, $j, $at)}\")", "    println(\"after\")", "    0", "}", "", "fun main: int = run()", ""]) {
+        lines.append(line)
+    }
+    FuzzRowsPanic(lines.join("\n"), "panic: index $index out of bounds for array of size $size")
+}
