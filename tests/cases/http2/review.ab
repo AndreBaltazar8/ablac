@@ -3,6 +3,7 @@
 import "abla/io"
 import "abla/crypto"
 import "abla/array"
+import "abla/bytes"
 import "abla/integer"
 import "abla/http"
 import "abla/http/h2"
@@ -172,6 +173,28 @@ fun bufferedBodies(): void {
     }
     // The memory bound is what matters: bytes credited over time may exceed it (a stream that is reset frees its share and its window is returned), but what is buffered at once may not (the budget is 8 MiB, and one stream window of overshoot).
     if (peak > 8 * 1048576 + 262144 + 16384) fail("H4: 100 streams of unfinished bodies: $peak bytes buffered at once (budget 8 MiB), $credited credited over the run")
+    return
+}
+
+// DATA frames of padding alone carry nothing: they are limited as empty ones are.
+fun paddingAlone(): void {
+    var s = h2ServerNew()
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    s.feed(frame(1, 4, 1, block([hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/"), hf(":authority", "x")])), 0)
+    s.feed(frame(0, 8, 1, "\u{2}\0\0").repeat(900), 0)
+    if (s.closed) fail("padding alone: 900 frames ended the connection: ${s.error}")
+    s.feed(frame(0, 8, 1, "\0").repeat(200), 0)
+    if (goawayCode(frames(s.takeOutput())) != 11) fail("padding alone: 1100 frames did not end the connection")
+    // A server that does the same to a client.
+    var c = h2ClientNew()
+    c.feed(frame(4, 0, 0, ""), 0)
+    val id = c.request("GET", "https", "x", "/", [], "")
+    c.feed(frame(1, 4, id, byteEncode(136)), 0)
+    c.takeOutput()
+    c.feed(frame(0, 8, id, "\0").repeat(900), 0)
+    if (c.isClosed()) fail("padding alone: 900 frames ended the client's connection")
+    c.feed(frame(0, 8, id, "\0").repeat(200), 0)
+    if (!c.isClosed()) fail("padding alone: 1100 frames did not end the client's connection")
     return
 }
 
@@ -411,6 +434,7 @@ fun main: int {
     madeYouReset()
     crlfValue()
     bufferedBodies()
+    paddingAlone()
     bodyAfter413()
     deviations()
     if (failures == 0) println("http2 review ok")
