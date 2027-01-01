@@ -3348,39 +3348,24 @@ fun bootstrapWasmOptThreadsProblem(): string {
     if (bootstrapWasmOptThreadsVerdict == "ok") "" else bootstrapWasmOptThreadsVerdict
 }
 
-fun bootstrapWasmOptCores(): int {
-    val configured = linuxEnvironment("ABLA_WASM_OPT_CORES")
-    var detected = if (configured.found) configured.value else ""
-    if (detected == "") detected =
-        linuxCommand("getconf").argument("_NPROCESSORS_ONLN").captureText()
-    var cores = 0
-    var index = 0
-    while (index < detected.size && detected[index] >= 48 &&
-           detected[index] <= 57) {
-        cores = cores * 10 + detected[index] - 48
-        index = index + 1
+// The number `name` holds, else the CPUs this process may use; 1 for anything else, and at most `most`.
+private fun bootstrapConfiguredCores(name: string, usual: int, most: int): int {
+    val configured = linuxEnvironment(name).value
+    if (configured == "") {
+        val cores = bootstrapCodegenHostCores()
+        return if (cores > usual) usual else cores
     }
-    if (cores < 1) cores = 1
-    if (!configured.found && cores > 4) cores = 4
-    if (cores > 64) cores = 64
-    cores
+    var cores = 0
+    for (byte in configured) {
+        if (byte < 48 || byte > 57 || cores > most) break
+        cores = cores * 10 + byte - 48
+    }
+    if (cores < 1) 1 else if (cores > most) most else cores
 }
 
-fun bootstrapNativeParallelism(): int {
-    val configured = linuxEnvironment("ABLA_NATIVE_JOBS")
-    var detected = if (configured.found) configured.value else ""
-    if (detected == "") detected = linuxCommand("nproc").captureText()
-    var jobs = 0
-    var index = 0
-    while (index < detected.size && detected[index] >= 48 &&
-           detected[index] <= 57) {
-        jobs = jobs * 10 + detected[index] - 48
-        index = index + 1
-    }
-    if (jobs < 1) jobs = 1
-    if (jobs > 32) jobs = 32
-    jobs
-}
+fun bootstrapWasmOptCores(): int = bootstrapConfiguredCores("ABLA_WASM_OPT_CORES", 4, 64)
+
+fun bootstrapNativeParallelism(): int = bootstrapConfiguredCores("ABLA_NATIVE_JOBS", 32, 32)
 
 // Cached development partitions only need explicit inline expansion and local
 // cleanup. Keeping this preparation light preserves low-latency --fast misses.
@@ -4070,7 +4055,7 @@ fun bootstrapEmitReleaseParts(optimizedPath: string, parts: int, objectPath: str
     var jobs = requestedJobs
     if (compilerParts) {
         // Bound resident LLVM contexts even when ABLA_NATIVE_JOBS asks for
-        // more. nproc honors the process's CPU affinity; macOS uses sysctl.
+        // more.
         val cores = bootstrapCodegenHostCores()
         if (jobs > cores) jobs = cores
         if (jobs > parts) jobs = parts

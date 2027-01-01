@@ -1576,7 +1576,7 @@ separate unit holds the data. Each worker reads the shared bitcode lazily,
 promotes local names consistently, strips other functions, then writes its
 small module for the existing O2 and native-code generation helper. The plan
 needs no clones or whole-module rewrite. The job queue starts at most the
-minimum of 20, available CPUs and `ABLA_NATIVE_JOBS`; `nproc` honors affinity.
+minimum of 20, available CPUs (only those `taskset` leaves it) and `ABLA_NATIVE_JOBS`.
 Changing the worker count changes scheduling, with identical objects.
 
 Matched optimized compiler bitcode after the frontend handoff, LLVM 23.1.3,

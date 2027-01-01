@@ -273,6 +273,7 @@ test-serial: ablac
 	tools/test-path-under.sh $(COMPILER)
 	tools/test-private-directory.sh $(COMPILER)
 	tools/test-package-trees.sh $(COMPILER)
+	tools/test-processor-count.sh $(COMPILER)
 	tools/test-interpolation-unclosed.sh $(COMPILER)
 	tools/test-compile-time-long-data.sh $(COMPILER)
 	tools/test-compile-time-map-index.sh $(COMPILER)

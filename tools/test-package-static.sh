@@ -83,7 +83,6 @@ grep -Fq "release-collector.hit" "$out/hello-hit.log" || fail "cached hello did 
 # without changing the LTO cache member or what the final link sees.
 parts_source=tests/cases/concurrency/thread-plain-capture.ab
 mkdir -p "$out/cores"
-ln -s "$(command -v nproc)" "$out/cores/nproc"
 cpu=$(awk '/^Cpus_allowed_list:/ {split($2, first, /[-,]/); print first[1]}' /proc/self/status)
 parts_build() {
     local name=$1
