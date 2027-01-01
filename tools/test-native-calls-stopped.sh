@@ -21,6 +21,27 @@ limited() {
     if command -v timeout > /dev/null; then timeout 400 "$@"; else ABLA_MAX_SECONDS=400 "$root/tools/run-limited.sh" "$@"; fi
 }
 runs=0
+# The guard of threads that C ends hangs on a weak reference to the C library: one that does not resolve drops it without an error. So
+# each way to link or run a program has to show that it is there (tests/cases/thread-end-guard, without a manifest: `ablac run` compiles
+# it in memory). The static compiler has no C library in memory: there C has no pthread_exit to end a thread with, and the program is refused.
+hosted_runs=0
+guarded() {
+    local way=$1 status=0
+    shift
+    limited "$@" > "$out/guard.txt" 2> "$out/guard.err" || status=$?
+    [[ $status -eq 0 && $(< "$out/guard.txt") == 'thread end guard: registered' ]] ||
+        { cat "$out/guard.err" >&2; echo "native calls stopped (guard, $way): status $status: $(< "$out/guard.txt")" >&2; exit 1; }
+}
+guard=tests/cases/thread-end-guard/main.ab
+for flag in '' --o1 --fast; do
+    "$compiler" build "$guard" -o "$out/guard$flag" --no-cache $flag > "$out/guard.log" 2>&1 ||
+        { cat "$out/guard.log" >&2; echo "native calls stopped: the guard program did not build $flag" >&2; exit 1; }
+    guarded "build $flag" "$out/guard$flag"
+    limited "$compiler" run $flag "$guard" > "$out/guard-run.txt" 2>&1 || true
+    if grep -qF 'Symbols not found: [ pthread_exit ]' "$out/guard-run.txt"; then continue; fi
+    guarded "run $flag" "$compiler" run $flag "$guard"
+    hosted_runs=$((hosted_runs + 1))
+done
 for mode in release fast; do
     flags=(--no-cache)
     [[ $mode == fast ]] && flags+=(--fast)
@@ -48,4 +69,4 @@ for mode in release fast; do
         done
     done
 done
-echo "native calls stopped: $runs runs of ${#cases[@]} cases collect while a thread is in C and keep what it holds"
+echo "native calls stopped: $runs runs of ${#cases[@]} cases collect while a thread is in C and keep what it holds; the guard is there in 3 builds and $hosted_runs runs in memory"

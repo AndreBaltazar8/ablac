@@ -1,0 +1,33 @@
+// Whether the runtime hears of a thread that C ends: the program must be linked with (or, under ablac run, find) the C library's list of
+// functions to run at a thread's end. Where it does not, the ended thread still counts as running: every collection waits for it and is
+// given up (memoryHeapStat 8). ../native-calls-stopped looks at the stack of such a thread; this only asks whether the guard is there.
+import "abla/io"
+import "abla/memory"
+import "abla/process/time"
+import "abla/runtime/memory"
+import "abla/unsafe/memory/raw"
+
+trusted noescape extern:"c" fun pthread_exit(result: i64*): void
+trusted noescape extern:"c" fun _exit(status: i32): void
+
+trusted fun ending(round: int): int {
+    val own = "abcdefgh".repeat(40 + round)
+    pthread_exit(nativePointerFromAddress(0))
+    own.size
+}
+
+trusted fun main: int {
+    val gone: array<Thread<int>> = []
+    for (round in 0 until 4) gone.append(thread { ending(round) })
+    sleepNanoseconds(100000000)
+    val before = memoryHeapStat(14)
+    for (round in 0 until 20) memoryCollect()
+    val ran = memoryHeapStat(14) - before
+    val abandoned = memoryHeapStat(8)
+    val guarded = ran == 20 && abandoned == 0
+    println(if (guarded) "thread end guard: registered" else "thread end guard: missing ($ran of 20 collections ran, $abandoned given up)")
+    _exit(i32(if (guarded) 0 else 1))
+    var total = 0
+    for (worker in move(gone)) total += await worker
+    total
+}
