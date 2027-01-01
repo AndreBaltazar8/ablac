@@ -1,9 +1,9 @@
 # The Abla language
 
 This is the reference for the Abla language: what each construct means, its
-rules, and the diagnostics you get when a rule is broken. Every example on
-this page is a complete program that the documentation tests compile and
-run, with its output.
+rules, and the diagnostics you get when a rule is broken. The documentation
+tests compile the examples and check what they print, except for a few short
+excerpts that aren't complete programs.
 
 Porting a program? See [Coming from C#](coming-from-csharp.md), [Coming from Rust](coming-from-rust.md), [Coming from Kotlin](coming-from-kotlin.md), [Coming from Go](coming-from-go.md), [Coming from Python](coming-from-python.md) or [Coming from JavaScript](coming-from-javascript.md).
 
@@ -2875,8 +2875,9 @@ closures they compare identity: whether both sides are the same object. Two
 separately created objects with equal fields are not `==`. A nullable
 reference compares to `null` by whether it holds a value. To compare
 contents, write a function, such as a field-by-field `equals`. The same rules
-hold at compile time. `<`, `<=`, `>` and `>=` order numbers and strings, and nothing else
-(`comparison.type`).
+hold at compile time. `<`, `<=`, `>` and `>=` order numbers, strings and objects of
+a class that implements [`Comparable`](#generic-ordering) over its own type.
+Anything else is `comparison.type`.
 
 ## Control flow
 
@@ -2914,10 +2915,10 @@ fun main {
 // negative yes
 ```
 
-- Every `when` must be exhaustive. A `bool` subject may list `true` and
-  `false`, and a [sealed interface](#interfaces) subject an `is` arm for
-  each of its classes; any other subject needs a final `else`
-  (`when.non-exhaustive`).
+- A `when` with a value must be exhaustive. A `bool` subject may list `true`
+  and `false`, an [enum](#enums) subject its variants, and a
+  [sealed interface](#interfaces) subject an `is` arm for each of its classes.
+  Any other subject needs a final `else` (`when.non-exhaustive`).
   `else` must be the last arm and appear once (`when.else-last`,
   `when.else-duplicate`). A repeated arm is `when.duplicate`: a repeated literal, or a constant (a named top-level `val`, a negated literal, `1 + 2`) of a value an earlier arm has.
 - The subject is evaluated once. Arms may match integers, booleans, strings
