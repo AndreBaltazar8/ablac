@@ -5,8 +5,10 @@
 // wipes removed the same program fails (tools/test-ct.sh builds that variant too), and a control checks that the
 // scan sees a byte left in the red zone and that ctScrubStack1024 removes it.
 import "abla/crypto/aes"
+import "abla/crypto/mlkem"
 import "abla/crypto/pbe"
 import "abla/crypto/rsa"
+import "abla/crypto/x25519"
 import "abla/ct/scrub"
 import "abla/fs"
 import "abla/io"
@@ -18,6 +20,8 @@ trusted noescape extern:"inline-assembly" fun stackPointer(template: string, con
 trusted noescape extern:"inline-assembly" fun leaveInRedZone(template: string, constraints: string, value: int): void
 
 val region = 16384
+// The lowest address of the last paint.
+var painted = 0
 
 fun verbose(): bool {
     for (at in 0 until processArgumentCount()) if (processArgument(at) == "v") return true
@@ -28,6 +32,7 @@ var checks = 0
 
 @inline trusted fun paint(top: int): void {
     var at = top - region
+    painted = at
     while (at < top) {
         ablaUnsafeStoreU8(nativePointerFromAddress(at), 0)
         at = at + 1
@@ -39,7 +44,8 @@ var checks = 0
 // the calls it makes after the wipe (the wipe function itself, the runtime's entry and exit): public pointers and
 // small counts, which the wipe cannot clear. tools/test-ct.sh reads the entry's own slots for secrets statically.
 @inline trusted fun deepest(top: int): int {
-    var at = top - region
+    // `top` may be a helper's stack pointer, below the one that was painted from: what lies under the painted region was never cleared.
+    var at = if (top - region < painted) painted else top - region
     while (at < top - 192) {
         if (ablaUnsafeLoadU8(nativePointerFromAddress(at)) != 0) return top - at
         at = at + 1
@@ -78,6 +84,18 @@ var entrySp = 0
         2 -> key.decryptOaepSha256(text).bytes.size
         3 -> key.decryptOaepSha1Legacy(text).bytes.size
         else -> key.decryptPkcs1Legacy(text).bytes.size
+    }
+    entrySp = stackPointer("movq %rsp, $0", "=r")
+    return size
+}
+
+// The two key exchanges of a TLS handshake: X25519, and ML-KEM-768 on both sides. (x25519PublicKey is x25519 one call down: what it leaves is that call's frame.)
+@noinline trusted fun exchangeEntries(which: int, scalar: string, peer: string, decapsulation: string, encapsulation: string, ciphertext: string): int {
+    val size = when (which) {
+        0 -> x25519(scalar, peer).bytes.size
+        1 -> mlkem768EncapsulateWithMessage(encapsulation, scalar).ciphertext.size
+        2 -> mlkem768Decapsulate(decapsulation, ciphertext).bytes.size
+        else -> mlkem768KeyGenFromSeeds(scalar, peer).bytes.size
     }
     entrySp = stackPointer("movq %rsp, $0", "=r")
     return size
@@ -170,6 +188,22 @@ resource class LeakyOwner(val id: int) {
     }
 }
 
+@inline trusted fun checkExchange(top: int): void {
+    val scalar = "SCALAR-MARKER-0123456789-ABCDEFG"
+    val peer = x25519PublicKey("PEER-MARKER-0123456789-ABCDEFGHI").bytes
+    val decapsulation = mlkem768KeyGenFromSeeds(scalar, peer).bytes
+    val encapsulation = mlkem768EncapsulationKey(decapsulation)
+    val ciphertext = mlkem768EncapsulateWithMessage(encapsulation, peer).ciphertext
+    for (which in 0 until 4) record(exchangeEntries(which, scalar, peer, decapsulation, encapsulation, ciphertext) > 0)
+    for (which in 0 until 4) {
+        paint(top)
+        exchangeEntries(which, scalar, peer, decapsulation, encapsulation, ciphertext)
+        val depth = deepest(entrySp)
+        if (verbose()) println("${if (which == 0) "x25519" else "mlkem"} $which: $depth")
+        record(depth == 0)
+    }
+}
+
 // Whether the painted region holds `pattern` (a password's octets, or the bytes of a marker).
 @inline trusted fun regionContains(top: int, pattern: string): bool {
     var at = top - region
@@ -256,6 +290,7 @@ trusted fun main: int {
     leakyTemporaryEntry()
     record(regionContains(top, "LEAKYDRP"))
 
+    checkExchange(top)
     checkAes(top, "SECRETKEY0123456", "PLAINTEXT-MARKER")
     checkAes(top, "SECRETKEY0123456SECRETKE", "PLAINTEXT-MARKER")
     checkAes(top, "SECRETKEY0123456SECRETKEY0123456", "PLAINTEXT-MARKER")

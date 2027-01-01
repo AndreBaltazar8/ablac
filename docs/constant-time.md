@@ -76,7 +76,8 @@ nothing is left below them (AArch64 and Xtensa are read, not run). Registers, th
 **The wipes are sized for release.** A `--fast` build doesn't optimise, so its work goes deeper than the wipe after
 it, and the entry keeps its secret arguments in its own frame, where a wipe below the stack pointer can't reach them.
 Measured with the run scan built `--fast` (2026-11-10): AES leaves bytes 4,576 below the entry (its wipe is 2,048), RSA
-17,168 and PBE 25,488 (theirs are 4,096); release leaves none. Secret code ships in a release build, as the timing read
+17,168 and PBE 25,488 (theirs are 4,096); release leaves none. X25519 (its wipe is 2,048) and ML-KEM-768 (4,096), read the
+same way on 2027-01-01: 5,896 and 14,176 in `--fast`; in release their work is 1,040 and 1,168 bytes deep, and nothing is left. Secret code ships in a release build, as the timing read
 above already asks.
 
 On Xtensa the windowed ABI decides where a frame's registers go when the register file overflows (a deep call
@@ -158,8 +159,8 @@ they don't stop you declassifying.
   `abla/ct/scrub`, which the AES and RSA private entry points call to wipe the stack their work used). A boxed secret (in an array or a field) is copied in plain
   moves, which is fine for timing, and is one more copy.
   The crypto entry points wipe the copies they make of a key in the managed heap: the end of a hashed message (the last block of sha384OfSecret and sha512OfSecret, and the pending bytes of a stream made for a secret: sha256Stream(true), used by HMAC; plain `sha256`, `sha384` and `sha512` of a key are not wiped, a caller hashing a secret uses the `OfSecret` ones), an HMAC's pads and
-  inputs, RFC 6979's HMAC inputs, V, K and nonce, Ed25519's expanded hash, scalar and nonce. `tests/cases/crypto-pure/heap-residue.ab` scans the process after 18 operations (AES-GCM,
-  ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256 and P-384, ECDH, HMAC-SHA-256/384/512, HKDF, SHA-2) for 16-byte windows of the key, wiped caller's copy aside, and finds none; a control
+  inputs, RFC 6979's HMAC inputs, V, K and nonce, Ed25519's expanded hash, scalar and nonce. `tests/cases/crypto-pure/heap-residue.ab` scans the process after 19 operations (AES-GCM,
+  ChaCha20-Poly1305, X25519, Ed25519, ECDSA P-256 and P-384, ECDH, HMAC-SHA-256/384/512, HKDF, SHA-2) for 16-byte windows of the key, wiped caller's copy aside, and finds none (and for X25519, of the ladder's own state); a control
   with nothing wiped is found. What is not covered: the caller's own string (it owns it and wipes it with `cryptoWipeString` when it made it for the purpose), the hash states and message
   schedules held in managed arrays, and a key that is a slice or a rope of something else.
 - **Code outside the types.** A `string` or `u32` holding a secret has none of this. `.declassify()` ends it

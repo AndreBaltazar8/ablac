@@ -742,7 +742,7 @@ frame_view_read() {
 # wipes of one size do nothing, once for each of 2048, 4096 and 8192 (ctScrubStack1024, the program's own control, still
 # wipes): an entry's row is read from the run without its own wipe, where the deepest byte it leaves is how deep its
 # work went past what the wipes it calls itself clear (a PKCS#12 entry's RSA import wipes 8192 below its own frame),
-# measured below the helper's stack pointer, so the margin is a lower bound. Margin = the entry's wipe (AES 2048, RSA and
+# measured below the helper's stack pointer, so the margin is a lower bound. Margin = the entry's wipe (AES and X25519 2048, ML-KEM 4096, RSA and
 # key generation 8192, the PBE entries 4096 and cryptoPassword 2048) minus that depth. Every row is in
 # $out/residue-margin.txt; fewer than CT_MARGIN_FLOOR bytes (default 256) fails, so a worker that grows towards its wipe
 # is found before it leaves a byte. (The RSA DER import was 40 bytes from its 4096 wipe when a guard in
@@ -773,6 +773,8 @@ real_entries_margin() {
         }
         /^aes [0-9]+ [0-9]+ [0-9]+: [0-9]+$/ { row($1 " " $2 " " $3 " " $4, 2048, $5); next }
         /^rsa .* [0-9]+: [0-9]+$/ { row($0, 8192, $NF); next }
+        /^x25519 [0-9]+: [0-9]+$/ { row($0, 2048, $NF); next }
+        /^mlkem [0-9]+: [0-9]+$/ { row($0, 4096, $NF); next }
         /^generate: [0-9]+$/ { row("generate", 8192, $2); next }
         /^pbe password [0-9]+: [0-9]+$/ { row($0, 2048, $NF); next }
         /^pbe [^t].* [0-9]+: [0-9]+$/ { row($0, 4096, $NF); next }
