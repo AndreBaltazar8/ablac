@@ -57,7 +57,7 @@ const cases = [
   ['map.set.value', map + 'm.set("a", true) }', 'This map holds @int@ values, but the value passed to @set@ is @bool@.'],
   ['index.assign-index', 'fun main { val x = [1]\nx[true] = 2 }', 'An array index must be @int@, but this index is @bool@.'],
   ['map.set.key', map + 'm.set(1, 1) }', 'This map has @string@ keys, but @set@ received an @int@.'],
-  ['map.key-type', 'fun main { val m = Map()\nm.set(true, 1) }', 'A map key must be @string@ or @int@, but this key is @bool@.'],
+  ['map.key-type', 'fun main { val m = Map()\nm.set(true, 1) }', 'A map key must be @string@, @int@ or an enum, but this key is @bool@.'],
   ['unary.numeric', 'fun main { val x = -true }', 'Unary @-@ needs a number, but this value is @bool@.'],
   ['index.assign-index', map + 'm["key"] = 1 }', update],
 ]
