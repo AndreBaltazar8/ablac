@@ -97,6 +97,26 @@ while [[ $index -lt ${#fixtures[@]} ]]; do
 done
 
 
+# Delegated properties whose types depend on each other (tests/cases/delegated-cycles): each program's first line says what it
+# prints, or the diagnostic it is refused with. None may compile with a type that is not its value's.
+for source in "$project_root"/tests/cases/delegated-cycles/*.ab; do
+    name=$(basename "$source" .ab)
+    expectation=$(sed -n '1s|^// ||p' "$source")
+    output="$output_directory/cycle-$name"
+    rm -f "$output"
+    if "$compiler" build "$source" -o "$output" --no-cache > "$output.log" 2>&1; then
+        answer=$("$project_root/tools/run-limited.sh" "$output")
+        if [[ $expectation != "ok: $answer" ]]; then
+            printf 'delegated cycles, %s: printed %s, expected %s\n' "$name" "$answer" "$expectation" >&2
+            exit 1
+        fi
+    elif [[ $expectation != error:* ]] || ! grep -qF -- "${expectation#error: }" "$output.log"; then
+        printf 'delegated cycles, %s: expected %s, got:\n' "$name" "$expectation" >&2
+        cat "$output.log" >&2
+        exit 1
+    fi
+done
+
 # A delegated local reads through getValue and writes through setValue in every form (tests/cases/modules/
 # delegated-local-reads.ab: `.size`, an index, a field, a method, an argument, a template, a loop, a lambda...):
 # natively, under `#` in both compile-time tiers, and in a WebAssembly module (tests/cases/delegated-locals). Each
