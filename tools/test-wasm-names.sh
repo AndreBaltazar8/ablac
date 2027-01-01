@@ -22,21 +22,24 @@ printf '%s\n' "$@" >> "$WASM_NAMES_OPT_ARGUMENTS"
 exec "$WASM_NAMES_REAL_OPT" "$@"
 WRAPPER
 chmod +x "$out/tools/wasm-opt"
-export WASM_NAMES_REAL_CLANG
-WASM_NAMES_REAL_CLANG=$(command -v clang)
-export WASM_NAMES_CLANG_ARGUMENTS="$root/$out/clang.arguments"
-cat > "$out/tools/clang" <<'WRAPPER'
+# The pre-link step runs opt: an external one here, also for a compiler that carries its own, so that its arguments are seen.
+export WASM_NAMES_REAL_LLVM_OPT
+WASM_NAMES_REAL_LLVM_OPT=$(command -v opt)
+export WASM_NAMES_LLVM_OPT_ARGUMENTS="$root/$out/opt.arguments"
+cat > "$out/tools/opt" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
 for argument; do
-    if [[ $argument == --target=wasm32-* ]]; then
-        printf '%s\n' "$@" >> "$WASM_NAMES_CLANG_ARGUMENTS"
+    if [[ $argument == -passes=lto-pre-link* ]]; then
+        printf '%s\n' "$@" >> "$WASM_NAMES_LLVM_OPT_ARGUMENTS"
         break
     fi
 done
-exec "$WASM_NAMES_REAL_CLANG" "$@"
+exec "$WASM_NAMES_REAL_LLVM_OPT" "$@"
 WRAPPER
-chmod +x "$out/tools/clang"
+chmod +x "$out/tools/opt"
+ln -s "$(command -v llc)" "$out/tools/llc"
+export ABLA_LLVM_TOOLS="$root/$out/tools" ABLA_CODEGEN_INPROCESS=0
 export PATH="$root/$out/tools:$PATH"
 build() { # <mode> <output> [flags...]
     local mode=$1 output=$2
@@ -53,10 +56,10 @@ build plain "$out/plain.wasm"
 grep -Fxq -- '-O3' "$WASM_NAMES_OPT_ARGUMENTS"
 grep -Fxq -- '--skip-pass=inlining-optimizing' "$WASM_NAMES_OPT_ARGUMENTS" ||
     { echo 'wasm names: release Binaryen ran the optimizing inliner' >&2; exit 1; }
-grep -Fxq -- '-flto' "$WASM_NAMES_CLANG_ARGUMENTS"
-if ! grep -Fxq -- '-O1' "$WASM_NAMES_CLANG_ARGUMENTS" ||
-    grep -Eq -- '^(-O2|-O3|-msimd128)$' "$WASM_NAMES_CLANG_ARGUMENTS"; then
-    echo 'wasm names: expected the default Clang O1 pipeline without SIMD128' >&2
+if ! grep -Fxq -- '-passes=lto-pre-link<O1>' "$WASM_NAMES_LLVM_OPT_ARGUMENTS" ||
+    ! grep -Fxq -- '-disable-loop-unrolling' "$WASM_NAMES_LLVM_OPT_ARGUMENTS" ||
+    grep -Eq -- '<O[23]>|simd128' "$WASM_NAMES_LLVM_OPT_ARGUMENTS"; then
+    echo 'wasm names: expected the default O1 pre-link pipeline without SIMD128' >&2
     exit 1
 fi
 build names "$out/names.wasm" --wasm-names
@@ -68,15 +71,15 @@ cmp -s "$out/names-first.wasm" "$out/names.wasm" || { echo "wasm names: two buil
 rm -f "$out/names.wasm"
 ABLA_WASM_NAMES=1 build environment "$out/names.wasm"
 cmp -s "$out/names-first.wasm" "$out/names.wasm" || { echo "wasm names: ABLA_WASM_NAMES=1 differs from --wasm-names" >&2; exit 1; }
-: > "$WASM_NAMES_CLANG_ARGUMENTS"
+: > "$WASM_NAMES_LLVM_OPT_ARGUMENTS"
 build simd "$out/simd.wasm" --wasm-simd128
-grep -Fxq -- '-msimd128' "$WASM_NAMES_CLANG_ARGUMENTS" ||
+grep -Fxq -- '-mattr=+simd128' "$WASM_NAMES_LLVM_OPT_ARGUMENTS" ||
     { echo 'wasm names: --wasm-simd128 did not reach the Wasm release build' >&2; exit 1; }
 for level in 1 2 3; do
-    : > "$WASM_NAMES_CLANG_ARGUMENTS"
+    : > "$WASM_NAMES_LLVM_OPT_ARGUMENTS"
     build "level-$level" "$out/level-$level.wasm" --wasm-opt-level "$level"
-    grep -Fxq -- "-O$level" "$WASM_NAMES_CLANG_ARGUMENTS" ||
-        { echo "wasm names: --wasm-opt-level $level did not reach Clang" >&2; exit 1; }
+    grep -Fxq -- "-passes=lto-pre-link<O$level>" "$WASM_NAMES_LLVM_OPT_ARGUMENTS" ||
+        { echo "wasm names: --wasm-opt-level $level did not reach opt" >&2; exit 1; }
 done
 if "$compiler" build --wasm-opt-level 4 > "$out/bad-level.log" 2>&1; then
     echo 'wasm names: accepted an invalid --wasm-opt-level' >&2

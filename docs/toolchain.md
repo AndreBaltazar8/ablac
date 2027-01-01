@@ -420,9 +420,12 @@ cache size limit and respect both `--no-cache` and `ABLA_CODEGEN_CACHE=0`.
 The compiler builds normally if it cannot identify the backend or hash the
 input.
 
-A release WebAssembly module uses Clang `-O1` before LTO, then
-Binaryen's `wasm-opt -O3`. Use `--wasm-opt-level 1`, `2`, or `3` to select
-Clang's prelink level and `--wasm-simd128` to enable automatic SIMD128 code
+A release WebAssembly module goes through LLVM's pre-link pipeline at O1
+before LTO, then Binaryen's `wasm-opt -O3`. It needs no clang. Without
+`wasm-opt` on `PATH` the build prints a note and leaves that step out: the
+module works the same and is 15 to 25% larger. (A threaded module still
+needs it.) Use `--wasm-opt-level 1`, `2`, or `3` to select
+the prelink level and `--wasm-simd128` to enable automatic SIMD128 code
 generation. These options apply to release Wasm modules, including those
 emitted by a build program. LTO and Binaryen still use O3. Binaryen uses up
 to four workers by default.

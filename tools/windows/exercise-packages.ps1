@@ -66,30 +66,31 @@ function Check-Packages([string]$ablac, [string]$git, [string]$directory) {
     }
 }
 
-# A release WebAssembly program needs the user's own clang and wasm-opt (the compiler sets their variables itself: Windows has no `env`).
-# A clang older than the compiler's LLVM cannot read its bitcode, so that is said and not run.
-function Check-Wasm([string]$ablac, [string]$clang, [string]$wasmOpt, [int]$llvm, [string]$directory) {
-    $missing = @(if (-not $clang) { 'clang' }; if (-not $wasmOpt) { 'wasm-opt' })
-    if ($missing.Count -gt 0) {
-        Write-Host "windows toolchain: the release wasm32-wasi build is NOT checked: no $($missing -join ' and ') on this machine"
-        return
-    }
-    $version = Run $clang @('--version') 'clang --version'
-    $major = if ($version -match 'version (\d+)') { [int]$Matches[1] } else { 0 }
-    if ($major -lt $llvm) {
-        Write-Host "windows toolchain: the release wasm32-wasi build is NOT checked: clang is version $major, and the compiler writes LLVM $llvm bitcode"
-        return
-    }
+# A release WebAssembly program needs nothing beside the compiler; the user's own wasm-opt makes it smaller (the compiler sets its
+# variable itself: Windows has no `env`).
+function Check-Wasm([string]$ablac, [string]$wasmOpt, [string]$directory) {
     $saved = $env:PATH
     try {
-        $env:PATH = ((Split-Path -Parent $clang), (Split-Path -Parent $wasmOpt), $env:PATH) -join [IO.Path]::PathSeparator
         New-Item -ItemType Directory -Path $directory | Out-Null
         $source = Join-Path $directory 'hello.ab'
-        $module = Join-Path $directory 'hello.wasm'
         [IO.File]::WriteAllText($source, "import `"abla/io`"`nfun main { println(`"hello`") }`n")
-        Run $ablac @('build', $source, '--target', 'wasm32-wasi', '-o', $module, '--no-cache') 'release wasm32-wasi build' | Out-Null
-        $bytes = [IO.File]::ReadAllBytes($module)
-        if ($bytes.Length -lt 8 -or $bytes[0] -ne 0 -or $bytes[1] -ne 0x61 -or $bytes[2] -ne 0x73 -or $bytes[3] -ne 0x6d) { Fail 'hello.wasm is not a WebAssembly module' }
-        Write-Host "windows toolchain: a release wasm32-wasi program builds with clang $major and wasm-opt"
+        $plain = Build-Wasm $ablac $source (Join-Path $directory 'plain.wasm') $true
+        if (-not $wasmOpt) {
+            Write-Host 'windows toolchain: a release wasm32-wasi program builds without clang and wasm-opt; with wasm-opt is NOT checked: none on this machine'
+            return
+        }
+        $env:PATH = ((Split-Path -Parent $wasmOpt), $env:PATH) -join [IO.Path]::PathSeparator
+        $small = Build-Wasm $ablac $source (Join-Path $directory 'small.wasm') $false
+        if ($small -ge $plain) { Fail "wasm-opt left hello.wasm at $small bytes ($plain without it)" }
+        Write-Host "windows toolchain: a release wasm32-wasi program builds without clang, $plain bytes without wasm-opt and $small with it"
     } finally { $env:PATH = $saved }
+}
+
+# Builds a release module, checks whether the compiler says that wasm-opt is missing, and returns the module's size.
+function Build-Wasm([string]$ablac, [string]$source, [string]$module, [bool]$noted) {
+    $output = Run $ablac @('build', $source, '--target', 'wasm32-wasi', '-o', $module, '--no-cache') "release wasm32-wasi build $(Split-Path -Leaf $module)"
+    if ($output.Contains('`wasm-opt` was not found') -ne $noted) { Fail "the release wasm32-wasi build printed: $output" }
+    $bytes = [IO.File]::ReadAllBytes($module)
+    if ($bytes.Length -lt 8 -or $bytes[0] -ne 0 -or $bytes[1] -ne 0x61 -or $bytes[2] -ne 0x73 -or $bytes[3] -ne 0x6d) { Fail "$module is not a WebAssembly module" }
+    $bytes.Length
 }

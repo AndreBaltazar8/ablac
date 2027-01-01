@@ -38,12 +38,28 @@ env PATH="$output_directory/empty-path" ABLA_LINK_INPROCESS=0 ABLA_LINK_DIRECT=0
 
 fail() { echo "missing tool: $1" >&2; cat "$output_directory/log" >&2; exit 1; }
 
-# A release WebAssembly build that stops for a missing tool says what builds without it.
+# A release WebAssembly build needs opt and wasm-ld, which the static compiler carries, but neither clang nor wasm-opt: without
+# wasm-opt it says so and builds.
+mkdir "$output_directory/wasm-path"
+for tool in opt llc wasm-ld llvm-extract; do
+    if command -v "$tool" > /dev/null; then ln -s "$(command -v "$tool")" "$output_directory/wasm-path/$tool"; fi
+done
+env PATH="$output_directory/wasm-path" "$compiler" build "$output_directory/hello.ab" --target wasm32-wasi -o "$output_directory/hello.wasm" --no-cache \
+    >"$output_directory/log" 2>&1 || fail "a WebAssembly build needs more than opt and wasm-ld"
+[[ -s $output_directory/hello.wasm && $(grep -c 'note: `wasm-opt` was not found, so .*hello.wasm is 15 to 25% larger' "$output_directory/log") == 1 ]] ||
+    fail "no one line about the missing wasm-opt"
+if command -v node > /dev/null; then
+    [[ $(node --no-warnings --input-type=module -e '
+        import { WASI } from "node:wasi"; import { readFileSync } from "node:fs"
+        const wasi = new WASI({ version: "preview1", returnOnExit: true })
+        const { instance } = await WebAssembly.instantiate(readFileSync(process.argv[1]), wasi.getImportObject())
+        process.exitCode = wasi.start(instance)' "$output_directory/hello.wasm") == hi ]] || fail "the module built without wasm-opt does not run"
+fi
+# A threaded module needs wasm-opt for its stack check.
 status=0
-env PATH="$output_directory/empty-path" "$compiler" build "$output_directory/hello.ab" --target wasm32-wasi -o "$output_directory/hello.wasm" --no-cache \
+env PATH="$output_directory/wasm-path" "$compiler" build "$output_directory/hello.ab" --target wasm32-wasi-threads -o "$output_directory/threads.wasm" --no-cache \
     >"$output_directory/log" 2>&1 || status=$?
-[[ $status == 1 ]] && grep -qF 'help: `--fast` builds this target without clang and wasm-opt' "$output_directory/log" ||
-    fail "no way out for a WebAssembly build without its tools"
+[[ $status == 1 ]] && grep -qF 'error[E_BUILD_WASM_OPT_VERSION]' "$output_directory/log" || fail "a threaded module built without wasm-opt"
 
 # Each package command that needs Git says that Git is missing, not that the repository is wrong.
 mkdir -p "$output_directory/project"
@@ -57,7 +73,7 @@ for arguments in "update --project $output_directory/project" "info owner/dep" "
     [[ $status == 1 ]] && grep -qF 'Git was not found. Install it from https://git-scm.com/downloads' "$output_directory/log" ||
         fail "package $arguments does not say that git is missing"
 done
-echo "missing tool: a missing git and the tools of a WebAssembly build are named with what to do"
+echo "missing tool: a missing git is named with what to do, and WebAssembly builds without clang and wasm-opt"
 
 # linuxExecutablePath passes explicit paths through, even for a missing program.
 # Force the external route even for a compiler carrying its own opt and llc.
@@ -130,12 +146,11 @@ for code in 126 127; do
     grep -qx "$code" "$output_directory/log" || fail "tool exit $code mistaken for a lookup failure"
 done
 
-# A release WebAssembly module goes through clang and wasm-opt, each with a variable of its own. With no `env` on PATH both must start
-# and get it. Stand-ins note what they were given, then run the real tool.
-real_clang=$(command -v clang || true)
+# wasm-opt, which optimizes a release WebAssembly module, gets a variable of its own. With no `env` on PATH it must start and get it, and
+# clang is not run. A stand-in notes what it was given, then runs the real tool.
 real_opt=$(command -v wasm-opt || true)
-if [[ -z $real_clang || -z $real_opt ]]; then
-    echo "missing tool: the tools' variables are not checked (clang or wasm-opt is not installed)"
+if [[ -z $real_opt ]]; then
+    echo "missing tool: the variable of wasm-opt is not checked (it is not installed)"
     exit 0
 fi
 shell=$(command -v bash)
@@ -145,17 +160,14 @@ for tool in opt llc ld.lld wasm-ld llvm-extract llvm-ar cp; do
     found=$(command -v "$tool" || true)
     [[ -z $found ]] || ln -s "$found" "$stand_ins/$tool"
 done
-stand_in() {
-    printf '#!%s\nprintf "%%s\\n" "%s=[${%s-unset}]" >> "%s"\nexport PATH="%s"\nexec "%s" "$@"\n' \
-        "$shell" "$2" "$2" "$output_directory/given" "$PATH" "$3" > "$stand_ins/$1"
-    chmod +x "$stand_ins/$1"
-}
-stand_in clang NIX_HARDENING_ENABLE "$real_clang"
-stand_in wasm-opt BINARYEN_CORES "$real_opt"
-env PATH="$stand_ins" NIX_HARDENING_ENABLE=fortify BINARYEN_CORES=77 "$compiler" build "$output_directory/hello.ab" \
+printf '#!%s\nprintf "%%s\\n" "BINARYEN_CORES=[${BINARYEN_CORES-unset}]" >> "%s"\nexport PATH="%s"\nexec "%s" "$@"\n' \
+    "$shell" "$output_directory/given" "$PATH" "$real_opt" > "$stand_ins/wasm-opt"
+printf '#!%s\necho "clang ran" >> "%s"\nexit 1\n' "$shell" "$output_directory/given" > "$stand_ins/clang"
+chmod +x "$stand_ins/wasm-opt" "$stand_ins/clang"
+env PATH="$stand_ins" BINARYEN_CORES=77 "$compiler" build "$output_directory/hello.ab" \
     --target wasm32-wasi -o "$output_directory/hello.wasm" --no-cache > "$output_directory/log" 2>&1 ||
     fail "a release WebAssembly build without \`env\` on PATH failed"
-grep -qxF 'NIX_HARDENING_ENABLE=[]' "$output_directory/given" || fail "clang got $(grep NIX "$output_directory/given")"
+if grep -qF 'clang ran' "$output_directory/given"; then fail "a release WebAssembly build ran clang"; fi
 grep -qxE 'BINARYEN_CORES=\[[1-9][0-9]?\]' "$output_directory/given" && ! grep -qF '[77]' "$output_directory/given" ||
     fail "wasm-opt got $(grep BINARYEN "$output_directory/given")"
-echo "missing tool: clang and wasm-opt get their variables with no \`env\` on PATH"
+echo "missing tool: wasm-opt gets its variable with no \`env\` on PATH, and clang is not run"

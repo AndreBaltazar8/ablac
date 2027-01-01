@@ -12,7 +12,7 @@
 #   - `--backtrace` builds (the packaged llvm-objcopy.exe is found beside ablac.exe, with no PATH to find it by);
 #   - the toolchain moved to another directory still works (it finds its sysroot beside its own image).
 # Then with the machine's own tools, which a user installs beside it (exercise-packages.ps1): packages through git from a repository made
-# here, and a release WebAssembly build where there are a clang and a wasm-opt it can use (the output says when there are not).
+# here, and a release WebAssembly build, also with wasm-opt where there is one (the output says when there is not).
 # Any failure stops with a message naming the step.
 param(
     [Parameter(Mandatory)][string]$Archive,
@@ -36,7 +36,6 @@ function Run([string]$exe, [string[]]$arguments, [string]$step) {
 # Found before the PATH is cut down to System32 below.
 function Find-Tool([string]$name) { (Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
 $machineGit = Find-Tool 'git'
-$machineClang = Find-Tool 'clang'
 $machineWasmOpt = Find-Tool 'wasm-opt'
 
 $temp = Join-Path $env:RUNNER_TEMP ('toolchain-' + [Guid]::NewGuid().ToString('N'))
@@ -262,4 +261,4 @@ Write-Host "windows toolchain: ablac $Version builds with the default cache and 
 if (-not $machineGit) { Fail 'git is not installed on this machine, so packages are not checked' }
 $ablac = Join-Path $second 'bin\ablac.exe'
 Check-Packages $ablac $machineGit (Join-Path $temp 'packages')
-Check-Wasm $ablac $machineClang $machineWasmOpt 23 (Join-Path $temp 'wasm')
+Check-Wasm $ablac $machineWasmOpt (Join-Path $temp 'wasm')

@@ -4429,6 +4429,20 @@ fun bootstrapPrepareLtoLlvm(
     status
 }
 
+// The LTO object of a release Wasm module: LLVM's pre-link pipeline over the prepared module, the work `clang -c -flto` does and with
+// its settings (it unrolls no loop at O1). wasm-ld then optimizes across the whole module at O3.
+private fun bootstrapWasmPreLink(preparedPath: string, objectPath: string, simd128: bool): int {
+    val optimize = bootstrapLlvmToolCommand("opt")
+    optimize.argument("-passes=lto-pre-link<O$bootstrapWasmOptLevel>")
+    if (bootstrapWasmOptLevel == "1") optimize.argument("-disable-loop-unrolling")
+    // (opt writes these features on each function, where they replace the ones the link names: so all of them.)
+    if (simd128) optimize.argument("-mattr=${if (bootstrapLlvmWasmThreads) "$BOOTSTRAP_WASM_THREAD_FEATURES,+simd128" else "+simd128"}")
+    optimize.argument(preparedPath)
+    optimize.argument("-o")
+    optimize.argument(objectPath)
+    bootstrapRunTool(optimize)
+}
+
 // A user function's wrapper becomes internal once whole-module optimization has seen it: every
 // `abla_fn_` function the backend defined hidden, with external linkage, the C calling
 // convention and a void result and no result attributes, except its direct body
@@ -6745,7 +6759,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     if (ltoEligible && cacheEnabled && compileInputsCacheable) {
         ltoCache = bootstrapToolObjectCachePath(
             "$cacheStem.lto-v2",
-            "${target.llvmTriple}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("opt"))}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("llc"))}\n${bootstrapToolIdentity(if (macTarget) macClang else "clang")}\n$macSdkRoot"
+            "${target.llvmTriple}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("opt"))}\n${bootstrapToolIdentity(bootstrapHostLlvmTool("llc"))}\n${if (wasmLtoEligible) "lto-pre-link" else bootstrapToolIdentity(if (macTarget) macClang else "clang")}\n$macSdkRoot"
         )
     }
     // A split module's object needs the collector at the final link. A
@@ -7519,29 +7533,22 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         bootstrapCollectAndRelease()
     }
     if (status == 0 && ltoEligible && !linkLlvm && !wholeProgram && !ltoReused) {
-        val compileLtoProgram = linuxCommand(if (macTarget) macClang else "clang")
-        if (!macTarget) compileLtoProgram.environment("NIX_HARDENING_ENABLE", "")
-        // The Wasm module already went through LLVM preparation, and wasm-ld
-        // will optimize across the whole module at O3.
-        compileLtoProgram.argument(if (wasmLtoEligible) "-O$bootstrapWasmOptLevel" else "-O2")
-        compileLtoProgram.argument("-flto")
-        compileLtoProgram.argument("-Wno-unused-command-line-argument")
-        if (wasmLtoEligible) {
-            compileLtoProgram.argument("--target=${target.llvmTriple}")
-            compileLtoProgram.argument("-ffreestanding")
-            compileLtoProgram.argument("-fno-stack-protector")
-            if (wasmSimd128) compileLtoProgram.argument("-msimd128")
-        }
-        if (macTarget) {
+        if (wasmLtoEligible) status = bootstrapWasmPreLink(ltoPreparedPath, ltoObjectPath, wasmSimd128)
+        else {
+            // Only a macOS program is left: ELF took the whole-program path above, and COFF has no LTO object.
+            val compileLtoProgram = linuxCommand(macClang)
+            compileLtoProgram.argument("-O2")
+            compileLtoProgram.argument("-flto")
+            compileLtoProgram.argument("-Wno-unused-command-line-argument")
             compileLtoProgram.argument("--target=${target.llvmTriple}")
             compileLtoProgram.argument("-isysroot")
             compileLtoProgram.argument(macSdkRoot)
+            compileLtoProgram.argument("-c")
+            compileLtoProgram.argument(ltoPreparedPath)
+            compileLtoProgram.argument("-o")
+            compileLtoProgram.argument(ltoObjectPath)
+            status = bootstrapRunTool(compileLtoProgram)
         }
-        compileLtoProgram.argument("-c")
-        compileLtoProgram.argument(ltoPreparedPath)
-        compileLtoProgram.argument("-o")
-        compileLtoProgram.argument(ltoObjectPath)
-        status = bootstrapRunTool(compileLtoProgram)
         if (status == 0 && ltoCache != "" && Path(cacheDirectory).createDirectories()) {
             bootstrapCachePublish(ltoCache, ltoObjectPath)
         }
@@ -8311,7 +8318,11 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     // call graph. Threaded modules also need the stack guard in fast and
     // debug builds. Those builds run the guard without the optimizing passes.
     val optimizeWasmRelease = releaseProfile && !bootstrapLlvmDebugInfo
-    if (status == 0 && target.objectFormat == "wasm" &&
+    val withoutWasmOpt = status == 0 && target.objectFormat == "wasm" && artifact == "module" && optimizeWasmRelease &&
+        !wasmThreads && bootstrapToolMissing("wasm-opt")
+    if (withoutWasmOpt) {
+        linuxPrintStandardError("note: `wasm-opt` was not found, so $outputPath is 15 to 25% larger; to shrink it, ${bootstrapToolInstallHelp("wasm-opt")}\n")
+    } else if (status == 0 && target.objectFormat == "wasm" &&
         artifact == "module" && (optimizeWasmRelease || wasmThreads)) {
         if (wasmThreads) {
             val wasmOptProblem = bootstrapWasmOptThreadsProblem()
@@ -8502,10 +8513,6 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         linuxPrintStandardError(
             "error[E_NATIVE_TOOLCHAIN]: native toolchain failed with status $status${bootstrapToolStatusSuffix(status)}"
         )
-        // A release module is linked by clang and optimized by wasm-opt; --fast needs neither (threads: wasm-opt).
-        if (status == 127 && target.objectFormat == "wasm" && artifact == "module" && releaseProfile && !bootstrapLlvmDebugInfo) {
-            linuxPrintStandardError("help: `--fast` builds this target ${if (wasmThreads) "with wasm-opt alone" else "without clang and wasm-opt"}\n")
-        }
     }
     if (fastRuntime.descriptor >= 0) linuxSyscall1(3, fastRuntime.descriptor)
     bootstrapFloatFormattingRequested = enclosingFloatFormatting
