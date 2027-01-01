@@ -391,6 +391,32 @@ private trusted fun splitShortBytes(text: string, byte: int): array<string> {
     parts
 }
 
+// Avoid growing and copying large arrays of slices. Sample the first KiB
+// and stop counting if fewer than one in sixteen bytes match.
+private @noinline trusted fun splitDenseCount(text: string, byte: int): int {
+    val size = text.size
+    val source = ablaUnsafeStringAddress(text)
+    val ones = 0x0101010101010101
+    val low = 0x7f7f7f7f7f7f7f7f
+    val pattern = byte * ones
+    var i = 0
+    var count = 0
+    while (i <= size - 8) {
+        // Each nonzero lane sets its high bit without carrying into its
+        // neighbour. Sum the eight remaining match bits in the high byte.
+        val x = ablaUnsafeLoadI64(nativePointerFromAddress(source + i)) ^ pattern
+        val matches = ~(((x & low) + low) | x | low)
+        count += ((matches >>> 7) * ones) >>> 56
+        i += 8
+        if (i == 1024 && count < 64) return 0
+    }
+    while (i < size) {
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(source + i)) == byte) count += 1
+        i += 1
+    }
+    count
+}
+
 // The pieces between the occurrences of `separator`: n occurrences give
 // n + 1 pieces, empty ones included. An empty separator leaves it whole.
 fun string.split(separator: string): array<string> {
@@ -402,6 +428,10 @@ fun string.split(separator: string): array<string> {
     var begin = 0
     if (separator.size == 1) {
         val byte = separator[0]
+        if (this.size >= 4096 && !ablaAtCompileTime() && (ablaSimdTargetArch() == 1 || ablaSimdTargetArch() == 2)) {
+            val count = splitDenseCount(this, byte)
+            if (count > 0) pieces.reserve(count + 1)
+        }
         while (true) {
             val found = ablaTextFindByte(this, byte, begin, this.size)
             if (found < 0) break
