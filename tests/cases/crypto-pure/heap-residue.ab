@@ -8,17 +8,20 @@ import "abla/io"
 import "abla/memory"
 import "abla/crypto"
 import "abla/crypto/aes"
+import "abla/crypto/alloc"
 import "abla/crypto/bignum"
 import "abla/crypto/chacha20poly1305"
 import "abla/crypto/ed25519"
 import "abla/crypto/hkdf"
 import "abla/crypto/p256"
 import "abla/crypto/p384"
-import "abla/crypto/x25519"
+import "abla/crypto/x25519/core.ab"
 import "abla/bytes"
+import "abla/ct/scrub"
 import "abla/process/arguments"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
+import "abla/unsafe/mmio"
 import "abla/sys/linux"
 import "abla/text"
 
@@ -153,6 +156,7 @@ val peer = "\x09\x08\x07\x06\x05\x04\x03\x02\x01\x00\x09\x08\x07\x06\x05\x04\x03
 
 fun main: int {
     val mode = processArgument(0)
+    if (mode == "x25519-ladder") return ladderResidue(!(processArgumentCount() > 1 && processArgument(1) == "control"))
     if (mode == "bignum") return bignumResidue(!(processArgumentCount() > 1 && processArgument(1) == "control"))
     val wipe = !(processArgumentCount() > 1 && processArgument(1) == "control")
     var key = makeKey(if (mode == "p384") 48 else 32)
@@ -215,6 +219,48 @@ trusted fun bignumResidue(wipe: bool): int {
     memoryCollect()
     val after = scan()
     println("bignum ${if (wipe) "wiped" else "control"}: ok=$ok windows before=$before after=$after")
+    0
+}
+
+// X25519's work area: the clamped scalar (its bytes 8 to 23, which clamping leaves as they are, so the area's own copy is among what is searched for) and the limbs
+// x2 and z2 end with, the shared secret before it is packed and the inverse of z. Their windows come from a first run in an area this test wipes itself; then
+// x25519 does the same work. The control frees an area as the work left it.
+@noinline trusted fun ladderArea(key: string, point: string): int {
+    val work = cryptoAllocate(x25519WorkSize())
+    for (i in 0 until x25519WorkSize()) ablaUnsafeStoreU8(nativePointerFromAddress(work + i), 0)
+    ablaUnsafeCopyMemory(work, ablaUnsafeStringAddress(key), 32)
+    ablaUnsafeCopyMemory(work + 64, ablaUnsafeStringAddress(point), 32)
+    x25519Compute(work)
+    work
+}
+
+@noinline trusted fun ladderWork(wipe: bool): bool {
+    val key = makeKey(32)
+    val point = x25519PublicKey(peer).bytes
+    val work = ladderArea(key, point)
+    var n = 0
+    for (from in [8, 232, 272]) {
+        needles.storeI64(n * 16, ablaUnsafeLoadI64(nativePointerFromAddress(work + from)) ^ MASK)
+        needles.storeI64(n * 16 + 8, ablaUnsafeLoadI64(nativePointerFromAddress(work + from + 8)) ^ MASK)
+        n = n + 1
+    }
+    for (i in 0 until x25519WorkSize()) ablaUnsafeVolatileStoreU8(work + i, 0)
+    ablaUnsafeFree(nativePointerFromAddress(work))
+    // The first run's own stack: what is found afterwards is what x25519 left.
+    ctScrubStack4096()
+    val ok = x25519(key, point).ok
+    if (!wipe) ablaUnsafeFree(nativePointerFromAddress(ladderArea(key, point)))
+    testCryptoWipe(key)
+    ok
+}
+
+trusted fun ladderResidue(wipe: bool): int {
+    val before = scan()
+    val ok = ladderWork(wipe)
+    memoryCollect()
+    memoryCollect()
+    val after = scan()
+    println("x25519-ladder ${if (wipe) "wiped" else "control"}: ok=$ok windows before=$before after=$after")
     0
 }
 

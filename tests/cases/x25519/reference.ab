@@ -1,7 +1,7 @@
-// The ten-limb X25519 of abla/crypto/x25519 against the thirty-two-limb one it replaced (the reference below is that ladder, kept as it was,
+// The two X25519 ladders of abla/crypto/x25519, on ten limbs and (on x86-64 and AArch64) on five limbs of 51 bits, against the thirty-two-limb one they replaced (the reference below is that ladder, kept as it was,
 // over the field operations abla/crypto/x25519 still has for abla/crypto/ed25519): 20,000 random scalars and points (a fixed seed), the
 // edge points (zero, one, p - 1, p, p + 1, 2^255 - 1 with and without bit 255, the small-order points) with random scalars, the
-// all-ones and all-zero scalars, and each result against the other's. Prints "x25519 reference ok".
+// all-ones and all-zero scalars, and each result against the other's; and the operations of the five-limb field one by one, on the largest limbs they may get. Prints "x25519 reference ok".
 import "abla/io"
 import "abla/crypto"
 import "abla/crypto/alloc"
@@ -9,6 +9,7 @@ import "abla/crypto/x25519/core.ab"
 import "abla/ct"
 import "abla/integer"
 import "abla/process/arguments"
+import "abla/uint128"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 
@@ -146,8 +147,136 @@ trusted fun squaring(): void {
     ablaUnsafeFree(x25519Pointer(a))
 }
 
+// One of the two ladders by name, whatever x25519 picks on this target: the result's 32 bytes, all zero or not.
+trusted fun compute(wide: bool, scalar: string, point: string): string {
+    val work = cryptoAllocate(x25519WorkSize())
+    for (i in 0 until x25519WorkSize()) ablaUnsafeStoreU8(x25519Pointer(work + i), 0)
+    ablaUnsafeCopyMemory(work, ablaUnsafeStringAddress(scalar), 32)
+    ablaUnsafeCopyMemory(work + 64, ablaUnsafeStringAddress(point), 32)
+    if (wide) x25519ComputeWide(work) else x25519ComputeTen(work)
+    val bytes: array<int> = []
+    for (i in 0 until 32) bytes.append(ablaUnsafeLoadU8(x25519Pointer(work + 1040 + i)))
+    ablaUnsafeFree(x25519Pointer(work))
+    cryptoByteString(bytes)
+}
+
+// The five limbs at `from`, of up to 54 bits, as a thirty-two-limb element at `to`: each limb's bytes added at its bit offset, 2^256 being 38.
+trusted fun toReference(to: int, from: int): void {
+    for (i in 0 until 32) x25519Store(to + i * 4, secretU32(u32(0)))
+    for (i in 0 until 5) {
+        val shifted = x25519WLoad(from + i * 8) << (51 * i & 7)
+        for (j in 0 until 8) {
+            val byte = secretU32(u32(int((shifted >> (8 * j)) & u64(255))))
+            val at = (51 * i >> 3) + j
+            if (at < 32) x25519Store(to + at * 4, x25519Load(to + at * 4) + byte)
+            else x25519Store(to + (at - 32) * 4, x25519Load(to + (at - 32) * 4) + byte * secretU32(u32(38)))
+        }
+    }
+    x25519Carry(to)
+}
+
+trusted fun sameElement(name: string, round: int, wide: int, old: int, area: int): void {
+    for (i in 0 until 5) {
+        // The bound every result has: below 2^51 + 2^13.
+        if (x25519WLoad(wide + i * 8) >= u64(2251799813693440)) {
+            failures = failures + 1
+            if (failures < 20) println("FAIL $name at round $round: limb $i is not tight")
+        }
+    }
+    x25519WPack(area, wide, area + 64)
+    x25519Pack(area + 32, old, area + 128, area + 256)
+    var equal = true
+    for (i in 0 until 32) if (ablaUnsafeLoadU8(x25519Pointer(area + i)) != ablaUnsafeLoadU8(x25519Pointer(area + 32 + i))) equal = false
+    if (!equal) {
+        failures = failures + 1
+        if (failures < 20) println("FAIL $name at round $round")
+    }
+}
+
+fun randomLimb(round: int, below: int): int {
+    var limb = 0
+    for (i in 0 until 7) limb = limb << 8 | next()
+    if (round % 5 == 0) return below - 1
+    if (round % 5 == 1) return if (next() < 128) below - 1 else 0
+    return limb % below
+}
+
+// Each operation of the five-limb field against the old one. Multiplications get limbs up to 2^54 - 1, more than any sum or difference reaches; additions and subtractions
+// get limbs up to 2^51 + 2^13 - 1, the bound of a result, and what they give goes through a multiplication, as in the ladder.
+trusted fun wideField(): void {
+    val area = cryptoAllocate(4096)
+    val a = area
+    val b = area + 40
+    val r = area + 80
+    val one = area + 120
+    val oldA = area + 512
+    val oldB = area + 640
+    val oldR = area + 768
+    val t = area + 1024
+    val pack = area + 2048
+    for (i in 0 until 5) x25519WStore(one + i * 8, u64(if (i == 0) 1 else 0))
+    for (round in 0 until 4000) {
+        for (i in 0 until 5) {
+            x25519WStore(a + i * 8, u64(randomLimb(round, 18014398509481984)))
+            x25519WStore(b + i * 8, u64(randomLimb(round / 5, 18014398509481984)))
+        }
+        toReference(oldA, a)
+        toReference(oldB, b)
+        x25519WMul(r, a, b)
+        x25519Multiply(oldR, oldA, oldB, t)
+        sameElement("multiplication", round, r, oldR, pack)
+        x25519WSquare(r, a)
+        x25519Multiply(oldR, oldA, oldA, t)
+        sameElement("squaring", round, r, oldR, pack)
+        x25519WMulConstant(r, a)
+        x25519MultiplyConstant(oldR, oldA)
+        sameElement("constant", round, r, oldR, pack)
+        for (i in 0 until 5) {
+            x25519WStore(a + i * 8, u64(randomLimb(round, 2251799813693440)))
+            x25519WStore(b + i * 8, u64(randomLimb(round / 5, 2251799813693440)))
+        }
+        toReference(oldA, a)
+        toReference(oldB, b)
+        sameElement("pack", round, a, oldA, pack)
+        x25519WAdd(r, a, b)
+        x25519WMul(r, r, one)
+        x25519Add(oldR, oldA, oldB)
+        sameElement("addition", round, r, oldR, pack)
+        x25519WSub(r, a, b)
+        x25519WMul(r, r, one)
+        x25519Sub(oldR, oldA, oldB)
+        sameElement("subtraction", round, r, oldR, pack)
+    }
+    // The values around p and 2^255, where the last reduction decides: limb 0 from 2^51 - 24 to 2^51 - 1, the others full, and the same with limb 1 above 2^51.
+    for (low in 0 until 24) {
+        for (high in [2251799813685247, 2251799813685248, 2251799813693439]) {
+            for (i in 0 until 5) x25519WStore(a + i * 8, u64(if (i == 0) 2251799813685247 - low else if (i == 1) high else 2251799813685247))
+            toReference(oldA, a)
+            sameElement("pack near p", low, a, oldA, pack)
+        }
+        // All limbs full but one: below p by far, though the limbs under that one carry when 19 is added.
+        for (short in 1 until 5) {
+            for (i in 0 until 5) x25519WStore(a + i * 8, u64(if (i == short) 2251799813685246 else if (i == 0) 2251799813685247 - low else 2251799813685247))
+            toReference(oldA, a)
+            sameElement("pack with limb $short short", low, a, oldA, pack)
+        }
+        for (i in 0 until 5) x25519WStore(a + i * 8, u64(if (i == 0) low else 0))
+        toReference(oldA, a)
+        sameElement("pack of a small value", low, a, oldA, pack)
+    }
+    ablaUnsafeFree(x25519Pointer(area))
+}
+
 fun check(name: string, scalar: string, point: string): void {
     val want = reference(scalar, point)
+    for (wide in [false, true]) {
+        if (wide && !ablaU128NativeMul()) continue
+        val one = compute(wide, scalar, point)
+        if (one != want) {
+            failures = failures + 1
+            if (failures < 20) println("FAIL $name, ${if (wide) "five" else "ten"} limbs: scalar ${hexEncode(scalar)} point ${hexEncode(point)}: got ${hexEncode(one)} want ${hexEncode(want)}")
+        }
+    }
     val got = x25519(scalar, point)
     // A result of all zeros is refused by x25519, and is what the reference gives for a point of small order.
     val zero = want == cryptoByteString([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -166,6 +295,7 @@ fun hex(text: string): string = hexDecode(text)
 
 fun main: int {
     squaring()
+    if (ablaU128NativeMul()) wideField()
     // The first argument, when given, is the number of random inputs (the --fast build, which runs this about twelve times slower, takes fewer:
     // tools/test-x25519.sh); 20,000 without it.
     val randomRounds = if (processArgumentCount() > 0) processArgument(0).parseInt() ?? 20000 else 20000
@@ -184,6 +314,15 @@ fun main: int {
         "0000000000000000000000000000000000000000000000000000000000000080",
         "0100000000000000000000000000000000000000000000000000000000000080"
     ]
+    // p to p + 18, which are 0 to 18 written the other way, with and without bit 255.
+    for (above in 0 until 19) {
+        for (top in [127, 255]) {
+            val bytes: array<int> = [237 + above]
+            for (i in 1 until 31) bytes.append(255)
+            bytes.append(top)
+            check("p + $above", random32(), cryptoByteString(bytes))
+        }
+    }
     for (point in edges) {
         for (round in 0 until 40) check("edge $point", random32(), hex(point))
     }

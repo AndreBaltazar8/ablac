@@ -4,12 +4,13 @@
 // no branch, memory index or division on a value, and the inverse is Fermat's. What is public: the lengths and the
 // loop counts. A scalar and the shared secret are secret; a point is public.
 //
-// The ladder works in ten limbs of 26 and 25 bits, a limb to a 32-bit word, a product a widening 32 x 32 -> 64-bit multiply
+// On x86-64 and AArch64 the ladder works in five limbs of 51 bits (x25519W...), 25 products of 64 x 64 -> 128 bits a multiplication.
+// Elsewhere it works in ten limbs of 26 and 25 bits, a limb to a 32-bit word, a product a widening 32 x 32 -> 64-bit multiply
 // (x25519F...: 100 per field multiplication, the layout of curve25519-donna and ref10, and 11 times faster than the representation
 // below: 0.12 ms for a scalar multiplication, 1.3 ms before). Ed25519 (abla/crypto/ed25519) keeps the older representation, 32 limbs
 // of 8 bits, one limb per 32-bit word, little endian (128 bytes), so every product and sum fits in 32 bits and nothing wider is
 // needed on any target; 2^256 is 38 mod 2^255 - 19. tools/test-ct.sh reads the core below (between the BEGIN and END lines) as
-// written, in a module of its own. tests/cases/x25519/reference.ab keeps the old ladder as a reference for the new one.
+// written, in a module of its own. tests/cases/x25519/reference.ab keeps the oldest ladder as a reference for the other two.
 //
 // x25519 gives `ok` false, and no bytes, for a shared secret that is all zero (a point of small order, RFC 7748
 // section 6.1; TLS 1.3 requires the handshake to fail then).
@@ -19,6 +20,7 @@ import "abla/crypto/alloc"
 import "abla/ct"
 import "abla/ct/scrub"
 import "abla/simd/target"
+import "abla/uint128"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
 import "abla/unsafe/mmio"
@@ -712,14 +714,14 @@ import "abla/crypto/result"
     }
 }
 
-// The work area one scalar multiplication takes. All of it is secret memory.
+// The work area one scalar multiplication takes, with either field (an element is 40 bytes in both). All of it is secret memory.
 //   +0     the clamped scalar, 32 bytes
 //   +64    the point's u coordinate as given, 32 bytes
 //   +128   u (an element), then x1, x2, z2, x3, z3, A, AA, B, BB, E, C, D, DA, CB, tmp: fifteen elements of 40 bytes (+192 to +792)
 //   +800   the inverse's four elements (to +960)
 //   +960   the pack's two scratch elements (to +1040)
 //   +1040  the result, 32 bytes
-//   +1088  the multiplication's scratch: ten sums of products of 8 bytes (to +1168)
+//   +1088  the ten-limb multiplication's scratch: ten sums of products of 8 bytes (to +1168)
 fun x25519WorkSize(): int = 1168
 
 /** The Montgomery ladder of RFC 7748 section 5, 255 steps from bit 254 down, on the clamped scalar at `work` and the point at
@@ -784,22 +786,315 @@ fun x25519WorkSize(): int = 1168
     x25519FSwap(mask, z2, z3)
 }
 
+// ---- The same field in five limbs of 51 bits, where a 64 x 64 -> 128-bit product is one instruction (ablaU128NativeMul: x86-64 and AArch64) -------------------
+// An element is five 64-bit words, 40 bytes as above: limb i holds bits 51 i to 51 i + 50, and 2^255 is 19. 25 products a multiplication, not 100. The arithmetic is plain
+// u64 and uint128, as in abla/crypto/bignum's 64-bit limbs: only add, subtract, multiply, shift and the bitwise operations, none of them a branch or an address; what it
+// compiles to is read by tools/test-ct.sh like the rest.
+//
+// The bound of every limb. TIGHT: below 2^51 + 2^13; every result of a multiplication, a squaring and x25519WUnpack is. LOOSE: below 2^53; every sum and difference of
+// two tight elements is. A multiplication takes loose elements (it would take limbs up to 2^54), and only tight ones are added or subtracted, so no carries are needed
+// between. Nothing wraps around 2^64 or 2^128, as each function says.
+
+@inline trusted fun x25519WLoad(address: int): u64 = u64(ablaUnsafeLoadI64(x25519Pointer(address)))
+@inline trusted fun x25519WStore(address: int, value: u64): void = ablaUnsafeStoreI64(x25519Pointer(address), int(value))
+// 64 x 64 -> 128.
+@inline fun x25519WM(a: u64, b: u64): uint128 = uint128(a) * uint128(b)
+
+/** Stores the tight element of the five sums of products r0 to r4. They are, for factors with limbs below 2^54, below 77, 59, 41, 23 and 5 times 2^108 (x25519WMul), so
+ *  below 2^115, 2^114, 2^114, 2^113 and 2^111. Each carry is then below 2^64 (r0 >> 51 is) and a sum with it far below 2^128. The last carry, of r4 and the one before,
+ *  is below 5 * 2^57 + 2^12, and 19 times that plus a limb below 2^64: 95 * 2^57 is 0.75 * 2^64. Its own carry, below 2^13, goes into limb 1 and no further. */
+@inline trusted fun x25519WFinish(out: int, r0: uint128, r1: uint128, r2: uint128, r3: uint128, r4: uint128): void {
+    val mask = u64(2251799813685247)
+    val s1 = r1 + uint128((r0 >> 51).toU64())
+    val s2 = r2 + uint128((s1 >> 51).toU64())
+    val s3 = r3 + uint128((s2 >> 51).toU64())
+    val s4 = r4 + uint128((s3 >> 51).toU64())
+    val low = (r0.toU64() & mask) + (s4 >> 51).toU64() * u64(19)
+    x25519WStore(out, low & mask)
+    x25519WStore(out + 8, (s1.toU64() & mask) + (low >> 51))
+    x25519WStore(out + 16, s2.toU64() & mask)
+    x25519WStore(out + 24, s3.toU64() & mask)
+    x25519WStore(out + 32, s4.toU64() & mask)
+}
+
+/** `out` = `a` * `b`, tight (`out` may be either), for limbs below 2^54: 19 times one is below 2^59. Products past limb 4 wrap around times 19, so the sums
+ *  have 1 + 4 * 19, 2 + 3 * 19, 3 + 2 * 19, 4 + 19 and 5 products' worth, each below 2^108. */
+@noinline trusted fun x25519WMul(out: int, a: int, b: int): void {
+    val a0 = x25519WLoad(a)
+    val a1 = x25519WLoad(a + 8)
+    val a2 = x25519WLoad(a + 16)
+    val a3 = x25519WLoad(a + 24)
+    val a4 = x25519WLoad(a + 32)
+    val b0 = x25519WLoad(b)
+    val b1 = x25519WLoad(b + 8)
+    val b2 = x25519WLoad(b + 16)
+    val b3 = x25519WLoad(b + 24)
+    val b4 = x25519WLoad(b + 32)
+    val c1 = b1 * u64(19)
+    val c2 = b2 * u64(19)
+    val c3 = b3 * u64(19)
+    val c4 = b4 * u64(19)
+    x25519WFinish(out,
+        x25519WM(a0, b0) + x25519WM(a1, c4) + x25519WM(a2, c3) + x25519WM(a3, c2) + x25519WM(a4, c1),
+        x25519WM(a0, b1) + x25519WM(a1, b0) + x25519WM(a2, c4) + x25519WM(a3, c3) + x25519WM(a4, c2),
+        x25519WM(a0, b2) + x25519WM(a1, b1) + x25519WM(a2, b0) + x25519WM(a3, c4) + x25519WM(a4, c3),
+        x25519WM(a0, b3) + x25519WM(a1, b2) + x25519WM(a2, b1) + x25519WM(a3, b0) + x25519WM(a4, c4),
+        x25519WM(a0, b4) + x25519WM(a1, b3) + x25519WM(a2, b2) + x25519WM(a3, b1) + x25519WM(a4, b0))
+}
+
+/** `out` = `a` * `a`, tight: the sums of x25519WMul with each product of two different limbs made once. 38 times a limb below 2^54 is below 2^60. */
+@noinline trusted fun x25519WSquare(out: int, a: int): void {
+    val a0 = x25519WLoad(a)
+    val a1 = x25519WLoad(a + 8)
+    val a2 = x25519WLoad(a + 16)
+    val a3 = x25519WLoad(a + 24)
+    val a4 = x25519WLoad(a + 32)
+    val d0 = a0 + a0
+    val d1 = a1 + a1
+    val w3 = a3 * u64(19)
+    val w4 = a4 * u64(19)
+    val v4 = a4 * u64(38)
+    x25519WFinish(out,
+        x25519WM(a0, a0) + x25519WM(a1, v4) + x25519WM(a2 * u64(38), a3),
+        x25519WM(d0, a1) + x25519WM(a2, v4) + x25519WM(a3, w3),
+        x25519WM(d0, a2) + x25519WM(a1, a1) + x25519WM(a3, v4),
+        x25519WM(d0, a3) + x25519WM(d1, a2) + x25519WM(a4, w4),
+        x25519WM(d0, a4) + x25519WM(d1, a3) + x25519WM(a2, a2))
+}
+
+/** `out` = `a` * 121665, the curve constant (A - 2) / 4, tight: products below 2^54 * 2^17, far below x25519WFinish's bounds. */
+@noinline trusted fun x25519WMulConstant(out: int, a: int): void {
+    val k = u64(121665)
+    x25519WFinish(out, x25519WM(x25519WLoad(a), k), x25519WM(x25519WLoad(a + 8), k), x25519WM(x25519WLoad(a + 16), k),
+        x25519WM(x25519WLoad(a + 24), k), x25519WM(x25519WLoad(a + 32), k))
+}
+
+/** `out` = `a` + `b`, loose, for tight ones: below 2^52 + 2^14. */
+@inline trusted fun x25519WAddBody(out: int, a: int, b: int): void {
+    for (i in 0 until 5) x25519WStore(out + i * 8, x25519WLoad(a + i * 8) + x25519WLoad(b + i * 8))
+}
+
+/** `out` = `a` - `b`, loose, for tight ones, as `a` + 2p - `b`: the limbs of 2p are 2^52 - 38 and 2^52 - 2, above any tight limb, so none goes below zero, and the
+ *  result is below 2^51 + 2^13 + 2^52. */
+@inline trusted fun x25519WSubBody(out: int, a: int, b: int): void {
+    for (i in 0 until 5) {
+        val bias = if (i == 0) 4503599627370458 else 4503599627370494
+        x25519WStore(out + i * 8, x25519WLoad(a + i * 8) + u64(bias) - x25519WLoad(b + i * 8))
+    }
+}
+
+/** Swaps the elements at `a` and `b` where `mask` has ones. */
+@inline trusted fun x25519WSwapBody(mask: u64, a: int, b: int): void {
+    for (i in 0 until 5) {
+        val x = x25519WLoad(a + i * 8)
+        val y = x25519WLoad(b + i * 8)
+        val difference = (x ^ y) & mask
+        x25519WStore(a + i * 8, x ^ difference)
+        x25519WStore(b + i * 8, y ^ difference)
+    }
+}
+
+/// Writes the field sum of two tight elements to `out`.
+@noinline trusted fun x25519WAdd(out: int, a: int, b: int): void = x25519WAddBody(out, a, b)
+/// Writes the field difference `a - b` of two tight elements to `out`.
+@noinline trusted fun x25519WSub(out: int, a: int, b: int): void = x25519WSubBody(out, a, b)
+/// Swaps two elements in place under an all-ones mask and leaves them in place under a zero mask.
+@noinline trusted fun x25519WSwap(mask: secretU32, a: int, b: int): void {
+    val low = u64(mask.declassify())
+    x25519WSwapBody(low | (low << 32), a, b)
+}
+
+/// Copies an element from `from` to `to`.
+@noinline trusted fun x25519WCopy(to: int, from: int): void {
+    for (i in 0 until 5) x25519WStore(to + i * 8, x25519WLoad(from + i * 8))
+}
+
+/// Squares the element at `a` in place `count` times.
+@noinline trusted fun x25519WSquareTimes(a: int, count: int): void {
+    for (i in 0 until count) x25519WSquare(a, a)
+}
+
+/** `out` = `z` ^ (p - 2), the inverse (zero for zero): the chain of x25519FInvert. `f` has four elements of scratch. */
+@noinline trusted fun x25519WInvert(out: int, z: int, f: int): void {
+    val t0 = f
+    val t1 = f + 40
+    val t2 = f + 80
+    val t3 = f + 120
+    x25519WSquare(t0, z)                  // z^2
+    x25519WCopy(t1, t0)
+    x25519WSquareTimes(t1, 2)                 // z^8
+    x25519WMul(t1, z, t1)                 // z^9
+    x25519WMul(t0, t0, t1)                // z^11
+    x25519WMul(t2, t0, t0)                // z^22
+    x25519WMul(t1, t1, t2)                // z^(2^5 - 1)
+    x25519WCopy(t2, t1)
+    x25519WSquareTimes(t2, 5)
+    x25519WMul(t1, t2, t1)                // z^(2^10 - 1)
+    x25519WCopy(t2, t1)
+    x25519WSquareTimes(t2, 10)
+    x25519WMul(t2, t2, t1)                // z^(2^20 - 1)
+    x25519WCopy(t3, t2)
+    x25519WSquareTimes(t3, 20)
+    x25519WMul(t2, t3, t2)                // z^(2^40 - 1)
+    x25519WSquareTimes(t2, 10)
+    x25519WMul(t1, t2, t1)                // z^(2^50 - 1)
+    x25519WCopy(t2, t1)
+    x25519WSquareTimes(t2, 50)
+    x25519WMul(t2, t2, t1)                // z^(2^100 - 1)
+    x25519WCopy(t3, t2)
+    x25519WSquareTimes(t3, 100)
+    x25519WMul(t2, t3, t2)                // z^(2^200 - 1)
+    x25519WSquareTimes(t2, 50)
+    x25519WMul(t1, t2, t1)                // z^(2^250 - 1)
+    x25519WSquareTimes(t1, 5)
+    x25519WMul(out, t1, t0)               // z^(2^255 - 21)
+}
+
+/** The 32 bytes at `bytes` (8-byte aligned) as a tight element at `out`, the top bit dropped: limbs below 2^51. */
+@noinline trusted fun x25519WUnpack(out: int, bytes: int): void {
+    val mask = u64(2251799813685247)
+    val q0 = x25519WLoad(bytes)
+    val q1 = x25519WLoad(bytes + 8)
+    val q2 = x25519WLoad(bytes + 16)
+    val q3 = x25519WLoad(bytes + 24)
+    x25519WStore(out, q0 & mask)
+    x25519WStore(out + 8, ((q0 >> 51) | (q1 << 13)) & mask)
+    x25519WStore(out + 16, ((q1 >> 38) | (q2 << 26)) & mask)
+    x25519WStore(out + 24, ((q2 >> 25) | (q3 << 39)) & mask)
+    x25519WStore(out + 32, (q3 >> 12) & mask)
+}
+
+/** The tight element at `a` reduced to its one value below p = 2^255 - 19, as 32 bytes at `out` (8-byte aligned). `s` is an element of scratch. */
+@noinline trusted fun x25519WPack(out: int, a: int, s: int): void {
+    val mask = u64(2251799813685247)
+    x25519WCopy(s, a)
+    // One pass of carries. A tight element is below 2^255 + 2^64, so 0 or 1 comes out of the top. If 1, what is left is below 2^64 + 19, and if 0, every limb is below
+    // 2^51: the value is below 2^255 either way, and only limb 0 can be above 2^51, by less than 19, which the chains below carry.
+    for (i in 0 until 4) {
+        val limb = x25519WLoad(s + i * 8)
+        x25519WStore(s + i * 8, limb & mask)
+        x25519WStore(s + i * 8 + 8, x25519WLoad(s + i * 8 + 8) + (limb >> 51))
+    }
+    val top = x25519WLoad(s + 32)
+    x25519WStore(s + 32, top & mask)
+    x25519WStore(s, x25519WLoad(s) + (top >> 51) * u64(19))
+    // The value is at least p when adding 19 reaches 2^255: `carry` ends as 1 then, else 0. Adding 19 and dropping bit 255 subtracts p.
+    var carry = u64(19)
+    for (i in 0 until 5) carry = (x25519WLoad(s + i * 8) + carry) >> 51
+    carry = carry * u64(19)
+    for (i in 0 until 5) {
+        val limb = x25519WLoad(s + i * 8) + carry
+        x25519WStore(s + i * 8, limb & mask)
+        carry = limb >> 51
+    }
+    val s0 = x25519WLoad(s)
+    val s1 = x25519WLoad(s + 8)
+    val s2 = x25519WLoad(s + 16)
+    val s3 = x25519WLoad(s + 24)
+    val s4 = x25519WLoad(s + 32)
+    x25519WStore(out, s0 | (s1 << 51))
+    x25519WStore(out + 8, (s1 >> 13) | (s2 << 38))
+    x25519WStore(out + 16, (s2 >> 26) | (s3 << 25))
+    x25519WStore(out + 24, (s3 >> 39) | (s4 << 12))
+}
+
+/** x25519Ladder on five limbs: the same steps on the same work area. Each sum and difference is of two tight elements: x2, z2, x3, z3, AA, BB, DA, CB and the product
+ *  by the constant are results of multiplications (or, at the start, 0, 1 and what x25519WUnpack gave). */
+@noinline trusted fun x25519WLadder(work: int): void {
+    val k = work
+    val u = work + 128
+    val x1 = work + 192
+    val x2 = x1 + 40
+    val z2 = x1 + 80
+    val x3 = x1 + 120
+    val z3 = x1 + 160
+    val a = x1 + 200
+    val aa = x1 + 240
+    val b = x1 + 280
+    val bb = x1 + 320
+    val ee = x1 + 360
+    val c = x1 + 400
+    val d = x1 + 440
+    val da = x1 + 480
+    val cb = x1 + 520
+    val tmp = x1 + 560
+    x25519WCopy(x1, u)
+    x25519WCopy(x3, u)
+    for (i in 0 until 5) {
+        x25519WStore(x2 + i * 8, u64(if (i == 0) 1 else 0))
+        x25519WStore(z2 + i * 8, u64(0))
+        x25519WStore(z3 + i * 8, u64(if (i == 0) 1 else 0))
+    }
+    var swap = secretU32(u32(0))
+    for (step in 0 until 255) {
+        val position = 254 - step
+        val bit = (secretU32(u32(ablaUnsafeLoadU8(x25519Pointer(k + (position >> 3))))) >> (position & 7)) &
+            secretU32(u32(1))
+        swap = swap ^ bit
+        val mask = ctFromLowBit(swap)
+        x25519WSwap(mask, x2, x3)
+        x25519WSwap(mask, z2, z3)
+        swap = bit
+        x25519WAdd(a, x2, z2)
+        x25519WSquare(aa, a)
+        x25519WSub(b, x2, z2)
+        x25519WSquare(bb, b)
+        x25519WSub(ee, aa, bb)
+        x25519WAdd(c, x3, z3)
+        x25519WSub(d, x3, z3)
+        x25519WMul(da, d, a)
+        x25519WMul(cb, c, b)
+        x25519WAdd(tmp, da, cb)
+        x25519WSquare(x3, tmp)
+        x25519WSub(tmp, da, cb)
+        x25519WSquare(tmp, tmp)
+        x25519WMul(z3, x1, tmp)
+        x25519WMul(x2, aa, bb)
+        x25519WMulConstant(tmp, ee)
+        x25519WAdd(tmp, aa, tmp)
+        x25519WMul(z2, ee, tmp)
+    }
+    val mask = ctFromLowBit(swap)
+    x25519WSwap(mask, x2, x3)
+    x25519WSwap(mask, z2, z3)
+}
+
 /** The scalar (32 bytes at `work`, as given) times the point (32 bytes at `work + 64`, as given), result at `work + 1040`:
  *  clamps the scalar, drops the point's top bit, runs the ladder and multiplies by the inverse of z2. */
 @noinline trusted fun x25519Compute(work: int): void {
-    val k = work
+    if (ablaU128NativeMul()) x25519ComputeWide(work) else x25519ComputeTen(work)
+}
+
+/// x25519Compute with five limbs of 51 bits.
+@noinline trusted fun x25519ComputeWide(work: int): void {
+    x25519WUnpack(work + 128, work + 64)
+    x25519Clamp(work)
+    x25519WLadder(work)
+    val x2 = work + 232
+    val z2 = work + 272
+    x25519WInvert(z2, z2, work + 800)
+    x25519WMul(x2, x2, z2)
+    x25519WPack(work + 1040, x2, work + 960)
+}
+
+/// x25519Compute with ten limbs of 26 and 25 bits.
+@noinline trusted fun x25519ComputeTen(work: int): void {
     x25519FUnpack(work + 128, work + 64)
-    // Clamp the scalar: the low three bits clear, bit 255 clear and bit 254 set.
-    val first = secretU32(u32(ablaUnsafeLoadU8(x25519Pointer(k))))
-    ablaUnsafeStoreU8(x25519Pointer(k), int((first & secretU32(u32(248))).declassify()))
-    val last = secretU32(u32(ablaUnsafeLoadU8(x25519Pointer(k + 31))))
-    ablaUnsafeStoreU8(x25519Pointer(k + 31), int(((last & secretU32(u32(127))) | secretU32(u32(64))).declassify()))
+    x25519Clamp(work)
     x25519Ladder(work)
     val x2 = work + 232
     val z2 = work + 272
     x25519FInvert(z2, z2, work + 800, work + 1088)
     x25519FMulBody(x2, x2, z2, work + 1088)
     x25519FPack(work + 1040, x2, work + 960, work + 1000)
+}
+
+// Clamps the scalar at `k`: the low three bits clear, bit 255 clear and bit 254 set.
+@inline trusted fun x25519Clamp(k: int): void {
+    val first = secretU32(u32(ablaUnsafeLoadU8(x25519Pointer(k))))
+    ablaUnsafeStoreU8(x25519Pointer(k), int((first & secretU32(u32(248))).declassify()))
+    val last = secretU32(u32(ablaUnsafeLoadU8(x25519Pointer(k + 31))))
+    ablaUnsafeStoreU8(x25519Pointer(k + 31), int(((last & secretU32(u32(127))) | secretU32(u32(64))).declassify()))
 }
 
 /** All ones when the 32 bytes at `address` are all zero, else zero. */

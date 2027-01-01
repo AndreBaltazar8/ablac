@@ -98,7 +98,8 @@ done
 while IFS= read -r spec; do fixtures+=("$spec"); done < "$cases/crypto-generated.good"
 # Xtensa passes later pointer parameters on the stack; its checker cannot yet
 # taint those parameters, so this separate-pointer shape is read on these ABIs.
-host_fixtures=(ct_fix_big_add:@0,@1,@2,@3,@5 ct_fix_big_sub:@0,@1,@2,@3 ct_fix_big_select:0,@1,@2,@3 ct_fix_wide_separate:@0,@1,@2,@3,@5 ct_fix_montgomery64:@0,@1,@2,@3 ct_fix_lookup64:0,@1,@2 ct_fix_residue64:@0,@1,@3 ct_fix_chacha_xor_vector:@0,@1)
+host_fixtures=(ct_fix_big_add:@0,@1,@2,@3,@5 ct_fix_big_sub:@0,@1,@2,@3 ct_fix_big_select:0,@1,@2,@3 ct_fix_wide_separate:@0,@1,@2,@3,@5 ct_fix_montgomery64:@0,@1,@2,@3 ct_fix_lookup64:0,@1,@2 ct_fix_residue64:@0,@1,@3 ct_fix_chacha_xor_vector:@0,@1
+    ct_fix_x25519w_add:@0,@1,@2 ct_fix_x25519w_sub:@0,@1,@2)
 leaks=(ct_leak_branch:0 ct_leak_callee:0 ct_leak_callee_store:0 ct_leak_index:0 ct_leak_trap:0 ct_leak_compare:@0,@1 ct_leak_divide:0,1 ct_pbe_leak:@0 ct_x25519_leak_branch:0,@1,@2 ct_x25519_leak_index:@0,@1 ct_ed25519_leak_branch:0,@1,@2 ct_ed25519_leak_index:@0,@1 ct_leak_chacha_index:@0,@1 ct_leak_poly_branch:@0,@1 ct_leak_sha256:@0,@1,@2 ct_leak_sha512:@0,@1,@2 ct_leak_pbkdf2_sha256:@0 ct_leak_rsa_miller_rabin:@0,@1,@2,@3)
 while IFS= read -r spec; do leaks+=("$spec"); done < "$cases/crypto-generated.leaks"
 
@@ -253,6 +254,13 @@ p256_read() { # object, architecture (default x86_64)
 # calls; they are read with those calls followed, and refused without following (the calls are what is covered).
 x25519_read() { # object, architecture (default x86_64)
     local object=$1 arch=${2:-x86_64} specs=(ct_x25519_ladder:@0 ct_x25519_compute:@0 ct_x25519_invert:@0,@1,@2,@3 ct_x25519_pack:@0,@1,@2,@3 ct_x25519_unpack:@0,@1 ct_fix_x25519f_mul:@0,@1,@2,@3 ct_fix_x25519f_mul_constant:@0,@1,@2 ct_x25519_fsquare:@0,@1,@2)
+    # The five-limb field runs where 64 x 64 -> 128 is one instruction.
+    local leaks_wide=()
+    if [[ $arch == x86_64 || $arch == aarch64 ]]; then
+        specs+=(ct_x25519w_swap:0,@1,@2 ct_x25519w_mul:@0,@1,@2 ct_x25519w_square:@0,@1 ct_x25519w_mul_constant:@0,@1
+            ct_x25519w_ladder:@0 ct_x25519w_invert:@0,@1,@2 ct_x25519w_pack:@0,@1,@2 ct_x25519w_unpack:@0,@1)
+        leaks_wide=(ct_x25519w_leak_branch:@0,@1 ct_x25519w_leak_index:@0,@1)
+    fi
     $check --follow-calls "$arch" "$object" "${specs[@]}" > "$out/$arch-x25519.log" 2>&1 || {
         cat "$out/$arch-x25519.log" >&2; echo "ct: a secret reached a branch or an address in X25519" >&2; exit 1
     }
@@ -262,7 +270,14 @@ x25519_read() { # object, architecture (default x86_64)
     if $check "$arch" "$object" "${specs[@]}" > "$out/$arch-x25519-nofollow.log" 2>&1; then
         echo "ct: the X25519 fixtures didn't need following their calls" >&2; exit 1
     fi
-    echo "ok   $arch X25519: ${#specs[@]} entries read with their calls followed"
+    local leak
+    for leak in "${leaks_wide[@]}"; do
+        if $check --follow-calls "$arch" "$object" "$leak" > "$out/$arch-x25519-leak.log" 2>&1; then
+            echo "ct: the checker missed $leak on $arch" >&2; exit 1
+        fi
+        grep -q '^LEAK' "$out/$arch-x25519-leak.log" || { cat "$out/$arch-x25519-leak.log" >&2; exit 1; }
+    done
+    echo "ok   $arch X25519: ${#specs[@]} entries read with their calls followed, ${#leaks_wide[@]} leaks caught"
 }
 
 # Ed25519: the point additions and doublings, the scalar multiplication and the arithmetic modulo L call the field routines
