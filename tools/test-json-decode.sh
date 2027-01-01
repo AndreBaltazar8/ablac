@@ -126,3 +126,28 @@ fun main: int {
 AB
 "$compiler" build "$out/depth.ab" -o "$out/depth" --fast
 "$out/depth"
+
+# An empty array is a literal default, and every object read gets an array of its own.
+cat >"$out/empty.ab" <<'AB'
+import "abla/json/records"
+import "abla/result"
+class Tagged(val id: int, val tags: array<string> = [])
+fun tags(): Result<int> {
+    val rows = jsonDecodeAs<array<Tagged>>("[{\"id\":1},{\"id\":2},{\"id\":3,\"tags\":[\"x\"]}]") ?? return
+    rows[0].tags.append("a")
+    val again = jsonDecodeAs<Tagged>("{\"id\":4}") ?? return
+    Ok(rows[0].tags.size * 1000 + rows[1].tags.size * 100 + rows[2].tags.size * 10 + again.tags.size)
+}
+fun main: int {
+    val read = tags()
+    if (read is Ok && read.value == 1010) 0 else 1
+}
+AB
+"$compiler" run --fast "$out/empty.ab"
+cat >"$out/bad.ab" <<'AB'
+import "abla/json/records"
+import "abla/result"
+class Row(val tags: array<string> = ["a"])
+fun main: int = if (jsonDecodeAs<Row>("{}").isOk()) 0 else 1
+AB
+refuse "use a literal default for tags" 3

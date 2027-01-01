@@ -69,7 +69,8 @@ fun main {
 Fields can come in any order. Keys match the constructor field names
 exactly after JSON escapes are decoded. Extra fields are ignored, including
 `stock` above. Repeated keys are errors, even in an ignored object.
-An absent field takes its literal default, then `null` if nullable.
+An absent field takes its literal default, then `null` if nullable. A literal
+is a number, a string, `true`, `false`, `null` or the empty array `[]`.
 Otherwise it is required. An explicit `null` needs a nullable field even
 when a default exists.
 
