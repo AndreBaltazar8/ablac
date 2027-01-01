@@ -534,6 +534,52 @@ fun bootstrapDestructureNumber(text: string): int {
     value
 }
 
+/** The generic class a type of the named probe is an instance of (`Pair<string, int>`, before there are instances), or null. */
+private fun bootstrapProbeTemplate(analyzer: BootstrapAnalyzer, receiver: string): BootstrapDeclaration? {
+    var owner: BootstrapDeclaration? = null
+    // A generic class named by a call's result has no instance yet: its template, by its name.
+    // An instance is named `Box__abla_generic_string_si64` (generics.ab); a type written out is `Box<string, int>`.
+    val mark = receiver.indexOf("__abla_generic_")
+    val angle = receiver.indexOf("<")
+    val head = bootstrapSourceVisibleType(if (mark > 0) receiver.slice(0, mark) else if (angle > 0) receiver.slice(0, angle) else receiver)
+    // The name an instance carries is its class's own (a module's private or same-named class has its module's prefix), so the
+    // class is the one that has exactly that name; the name as written is the way only when no name matches and one class has it.
+    val raw = if (mark > 0) receiver.slice(0, mark) else if (angle > 0) receiver.slice(0, angle) else receiver
+    for (candidate in analyzer.generics.declarations) {
+        if (owner == null && candidate.kind == "class" && candidate.extensionOwner == "" && candidate.name == raw) owner = candidate
+    }
+    if (owner == null) {
+        var written = 0
+        var only: BootstrapDeclaration? = null
+        for (candidate in analyzer.generics.declarations) {
+            if (candidate.kind == "class" && candidate.extensionOwner == "" && bootstrapSourceVisibleType(candidate.name) == head) {
+                written = written + 1
+                only = candidate
+            }
+        }
+        if (written == 1) owner = only
+    }
+    owner
+}
+
+/** The type of `field` of a generic class's value in the named probe, which runs before the class has instances: its declared type
+ *  with the value's type arguments, or "unknown". Without it `val (a, rest) = f() ?? return` leaves `rest` untyped, and a second
+ *  pattern reading `rest` is refused. */
+fun bootstrapProbeTemplateFieldType(analyzer: BootstrapAnalyzer, receiver: string, field: string): string {
+    val arguments = bootstrapGenericInstanceArguments(bootstrapGenericWrittenInstance(receiver))
+    if (arguments.size == 0) return "unknown"
+    val declaration = bootstrapProbeTemplate(analyzer, receiver) ?? return "unknown"
+    val names = bootstrapGenericParameterNames(declaration)
+    if (!bootstrapGenericIsTemplate(declaration) || names.size != arguments.size) return "unknown"
+    for (index in 0 until declaration.parameters.size) {
+        if (declaration.parameters[index] != field || bootstrapIsAnyDelegatedProperty(declaration, index)) continue
+        if (declaration.parameterKinds[index] != "val" && declaration.parameterKinds[index] != "var") continue
+        return bootstrapGenericTypeString(bootstrapGenericSubstitute(
+            bootstrapGenericPattern(declaration.parameterTypes[index], analyzer.generics), names, arguments))
+    }
+    "unknown"
+}
+
 /** The type of a destructuring name's read (`__abla_field_<place>_of_<count>` of the value's local): the class of the value, its
  *  constructor field at that place (the lazy properties of the body are not fields), recorded for named_arguments.ab to name. */
 fun bootstrapInferDestructureField(var analyzer: BootstrapAnalyzer, expression: BootstrapExpression): string {
@@ -550,28 +596,7 @@ fun bootstrapInferDestructureField(var analyzer: BootstrapAnalyzer, expression: 
     val known = analyzer.typeDeclarations.find(receiver)
     if (known >= 0 && analyzer.declarations[known].kind == "class") owner = analyzer.declarations[known]
     if (owner == null) {
-        // A generic class named by a call's result has no instance yet: its template, by its name.
-        // An instance is named `Box__abla_generic_string_si64` (generics.ab); a type written out is `Box<string, int>`.
-        val mark = receiver.indexOf("__abla_generic_")
-        val angle = receiver.indexOf("<")
-        val head = bootstrapSourceVisibleType(if (mark > 0) receiver.slice(0, mark) else if (angle > 0) receiver.slice(0, angle) else receiver)
-        // The name an instance carries is its class's own (a module's private or same-named class has its module's prefix), so the
-        // class is the one that has exactly that name; the name as written is the way only when no name matches and one class has it.
-        val raw = if (mark > 0) receiver.slice(0, mark) else if (angle > 0) receiver.slice(0, angle) else receiver
-        for (candidate in analyzer.generics.declarations) {
-            if (owner == null && candidate.kind == "class" && candidate.extensionOwner == "" && candidate.name == raw) owner = candidate
-        }
-        if (owner == null) {
-            var written = 0
-            var only: BootstrapDeclaration? = null
-            for (candidate in analyzer.generics.declarations) {
-                if (candidate.kind == "class" && candidate.extensionOwner == "" && bootstrapSourceVisibleType(candidate.name) == head) {
-                    written = written + 1
-                    only = candidate
-                }
-            }
-            if (written == 1) owner = only
-        }
+        owner = bootstrapProbeTemplate(analyzer, receiver)
     }
     var unavailable = ""
     var field = -1
@@ -605,7 +630,8 @@ fun bootstrapInferDestructureField(var analyzer: BootstrapAnalyzer, expression: 
         return "unknown"
     }
     // The field's name, after an `=`, is what named_arguments.ab writes for the read.
-    val type = analyzer.fieldType(receiver, declaration.parameters[field])
+    var type = analyzer.fieldType(receiver, declaration.parameters[field])
+    if (type == "unknown") type = bootstrapProbeTemplateFieldType(analyzer, receiver, declaration.parameters[field])
     cache.choices.append(BootstrapNamedChoice(analyzer.currentSourceIdentity, expression.begin, expression.end,
         expression.kind, expression.text, -1, -1, true, type, false, "=${declaration.parameters[field]}"))
     type

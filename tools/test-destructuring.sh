@@ -60,8 +60,8 @@ count=$(grep -c 'error\[' "$output_directory/invalid-arity.err" || true)
 [[ $count -le 2 ]] || { echo "destructuring: a refused pattern has $count errors" >&2; cat "$output_directory/invalid-arity.err" >&2; exit 1; }
 count=$(grep -c 'error\[' "$output_directory/invalid-for-slip.err" || true)
 [[ $count -eq 1 ]] || { echo "destructuring: the for-slip has $count errors" >&2; cat "$output_directory/invalid-for-slip.err" >&2; exit 1; }
-# The accepted forms that need their own build: a class named like the library's, two modules with one generic class name, a map of nullable values.
-for fixture in ok-own-pair ok-nullable-entries same-name/main; do
+# The accepted forms that need their own build: a class named like the library's, two modules with one generic class name, a map of nullable values, a pattern over a name of an earlier one.
+for fixture in ok-own-pair ok-nullable-entries ok-chained same-name/main; do
     output="$output_directory/${fixture//\//-}"
     "$compiler" build "$project_root/tests/cases/destructuring/$fixture.ab" -o "$output" >"$output.out" 2>&1 ||
         { echo "destructuring: $fixture did not build" >&2; sed -n '1,20p' "$output.out" >&2; exit 1; }
