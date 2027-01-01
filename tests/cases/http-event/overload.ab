@@ -10,6 +10,7 @@ import "abla/http/event"
 import "abla/http/event/tls"
 import "abla/http/h2"
 import "abla/net"
+import "abla/process/arguments"
 import "abla/sys/linux"
 import "abla/sys/linux/process"
 import "abla/unsafe/memory"
@@ -124,8 +125,26 @@ fun exhausted(kind: int): void {
     expect(open == 0, "$name: a client was taken with no descriptor free")
     expect(count < 40, "$name: $count passes in 400 ms without descriptors")
     for (i in 0 until 10) server.step(40)
-    expect(server.open() >= 1, "$name: the client was not taken once descriptors were free")
+    // macOS drops a client that accept finds no descriptor for, where Linux leaves it waiting: there, the next one is taken.
+    if (server.open() == 0 && processArgument(0) == "dropped") {
+        val next = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+        for (i in 0 until 10) server.step(40)
+        expect(server.open() >= 1, "$name: no client was taken once descriptors were free")
+        next.close()
+    } else expect(server.open() >= 1, "$name: the client was not taken once descriptors were free")
     client.close()
+    return
+}
+
+// Sends all of `data`: a socket may take a part of it.
+fun send(var server: Servers, var client: TcpConnection, data: string): void {
+    var sent = 0
+    val start = linuxMonotonicMilliseconds()
+    while (sent < data.size && server.open() > 0 && linuxMonotonicMilliseconds() - start < 5000) {
+        val written = client.writeResult(data.slice(sent, data.size)).written
+        if (written > 0) sent += written
+        server.step(0)
+    }
     return
 }
 
@@ -270,7 +289,7 @@ fun cancelled(): void {
     expect(server.https.h2[0].requests.size == waiting, "cancelled: ${server.https.h2[0].requests.size} requests wait, not $waiting")
     expect(server.https.heldRequestBytes() == held, "cancelled: ${server.https.heldRequestBytes()} request bytes are held, not $held")
     for (i in 0 until 400) h2.cancel(h2.request("GET", "http", "local", "/big", [], ""))
-    client.write(h2.takeOutput())
+    send(server, client, h2.takeOutput())
     val start = linuxMonotonicMilliseconds()
     while (server.https.activeConnections() > 0 && linuxMonotonicMilliseconds() - start < 5000) server.step(5)
     expect(server.https.activeConnections() == 0, "cancelled: the connection is open after 550 reset streams")

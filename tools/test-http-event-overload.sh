@@ -13,6 +13,9 @@ rm -rf "$out"
 mkdir -p "$out"
 "$compiler" build tests/cases/http-event/overload.ab -o "$out/overload" --no-cache
 # The program takes every descriptor it may have: few, so that it ends soon.
-result=$(ulimit -Sn 256 && "$root/tools/run-limited.sh" "$out/overload") || { echo "http-event-overload: $result" >&2; exit 1; }
+# macOS drops the client that accept has no descriptor for.
+waiting=kept
+[[ $(uname -s) != Darwin ]] || waiting=dropped
+result=$(ulimit -Sn 256 && "$root/tools/run-limited.sh" "$out/overload" "$waiting") || { echo "http-event-overload: $result" >&2; exit 1; }
 [[ $result == 'http-event overload ok' ]] || { echo "http-event-overload: $result" >&2; exit 1; }
 echo "$result"
