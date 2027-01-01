@@ -1,13 +1,18 @@
 // A chunked request body for a streaming route of the HTTPS event server (abla/http/event/tls, here without TLS) is framed as the buffered
 // servers frame one (httpDecodeChunked): a chunk-size line's extensions must pass httpChunkExtensionsValid (no space or tab after the semicolon,
 // no bare CR), each trailer line httpTrailerLineValid, and a chunk-size line and the trailer section are each held to the head limit (16 KiB by
-// default). A body framed another way closes the connection before the handler hears of its end.
-// One program, server and client in one thread over loopback. Prints "http-event stream-chunked ok".
+// default). A chunk-size line that is refused, also one whose size does not fit, is answered with 400, and a chunk that says it is longer than
+// what the route's limit leaves with 413. A body framed another way closes the connection before the handler hears of its end. The server
+// answers the next client each time.
+// One program, server and client in one thread over loopback. Prints "http-event stream-chunked ok". With a certificate and a key as arguments
+// it serves the same routes over TLS until GET /stop (stream-chunked.mjs).
 import "abla/io"
 import "abla/text"
 import "abla/net"
 import "abla/http"
 import "abla/http/event/tls"
+import "abla/process/arguments"
+import "abla/tls/pure/server"
 
 var seenBody = ""
 var seenEnd = "-"
@@ -28,33 +33,63 @@ class Collector : HttpStreamHandler {
     }
 }
 
-fun answer(request: HttpRequest): HttpResponse = HttpResponse(200, [HttpHeader("Content-Type", "text/plain")], "plain\n")
+var stopping = false
 
-// The status line the client read ("(nothing)" when the connection closed without one), the body the handler took, and whether it ended.
-fun exchange(body: string): string {
-    seenBody = ""
-    seenEnd = "-"
+fun answer(request: HttpRequest): HttpResponse {
+    if (request.path == "/stop") stopping = true
+    HttpResponse(200, [HttpHeader("Content-Type", "text/plain")], "plain\n")
+}
+
+// The server under test: /up takes a body of any size, /small one of 8 bytes.
+fun chunkServer(tls: TlsServerConfig?): HttpsEventServer {
     val router = httpRouter()
     router.get("/", answer)
-    val server = httpsEventServer(router, ipv4Loopback(0), null)
+    router.get("/stop", answer)
+    val server = httpsEventServer(router, ipv4Loopback(0), tls)
     server.streamRoute("POST", "/up", Collector())
+    server.streamRoute("POST", "/small", Collector(), 8)
+    server
+}
+
+// Whether a new client of `server` is answered.
+fun serves(var server: HttpsEventServer): bool {
     var client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
     client.setNonblocking()
-    client.write("POST /up HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n$body")
+    client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    var reply = ""
+    for (k in 0 until 200) {
+        server.step(5)
+        reply = reply + client.readCompact(65536)
+        if (reply.endsWith("plain\n")) break
+    }
+    client.close()
+    reply.startsWith("HTTP/1.1 200 OK\r\n") && reply.endsWith("plain\n")
+}
+
+// The status line the client read ("(nothing)" when the connection closed without one), the body the handler took, and whether it ended.
+fun exchange(body: string, path: string = "/up"): string {
+    seenBody = ""
+    seenEnd = "-"
+    val server = chunkServer(null)
+    var client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    client.setNonblocking()
+    client.write("POST $path HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n$body")
     var reply = ""
     for (k in 0 until 40) {
         server.step(10)
         reply = reply + client.readCompact(65536)
     }
     client.close()
+    val result = "body ${seenBody.size}; $seenEnd"
+    if (!serves(server)) return "the next client was not served"
     val lineEnd = reply.indexOf("\r\n")
-    "${if (lineEnd > 0) reply.slice(0, lineEnd) else "(nothing)"}; body ${seenBody.size}; $seenEnd"
+    "${if (lineEnd > 0) reply.slice(0, lineEnd) else "(nothing)"}; $result"
 }
 
 var failures = 0
 
-fun expect(label: string, body: string, wanted: string): void {
-    val got = exchange(body)
+fun expect(label: string, body: string, wanted: string, path: string = "/up"): void {
+    val got = exchange(body, path)
     if (got != wanted) {
         failures = failures + 1
         println("FAIL $label: $got (wanted $wanted)")
@@ -63,18 +98,43 @@ fun expect(label: string, body: string, wanted: string): void {
 }
 
 fun main: int {
+    if (processArgumentCount() == 2) {
+        val tls = httpsEventServerTls(processArgument(0), processArgument(1), false) ?? return 1
+        val server = chunkServer(tls)
+        println("listening ${server.listener.localPort()}")
+        while (!stopping || server.activeConnections() > 0) server.step(1000)
+        return 0
+    }
     val ok = "HTTP/1.1 200 OK; body 5; ended with 0 trailers"
-    val closed = "(nothing); body 0; -"
+    val refused = "HTTP/1.1 400 Bad Request; body 0; -"
+    val tooLarge = "HTTP/1.1 413 Payload Too Large; body 0; -"
     expect("a plain chunked body", "5\r\nhello\r\n0\r\n\r\n", ok)
     expect("an extension", "5;name=value\r\nhello\r\n0\r\n\r\n", ok)
-    expect("a space after the semicolon", "5; name=value\r\nhello\r\n0\r\n\r\n", closed)
-    expect("a tab after the semicolon", "5;\tname\r\nhello\r\n0\r\n\r\n", closed)
-    expect("a bare CR in an extension", "5;a\rb\r\nhello\r\n0\r\n\r\n", closed)
+    expect("a space after the semicolon", "5; name=value\r\nhello\r\n0\r\n\r\n", refused)
+    expect("a tab after the semicolon", "5;\tname\r\nhello\r\n0\r\n\r\n", refused)
+    expect("a bare CR in an extension", "5;a\rb\r\nhello\r\n0\r\n\r\n", refused)
     expect("an 8 KiB extension (under the head limit)", "5;n=${"v".repeat(8192)}\r\nhello\r\n0\r\n\r\n", ok)
-    expect("a 17 KiB extension (over the head limit)", "5;n=${"v".repeat(17000)}\r\nhello\r\n0\r\n\r\n", closed)
+    expect("a 17 KiB extension (over the head limit)", "5;n=${"v".repeat(17000)}\r\nhello\r\n0\r\n\r\n", refused)
     expect("a trailer", "5\r\nhello\r\n0\r\nX-Check: yes\r\n\r\n", "HTTP/1.1 200 OK; body 5; ended with 1 trailers")
     expect("a trailer line without a colon", "5\r\nhello\r\n0\r\nnot a field\r\n\r\n", "(nothing); body 5; -")
     expect("trailers over the head limit", "5\r\nhello\r\n0\r\nX-A: ${"t".repeat(9000)}\r\nX-B: ${"t".repeat(9000)}\r\n\r\n", "(nothing); body 5; -")
+    // Sizes that do not fit, or are more than a length may be.
+    for (size in ["8000000000000000", "FFFFFFFFFFFFFFFF", "ffffffffffffffff", "7FFFFFFFFFFFFFFF", "4000000000000000", "10000000000000000",
+        "10000000000000005", "F0000000000000005", "8000000000000000;a=b"]) {
+        expect("the size $size", "$size\r\nhello\r\n0\r\n\r\n", refused)
+        expect("the size $size after a chunk", "5\r\nhello\r\n$size\r\nhello\r\n0\r\n\r\n", "HTTP/1.1 400 Bad Request; body 5; -")
+        expect("the size $size on a limited route", "$size\r\nhello\r\n0\r\n\r\n", refused, "/small")
+    }
+    expect("the largest size", "3FFFFFFFFFFFFFFF\r\nhello", "(nothing); body 5; -")
+    expect("leading zeros", "0000000000000005\r\nhello\r\n0\r\n\r\n", ok)
+    expect("more leading zeros than a size has digits", "${"0".repeat(8000)}5\r\nhello\r\n0\r\n\r\n", ok)
+    expect("leading zeros past the head limit", "${"0".repeat(17000)}5\r\nhello\r\n0\r\n\r\n", refused)
+    // What the chunks say against the route's limit of 8 bytes.
+    expect("chunks up to the limit", "5\r\nhello\r\n3\r\nabc\r\n0\r\n\r\n", "HTTP/1.1 200 OK; body 8; ended with 0 trailers", "/small")
+    expect("a chunk over the limit", "9\r\nhello", tooLarge, "/small")
+    expect("the largest size on a limited route", "3FFFFFFFFFFFFFFF\r\nhello", tooLarge, "/small")
+    expect("chunks over the limit together", "5\r\nhello\r\n4\r\nabcd\r\n0\r\n\r\n", "HTTP/1.1 413 Payload Too Large; body 5; -", "/small")
+    expect("a size over what the limit leaves", "5\r\nhello\r\n3FFFFFFFFFFFFFFF\r\nabcd", "HTTP/1.1 413 Payload Too Large; body 5; -", "/small")
     if (failures == 0) println("http-event stream-chunked ok")
     if (failures == 0) 0 else 1
 }

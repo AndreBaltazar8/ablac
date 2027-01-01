@@ -59,6 +59,7 @@ for case in "ready:http-event ready ok" "any-timeout:http-event any timeout ok" 
             HTTP_EVENT_CASE=pieces node tests/cases/http-event/pieces.mjs "$out/all-tls" "$keys/cert" "$keys/key"
             HTTP_EVENT_CASE=too-large timeout 60 node tests/cases/http-event/too-large.mjs "$out/all-tls" "$keys/cert" "$keys/key"
             HTTP_EVENT_CASE=body-rate timeout 30 node tests/cases/http-event/body-rate.mjs "$out/all-tls" "$keys/cert" "$keys/key"
+            HTTP_EVENT_CASE=stream-chunked timeout 60 node tests/cases/http-event/stream-chunked.mjs "$out/all-tls" "$keys/cert" "$keys/key"
             HTTP_EVENT_CASE=half-close timeout 30 node tests/cases/http-event/half-close-tls.mjs "$out/all-tls" "$keys/cert" "$keys/key"
         )
     fi

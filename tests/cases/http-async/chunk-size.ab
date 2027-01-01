@@ -1,0 +1,67 @@
+// A streamed response of the async HTTP client whose chunk size does not fit ends with an error, at once: the size was read as a negative
+// number, and the client then kept every further byte without ever delivering one. Leading zeros do not count against a size.
+// One program: a server that answers with the chunked body under test and then more bytes, and the client, in one thread.
+// Prints "http-async chunk-size ok".
+import "abla/io"
+import "abla/text"
+import "abla/net"
+import "abla/http/async"
+
+// What the client made of a response whose chunked body is `body`: the bytes it read and how the request ended.
+fun exchange(body: string): string {
+    val listener = tcpListenAddress(ipv4Loopback(0))
+    listener.setNonblocking()
+    val client = httpAsyncClient()
+    val id = client.getStream("http://127.0.0.1:${listener.localPort()}/", [], 20000)
+    val connections: array<TcpConnection> = []
+    var answered = false
+    var taken = ""
+    var ending = ""
+    for (k in 0 until 200) {
+        var accepted = listener.accept()
+        if (accepted.descriptor >= 0) {
+            accepted.setNonblocking()
+            connections.append(move(accepted))
+        }
+        for (i in 0 until connections.size) {
+            val read = connections[i].readResult(4096)
+            if (read.hasData()) {
+                connections[i].write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$body")
+                answered = true
+            } else if (answered && ending == "") connections[i].write("more")
+        }
+        client.step(1)
+        for (event in client.takeStreamEvents()) {
+            if (event.id != id) continue
+            if (event.kind == HTTP_STREAM_READABLE) taken = taken + client.readStream(id)
+            if (event.kind == HTTP_STREAM_END) ending = "end"
+            if (event.kind == HTTP_STREAM_ERROR) ending = event.error
+        }
+        if (ending != "") break
+    }
+    for (i in 0 until connections.size) connections[i].close()
+    listener.close()
+    "${taken.size} ${if (ending == "") "never ended" else ending}"
+}
+
+var failures = 0
+
+fun expect(body: string, wanted: string): void {
+    val got = exchange(body)
+    if (got != wanted) {
+        failures = failures + 1
+        println("FAIL ${body.slice(0, if (body.size < 40) body.size else 40)}: $got (wanted $wanted)")
+    }
+    return
+}
+
+fun main: int {
+    expect("5\r\nhello\r\n0\r\n\r\n", "5 end")
+    expect("0000000000000005\r\nhello\r\n0\r\n\r\n", "5 end")
+    expect("${"0".repeat(2000)}5\r\nhello\r\n0\r\n\r\n", "5 end")
+    for (size in ["8000000000000000", "FFFFFFFFFFFFFFFF", "ffffffffffffffff", "7FFFFFFFFFFFFFFF", "10000000000000000", "10000000000000005", "8000000000000000;a=b"]) {
+        expect("$size\r\nhello\r\n0\r\n\r\n", "0 invalid chunked response")
+    }
+    if (failures == 0) println("http-async chunk-size ok")
+    if (failures == 0) 0 else 1
+}

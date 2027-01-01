@@ -788,6 +788,25 @@ private fun HttpsEventServer.h1Deliver(id: int, chunk: string): void {
     return
 }
 
+// A chunk-size line that cannot be taken: 400 when nothing was answered yet, and the connection closes. The handler hears of the abort.
+private fun HttpsEventServer.h1BadChunkLine(slot: int, id: int): void {
+    val index = this.exchangeById(id)
+    if (index < 0 || this.exchanges[index].exchange.responded) {
+        this.closeSlot(slot)
+        return
+    }
+    val exchange = this.exchanges[index].exchange
+    val handler = this.streamRoutes[this.exchanges[index].route].handler
+    this.exchanges[index].abortHeard = true
+    handler.onAbort(exchange, "the request body is malformed")
+    this.removeExchange(id)
+    this.inputs[slot] = ""
+    this.xAppend(slot, httpText("bad request", 400).render())
+    this.closing[slot] = true
+    this.flush(slot)
+    return
+}
+
 // Takes the request body out of the slot's input by the exchange's framing, a piece at a time, until the input is used up, the exchange is paused or the request is whole.
 private fun HttpsEventServer.h1Feed(slot: int): void {
     var index = this.exchangeAt(slot, 0)
@@ -824,7 +843,7 @@ private fun HttpsEventServer.h1Feed(slot: int): void {
                 val lineEnd = textFindSequence(input, "\r\n", 0, input.size)
                 if (lineEnd < 0) {
                     if (input.size > this.options.base.maximumHeaderBytes) {
-                        this.closeSlot(slot)
+                        this.h1BadChunkLine(slot, id)
                         return
                     }
                     more = false
@@ -838,16 +857,23 @@ private fun HttpsEventServer.h1Feed(slot: int): void {
                     for (i in 0 until digits.size) {
                         val c = digits[i]
                         val digit = if (c >= 48 && c <= 57) c - 48 else if (c >= 97 && c <= 102) c - 87 else if (c >= 65 && c <= 70) c - 55 else -1
-                        if (digit < 0 || size > 1152921504606846975) valid = false
+                        // Checked before the multiplication, which wraps. No length is over 2^62 - 1.
+                        if (digit < 0 || size > (4611686018427387903 - digit) / 16) valid = false
                         else size = size * 16 + digit
                     }
                     if (!valid) {
-                        this.closeSlot(slot)
+                        this.h1BadChunkLine(slot, id)
                         return
                     }
                     input = input.slice(lineEnd + 2, input.size)
                     this.exchanges[index].reqLeft = size
                     this.exchanges[index].reqPhase = if (size == 0) 3 else 1
+                    // A chunk longer than what the route's limit leaves is over it already.
+                    val limit = this.streamRoutes[this.exchanges[index].route].maximumBodyBytes
+                    if (limit > 0 && !this.exchanges[index].discarding && size > limit - this.exchanges[index].exchange.requestBytes) {
+                        this.inputs[slot] = input
+                        this.h1OverLimit(id)
+                    }
                 }
             } else if (phase == 1) {
                 if (input.size == 0) more = false
