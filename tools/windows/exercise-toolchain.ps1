@@ -130,7 +130,8 @@ fun main { println("total ${total}, again ${count(200000)}") }
     $said = (Run (Join-Path $work 'native.exe') @() "$label run native compile-time code").Trim()
     if ($said -cne 'total 153175, again 153175') { Fail "$label native compile-time code printed '$said'" }
     # The same under `ablac run`, whose own settings must not reach the compile-time code: asked for, and by itself
-    # after enough steps. A panic in it is a compile error, not the end of the compiler.
+    # after enough steps. A panic in it is a compile error, not the end of the compiler. (These pass too when
+    # src/ct_jit.ab leaves the run's fault handler settings on: no program found so far shows that one.)
     $spin = @'
 import "abla/io"
 fun spin(n: int): int {
