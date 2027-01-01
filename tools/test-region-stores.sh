@@ -26,4 +26,5 @@ for source in "$cases"/*.ab; do
     fi
     checked=$((checked + 1))
 done
+node "$project_root/tests/region-fresh-order.mjs" "$compiler" "$out/order" 60
 echo "region stores: $checked kinds of store checked (refused with their reason, or built)"
