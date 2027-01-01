@@ -18,7 +18,9 @@ fun <T, K: Ordered> array<T>.sortedByKey(var key: FnMut(T) -> K, descending: boo
         if (size == 1) result.append(this[0])
         return result
     }
-    val order = if (#compiler.typeConformsTo(K, "string")) textOrder.indices(keys, descending)
+    val order = if (#compiler.typeConformsTo(K, "string")) {
+            if (size < 128) textOrder.indices(keys, descending) else textRankOrder(keys, descending)
+        }
         else if (#(compiler.typeConformsTo(K, "int") || compiler.typeConformsTo(K, "i32") || compiler.typeConformsTo(K, "f64"))) {
             if (size > SORT_BY_RANK) scalarOrder(keys, descending) else keyOrder(keys, descending)
         }
@@ -56,6 +58,50 @@ private fun scalarOrder(var keys: array<f64>, descending: bool): array<int> {
         ranks.append(if (key != key) 9223372036854775807 else if (descending) ~rank else rank)
     }
     rankOrder(ranks)
+}
+
+// Texts by the eight bytes that follow the start they all share, as an int of the same order; then each run of texts that agree
+// in those by the whole text.
+private fun textRankOrder(keys: array<string>, descending: bool): array<int> {
+    val first = keys[0]
+    var shared = first.size
+    for (key in keys) {
+        var i = 0
+        while (i < shared && i < key.size && key[i] == first[i]) i += 1
+        shared = i
+        if (shared == 0) break
+    }
+    val words: array<int> = []
+    words.reserve(keys.size)
+    for (key in keys) {
+        var word = 0
+        for (i in shared until shared + 8) word = word << 8 | (if (i < key.size) key[i] else 0)
+        word = word ^ -9223372036854775808
+        words.append(if (descending) ~word else word)
+    }
+    val ranks: array<int> = []
+    ranks.reserve(words.size)
+    for (word in words) ranks.append(word)
+    val order = rankOrder(ranks)
+    var start = 0
+    while (start < order.size) {
+        var end = start + 1
+        var ordered = true
+        while (end < order.size && words[order[end]] == words[order[start]]) {
+            val a = keys[order[end - 1]]
+            val b = keys[order[end]]
+            if (if (descending) a < b else b < a) ordered = false
+            end += 1
+        }
+        if (!ordered) {
+            val run: array<int> = []
+            for (i in start until end) run.append(order[i])
+            val sorted = run.sortedBy { a, b -> if (descending) keys[b] < keys[a] else keys[a] < keys[b] }
+            for (i in start until end) order[i] = sorted[i - start]
+        }
+        start = end
+    }
+    order
 }
 
 // The positions of `ranks` in ascending order, ties in their own. Each rank, less the smallest, shares a word with its position:
