@@ -1042,7 +1042,9 @@ Outbound frames are corked per connection and written with one vectored
 syscall by `flush` (and every `step`); `webSocketServerEncode` frames a shared
 payload once for `broadcastEncoded`. The server answers pings and close
 frames, pings quiet peers every `pingIntervalMilliseconds`, closes them after
-`idleTimeoutMilliseconds`, terminates a peer whose send backlog exceeds
+`idleTimeoutMilliseconds`, closes a connection whose request head is not complete
+`handshakeTimeoutMilliseconds` (10 s) after it was accepted, however its bytes
+arrive, terminates a peer whose send backlog exceeds
 `maximumPendingBytes` (close code 1013), sets `TCP_NODELAY`, and sheds new
 connections beyond `maximumConnections`. Descriptor and id lookups are O(1).
 It runs on Linux epoll and on macOS through the Darwin kqueue adapter.

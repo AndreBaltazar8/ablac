@@ -564,6 +564,7 @@ trusted fun WebSocketServer.allocateSlot(descriptor: int, now: int): int {
     this.ids[slot] = this.nextSerial * webSocketServerSlotBits + slot
     this.nextSerial = this.nextSerial + 1
     this.states[slot] = webSocketServerReading
+    this.deadlines[slot] = this.requestHeadDeadline(now)
     while (this.slotsByDescriptor.size <= descriptor) {
         this.slotsByDescriptor.append(-1)
     }
@@ -1099,10 +1100,8 @@ fun WebSocketServer.tlsStart(slot: int): void {
         } else {
             this.tlsSessions[slot] = session
             this.tlsHandshaking[slot] = true
-            if (tls.handshakeTimeoutMilliseconds > 0) {
-                this.deadlines[slot] = linuxMonotonicMilliseconds() +
-                    tls.handshakeTimeoutMilliseconds
-            }
+            this.deadlines[slot] = if (tls.handshakeTimeoutMilliseconds > 0)
+                linuxMonotonicMilliseconds() + tls.handshakeTimeoutMilliseconds else 0
         }
     }
     return
@@ -1131,8 +1130,8 @@ fun WebSocketServer.tlsHandshake(slot: int): void {
         if (result == 1) {
             this.tlsHandshaking[slot] = false
             this.tlsFlags[slot] = 0
-            this.deadlines[slot] = 0
             this.lastReceived[slot] = linuxMonotonicMilliseconds()
+            this.deadlines[slot] = this.requestHeadDeadline(this.lastReceived[slot])
             // The request may have arrived with the handshake.
             this.readSlot(slot)
         } else if (result == webSocketServerTlsWantsRead) {
@@ -1293,6 +1292,18 @@ trusted fun WebSocketServer.acceptReady(): void {
     return
 }
 
+// When a request head that starts to arrive at `now` must be complete (0: no limit). Bytes received do not move it.
+private fun WebSocketServer.requestHeadDeadline(now: int): int =
+    if (this.options.handshakeTimeoutMilliseconds > 0) now + this.options.handshakeTimeoutMilliseconds else 0
+
+// Whether the time for the request head ran out. A head that is complete has no deadline any more: its body may take longer, while bytes come.
+private fun WebSocketServer.requestHeadLate(slot: int, now: int): bool {
+    if (this.states[slot] != webSocketServerReading || this.deadlines[slot] == 0 || now < this.deadlines[slot]) return false
+    if (httpHeaderEnd(this.inputs[slot]) < 0) return true
+    this.deadlines[slot] = 0
+    false
+}
+
 // Processes expired timeouts, pending close deadlines, and scheduled pings.
 fun WebSocketServer.sweep(now: int): void {
     val pingInterval = this.options.pingIntervalMilliseconds
@@ -1312,7 +1323,7 @@ fun WebSocketServer.sweep(now: int): void {
                     this.release(slot, 1006, "tls handshake timeout")
                 }
             } else if (handshakeTimeout > 0 &&
-                now - this.lastReceived[slot] >= handshakeTimeout) {
+                (now - this.lastReceived[slot] >= handshakeTimeout || this.requestHeadLate(slot, now))) {
                 this.stats.timeouts = this.stats.timeouts + 1
                 this.release(slot, 1006, "handshake timeout")
             }

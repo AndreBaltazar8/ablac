@@ -1,0 +1,51 @@
+// WebSocketServer: a request head must be complete within handshakeTimeoutMilliseconds of the connection, however its bytes arrive; the body of a plain
+// request may take longer while bytes come, and a silent connection is closed as before.
+import "abla/io"
+import "abla/net"
+import "abla/sys/linux/process"
+import "abla/websocket/server"
+
+var failures = 0
+
+fun expect(condition: bool, what: string): void {
+    if (!condition) {
+        println("FAIL $what")
+        failures += 1
+    }
+    return
+}
+
+fun main: int {
+    val server = webSocketServer(ipv4Loopback(0), WebSocketServerOptions(handshakeTimeoutMilliseconds = 400))
+    val head = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    val body = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    val silent = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    head.write("GET / HTTP/1.1\r\nHost: a\r\nX: ")
+    body.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000\r\n\r\n")
+    for (i in 0 until 5) server.step(5)
+    expect(server.activeCount == 3, "${server.activeCount} of 3 connections are open at the start")
+    // A byte each about every 50 ms, for three times the timeout.
+    val start = linuxMonotonicMilliseconds()
+    var next = start
+    while (linuxMonotonicMilliseconds() - start < 1200) {
+        if (linuxMonotonicMilliseconds() >= next) {
+            head.writeResult("a")
+            body.writeResult("b")
+            next = next + 50
+        }
+        server.step(5)
+    }
+    expect(server.activeCount == 1, "${server.activeCount} connections are open after three times the timeout, not only the one sending a body")
+    expect(server.stats.timeouts == 2, "${server.stats.timeouts} connections ran out of time, not 2")
+    // The rest of the body is taken.
+    body.write("b".repeat(1000))
+    var requests = 0
+    while (requests == 0 && linuxMonotonicMilliseconds() - start < 5000) {
+        server.step(5)
+        for (event in server.takeEvents()) if (event.payload == "" && event.request != null) requests += 1
+    }
+    expect(requests == 1, "the request with the slow body did not arrive")
+    if (failures > 0) return 1
+    println("websocket-server slow head ok")
+    0
+}
