@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The blocking server's request reader (tests/cases/http-blocking-read): a head past the limit or cut off by the stream is refused, HTTP/1.0 with
+# The blocking server's request reader (tests/cases/http-blocking-read): a head past the limit, and a head or body cut off by the stream, is refused, HTTP/1.0 with
 # Transfer-Encoding is refused, a request ends where its framing says (no pipelined bytes in its body), a tab may come before "chunked", and a
 # client reads a chunked response with trailers past 16 KiB.
 set -euo pipefail

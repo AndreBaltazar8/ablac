@@ -1131,7 +1131,7 @@ private fun httpChunkLimitExceeded(body: string, decoded: HttpCoreChunkDecode, m
     (if (trailer < 0) body.size - begin else trailer) - (end - begin + 2) > element
 }
 
-// Reads request bytes within the supplied bounds and the default deadlines of `httpServeOptions()`, returning empty text for rejected framing or a deadline, or partial bytes when the stream ends early.
+// Reads request bytes within the supplied bounds and the default deadlines of `httpServeOptions()`, returning empty text for rejected framing, a deadline, or a stream that ends before the request does.
 fun httpReadRequest(
     connection: TcpConnection,
     maximumHeader: int = 16384,
@@ -2490,8 +2490,8 @@ private fun httpServeWait(options: HttpServeOptions, accepted: int, firstByte: i
 /// Reads one request from `connection` within the deadlines and bounds of `options`. The head is looked for only in the bytes that arrived since the last read, a
 /// body of known length is appended to one buffer, and a chunked body is decoded as its chunks complete (a chunk still arriving is not looked at until all of it has),
 /// so the work is proportional to the bytes received, however they are split. The text is empty when the framing is refused, the head does not end within
-/// `maximumHeaderBytes` or before the stream does, a chunked body is not complete when the stream ends, or a deadline ended the reading; a body of known length
-/// that the stream ended early is returned as far as it came, and bytes after a body (or after a head without one) are not part of the request.
+/// `maximumHeaderBytes` or before the stream does, the body is not complete when the stream ends, or a deadline ended the reading. Bytes after a body (or after a
+/// head without one) are not part of the request.
 fun httpReadRequestWithin(connection: TcpConnection, options: HttpServeOptions): HttpReadOutcome {
     val maximumHeader = options.maximumHeaderBytes
     val maximumBody = options.maximumBodyBytes
@@ -2597,7 +2597,8 @@ fun httpReadRequestWithin(connection: TcpConnection, options: HttpServeOptions):
             // Only this request: bytes after its body (a pipelined request) are not part of it. This server answers one request per
             // connection, so they are not read as another either.
             val text = body.toText()
-            request = if (timedOut) "" else if (text.size > expected) text.slice(0, expected) else text
+            // A body the stream cut off is refused: a handler could not tell it from a whole one.
+            request = if (timedOut || text.size < expected) "" else if (text.size > expected) text.slice(0, expected) else text
         }
     }
     HttpReadOutcome(request, timedOut)
