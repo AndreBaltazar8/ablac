@@ -1,0 +1,160 @@
+// Raw blocks that threads free by hand are used again without a collection (--stdlib-internals, for the number of runs). By argument:
+//   own      each of three threads frees a block 40 blocks later
+//   foreign  two threads allocate and two others free
+//   sizes    each of three frees a block 4,000 blocks later, of 16 to 1,024 bytes mixed
+//   ended    threads that end leave full batches, which others empty and use
+//   swept    the random frees while another thread collects, so that sweeps find returned batches
+//   crowd    four threads that free each other's blocks at random, so that frees meet a batch as it opens and closes
+//   twice    a second free while an open batch has the place again, but before it is taken: must stop the program
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+
+private trusted fun word(index: int): int = nativeStaticAllocate(262144) + index * 8
+private trusted fun read(index: int): int = ablaRuntimeAtomicLoadI64(word(index))
+
+private trusted fun make(size: int, number: int): int {
+    val block = ablaUnsafePointerAddress(ablaUnsafeAllocate(size))
+    ablaRuntimeStoreI64(block, number)
+    ablaRuntimeStoreI64(block + size - 8, number)
+    block
+}
+// 1 if the block was changed by someone else.
+private trusted fun release(block: int, size: int, number: int): int {
+    val bad = if (ablaRuntimeLoadI64(block) == number && ablaRuntimeLoadI64(block + size - 8) == number) 0 else 1
+    ablaUnsafeFree(nativePointerFromAddress(block))
+    bad
+}
+private fun sizeOf(number: int, mixed: bool): int = if (mixed) 16 + number * 7919 % 127 * 8 else 400
+
+private trusted fun own(count: int, window: int, mixed: bool): int {
+    val last: array<int> = []
+    for (i in 0 until window) last.append(0)
+    var bad = 0
+    for (i in 0 until count) {
+        if (last[i % window] != 0) bad += release(last[i % window], sizeOf(i - window, mixed), i - window)
+        last[i % window] = make(sizeOf(i, mixed), i)
+    }
+    bad
+}
+
+// A queue of 4,096 blocks for each pair: 0 how many were put, 1 how many were taken, 8 on the blocks.
+private trusted fun put(pair: int, count: int): int {
+    val from = 64 + pair * 8192
+    for (i in 0 until count) {
+        while (i - read(from + 1) >= 4096) usleep(i32(10))
+        ablaRuntimeAtomicStoreI64(word(from + 8 + i % 4096), make(sizeOf(i, false), i))
+        ablaRuntimeAtomicStoreI64(word(from), i + 1)
+    }
+    0
+}
+private trusted fun take(pair: int, count: int): int {
+    val from = 64 + pair * 8192
+    var bad = 0
+    for (i in 0 until count) {
+        // So far behind that the batches are full when they close.
+        while (read(from) < (if (i + 4000 < count) i + 4000 else count)) usleep(i32(10))
+        bad += release(read(from + 8 + i % 4096), sizeOf(i, false), i)
+        ablaRuntimeAtomicStoreI64(word(from + 1), i + 1)
+    }
+    bad
+}
+
+// Exchanges blocks with 256 shared places: whoever takes one out checks and frees it.
+private trusted fun crowd(me: int, count: int): int {
+    var bad = 0
+    var x = 12345 + me * 977
+    for (i in 0 until count) {
+        x = x * 48271 % 2147483647
+        val place = word(20000 + x / 64 % 256)
+        val block = make(112, x)
+        var seen = ablaRuntimeAtomicLoadI64(place)
+        while (true) {
+            val found = ablaRuntimeAtomicCompareExchangeI64(place, seen, block)
+            if (found == seen) break
+            seen = found
+        }
+        if (seen != 0) {
+            if (ablaRuntimeLoadI64(seen) != ablaRuntimeLoadI64(seen + 104)) bad += 1
+            ablaUnsafeFree(nativePointerFromAddress(seen))
+        }
+    }
+    bad
+}
+
+private trusted fun left(from: int): int {
+    for (i in 0 until 1000) ablaRuntimeAtomicStoreI64(word(20000 + from + i), make(400, from + i))
+    0
+}
+private trusted fun ended(): int {
+    var bad = 0
+    for (round in 0 until 100) {
+        val makers: array<Thread<int>> = []
+        for (i in 0 until 3) makers.append(thread { left(i * 1000) })
+        for (one in move(makers)) bad += await one
+        for (i in 0 until 3000) bad += release(read(20000 + i), 400, i)
+    }
+    bad
+}
+
+private trusted fun collector(): int {
+    while (read(0) == 0) { memoryCollect(); usleep(i32(50)) }
+    0
+}
+
+private trusted fun waiter(): int {
+    while (read(0) == 0) usleep(i32(1000))
+    0
+}
+
+private trusted fun twice(): int {
+    val others: array<Thread<int>> = []
+    for (i in 0 until 2) others.append(thread { waiter() })
+    usleep(i32(20000))
+    val blocks: array<int> = []
+    for (i in 0 until 200) blocks.append(make(400, i))
+    // All but the first go: full batches are returned.
+    for (i in 1 until 200) ablaUnsafeFree(nativePointerFromAddress(blocks[i]))
+    // One of them opens again when the first block of it comes back. The places after that one are not taken yet.
+    while (true) {
+        val again = make(400, 0)
+        for (i in 100 until 190) if (blocks[i] == again && blocks[i + 1] == again + 416) {
+            ablaUnsafeFree(nativePointerFromAddress(blocks[i + 1]))
+            println("the second free was not noticed")
+            ablaRuntimeAtomicStoreI64(word(0), 1)
+            return 1
+        }
+    }
+    2
+}
+
+trusted fun main: int {
+    val case = processArgument(0)
+    if (case == "twice") return twice()
+    val count = processArgument(1).parseInt() ?? 300000
+    val mixed = case == "sizes"
+    val all: array<Thread<int>> = []
+    val collecting = if (case == "swept") thread { collector() } else thread { waiter() }
+    if (case == "own") for (i in 0 until 3) all.append(thread { own(count, 40, false) })
+    else if (case == "sizes") for (i in 0 until 3) all.append(thread { own(count, 4000, true) })
+    else if (case == "ended") all.append(thread { ended() })
+    else if (case == "crowd" || case == "swept") for (i in 0 until 4) all.append(thread { crowd(i, count) })
+    else for (i in 0 until 2) {
+        all.append(thread { put(i, count) })
+        all.append(thread { take(i, count) })
+    }
+    var bad = 0
+    for (one in move(all)) bad += await one
+    ablaRuntimeAtomicStoreI64(word(0), 1)
+    await collecting
+    println("$case: bad $bad, runs ${__ablaRuntimeHostRunCount}")
+    // Without a collection they would take thousands. Each of the 53 sizes has a few runs.
+    val most = if (mixed) 200 else 80
+    if (bad == 0 && __ablaRuntimeHostRunCount > 0 && __ablaRuntimeHostRunCount < most) 42 else 1
+}

@@ -541,6 +541,8 @@ Blocks of up to 1,024 bytes come from runs: 64 KB of blocks of one size. What is
   collection if the program has taken no new batch since the first, and after a few more otherwise. That is so for the collections it
   asks for with `memoryCollect()` too. `memoryReleaseFree()`, for trusted code, gives
   back everything that is free at once. One live block keeps the 64 KB around it.
+- **Blocks freed by hand** (`ablaUnsafeFree`, a closed `NativeByteBuffer`) serve blocks of their size again without a collection,
+  whichever thread freed them, once 8 of the 32 in a batch are free. Blocks of other sizes get that memory after a collection.
 - **A memory checkpoint** leaves to the collector what the open batches of other threads hand out.
 - **Address space.** The runs reserve 1 GB and 64 MB of addresses, of which only what is used takes memory. Where the system
   refuses them (a limit on address space), the program goes on without batches and doesn't ask again.

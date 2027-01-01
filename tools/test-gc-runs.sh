@@ -91,6 +91,23 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
         done
     done
 fi
+# Blocks freed by hand are used again without a collection, whoever frees them, and a second free is noticed meanwhile.
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    "$compiler" build tests/cases/gc-threads/runs-return.ab -o "$output_directory/runs-return" --stdlib-internals --no-cache \
+        2> "$output_directory/runs-return.log" || { cat "$output_directory/runs-return.log" >&2; fail "runs-return did not build"; }
+    for case in own foreign sizes ended swept crowd twice; do
+        for setting in "ABLA_GC_WORKERS=4" "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do
+            [[ $case == twice && $setting != ABLA_GC_WORKERS=4 ]] && continue
+            expected=42; [[ $case != twice ]] || expected=132
+            # The checks at every stop take most of the time.
+            count=300000; [[ $setting == ABLA_GC_WORKERS=4 ]] || count=60000
+            status=0
+            ( ulimit -c 0; export "$setting" ABLA_GC_RUNS=1; limited "$output_directory/runs-return" "$case" "$count" ) \
+                > "$output_directory/runs-return.out" 2>&1 < /dev/null || status=$?
+            [[ $status -eq $expected ]] || { cat "$output_directory/runs-return.out" >&2; fail "runs-return $case under $setting: status $status"; }
+        done
+    done
+fi
 # A collection takes the batches that a thread no longer uses, whatever the thread does meanwhile, and leaves the used ones.
 if [[ $(uname -sm) == "Linux x86_64" ]]; then
     "$compiler" build tests/cases/gc-threads/runs-idle.ab -o "$output_directory/runs-idle" --stdlib-internals --no-cache \
