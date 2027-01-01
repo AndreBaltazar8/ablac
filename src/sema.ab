@@ -22819,6 +22819,8 @@ class BootstrapAnalyzer(
         if (!probe && this.errors > 0) {
             if (bootstrapCollectSentences && this.display == null && this.diagnostics.contains("__abla_const_"))
                 bootstrapConstDiagnostics(this)
+            if (bootstrapCollectSentences && this.display == null && this.diagnostics.contains(BOOTSTRAP_GENERIC_SOURCE_MARK))
+                bootstrapInstanceDiagnostics(this)
             bootstrapGenericNameDiagnostics(this)
             this.diagnostics = bootstrapGenericOwnershipDiagnostics(this.diagnostics,
                 parsed.declarations, this.display)
@@ -27304,6 +27306,40 @@ private fun bootstrapConstContext(template: BootstrapDeclaration, copy: Bootstra
     }
     if (kept != copy.parameters.size || bindings.size != values.size) return ""
     "context[generic-instance]: ${bootstrapCanonicalDeclarationSourceName(template.name)} with ${bindings.join(", ")}"
+}
+
+// Human output only. One mistake in a generic's body is checked again in every instance. Keep the first report of a message at
+// a place: the generic's own, or the first instance's. A message naming the instance's types differs, and stays.
+private fun bootstrapInstanceDiagnostics(var analyzer: BootstrapAnalyzer): void {
+    val lines = analyzer.diagnostics.split("\n")
+    val seen = bootstrapStringSet()
+    val kept: array<string> = []
+    var skipping = false
+    for (i in 0 until lines.size) {
+        val line = lines[i]
+        if (line.startsWith("error[") || line.startsWith("warning[")) skipping = false
+        if (skipping && !(i + 1 == lines.size && line == "")) continue
+        if (line.startsWith("error[E_SEMANTIC]: ") && i + 1 < lines.size && lines[i + 1].startsWith("source[semantic]:")) {
+            val place = lines[i + 1]
+            val instance = bootstrapGenericSourceInstance(place)
+            val code = line.split(":")[1].split("@")[0]
+            // (An ownership or map key error is shown at the call that chose the type: bootstrapGenericOwnershipDiagnostics.)
+            if (!instance.contains("__abla_const_") && !code.startsWith(" ownership.") && code != " map.key-type") {
+                val sentence = bootstrapDisplaySentence(bootstrapRecordSentence(line,
+                    bootstrapCliSentences.get(bootstrapSentenceKey("$line\n$place\n"))))
+                val primary = bootstrapGenericSourceRecordPlace(place)
+                val report = "$code\n$primary\n${if (sentence == null) line else sentence.text}"
+                if (instance != "" && !bootstrapGenericMentionsParameter(instance) && seen.contains(report)) {
+                    analyzer.errors -= 1
+                    skipping = true
+                    continue
+                }
+                seen.add(report)
+            }
+        }
+        kept.append(line)
+    }
+    analyzer.diagnostics = kept.join("\n")
 }
 
 // Human output only. The const pass puts templates before their copies.

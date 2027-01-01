@@ -35,3 +35,19 @@ check 'fun main: int = hiddenFares(100)'
 if grep -F 'Did you mean `hiddenFare`' "$dir/error"; then exit 1; fi
 printf '%s\n' 'import "lib.ab"' 'fun main: int = sumFare([Single(100)])' >"$dir/main.ab"
 "$compiler" --emit-llvm "$dir/main.ab" >/dev/null
+
+# A mistake in a generic's body that says the same for every instance is one error. A message naming the instance's type is one each.
+cat >"$dir/main.ab" <<'AB'
+class A(val n: int)
+class B(val n: int)
+fun <T> label(value: T): string = "a" + 1
+fun <T> name(value: T): string = value.title()
+fun main { val all = label(A(1)) + label(B(2)) + label(3) }
+AB
+if "$compiler" check "$dir/main.ab" >/dev/null 2>"$dir/error"; then echo "accepted a mistake in a generic" >&2; exit 1; fi
+cat "$dir/error"
+[[ $(grep -c 'cannot add a `string` and an `int`' "$dir/error") == 1 ]]
+grep -F 'method called `title`' "$dir/error"
+grep -E '^Check failed: .*2 total error' "$dir/error"
+"$compiler" --diagnostic-format=legacy check "$dir/main.ab" >/dev/null 2>"$dir/error" || true
+[[ $(grep -c 'arithmetic.type@.*:string:i64' "$dir/error") == 4 ]]
