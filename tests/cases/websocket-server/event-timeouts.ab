@@ -1,6 +1,7 @@
 // WebSocketEventServer: an upgrade request must be complete within handshakeTimeoutMilliseconds of the connection, however its bytes arrive; an open
 // connection gets pings and is closed after idleTimeoutMilliseconds without a byte from it, also while it is being closed; one that answers the pings
-// stays; 0 switches each off; and no connection is looked at before something can be due.
+// stays; 0 switches each off; no connection is looked at before something can be due; and a step with any timeout, negative or longer than a
+// poller takes, serves clients and keeps the timeouts.
 import "abla/io"
 import "abla/net"
 import "abla/sys/linux/process"
@@ -110,8 +111,31 @@ fun waits(): void {
     return
 }
 
+// `step` below 0 looks once without waiting, and a very long one waits no longer than until something is due.
+fun anyTimeout(timeout: int): void {
+    val events = server(600, 0, 0)
+    val port = events.listener.localPort()
+    val silent = client(port, "")
+    val talking = client(port, UPGRADE + webSocketEncodeFrame("hello", 1, true, "mask"))
+    val start = linuxMonotonicMilliseconds()
+    var got = ""
+    var passes = 0
+    while ((events.activeConnections() != 1 || !got.contains("hello")) && linuxMonotonicMilliseconds() - start < 3000) {
+        events.step(timeout)
+        got = got + talking.readCompact(65536)
+        passes += 1
+    }
+    val took = linuxMonotonicMilliseconds() - start
+    expect(got.contains("hello"), "step($timeout): an open connection got no answer")
+    expect(events.activeConnections() == 1 && took >= 590 && took < 1500, "step($timeout): ${events.activeConnections()} connections are open after $took ms, not the 1 that upgraded after 600 ms")
+    if (timeout > 0) expect(passes < 20, "step($timeout): $passes passes in $took ms")
+    return
+}
+
 fun main: int {
     timeouts()
+    anyTimeout(-1)
+    anyTimeout(600001)
     off()
     waits()
     if (failures > 0) return 1

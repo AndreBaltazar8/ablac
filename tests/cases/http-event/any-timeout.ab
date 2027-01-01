@@ -1,0 +1,35 @@
+// A step of the HTTP and HTTPS event servers serves clients whatever its timeout is: below 0 it looks once without waiting, and one longer than a poller
+// takes still waits. Prints "http-event any timeout ok".
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/tls"
+import "abla/io"
+import "abla/net"
+import "abla/sys/linux/process"
+
+fun answer(request: HttpRequest): HttpResponse = httpText("hello")
+
+fun main: int {
+    for (timeout in [-1, 600001, 9223372036854775807]) for (kind in 0 until 2) {
+        val plain = httpEventServerHandler(answer, ipv4Loopback(0))
+        val https = httpsEventServerHandler(answer, ipv4Loopback(0), null)
+        val client = tcpConnectIpv4("127.0.0.1", if (kind == 0) plain.localPort() else https.port(), 2000)
+        client.setNonblocking()
+        client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        var got = ""
+        var passes = 0
+        val start = linuxMonotonicMilliseconds()
+        // (two events to wait for: the connection, and its request)
+        while (got == "" && linuxMonotonicMilliseconds() - start < 3000 && (timeout < 0 || passes < 2)) {
+            if (kind == 0) plain.step(timeout) else https.step(timeout)
+            got = client.readCompact(65536)
+            passes += 1
+        }
+        if (!got.endsWith("hello")) {
+            println("${if (kind == 0) "http" else "https"}: no answer after $passes of step($timeout)")
+            return 1
+        }
+    }
+    println("http-event any timeout ok")
+    0
+}
