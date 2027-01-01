@@ -262,7 +262,7 @@ as Abla wrote them (tools/test-debug-variables.sh):
 | --- | --- |
 | `int`, `float`, `bool` (and the sized integers) | the number or bool |
 | `string` | `{data = "pt=5", length = 4}` (a rope's `data` is null) |
-| an `enum` | the variant's name: `Green` |
+| an `enum` | the variant's name: `Green` (in a class's field `{tag, flags, value = Green}`) |
 | an instance of a class | its fields: `{class = 0x… <Point>, extension = 0, x = 2, y = 3}` (the first two are its header). A field that holds another instance is a pointer to it: `print customer.home.number` |
 | a value of an interface, a `Result` | the header alone, which names the class it has: `{class = 0x… <Circle>, extension = 0}`. Read its fields through that class: `print *(Circle_ref)&shape` |
 | a nullable instance | a pointer to it, `0x0` for null: `print *maybe` |
@@ -287,18 +287,18 @@ is not 0, or an `array<array<int>>`'s (the address of the row). An `f32` is one 
 (gdb) run
 Breakpoint 1, probe.describe (p=..., label=...) at probe.ab:18
 (gdb) info args
-p = {class = 4611826755781206992, extension = 0, x = 2, y = 3}
+p = {class = 0x7ffff7f77390 <Point>, extension = 0, x = 2, y = 3}
 label = {data = 0x7ffff7fb2744 "pt", length = 2}
 (gdb) print *label.data@label.length
 $1 = "pt"
 (gdb) info locals
-items = 0x7ffff7ea8080
-maybe = 0x7ffff7ea8030
-text = {data = 0x7ffff7ea80e0 "pt=5", length = 4}
-note = {tag = 1, flags = 0, word0 = 0, word1 = 0}
-table = {tag = 7, flags = 0, word0 = 140737352593664, word1 = 0}
-total = 5
+table = {size = 1, keys = 0x7ffff7dec1a0, values = 0x7ffff7dec1e0}
+note = {tag = 1, flags = 0, value = {data = 0x0, length = 0}}
+text = {data = 0x7ffff7dec0d0 "pt=5", length = 4}
+maybe = 0x7ffff7dec020
+items = 0x7ffff7dec070
 ratio = 3.75
+total = 5
 ```
 
 For a wrong total, break on the line that uses the quantity and unit price.
@@ -332,11 +332,13 @@ executable line (`tbreak slow.ab:5` if line 4 holds the loop), then
 can omit that line. To stop inside the loop, put its body on a separate
 line and build with `--fast -g`.
 
-The universal value's four words read as numbers (`tag` 1 is a null; its type carries the Abla name). What reads how, without the VS Code extension: gdb shows every row above as it is (a string as
+The universal value's four words read as numbers (`tag` 1 is a null; its type carries the Abla name). The tests read
+these values with gdb. lldb reads the same descriptions, but its output for enums, maps, nullables, interfaces and captured variables was not tried.
+What reads how, without the VS Code extension: gdb shows every row above as it is (a string as
 `{data = 0x… "pt=5", length = 4}`); lldb shows a string as `(data = "pt=5", length = 4)`, and arrays as a pointer
 (`parray 3 items->data`). The extension's Abla adapter (abla-lsp, `src/dap-proxy.ts`, over lldb-dap) shows a string
-as its text, an array as `length N` that expands to its elements, and a null `string?` as `null`; a `Map` stays a
-universal value there (its entries are not readable from the debug information).
+as its text, an array as `length N` that expands to its elements, and a null `any` as `null`; a null `string?` shows there
+as its `tag` 1, and a `Map` as its `size`, `keys` and `values`.
 
 `--fast` still optimizes a little (O1), so a local can
 read `<optimized out>` after its last use. The calls through the dispatch
