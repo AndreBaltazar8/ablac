@@ -181,9 +181,11 @@ test with duplicate cookies and a logout response.
 
 A missing or unsupported Content-Type gets a JSON 415. Invalid JSON gets a
 JSON 400. An unmatched route reaches `missing`, which returns a JSON 404.
-The server can also reject a malformed request or an oversized body with a
-plain 400 **before dispatch**. For HTTP/1 the default `maximumBodyBytes` is 1 MiB. A client should check the response type
-before decoding an error as JSON.
+The server can also reject a request **before dispatch**, with a plain text
+answer: 400 for a malformed request and 413 for a `Content-Length` over
+`maximumBodyBytes`, 1 MiB by default. Over HTTP/1 a chunked body that grows
+past the limit gets 400. A client should check the response type before
+decoding an error as JSON.
 
 The optional `/check` route calls a second service on loopback. The first
 client argument supplies the HTTP Host header including the port. The next
