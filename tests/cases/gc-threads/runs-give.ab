@@ -1,0 +1,216 @@
+// Runs of blocks that become free (--stdlib-internals, for raw blocks and the counts). Two threads wait meanwhile, so that this one
+// takes whole batches. The argument says what is checked:
+//   sizes    blocks of another size take the runs that a peak left, and no new ones, and what was in them no longer counts as live.
+//   second   a second collection after a peak gives most pages back, the first none.
+//   swing    (not under stress) a peak that comes back every other collection gives none back.
+//   release  memoryReleaseFree gives back all, and the next peak takes those runs again, not new ones.
+//   kept     a native buffer or an array in a run keeps it, with what it holds, while the runs beside it go back and are taken again.
+//   buffers  the same for native buffers alone, which no mark reaches.
+//   threads  threads take runs while others go back, and find in their blocks what they put there.
+//   fork     children forked meanwhile use what they inherited.
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+trusted noescape extern:"c" fun fork(): i32
+trusted noescape extern:"c" fun waitpid(pid: i32, status: i64*, options: i32): i32
+trusted noescape extern:"c" fun alarm(seconds: i32): i32
+trusted noescape extern:"c" fun _exit(status: int): void
+
+private trusted fun word(index: int): int = nativeStaticAllocate(64) + index * 8
+
+private trusted fun waiter(): int {
+    ablaRuntimeAtomicFetchAddI64(word(1), 1)
+    while (ablaRuntimeAtomicLoadI64(word(0)) == 0) usleep(i32(500))
+    0
+}
+
+private @noinline fun peak(count: int, words: int): int {
+    val all: array<array<int>> = []
+    for (index in 0 until count) {
+        val one: array<int> = []
+        for (step in 0 until words) one.append(index + step)
+        all.append(one)
+    }
+    var bad = 0
+    for (index in 0 until count) for (step in 0 until words) if (all[index][step] != index + step) bad += 1
+    bad
+}
+
+private fun sizes(): int {
+    val before = memoryLiveBytes()
+    val bad = peak(100000, 6)
+    memoryCollect()
+    val held = memoryLiveBytes() - before
+    val begun = __ablaRuntimeHostRunCount
+    val free = begun - __ablaRuntimeHostRunUsed
+    val more = peak(20000, 30)
+    println("sizes held $held begun $begun free $free then ${__ablaRuntimeHostRunCount}")
+    if (bad + more == 0 && held < 1048576 && free * 2 > begun && __ablaRuntimeHostRunCount <= begun + 4) 0 else 1
+}
+
+private fun second(): int {
+    val bad = peak(100000, 6)
+    memoryCollect()
+    val first = __ablaRuntimeHostRunGiven
+    val free = __ablaRuntimeHostRunPaged
+    memoryCollect()
+    println("second free $free given $first then ${__ablaRuntimeHostRunGiven}")
+    if (bad == 0 && first == 0 && free > 100 && __ablaRuntimeHostRunGiven * 10 > free * 8) 0 else 1
+}
+
+private fun swing(): int {
+    var bad = 0
+    for (round in 0 until 20) {
+        bad += peak(150000, 6)
+        memoryCollect()
+        bad += peak(500, 6)
+        memoryCollect()
+    }
+    println("swing given ${__ablaRuntimeHostRunGiven} free ${__ablaRuntimeHostRunPaged}")
+    if (bad == 0 && __ablaRuntimeHostRunGiven == 0) 0 else 1
+}
+
+private trusted fun release(): int {
+    val bad = peak(100000, 6)
+    memoryCollect()
+    val free = __ablaRuntimeHostRunPaged
+    memoryReleaseFree()
+    val left = __ablaRuntimeHostRunPaged
+    val given = __ablaRuntimeHostRunGiven
+    val begun = __ablaRuntimeHostRunCount
+    val more = peak(50000, 6)
+    println("release free $free then $left given $given begun $begun then ${__ablaRuntimeHostRunCount}")
+    if (bad + more == 0 && free > 100 && left == 0 && given >= free && __ablaRuntimeHostRunCount <= begun + 4) 0 else 1
+}
+
+private @noinline trusted fun sparse(blocks: int, var arrays: array<array<int>>): void {
+    for (index in 0 until 200) {
+        for (step in 0 until 700) __ablaRuntimePlatformFree(__ablaRuntimePlatformAllocateLayout(208, 10))
+        val buffer = __ablaRuntimePlatformAllocateLayout(208, 10)
+        for (at in 0 until 26) ablaRuntimeStoreI64(buffer + at * 8, index * 31 + at)
+        ablaRuntimeStoreI64(blocks + index * 8, buffer)
+        peak(700, 25)
+        val one: array<int> = []
+        for (at in 0 until 25) one.append(index * 17 + at)
+        arrays.append(one)
+    }
+}
+
+private trusted fun kept(): int {
+    val blocks = __ablaRuntimePlatformAllocateLayout(4096, 10)
+    val arrays: array<array<int>> = []
+    sparse(blocks, arrays)
+    var bad = 0
+    for (round in 0 until 6) {
+        for (step in 0 until 3) memoryCollect()
+        bad += peak(50000, 4 + round * 5)
+        for (index in 0 until 200) {
+            val buffer = ablaRuntimeLoadI64(blocks + index * 8)
+            for (at in 0 until 26) if (ablaRuntimeLoadI64(buffer + at * 8) != index * 31 + at) bad += 1
+            for (at in 0 until 25) if (arrays[index][at] != index * 17 + at) bad += 1
+        }
+    }
+    println("kept bad $bad given ${__ablaRuntimeHostRunGiven}")
+    if (bad == 0 && __ablaRuntimeHostRunGiven > 0) 0 else 1
+}
+
+private trusted fun buffers(): int {
+    // One buffer of 400 bytes in a hundred stays: nothing else has that size.
+    val table = __ablaRuntimePlatformAllocateLayout(20000 * 8, 10)
+    for (index in 0 until 20000) {
+        val buffer = __ablaRuntimePlatformAllocateLayout(400, 10)
+        for (at in 0 until 50) ablaRuntimeStoreI64(buffer + at * 8, index * 31 + at)
+        ablaRuntimeStoreI64(table + index * 8, buffer)
+    }
+    for (index in 0 until 20000) if (index % 100 != 0) __ablaRuntimePlatformFree(ablaRuntimeLoadI64(table + index * 8))
+    var bad = 0
+    for (round in 0 until 6) {
+        for (step in 0 until 3) memoryCollect()
+        bad += peak(50000, 4 + round * 5)
+        for (index in 0 until 200) {
+            val buffer = ablaRuntimeLoadI64(table + index * 800)
+            for (at in 0 until 50) if (ablaRuntimeLoadI64(buffer + at * 8) != index * 3100 + at) bad += 1
+        }
+    }
+    println("buffers bad $bad given ${__ablaRuntimeHostRunGiven}")
+    if (bad == 0 && __ablaRuntimeHostRunGiven > 0) 0 else 1
+}
+
+private fun busy(seed: int, rounds: int): int {
+    var bad = 0
+    for (round in 0 until rounds) bad += peak(2000 + (round * 7 + seed) % 5 * 4000, 1 + (round + seed) % 40)
+    bad
+}
+
+private trusted fun busyThread(seed: int): int {
+    val bad = busy(seed, 20)
+    ablaRuntimeAtomicFetchAddI64(word(3), 1)
+    bad
+}
+
+private trusted fun threads(): int {
+    val one = thread { busyThread(1) }
+    val two = thread { busyThread(2) }
+    val three = thread { busyThread(3) }
+    // Until they are done: a fixed number of rounds can be over before the first of them has anything free. With a pause in each, as
+    // threads hardly run while another one does nothing but collect.
+    var round = 0
+    while (ablaRuntimeAtomicLoadI64(word(3)) < 3) {
+        memoryCollect()
+        if (round % 3 == 0) memoryReleaseFree()
+        usleep(i32(300))
+        round += 1
+    }
+    val bad = await one + await two + await three
+    println("threads bad $bad given ${__ablaRuntimeHostRunGiven}")
+    if (bad == 0 && __ablaRuntimeHostRunGiven > 0) 0 else 1
+}
+
+private trusted fun forks(): int {
+    val status = nativeStaticAllocate(8)
+    val one = thread { busy(1, 200) }
+    val two = thread { while (ablaRuntimeAtomicLoadI64(word(2)) == 0) { memoryCollect(); memoryReleaseFree() }; 0 }
+    var bad = 0
+    for (round in 0 until 60) {
+        val blocks: array<string> = []
+        for (index in 0 until 200) blocks.append("block-$round-$index")
+        val process = int(fork())
+        if (process == 0) {
+            alarm(i32(20))
+            var wrong = peak(3000, 1 + round % 40)
+            memoryReleaseFree()
+            for (index in 0 until 200) if (blocks[index] != "block-$round-$index") wrong += 1
+            _exit(if (wrong == 0) 0 else 1)
+        }
+        if (process < 0) return 1000
+        ablaRuntimeStoreI64(status, 0)
+        val waited = int(waitpid(i32(process), nativePointerFromAddress(status), i32(0)))
+        if (waited != process || (ablaRuntimeLoadI64(status) & 4294967295) != 0) bad += 1
+    }
+    ablaRuntimeAtomicStoreI64(word(2), 1)
+    bad += await one
+    bad += await two
+    println("fork bad $bad given ${__ablaRuntimeHostRunGiven}")
+    bad
+}
+
+trusted fun main: int {
+    val what = processArgument(0)
+    val first = thread { waiter() }
+    val other = thread { waiter() }
+    while (ablaRuntimeAtomicLoadI64(word(1)) < 2) usleep(i32(100))
+    val bad = if (what == "sizes") sizes() else if (what == "second") second() else if (what == "swing") swing()
+        else if (what == "release") release() else if (what == "kept") kept() else if (what == "buffers") buffers()
+        else if (what == "threads") threads()
+        else if (what == "fork") forks() else 1
+    ablaRuntimeAtomicStoreI64(word(0), 1)
+    await first
+    await other
+    println("runs-give $what bad $bad runs ${__ablaRuntimeHostRunCount}")
+    if (bad == 0) 42 else 1
+}

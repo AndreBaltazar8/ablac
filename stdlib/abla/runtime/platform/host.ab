@@ -671,8 +671,18 @@ var __ablaRuntimeHostCacheProgram: bool = true
 
 /// Runs of small blocks (thread-blocks.ab): one reserved gigabyte holds them all, from here. Until it exists, no address lies in it.
 var __ablaRuntimeHostRunBase: int = 4611686018427387904
-/// The runs in use, from the start of that gigabyte.
+/// The runs ever begun, from the start of that gigabyte.
 var __ablaRuntimeHostRunCount: int = 0
+/// Those that have a stride: the rest are free, for blocks of any size.
+var __ablaRuntimeHostRunUsed: int = 0
+/// The free runs that still have their pages.
+var __ablaRuntimeHostRunPaged: int = 0
+/// The free runs whose pages are going back right now.
+var __ablaRuntimeHostRunGiving: int = 0
+/// The free runs whose pages are to go back to the system, once the threads run again (__ablaRuntimeHostRunsGiveBack).
+var __ablaRuntimeHostRunExcess: int = 0
+/// The runs whose pages went back, each time counted.
+var __ablaRuntimeHostRunGiven: int = 0
 /// The places for a block in all of them.
 var __ablaRuntimeHostRunPlaces: int = 0
 /// The places counted live: each weighs 48 bytes in the pacing, as a registry slot does.
@@ -2342,6 +2352,11 @@ trusted fun __ablaRuntimeHostStwRelease(restore: bool): void {
 trusted fun __ablaRuntimeHostStwDone(stopped: int): void {
     if (stopped == 1 && ablaRuntimeLoadI64(__ablaRuntimeHostStwRecord() + 40) == 0) {
         __ablaRuntimeHostStwRelease(true)
+    }
+    if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostRunExcess > 0) {
+        // A pressure collection still has its stop: it gives them back itself (__ablaRuntimeHostPressureCollect).
+        val record = __ablaRuntimeHostStwRecord()
+        if (record == 0 || ablaRuntimeLoadI64(record + 40) == 0) __ablaRuntimeHostRunsGiveBackAtRest()
     }
 }
 
@@ -4027,8 +4042,10 @@ private @noinline @runtimeImplementation trusted fun __ablaRuntimeHostRecallForA
     val filling = if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostCacheCreditPayload else 0
     val limit = __ablaRuntimePlatformMemoryLimit() - filling
     if (size > limit - __ablaRuntimeHostLiveBytes) {
+        if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostRunExcess = __ablaRuntimeHostRunPaged
         // Unlocked first: a checked export recovers from this panic.
         __ablaRuntimeHostHeapUnlock(mutex)
+        if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostRunsGiveBack()
         __ablaRuntimePlatformPanic(__ablaRuntimeStringData("memory limit exceeded"), 21)
     }
 }
@@ -6358,7 +6375,9 @@ trusted fun __ablaRuntimePlatformMemoryReleaseFree(): void {
     __ablaRuntimeHostLazyFinish()
     __ablaRuntimeHostFreeWait()
     __ablaRuntimeHostTrimKeeping(0)
+    if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostRunExcess = __ablaRuntimeHostRunPaged
     __ablaRuntimeHostHeapUnlock(mutex)
+    if (__ablaRuntimeHostCachePlatform()) __ablaRuntimeHostRunsGiveBack()
     return
 }
 
@@ -7699,6 +7718,7 @@ trusted fun __ablaRuntimeHostPressureCollect(): int {
     if (__ablaRuntimeHostCollectionGrowth == 0) {
         if (__ablaRuntimeHostForkNoCollect) __ablaRuntimeHostSetThreshold(__ablaRuntimeHostConfiguredLimitRaw())
         __ablaRuntimeHostStwRelease(false)
+        if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostRunExcess > 0) __ablaRuntimeHostRunsGiveBackAtRest()
         __ablaRuntimeHostScrubCollectorStack()
         return 0
     }
@@ -7728,6 +7748,7 @@ trusted fun __ablaRuntimeHostPressureCollect(): int {
     }
     __ablaRuntimeHostSetThreshold(if (__ablaRuntimeHostGcStress) 0 else next)
     __ablaRuntimeHostStwRelease(false)
+    if (__ablaRuntimeHostCachePlatform() && __ablaRuntimeHostRunExcess > 0) __ablaRuntimeHostRunsGiveBackAtRest()
     __ablaRuntimeHostScrubCollectorStack()
     0
 }

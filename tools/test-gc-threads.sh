@@ -139,6 +139,19 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
         done
     done
 fi
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    "$compiler" build tests/cases/gc-threads/runs-give.ab -o "$output_directory/runs-give" --stdlib-internals --no-cache \
+        2> "$output_directory/runs-give.log" || { cat "$output_directory/runs-give.log" >&2; fail "runs-give did not build"; }
+    for case in sizes second swing release kept buffers threads fork; do
+        for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_STRESS=1"; do
+            [[ $case != swing || $setting != ABLA_GC_STRESS=1 ]] || continue
+            status=0
+            ( export "$setting" ABLA_GC_RUNS=1; limited "$output_directory/runs-give" "$case" ) \
+                > "$output_directory/runs-give.out" 2>&1 < /dev/null || status=$?
+            [[ $status -eq 42 ]] || { cat "$output_directory/runs-give.out" >&2; fail "runs-give $case under $setting: status $status"; }
+        done
+    done
+fi
 # Random work against a model, with threads that own whole batches of blocks (ABLA_GC_RUNS=1, for now off by default) and without.
 "$compiler" build tests/cases/gc-threads/runs.ab -o "$output_directory/runs" --stdlib-internals --no-cache \
     2> "$output_directory/runs.log" || { cat "$output_directory/runs.log" >&2; fail "runs did not build"; }
