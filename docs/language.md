@@ -1049,6 +1049,35 @@ closure does with its captures
 ([ownership.md](ownership.md#closures-and-ownership)). Generic arguments are
 written `Type<A, B>`.
 
+A `?` at the end belongs to the result: `(int) -> int?` and `Fn(int) -> int?`
+are functions whose result may be `null`. Put the function type in parentheses
+when the function itself may be missing:
+
+```abla
+import "abla/io"
+
+fun price(cents: int, discount: (Fn(int) -> int)?): int =
+    if (discount == null) cents else discount(cents)
+
+fun firstHit(ids: array<int>, find: Fn(int) -> string?): string {
+    for (id in ids) {
+        val name = find(id)
+        if (name != null) return name
+    }
+    "none"
+}
+
+fun main {
+    println(price(500, null))
+    println(price(500, { cents -> cents - 100 }))
+    println(firstHit([1, 2, 3], { id -> if (id == 2) "gear" else null }))
+}
+// output:
+// 500
+// 400
+// gear
+```
+
 Besides the built-in types (`array`, `Map`, `Task`, `Shared`, the `Fn`
 family and the others listed above), a program's own generic classes take
 type arguments: `Box<int>` ([generics](#generics)).
