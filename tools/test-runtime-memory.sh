@@ -153,6 +153,13 @@ near_limit_status=$?
 set -e
 [[ $near_limit_status -eq 101 ]] || exit 1
 rg -q 'memory limit exceeded' "$directory/near-limit.err"
+# Live data at each share of the limit around three quarters: as few collections there as on either side.
+"$compiler" build "$project_root/tests/cases/gc-limit-room/main.ab" -o "$directory/limit-room"
+set +e
+ABLA_MAX_MEMORY_MB=128 ABLA_MAX_SECONDS=20 "$project_root/tools/run-limited.sh" "$directory/limit-room" > "$directory/limit-room.out" 2>&1
+limit_room_status=$?
+set -e
+[[ $limit_room_status -eq 42 ]] || { cat "$directory/limit-room.out" >&2; exit 1; }
 if [[ $(uname -sm) == 'Linux x86_64' ]]; then
     fixture=$("$project_root/tools/runtime-fixture.sh" \
         "$project_root/tests/cases/runtime-memory-array-prefix.ab" "$directory/array-prefix")
