@@ -2315,7 +2315,8 @@ private @noinline trusted fun __ablaRuntimeWindowsSocketCall(number: int, a0: in
 // Windows has no fork, so the standard library asks for the whole launch at once (the Windows-only system call 4001, `spawn`, with a
 // block of nine words: executable, argument vector, environment vector, working directory, the paths standard input, output and
 // error are redirected from and to (0: none), the descriptors they come from (packed, each plus one in 16 bits; 0: inherit), and
-// flags (1: standard error is standard output, 2: include failure step, 4: a kill-on-close job)). The result is the process id, kept with its handle in a table for wait4 and kill, or
+// flags (1: standard error is standard output, 2: include failure step, 4: a kill-on-close job, 8: the child takes the console's Ctrl+C,
+// which this process ignores from then on)). The result is the process id, kept with its handle in a table for wait4 and kill, or
 // -errno. A pipe is two descriptors over CreatePipe; the standard library closes the ends it does not use, as on Linux.
 
 // One entry per child: pid, process handle, process group, optional job handle.
@@ -2604,6 +2605,7 @@ private trusted fun __ablaRuntimeWindowsApplication(program: int, wide: int): in
 private trusted noescape extern:"c" fun CreateJobObjectW(attributes: int, name: int): int
 private trusted noescape extern:"c" fun SetInformationJobObject(job: int, kind: i32, info: int, size: i32): i32
 private trusted noescape extern:"c" fun AssignProcessToJobObject(job: int, process: int): i32
+private trusted noescape extern:"c" fun SetConsoleCtrlHandler(handler: int, add: i32): i32
 
 // Attach before the first instruction. The limit buffer is a separate,
 // initially zeroed slice of the spawn allocation on both Win64 targets.
@@ -2814,6 +2816,7 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
     var failure = 0
     var creationFlags = 1024 + 512
     if ((flags & 4) != 0) creationFlags += 4 // CREATE_SUSPENDED
+    if ((flags & 8) != 0) creationFlags -= 512 // in this process's group
     var inherit = 0
     var prepared = inheritedCount == 0
     if (streamError != 0) prepared = false
@@ -2862,6 +2865,8 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
     if (errorPath == 0 && errorFd >= 0 && error > 0 && (flags & 1) == 0) int(SetHandleInformation(error, 1, 0))
     var result = failure
     if (created != 0) {
+        // After the start: a child inherits the ignoring.
+        if ((flags & 8) != 0) int(SetConsoleCtrlHandler(0, 1))
         val pid = ablaRuntimeLoadI32(information + 16) & 4294967295
         val process = ablaRuntimeLoadI64(information)
         val primary = ablaRuntimeLoadI64(information + 8)
@@ -2879,7 +2884,7 @@ private trusted fun __ablaRuntimeWindowsSpawn(block: int): int {
     result
 }
 
-// wait4(pid, status, options): the exit code as a Linux wait status (code << 8; a crash code, 0xC0000000 and up, as SIGSEGV); with
+// wait4(pid, status, options): the exit code as a Linux wait status (code << 8; Ctrl+C's as SIGINT, a crash code, 0xC0000000 and up, as SIGSEGV); with
 // WNOHANG (1) 0 while the process runs; the pid when it is collected, or -errno.
 private trusted fun __ablaRuntimeWindowsWait(pid: int, status: int, options: int): int {
     val entry = __ablaRuntimeWindowsProcessEntry(pid)
@@ -2898,7 +2903,8 @@ private trusted fun __ablaRuntimeWindowsWait(pid: int, status: int, options: int
     int(GetExitCodeProcess(handle, scratch))
     val code = ablaRuntimeLoadI32(scratch) & 4294967295
     if (status != 0) {
-        if (code >= 3221225472) ablaRuntimeStoreI32(status, 11)
+        if (code == 3221225786) ablaRuntimeStoreI32(status, 2) // STATUS_CONTROL_C_EXIT
+        else if (code >= 3221225472) ablaRuntimeStoreI32(status, 11)
         else ablaRuntimeStoreI32(status, (code & 255) * 256)
     }
     val job = ablaRuntimeLoadI64(entry + 24)
