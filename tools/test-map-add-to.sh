@@ -21,6 +21,18 @@ for name in main other; do
     "$compiler" build --target wasm32-wasi "$src" -o "$out/$name.wasm"
     [[ $(wasmtime "$out/$name.wasm") == "$expected" ]] || fail "$name (Wasm)"
 done
+# What `set` gives back in each instance of a generic (the other instances once read a missing value): every way a program runs.
+for name in map-set-generic map-set-generic-nested; do
+    src="tests/cases/modules/$name.ab"
+    expected=$(cat "$cases/$name.out")
+    [[ $("$compiler" run "$src") == "$expected" ]] || fail "$name (run)"
+    "$compiler" build --fast --no-cache "$src" -o "$out/$name"
+    [[ $("$out/$name") == "$expected" ]] || fail "$name (--fast)"
+    "$compiler" build --no-cache "$src" -o "$out/$name"
+    [[ $(ABLA_GC_STRESS=1 ABLA_GC_POISON=1 "$out/$name") == "$expected" ]] || fail "$name (release)"
+    "$compiler" build --no-cache --target wasm32-wasi "$src" -o "$out/$name.wasm"
+    [[ $(wasmtime "$out/$name.wasm") == "$expected" ]] || fail "$name (Wasm)"
+done
 "$compiler" build --fast "$cases/threads.ab" -o "$out/threads"
 "$out/threads" || fail threads
 refuse() {

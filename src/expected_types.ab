@@ -638,6 +638,10 @@ fun bootstrapResolveExpectedTypes(parsed: BootstrapParseResult): BootstrapParseR
     )
 }
 
+/** A `m.set(k, v)` in `source`, and whether its value is used: it then lowers as the value stored ("map.stored"). The instances of a generic
+ *  share the nodes that name none of its types, so a node alone doesn't say which instance's call it is. */
+class BootstrapUsedSet(val source: string, val call: BootstrapExpression, var used: bool)
+
 /** Array literals typed from a context only analysis knows (a store into a
  *  receiver whose type is inferred): each one's source, span and source
  *  array type. */
@@ -651,18 +655,19 @@ class BootstrapContextualLiterals(
     // How many entries are an integer type or "widen": the rewrite of integer operands reads them only when there are some.
     val integerRewrites: array<int> = [],
     val outputCalls: Map<int, array<BootstrapExpression>> = Map(),
-    // The `m.set(k, v)` whose value is used, by where each begins: they lower as the value stored ("map.stored").
-    val usedSets: Map<int, array<BootstrapExpression>> = Map()
+    // What analysis said of each `m.set(k, v)` whose value is or was used, by where it begins (useSet).
+    val usedSets: Map<int, array<BootstrapUsedSet>> = Map()
 ) {
     /** Records whether the value of `call`, a `m.set(k, v)` in `source`, is `used`, in place of what was recorded before. */
     fun useSet(source: string, call: BootstrapExpression, used: bool): void {
         val calls = this.usedSets.get(call.begin)
-        if (calls != null) for (i in 0 until calls.size) if (calls[i] == call) {
-            if (!used) calls[i] = BootstrapExpression("missing", "", call.begin, call.end, [])
+        if (calls != null) for (known in calls) if (known.call == call && known.source == source) {
+            known.used = used
             return
         }
         if (!used) return
-        if (calls == null) this.usedSets.set(call.begin, [call]) else calls.append(call)
+        val entry = BootstrapUsedSet(source, call, true)
+        if (calls == null) this.usedSets.set(call.begin, [entry]) else calls.append(entry)
         this.sources.append(source)
         return
     }
@@ -782,7 +787,7 @@ fun bootstrapContextualLiteralsIn(
         children ?? bootstrapLiteralChildren(expression))
     if (expression.kind == "member.call" && text == "set" && literals.usedSets.size > 0) {
         val calls = literals.usedSets.get(expression.begin)
-        if (calls != null) for (call in calls) if (call == expression)
+        if (calls != null) for (known in calls) if (known.used && known.call == expression && known.source == source)
             return BootstrapExpression("map.stored", "", expression.begin, expression.end, [result])
     }
     result

@@ -3291,6 +3291,35 @@ fun bootstrapVerifyIrFunction(
     errors
 }
 
+/** The reads of what a `map.set` gave where analysis found that nothing takes its value: one that analysis says is used lowers as
+ *  the value stored ("map.stored"), so a read here would take a missing value for a stored one. An `if` whose arms give nothing still
+ *  joins them (bootstrapIrJoinTemporary), and a body that gives nothing may end with one: `givesValue` is false for that body. */
+private fun bootstrapVerifyIrDroppedSets(instructions: array<BootstrapInstruction>, givesValue: bool): int {
+    var first = 0
+    while (first < instructions.size && (instructions[first].opcode != "const.void" || instructions[first].text != "map.set")) first += 1
+    if (first == instructions.size) return 0
+    val dropped: Map<int, bool> = Map()
+    val joins: Map<string, bool> = Map()
+    var errors = 0
+    // (A join is read after every path that sets it: one pass in order.)
+    for (index in first until instructions.size) {
+        val instruction = instructions[index]
+        val opcode = instruction.opcode
+        if (opcode == "const.void" && instruction.text == "map.set") dropped.set(instruction.result, true)
+        else if (opcode == "local.load" && joins.has(instruction.text)) dropped.set(instruction.result, true)
+        else if (opcode == "return" && !givesValue) {}
+        else if (dropped.has(instruction.left) && opcode == "local.set" && bootstrapIrJoinTemporary(instruction.text))
+            joins.set(instruction.text, true)
+        else if (dropped.has(instruction.left) && opcode == "scalar.cast") dropped.set(instruction.result, true)
+        else if (dropped.has(instruction.left) || dropped.has(instruction.right)) errors += 1
+        else for (operand in instruction.operands) if (dropped.has(operand)) {
+            errors += 1
+            break
+        }
+    }
+    errors
+}
+
 // A module's initializer (`__bootstrap_globals`) runs every global's initializer in
 // order. Past this many IR instructions it is cut, at a global's end, into functions of
 // about this size that it calls in that order: one function for a large program's
@@ -3372,7 +3401,9 @@ fun bootstrapFinalizeIrFunction(
     targetFeatures: string = "",
     runtimeImplementation: bool = false,
     snapshotCaptures: int = 0,
-    keepsRoots: bool = true
+    keepsRoots: bool = true,
+    // Whether the body gives a value though its type is "unknown" here (`fun f() = …`).
+    givesValue: bool = false
 ): BootstrapIrFunction {
     var canonical: array<BootstrapInstruction> = []
     var terminated = false
@@ -3481,6 +3512,8 @@ fun bootstrapFinalizeIrFunction(
         locals,
         immediateDominators
     )
+    errors = errors + bootstrapVerifyIrDroppedSets(canonical,
+        givesValue || resultType != "void" && resultType != "unknown")
     bootstrapPrepareIrBorrowMetadata(canonical)
     errors = errors + bootstrapVerifyIrPlaces(
         canonical,
@@ -9921,7 +9954,8 @@ class BootstrapLowerer(
             functionPosition,
             bootstrapDeclarationStringAnnotation(declaration, "target"),
             bootstrapDeclarationHasAnnotation(declaration, "runtimeImplementation"),
-            keepsRoots = bootstrapIrKeepsRoots
+            keepsRoots = bootstrapIrKeepsRoots,
+            givesValue = declaration.resultType == "inferred" && declaration.expression.kind != "block"
         )
         bootstrapIrSourceFile = savedSourceFile
         bootstrapIrSourceIdentity = savedSourceIdentity
@@ -10165,7 +10199,8 @@ class BootstrapLowerer(
             methodLabel,
             methodPosition,
             bootstrapDeclarationStringAnnotation(method, "target"),
-            keepsRoots = bootstrapIrKeepsRoots
+            keepsRoots = bootstrapIrKeepsRoots,
+            givesValue = method.resultType == "inferred" && method.expression.kind != "block"
         )
         bootstrapIrSourceFile = savedSourceFile
         bootstrapIrSourceIdentity = savedSourceIdentity
@@ -13239,7 +13274,8 @@ fun bootstrapLowerMemberCall(
         (expression.text == "set" || mapAddTo || expression.text == "clear")) {
         lowerer.emitMany("map.${expression.text}", arguments, "")
         if (expression.text == "set") lowerer.storedMapValue = arguments[2]
-        result = lowerer.emit("const.void", -1, -1, "")
+        // (Named for bootstrapVerifyIrDroppedSets: nothing may read it.)
+        result = lowerer.emit("const.void", -1, -1, if (expression.text == "set") "map.set" else "")
     } else if (bootstrapIsMapType(owner) &&
                bootstrapMapSelectsBuiltin(owner, expression.text)) {
         result = lowerer.emitMany("map.${expression.text}", arguments, "")
