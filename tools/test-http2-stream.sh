@@ -76,6 +76,7 @@ EOF
 for _ in $(seq 60); do
     h2o -c "$out/h2o.conf" > "$out/h2o.log" 2>&1 &
     h2o_pid=$!
+    # wait-ok: only sees an h2o that stops at once; wait_listening below waits for one that is slow.
     for _ in $(seq 20); do
         (exec 3<> "/dev/tcp/127.0.0.1/$h2o_plain") 2> /dev/null && break 2
         kill -0 "$h2o_pid" 2> /dev/null || break
