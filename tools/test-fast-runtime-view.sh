@@ -97,7 +97,7 @@ status=0
 "$compiler" symbolize "$scratch/limit" "$scratch/limit.out" > "$scratch/limit.trace" 2>&1
 line=$(sed -n 's/.*HostRecallForAllocation at .*platform\/host\.ab:\([0-9]*\):.*/\1/p' "$scratch/limit.trace" | head -1)
 [[ -n $line ]] || fail "no frame of the allocation in the report: $(cat "$scratch/limit.trace")"
-sed -n "${line}p" "$host" | grep -q 'memory limit exceeded' ||
+[[ $(sed -n "${line}p" "$host") == *'memory limit exceeded'* ]] ||
     fail "the report names line $line of $host, which is: $(sed -n "${line}p" "$host")"
 
 # 4. What else a program brings with it, one build each.
