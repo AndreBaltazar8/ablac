@@ -4,6 +4,7 @@ import "cli_arguments.ab"
 import "diagnostic_positions.ab"
 import "named_overload.ab"
 import "auto_copy.ab"
+import "default_calls.ab"
 import "named_arguments.ab"
 import "analysis_budget.ab"
 import "call_targets.ab"
@@ -2788,7 +2789,7 @@ fun bootstrapTypesCompatibleWithInferredNoEscape(
             }
             compatible = !bootstrapLambdaParameterStoredOutside(body, parameterNames, localNames) &&
                 bootstrapLambdaInferredNoEscape(
-                expression,
+                bootstrapDefaultCallsShown(analyzer.defaultCalls, expression),
                 parameterNames,
                 parameterTypes,
                 analyzer.declarations,
@@ -7640,8 +7641,19 @@ fun bootstrapRegionResolvedMemberIsUnsafe(
         val verdict = bootstrapRegionInterfaceMemberVerdict(summary, interfaceOwner, name)
         if (verdict >= 0) return verdict == 1
     }
-    // (A built-in type's own `get` or `append` is not a class's of that name. Of an unknown receiver it may be.)
-    summary.unsafeMembers.contains(name) && bootstrapBuiltinMemberKey(interfaceOwner, name) == ""
+    summary.unsafeMembers.contains(name) && !bootstrapRegionMemberIsAnothers(summary, owner, interfaceOwner, name)
+}
+
+/** Whether the method `name` can't be one of a receiver of type `owner`: `owner` has a built-in one of that name; or `name` is an entry
+ *  (`foo@1`: what a call of `foo` runs for the arguments it leaves out, default_calls.ab), and the `foo` that `owner` has, its own or its
+ *  interface's, takes no such default. Of an unknown receiver it may be. */
+private @noinline fun bootstrapRegionMemberIsAnothers(summary: BootstrapRegionCallSummary, owner: string, interfaceOwner: string, name: string): bool {
+    val at = name.indexOf("@")
+    val written = if (at > 0) name.slice(0, at) else name
+    if (bootstrapBuiltinMemberKey(interfaceOwner, written) != "") return true
+    if (at <= 0 || owner == "") return false
+    summary.declaredMembers.contains("$owner.$written") || summary.declaredMembers.contains("$interfaceOwner.$written") ||
+        bootstrapRegionInterfaceMemberVerdict(summary, interfaceOwner, written) >= 0
 }
 
 // The implementers of each interface (the classes, and the types an `extend T : I` names, that conform to it, directly or through
@@ -9816,10 +9828,12 @@ fun bootstrapRegionSetValueNames(declaration: BootstrapDeclaration, summary: Boo
  *  delegated property's `by`) are fresh or values too: `class Keeper(val log: array<string> = moduleLog)` makes
  *  `Keeper()` hold the module's array. Shared, Mutex, Cell and Map have none. */
 fun bootstrapRegionDefaultsFresh(var analyzer: BootstrapAnalyzer, expression: BootstrapExpression): bool {
-    val index = analyzer.typeDeclarations.find(expression.text)
+    var index = analyzer.typeDeclarations.find(expression.text)
+    if (index < 0) index = analyzer.functionIndexOf(expression.text)
     if (index < 0) return true
     val declaration = analyzer.declarations[index]
-    if (declaration.kind != "class" || declaration.name != expression.text) return true
+    if ((declaration.kind != "class" && declaration.kind != "fun" && declaration.kind != "compile.fun") ||
+        declaration.name != expression.text) return true
     var positional = 0
     val named: array<string> = []
     for (argument in expression.children) {
@@ -12798,7 +12812,9 @@ class BootstrapAnalyzer(
     // Only the retained template has const parameters. Its emitted copies contain literals.
     var currentConstTemplate: BootstrapDeclaration? = null,
     // ABLA_CHECK_BODY_STATE=1: bodyState before the first body, which every body has to leave as it was.
-    var bodyStateBefore: string = ""
+    var bodyStateBefore: string = "",
+    // The calls that leave out a default with code in it, which the summaries have entries for.
+    val defaultCalls: BootstrapDefaultCalls = bootstrapNoDefaultCalls()
 ) {
     /** What the check of a body changes and puts back (its depths, what it is inside of, the scratch of a `region`): "name=value" each.
      *  State that is neither here, reset by startBody or the body loops, nor a result or a cache would let one body's check change another's. */
@@ -13701,7 +13717,7 @@ class BootstrapAnalyzer(
     }
 
     fun expressionCompileEffects(expression: BootstrapExpression): int =
-        this.expressionCompileEffects(expression, this.compileEffects)
+        this.expressionCompileEffects(bootstrapDefaultCallsShown(this.defaultCalls, expression), this.compileEffects)
 
     fun expressionCompileEffects(expression: BootstrapExpression,
         summary: BootstrapCompileEffectSummary): int {
@@ -15739,7 +15755,7 @@ class BootstrapAnalyzer(
             // A function whose result is only its parameters wrapped in literals and constructors (`keepersOf(k) = [k]`,
             // `rackOf(row) = Rack([row])`): its result is as fresh as its arguments, deeply too.
             if (this.regionFunctionComposesParameters(expression.text) &&
-                this.regionArgumentsFreshAs(expression, deep)) return true
+                this.regionArgumentsFreshAs(expression, deep) && bootstrapRegionDefaultsFresh(this, expression)) return true
             // A factory's result is made in the call; what it holds is not known here.
             return !deep && this.regionFunctionResultIsFresh(expression.text)
         }
@@ -15866,7 +15882,9 @@ class BootstrapAnalyzer(
                     }
                 }
             }
-            if (!known && !this.regionFunctionComposesParameters(callee)) return false
+            // (What a default left out gives is not one of the parameters.)
+            if (!known && (bootstrapDefaultCallEntry(this.defaultCalls, value) != "" ||
+                !this.regionFunctionComposesParameters(callee))) return false
         }
         for (child in value.children) if (!this.regionComposedOf(bootstrapRegionArgumentValue(child), parameters)) return false
         true
@@ -23230,21 +23248,23 @@ fun bootstrapInferCompile(
     val denied = bootstrapCompileEffectName(deniedEffects)
     if (denied != "") {
         // Looked at again without what it can't make; the path is the one left there.
-        val made = bootstrapEffectDeclarationsMadeBy(expression.children[0], analyzer.declarations)
+        val shown = bootstrapDefaultCallsShown(analyzer.defaultCalls, expression.children[0])
+        val made = bootstrapDefaultCallDeclarations(analyzer.defaultCalls,
+            bootstrapEffectDeclarationsMadeBy(expression.children[0], analyzer.declarations))
         val summary = bootstrapBuildCompileEffectSummary(made)
         val madeDenied = bootstrapDeniedCompileEffects(
-            analyzer.expressionCompileEffects(expression.children[0], summary),
+            analyzer.expressionCompileEffects(shown, summary),
             siteGrants
         )
         if (madeDenied != 0) {
             var call = BootstrapEffectCall()
-            val path = bootstrapCompileEffectPathSearch(
-                expression.children[0],
+            val path = bootstrapDefaultCallNames(bootstrapCompileEffectPathSearch(
+                shown,
                 made,
                 summary,
                 bootstrapFirstCompileEffect(madeDenied),
                 0, [], [], analyzer.currentSourceIdentity, call
-            )
+            ))
             // The help names the capability, the grant line and the manifest line, and the path up to the library.
             bootstrapPendingTypedHelp = bootstrapCompileGrantHelp(
                 bootstrapCompileEffectName(madeDenied), analyzer.currentSourceIdentity, analyzer.compileEffectPathShown(path)
@@ -24296,6 +24316,34 @@ private fun bootstrapCheckNativeStorage(var analyzer: BootstrapAnalyzer, call: B
     }
 }
 
+/** The region rules for what `call` runs for the arguments it leaves out (default_calls.ab): a method's when `receiver` is its type.
+ *  The function's own rules are checked where the call is; one error is enough for both. */
+private @noinline fun bootstrapCheckRegionDefaults(var analyzer: BootstrapAnalyzer, call: BootstrapExpression, receiver: string): void {
+    val entry = bootstrapDefaultCallEntry(analyzer.defaultCalls, call)
+    if (entry == "") return
+    val member = call.kind == "member.call"
+    val type = bootstrapNormalizeType(bootstrapBorrowElementType(receiver))
+    val name = if (member) "$receiver.${call.text}" else call.text
+    val named = if (member) "$receiver.$entry" else entry
+    val keeps = if (member) bootstrapRegionResolvedMemberIsUnsafe(analyzer.regionCalls, type, entry) else bootstrapRegionCallIsUnsafe(analyzer.regionCalls, entry)
+    val kept = if (member) bootstrapRegionResolvedMemberIsUnsafe(analyzer.regionCalls, type, call.text) else bootstrapRegionCallIsUnsafe(analyzer.regionCalls, call.text)
+    if (keeps && !kept) {
+        analyzer.fail("region.call-retention:${call.text}")
+        analyzer.noteFunctionRelated(name, "the default of an argument this call leaves out may keep a value past the region")
+        return
+    }
+    if (member && (bootstrapRegionReceiverCallIsRetaining(analyzer.regionCalls, receiver, entry) || analyzer.regionCalls.retainingReceivers.contains("ext:$named")) &&
+        !bootstrapRegionReceiverCallIsRetaining(analyzer.regionCalls, receiver, call.text) && !analyzer.regionCalls.retainingReceivers.contains("ext:$name") &&
+        !analyzer.regionFreshDeferred(call.children[0], "region.receiver-retention:$name")) analyzer.fail("region.receiver-retention:$name")
+    val first = if (member) 1 else 0
+    analyzer.regionTaintCallArguments(named, call.children, first)
+    for (index in first until call.children.size) {
+        val code = "region.parameter-retention:$name#${index - first}"
+        if (bootstrapRegionParameterIsRetaining(analyzer.regionCalls, named, index - first) && !bootstrapRegionParameterIsRetaining(analyzer.regionCalls, name, index - first) &&
+            !analyzer.regionFreshDeferred(call.children[index], code)) analyzer.fail(code)
+    }
+}
+
 @noinline
 fun bootstrapInferCall(
     var analyzer: BootstrapAnalyzer,
@@ -24358,6 +24406,7 @@ fun bootstrapInferCall(
         }
         // What the callee stores into a region local it is given may be outer memory: X8.
         analyzer.regionTaintCallArguments(expression.text, expression.children, 0)
+        bootstrapCheckRegionDefaults(analyzer, expression, "")
     }
     if (!localCallable && analyzer.functionRequiresTrust(expression.text)) {
         if (analyzer.trustedDepth == 0) {
@@ -25670,6 +25719,7 @@ fun bootstrapInferMemberCall(
             argument = argument + 1
         }
     }
+    if (analyzer.regionDepth > 0) bootstrapCheckRegionDefaults(analyzer, expression, receiver)
     // A runtime-valued class (a TVar) has methods without a body, so the call summaries know nothing of what they keep: a
     // TVar's setValue keeps its argument, and a region-owned one in an outer TVar is freed with the region.
     if (analyzer.regionDepth > 0 && expression.children.size == 2 &&
@@ -31252,22 +31302,30 @@ fun bootstrapAnalyzer(
     // no region retention, is reported.
     effects: bool = true,
     regions: bool = true,
-    generics: BootstrapGenericTable = bootstrapNoGenerics()
+    generics: BootstrapGenericTable = bootstrapNoGenerics(),
+    // Whether the summaries see what a call runs for the arguments it leaves out. A probe that only keeps types and bindings reports
+    // nothing that depends on it.
+    defaults: bool = regions
 ): BootstrapAnalyzer {
     val none: array<BootstrapDeclaration> = []
     val symbols: array<BootstrapSymbol> = []
     val locals: array<BootstrapSymbol> = []
     val affineTypes = bootstrapBuildAffineTypeNames(parsed.declarations)
-    val bodies = bootstrapCallersOf(parsed.declarations, !regions)
+    // The summaries see what a call runs for the arguments it leaves out.
+    val defaultCalls = if (defaults) bootstrapDefaultCalls(parsed.declarations) else bootstrapNoDefaultCalls()
+    val plain = !defaultCalls.any()
+    val shown = if (plain) parsed.declarations else bootstrapDefaultCallDeclarations(defaultCalls, parsed.declarations)
+    val bodies = bootstrapCallersOf(shown, !regions)
     val declarationNames = bootstrapDeclarationNameIndex(parsed.declarations)
     val mutableReceivers = bootstrapBuildMutableReceiverSummary(
-        parsed.declarations, affineTypes, bodies, declarationNames
+        shown, affineTypes, bodies, if (plain) declarationNames else bootstrapDeclarationNameIndex(shown)
     )
     val topLevelNames = bootstrapTopLevelNameIndex(parsed.declarations)
-    val regionCalls = if (regions) bootstrapBuildRegionCallSummary(parsed.declarations, bodies, topLevelNames)
+    val regionCalls = if (regions) bootstrapBuildRegionCallSummary(shown, bodies,
+            if (plain) topLevelNames else bootstrapTopLevelNameIndex(shown))
         else bootstrapBuildRegionCallSummary(none, bootstrapCallersOf(none), bootstrapTopLevelNameIndex(none))
     val compileEffects = bootstrapBuildCompileEffectSummary(
-        if (effects) parsed.declarations else none
+        if (effects) shown else none
     )
     val compileEffectRequests = bootstrapBuildCompileEffectRequests(parsed)
     val compileEffectAuthorizations =
@@ -31354,7 +31412,8 @@ fun bootstrapAnalyzer(
         suggestionSource = parsed.suggestionSource,
         generics = generics,
         transactionalNames = bootstrapTransactionalClasses(parsed.declarations, declarationNames, false),
-        runtimeValueNames = bootstrapTransactionalClasses(parsed.declarations, declarationNames, true)
+        runtimeValueNames = bootstrapTransactionalClasses(parsed.declarations, declarationNames, true),
+        defaultCalls = defaultCalls
     )
 }
 

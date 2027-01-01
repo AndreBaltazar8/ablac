@@ -1,0 +1,219 @@
+// What a call runs when it leaves out an argument: the parameter's default, as if it stood at the call.
+//
+// The checker's summaries of what a function does (sema.ab: what it keeps, changes and reaches) are made from its body, which doesn't
+// hold its defaults: `fun f(k: int = g())` runs `g` only where a call leaves `k` out. So the summaries are made from a view of the program
+// in which such a call also calls an entry of its own, `f@0`: a function of the arguments given, which computes the defaults left out and
+// then calls `f`. A call that gives every argument is as it was. The view is only read by the summaries: no entry is ever compiled.
+// (Calls with named arguments and constructor calls have their defaults written in already: named_arguments.ab.)
+
+import "parser.ab"
+import "overload.ab"
+import "staged_parser.ab"
+import "abla/text"
+
+/** The entries of a program: by the name of the function, or of the method or extension, the numbers of arguments that have one. */
+class BootstrapDefaultCalls(
+    val functions: Map<string, array<int>>,
+    val members: Map<string, array<int>>,
+    // The interface methods with a default, by name: a class's method takes the default of its interface.
+    val interfaces: Map<string, array<BootstrapDeclaration>>,
+    // Whether some name with an entry has this mark (bootstrapDefaultCallMark): every call of a program is asked, and few have one.
+    val marks: array<bool>
+)
+
+private val BOOTSTRAP_DEFAULT_CALL_MARKS = 1024
+
+private fun bootstrapDefaultCallMark(name: string): int =
+    if (name.size == 0) 0 else (name.size * 67 + name[0] * 7 + name[name.size - 1] * 131 + name[name.size / 2] * 31) % BOOTSTRAP_DEFAULT_CALL_MARKS
+
+/** Whether the program has an entry at all: without one, its view is the program itself. */
+fun BootstrapDefaultCalls.any(): bool = this.functions.size > 0 || this.members.size > 0
+
+fun bootstrapNoDefaultCalls(): BootstrapDefaultCalls = BootstrapDefaultCalls(Map(), Map(), Map(), [])
+
+/** Whether computing `value` runs nothing of the program's: a number, text, `true`, `false` or `null`, an array of them, or an empty map. */
+private fun bootstrapDefaultIsLiteral(value: BootstrapExpression): bool {
+    if ((value.kind == "unary-" || value.kind == "unary!") && value.children.size == 1) return bootstrapDefaultIsLiteral(value.children[0])
+    if (value.kind == "array") {
+        for (child in value.children) if (!bootstrapDefaultIsLiteral(child)) return false
+        return true
+    }
+    if (value.kind == "call" && value.text == "Map" && value.children.size == 0) return true
+    value.kind == "integer" || value.kind == "float" || value.kind == "float32" || value.kind == "string" || value.kind == "true" ||
+        value.kind == "false" || value.kind == "null"
+}
+
+/** The values a call of `d` may compute for `parameter` when it leaves it out: its own default, or those of the interfaces. */
+private fun BootstrapDefaultCalls.defaults(d: BootstrapDeclaration, parameter: int): array<BootstrapExpression> {
+    if (parameter < d.parameterDefaults.size && d.parameterDefaults[parameter].kind != "missing") return [d.parameterDefaults[parameter]]
+    val values: array<BootstrapExpression> = []
+    for (other in this.interfaces.get(d.name) ?? []) {
+        if (other.parameters.size == d.parameters.size && parameter < other.parameterDefaults.size &&
+            other.parameterDefaults[parameter].kind != "missing") values.append(other.parameterDefaults[parameter])
+    }
+    values
+}
+
+/** Notes the numbers of arguments with which a call of `d` runs code of a default. */
+private fun BootstrapDefaultCalls.note(d: BootstrapDeclaration, member: bool): void {
+    var count = d.parameters.size - 1
+    // (Most functions have no default.)
+    if (count < 0 || (count >= d.parameterDefaults.size || d.parameterDefaults[count].kind == "missing") &&
+        (!member || this.interfaces.size == 0 || !this.interfaces.has(d.name))) return
+    if (d.kind != "fun" && d.kind != "compile.fun" && d.kind != "extern") return
+    var runs = false
+    while (count >= 0) {
+        val values = this.defaults(d, count)
+        if (values.size == 0) return
+        for (value in values) if (!bootstrapDefaultIsLiteral(value)) runs = true
+        if (runs) {
+            val counts = (if (member) this.members.get(d.name) else this.functions.get(d.name)) ?? []
+            var known = false
+            for (other in counts) if (other == count) known = true
+            if (!known) counts.append(count)
+            if (this.marks.size == 0) for (index in 0 until BOOTSTRAP_DEFAULT_CALL_MARKS) this.marks.append(false)
+            this.marks[bootstrapDefaultCallMark(d.name)] = true
+            if (member) this.members.set(d.name, counts) else this.functions.set(d.name, counts)
+        }
+        count -= 1
+    }
+}
+
+fun bootstrapDefaultCalls(declarations: array<BootstrapDeclaration>): BootstrapDefaultCalls {
+    val calls = bootstrapNoDefaultCalls()
+    for (d in declarations) if (d.kind == "interface") for (method in d.methods) {
+        var has = false
+        for (value in method.parameterDefaults) if (value.kind != "missing") has = true
+        if (has) {
+            val list = calls.interfaces.get(method.name) ?? []
+            list.append(method)
+            calls.interfaces.set(method.name, list)
+        }
+    }
+    for (d in declarations) {
+        calls.note(d, d.extensionOwner != "")
+        for (method in d.methods) calls.note(method, true)
+    }
+    calls
+}
+
+/** The entry that `call` runs besides its function, or "" when it leaves out no default that runs code. */
+fun bootstrapDefaultCallEntry(calls: BootstrapDefaultCalls, call: BootstrapExpression): string {
+    val member = call.kind == "member.call"
+    if (!member && call.kind != "call" || calls.marks.size == 0 || !calls.marks[bootstrapDefaultCallMark(call.text)]) return ""
+    val counts = (if (member) calls.members.get(call.text) else calls.functions.get(call.text)) ?? return ""
+    val given = if (member) call.children.size - 1 else call.children.size
+    for (count in counts) if (count == given) return "${call.text}@$given"
+    ""
+}
+
+/** A path of calls (`f@0->g`) as a person wrote it: an entry is the function it is of. */
+fun bootstrapDefaultCallNames(path: string): string {
+    val steps: array<string> = []
+    for (step in path.split("->")) {
+        val at = step.indexOf("@")
+        steps.append(if (at > 0) step.slice(0, at) else step)
+    }
+    steps.join("->")
+}
+
+/** Whether some call in `expression` may have an entry. Asked of every body of a program, so it allocates nothing and looks at a name only
+ *  where the kind has the length of `call` or `member.call`. */
+private fun bootstrapDefaultCallsIn(marks: array<bool>, expression: BootstrapExpression): bool {
+    val length = expression.kind.size
+    if ((length == 4 || length == 11) && marks[bootstrapDefaultCallMark(expression.text)] &&
+        (expression.kind == "call" || expression.kind == "member.call")) return true
+    for (child in expression.children) if (bootstrapDefaultCallsIn(marks, child)) return true
+    false
+}
+
+/** `expression` itself when no call in it has an entry; else a copy of it down to those calls. */
+private fun bootstrapDefaultCallsMade(calls: BootstrapDefaultCalls, expression: BootstrapExpression): BootstrapExpression {
+    val written = expression.children
+    val children: array<BootstrapExpression> = []
+    var changed = false
+    for (index in 0 until written.size) {
+        val child = bootstrapDefaultCallsMade(calls, written[index])
+        if (child == written[index]) continue
+        if (!changed) {
+            for (other in written) children.append(other)
+            changed = true
+        }
+        children[index] = child
+    }
+    val same = if (changed) BootstrapExpression(expression.kind, expression.text, expression.begin, expression.end, children) else expression
+    val entry = bootstrapDefaultCallEntry(calls, expression)
+    if (entry == "") return same
+    // (Both: a name here may also be a local function, or a built-in type's method.)
+    BootstrapExpression("block", "", expression.begin, expression.end,
+        [BootstrapExpression(expression.kind, entry, expression.begin, expression.end, same.children), same])
+}
+
+/** `expression` with each call that leaves out a default's code also calling its entry. */
+fun bootstrapDefaultCallsShown(calls: BootstrapDefaultCalls, expression: BootstrapExpression): BootstrapExpression =
+    if (calls.any() && bootstrapDefaultCallsIn(calls.marks, expression)) bootstrapDefaultCallsMade(calls, expression) else expression
+
+/** The entry of `d` for a call with `count` arguments. */
+private fun BootstrapDefaultCalls.entry(d: BootstrapDeclaration, count: int, member: bool): BootstrapDeclaration {
+    val names: array<string> = []
+    val types: array<string> = []
+    val kinds: array<string> = []
+    val statements: array<BootstrapExpression> = []
+    val arguments: array<BootstrapExpression> = []
+    if (member) arguments.append(BootstrapExpression("identifier", "this", d.begin, d.begin, []))
+    for (index in 0 until d.parameters.size) {
+        val type = if (index < d.parameterTypes.size) d.parameterTypes[index] else "unknown"
+        if (index < count) {
+            names.append(d.parameters[index])
+            types.append(type)
+            kinds.append(if (index < d.parameterKinds.size) d.parameterKinds[index] else "")
+        } else for (value in this.defaults(d, index)) {
+            statements.append(BootstrapExpression("local.val", d.parameters[index], value.begin, value.end,
+                [value, BootstrapExpression("type", type, value.begin, value.begin, [])]))
+        }
+        arguments.append(BootstrapExpression("identifier", d.parameters[index], d.begin, d.begin, []))
+    }
+    statements.append(BootstrapExpression(if (member) "member.call" else "call", d.name, d.begin, d.begin, arguments))
+    BootstrapDeclaration("fun", "${d.name}@$count", d.begin, d.end,
+        bootstrapDefaultCallsShown(this, BootstrapExpression("block", "", d.begin, d.end, statements)),
+        names, types, d.resultType, [], [], "", kinds, d.extensionOwner, d.isTrusted, false, d.isNoEscape, d.generatedNamespace,
+        d.generatedOriginBegin, d.generatedOriginEnd, [], [], [], [], d.sourceIdentity, [], false, d.isPrivate, d.typeParameters)
+}
+
+private fun BootstrapDefaultCalls.entries(d: BootstrapDeclaration, member: bool, var into: array<BootstrapDeclaration>): void {
+    if (d.kind != "fun" && d.kind != "compile.fun" && d.kind != "extern") return
+    for (count in (if (member) this.members.get(d.name) else this.functions.get(d.name)) ?? []) {
+        if (count >= d.parameters.size) continue
+        var complete = true
+        for (index in count until d.parameters.size) if (this.defaults(d, index).size == 0) complete = false
+        if (complete) into.append(this.entry(d, count, member))
+    }
+}
+
+/** The view of `declarations` the summaries are made from. */
+fun bootstrapDefaultCallDeclarations(calls: BootstrapDefaultCalls, declarations: array<BootstrapDeclaration>): array<BootstrapDeclaration> {
+    val shown: array<BootstrapDeclaration> = []
+    val added: array<BootstrapDeclaration> = []
+    for (d in declarations) {
+        val body = bootstrapDefaultCallsShown(calls, d.expression)
+        var each = if (body == d.expression) d else bootstrapDeclarationWithExpression(d, body)
+        if (d.methods.size > 0) {
+            val methods: array<BootstrapDeclaration> = []
+            var changed = false
+            for (method in d.methods) {
+                val code = bootstrapDefaultCallsShown(calls, method.expression)
+                if (code == method.expression) methods.append(method)
+                else {
+                    methods.append(bootstrapDeclarationWithExpression(method, code))
+                    changed = true
+                }
+            }
+            for (method in d.methods) calls.entries(method, true, methods)
+            if (changed || methods.size != d.methods.size) each = bootstrapDeclarationWithMethods(each, methods)
+        }
+        shown.append(each)
+        calls.entries(d, d.extensionOwner != "", added)
+    }
+    for (d in added) shown.append(d)
+    shown
+}
