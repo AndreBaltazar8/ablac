@@ -45,6 +45,11 @@ imports() { # subject binary
             sub(/@.*/, "", symbol)
             if (symbol != "") print subject " " symbol }'
 }
+# The undefined symbols of a binary, but for the two weak ones a program with threads asks the C library for when it has one: without it they
+# stay null and the runtime doesn't call them.
+undefined() {
+    { "$nm" --undefined-only "$1" 2>/dev/null || true; } | awk '!($1 == "w" && ($2 == "_pthread_cleanup_push" || $2 == "_pthread_cleanup_pop"))'
+}
 actual=$out/actual.txt
 : >"$actual"
 for program in tests/cases/libc-imports/*.ab; do
@@ -73,7 +78,7 @@ for program in tests/cases/libc-imports/*.ab; do
         binary=$out/$name.$mode
         static=1
         if readelf -lW "$binary" | grep INTERP >/dev/null || readelf -dW "$binary" 2>/dev/null | grep NEEDED >/dev/null ||
-            [[ -n $("$nm" --undefined-only "$binary" 2>/dev/null) ]]; then
+            [[ -n $(undefined "$binary") ]]; then
             static=0
         fi
         if grep -qx "$name" "$pending"; then
@@ -101,7 +106,7 @@ for name in hello tasks; do
             exit 1
         fi
         if readelf -lW "$binary" | grep INTERP >/dev/null || readelf -dW "$binary" 2>/dev/null | grep NEEDED >/dev/null ||
-            [[ -n $("$nm" --undefined-only "$binary" 2>/dev/null) ]]; then
+            [[ -n $(undefined "$binary") ]]; then
             echo "libc imports: $name.coverage.$mode links libc (a coverage build should not):" >&2
             "$nm" --undefined-only "$binary" 2>&1 | head -10 >&2
             exit 1
@@ -160,7 +165,7 @@ for subject in $(for program in tests/cases/libc-imports/*.ab; do
     [[ $subject != compiler ]] || file=$binary
     if ! readelf -lW "$file" | grep INTERP >/dev/null &&
         ! readelf -dW "$file" 2>/dev/null | grep NEEDED >/dev/null &&
-        { [[ $subject == compiler ]] || [[ -z $("$nm" --undefined-only "$file" 2>/dev/null) ]]; }; then
+        { [[ $subject == compiler ]] || [[ -z $(undefined "$file") ]]; }; then
         continue
     fi
     if ! grep -q "^$subject needed:" "$actual"; then
