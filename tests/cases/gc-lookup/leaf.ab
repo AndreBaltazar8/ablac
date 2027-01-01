@@ -1,0 +1,56 @@
+import "abla/io"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "@HOST_PLATFORM@"
+
+// A block without references is counted when it is marked; one with references waits on the worklist until it is traced.
+trusted noescape extern:"c" fun malloc(size: int): i64*
+
+class Item(val value: int, val next: Item?)
+
+// The payload of the registry's last block of this layout and size, or 0.
+trusted fun blockOf(layout: int, size: int): int {
+    var slot = __ablaRuntimeHostRegistrySlots
+    while (slot > 0) {
+        slot -= 1
+        val payload = ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16
+        if (payload != 0 && (ablaRuntimeLoadI64(payload - 8) & 63) == layout && ablaRuntimeLoadI64(payload - 16) == size) return payload
+    }
+    0
+}
+
+trusted fun probe(text: string, item: Item): int {
+    val leaf = blockOf(1, text.size + 1)
+    val node = blockOf(5, 32)
+    if (leaf == 0 || node == 0) return 1
+    __ablaRuntimeHostCollectionCount = 64
+    __ablaRuntimeHostCollectionWorklist = ablaRuntimePointerAddress(malloc(512))
+    __ablaRuntimeHostCollectionWorklistCount = 0
+    __ablaRuntimeHostMarkBitsBegin(__ablaRuntimeHostRegistrySlots)
+    var wrong = 0
+    __ablaRuntimeHostClaimSerial(leaf, ablaRuntimeLoadI64(leaf - 8))
+    if (__ablaRuntimeHostCollectionWorklistCount != 0) wrong = 2
+    // Marked already: not counted again.
+    __ablaRuntimeHostClaimSerial(leaf, ablaRuntimeLoadI64(leaf - 8))
+    if (wrong == 0 && (__ablaRuntimeHostMarkedBytes != text.size + 1 || __ablaRuntimeHostMarkedCount != 1)) wrong = 3
+    __ablaRuntimeHostClaimSerial(node, ablaRuntimeLoadI64(node - 8))
+    if (wrong == 0 && (__ablaRuntimeHostCollectionWorklistCount != 1 || __ablaRuntimeHostMarkedCount != 1)) wrong = 4
+    __ablaRuntimeHostMarkBitsEnd()
+    // Without the bitmap the header says it is queued, and the trace takes it from there.
+    __ablaRuntimeHostCollectionWorklistCount = 0
+    val packed = ablaRuntimeLoadI64(leaf - 8)
+    __ablaRuntimeHostClaimSerial(leaf, packed)
+    if (wrong == 0 && (__ablaRuntimeHostCollectionWorklistCount != 1 || ablaRuntimeLoadI64(leaf - 8) != packed + 16)) wrong = 5
+    ablaRuntimeStoreI64(leaf - 8, packed)
+    __ablaRuntimeHostCollectionWorklistCount = 0
+    __ablaRuntimeHostCollectionCount = 0
+    wrong
+}
+
+fun main: int {
+    val item = Item(7, null)
+    var text = "a text without references, number ${item.value}"
+    val wrong = probe(text, item)
+    println("leaf blocks: $wrong ${text.size} ${item.value}")
+    wrong
+}

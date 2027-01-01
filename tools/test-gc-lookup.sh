@@ -94,6 +94,27 @@ if [[ -r /proc/self/maps ]]; then
     garbage=$("$out/garbage") || fail "garbage candidates: '$garbage'"
     [[ $garbage == 'garbage candidates taken for allocations: 0' ]] || fail "garbage candidates: '$garbage'"
 fi
+# What the marker does with a block that holds no references, and with one that does.
+sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
+    "$project_root/tests/cases/gc-lookup/leaf.ab" > "$out/leaf.ab"
+"$compiler" build "$out/leaf.ab" -o "$out/leaf" --fast --no-cache --stdlib-internals
+leaf=$("$out/leaf") || fail "blocks without references: exit $?, '$leaf'"
+[[ $leaf == 'leaf blocks: 0 '* ]] || fail "blocks without references: '$leaf'"
+# What a mark counts as kept is what the sweep keeps, with one marking thread or four, and with a region open.
+sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
+    "$project_root/tests/cases/gc-lookup/counted.ab" > "$out/counted.ab"
+"$compiler" build "$out/counted.ab" -o "$out/counted" --fast --no-cache --stdlib-internals
+for setting in ABLA_GC_POISON=0 ABLA_GC_POISON=1 ABLA_GC_STRESS=1 ABLA_GC_LOOKUP=directory; do
+    for regions in 0 1; do
+        serial=$(env "$setting" ABLA_GC_REGIONS=$regions ABLA_GC_WORKERS=0 "$out/counted") ||
+            fail "counted blocks, $setting, regions $regions: exit $?, '$serial'"
+        [[ $serial == *'counted 0 '* ]] || fail "counted blocks, $setting, regions $regions: '$serial'"
+        [[ $regions == 0 || $serial == *'region collected 1 '* ]] || fail "no collection in the region, $setting: '$serial'"
+        parallel=$(env "$setting" ABLA_GC_REGIONS=$regions ABLA_GC_WORKERS=4 "$out/counted") ||
+            fail "counted blocks, $setting, regions $regions, 4 threads: exit $?, '$parallel'"
+        [[ $parallel == "$serial" ]] || fail "counted blocks, $setting, regions $regions: 4 threads '$parallel', one '$serial'"
+    done
+done
 # A hosted Windows program has no /proc: its collections take the same lookup from VirtualQuery's ranges (the runtime's
 # call 4011), under Wine here and on the Windows runner (tests/cases/windows/programs.txt). Forcing the walk to fail
 # (openfail), or no ranges (nomaps), or stress, takes the directory.

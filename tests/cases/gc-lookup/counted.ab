@@ -1,0 +1,98 @@
+// What a mark counts as kept is what the sweep then keeps, block for block. Run by tools/test-gc-lookup.sh with the serial and the
+// parallel marker, which must print the same: a text counted twice or not at all shows in both comparisons.
+import "abla/bytes"
+import "abla/io"
+import "abla/memory"
+import "abla/runtime/memory"
+import "abla/runtime/scalar"
+import "@HOST_PLATFORM@"
+
+class Row(val name: string, val bytes: ByteArray, var next: Row?)
+class Holder(val rows: array<Row>, val words: array<string>, val places: Map<string, string>, val fixed: string)
+
+var globalText = ""
+var globalRow: Row? = null
+var wrong = 0
+var inRegion = 0
+
+@noinline
+fun made(seed: int): string = "text number $seed of some length ".repeat(1 + seed % 5)
+
+// The blocks left in the registry after a collection that swept everything, against what the mark counted.
+trusted fun checkKept(name: string): void {
+    val before = __ablaRuntimeHostCollections
+    memoryCollect()
+    val collected = __ablaRuntimeHostCollections - before
+    val bytes = __ablaRuntimeHostMarkedBytes
+    val count = __ablaRuntimeHostMarkedCount
+    var left = 0
+    var blocks = 0
+    var slot = 0
+    while (slot < __ablaRuntimeHostRegistrySlots) {
+        val payload = ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + slot * 8) & -16
+        if (payload != 0 && !__ablaRuntimeHostLayoutPinned(ablaRuntimeLoadI64(payload - 8) & 15)) {
+            left += ablaRuntimeLoadI64(payload - 16)
+            blocks += 1
+        }
+        slot += 1
+    }
+    if (collected > 0 && (left != bytes || blocks != count)) wrong += 1
+    println("$name collected $collected kept $bytes in $count left $left in $blocks")
+}
+
+@noinline
+fun build(n: int): Holder {
+    val rows: array<Row> = []
+    val words: array<string> = []
+    val places: Map<string, string> = Map()
+    for (i in 0 until n) {
+        val row = Row(made(i), byteArray(1 + i % 90, i % 256), if (i % 3 == 0 && i > 0) rows[i - 1] else null)
+        rows.append(row)
+        // The same text twice, a slice of one, a literal, and garbage in between.
+        words.append(row.name)
+        words.append(made(i + n).slice(3, 20))
+        words.append("a literal")
+        if (made(i).size == 0) wrong += 1
+        if (i % 4 == 0) places.set("key $i", made(i * 2))
+    }
+    Holder(rows, words, places, Frozen(made(n)).get())
+}
+
+fun checksum(holder: Holder): int {
+    var total = holder.fixed.size
+    for (row in holder.rows) total = (total * 31 + row.name.size * 7 + row.bytes.size() + (row.next?.name.size ?? 0)) % 1000003
+    for (word in holder.words) for (i in 0 until word.size) total = (total * 31 + word[i]) % 1000003
+    for (key in holder.places.keys()) total += (holder.places.get(key) ?? "").size
+    total
+}
+
+// Made outside the region that is open when it is first read, so this collects with that region open.
+class Collector(val seed: int) {
+    val done: int by lazy {
+        val stack = made(this.seed)
+        checkKept("region")
+        stack.size
+    }
+}
+
+fun main: int {
+    val stack = made(41)
+    val holder = build(600)
+    globalText = made(77)
+    globalRow = Row(made(78), byteArray(33, 1), null)
+    checkKept("first")
+    val sum = checksum(holder)
+    inRegion = region {
+        val inside: array<string> = []
+        for (i in 0 until 50) inside.append(made(i))
+        Collector(5).done + inside[49].size
+    }
+    var churned = 0
+    for (round in 0 until 3) churned += checksum(build(200 + round))
+    checkKept("again")
+    globalRow = null
+    checkKept("dropped")
+    if (checksum(holder) != sum || stack != made(41) || globalText != made(77)) return 2
+    println("counted $wrong $sum $churned $inRegion")
+    if (wrong == 0) 0 else 1
+}
