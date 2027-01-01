@@ -94,6 +94,19 @@ static void *later(void *status) {
     return NULL;
 }
 
+// Refused again and again while other threads are: each time the export reports it.
+static void *refusals(void *wrong) {
+    char message[128];
+    for (int round = 0; round < 300; round++) {
+        int64_t result = 0;
+        uint64_t length = 0;
+        memset(message, 0, sizeof message);
+        int32_t status = abla_grab_array(400000000, &result, message, sizeof message, &length);
+        if (status != 1 || memcmp(message, "out of memory:", 14) != 0) *(int *)wrong += 1;
+    }
+    return NULL;
+}
+
 int main(void) {
     alarm(120);
     char message[256];
@@ -131,6 +144,14 @@ int main(void) {
     pthread_create(&thread, NULL, later, &status);
     pthread_join(thread, NULL);
     expect(status == 0, "a thread the host made allocates after the refusals");
+    pthread_t several[4];
+    int wrong[4] = {0, 0, 0, 0};
+    for (int index = 0; index < 4; index++) pthread_create(&several[index], NULL, refusals, &wrong[index]);
+    limit(4L << 20);
+    for (int index = 0; index < 4; index++) pthread_join(several[index], NULL);
+    unlimit();
+    expect(wrong[0] + wrong[1] + wrong[2] + wrong[3] == 0, "threads refused memory at the same time each report it");
+    expect(abla_verify(1000, &result, message, sizeof message, &length) == 0 && result == 3890 + 100, "verify after the threads");
     if (failures != 0) return 1;
     printf("oom recover: ok\n");
     return 0;

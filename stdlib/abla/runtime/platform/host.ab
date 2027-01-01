@@ -2799,10 +2799,11 @@ trusted fun __ablaRuntimePlatformOnlyThread(): bool =
 trusted fun __ablaRuntimePlatformOnlyTransactor(): bool =
     __ablaRuntimeHostActiveThreads == 0 && __ablaRuntimeHostExportsEntered == 0
 
-// The calling thread's transaction descriptor (0 before its first transaction), then the generator whose step it runs (0 outside one).
+// The calling thread's transaction descriptor (0 before its first transaction), then the generator whose step it runs (0 outside one),
+// then 1 while it reports that it was refused memory.
 @inline
 trusted fun __ablaRuntimeHostStmCell(): int =
-    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    nativeThreadLocalBytes("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 
 /// Returns the calling thread's transaction descriptor or zero if unset.
 @inline
@@ -3599,7 +3600,7 @@ trusted fun __ablaRuntimeRecoveryRestore(frame: int): int {
     __ablaRuntimeStmRecover()
     __ablaRuntimeHostOnceAbandon()
     // A refusal of memory that was recovered is over: the next one reports and panics again (it ended the program).
-    __ablaRuntimeHostOutOfMemorySeen = 0
+    ablaRuntimeStoreI64(__ablaRuntimeHostStmCell() + 16, 0)
     __ablaRuntimeHostRootFrameStore(ablaRuntimeLoadI64(frame + 8))
     if (__ablaRuntimeHostRegionLoad() != ablaRuntimeLoadI64(frame + 16)) __ablaRuntimeHostRegionsLeave(ablaRuntimeLoadI64(frame + 16))
     __ablaRuntimeHostRegionStore(ablaRuntimeLoadI64(frame + 16))
@@ -8239,9 +8240,6 @@ trusted fun __ablaRuntimePlatformPanic(data: int, length: int): int {
     0
 }
 
-/// Records whether out-of-memory reporting has begun.
-var __ablaRuntimeHostOutOfMemorySeen: int = 0
-
 // The system refused memory: usually a limit on the process rather than the machine (ulimit -v, or the compiler's launcher,
 // which sets it from ABLA_MAX_MEMORY_MB). A trap would say nothing. If reporting it needs memory too, that ends it.
 // Share this failed-allocation path between the allocator's checks.
@@ -8280,8 +8278,9 @@ trusted fun __ablaRuntimeHostOutOfMemoryFatal(): void {
 // What the refusal prints before its panic (the macOS lines), and the guard that ends a refusal found while reporting one.
 @noinline
 trusted fun __ablaRuntimeHostOutOfMemoryReport(): void {
-    if (__ablaRuntimeHostOutOfMemorySeen != 0) __ablaRuntimeHostExit(101)
-    __ablaRuntimeHostOutOfMemorySeen = 1
+    val reporting = __ablaRuntimeHostStmCell() + 16
+    if (ablaRuntimeLoadI64(reporting) != 0) __ablaRuntimeHostExit(101)
+    ablaRuntimeStoreI64(reporting, 1)
     // On macOS the refusal says what the system answered (no allocation: the strings are static).
     if (ablaHostIsMacOS()) {
         val errno = __ablaRuntimeHostMapFailErrno
