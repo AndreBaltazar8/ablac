@@ -73,7 +73,7 @@ ABLA_STDLIB="$work/stdlib" run ambiguous "$work/ambiguous/main.ab"
 [[ $status -eq 1 ]] || fail "ambiguous: exit $status, expected 1" "$work/ambiguous.log"
 grep -q '`sqrt` declared in several standard modules' "$work/ambiguous.log" ||
     fail "ambiguous: sqrt is not listed" "$work/ambiguous.log"
-grep 'declared in several standard modules' "$work/ambiguous.log" | grep -qF abla/surveying ||
+grep -q 'declared in several standard modules.*abla/surveying' "$work/ambiguous.log" ||
     fail "ambiguous: the other module is not listed" "$work/ambiguous.log"
 cmp -s "$project_root/tests/cases/fix-imports/ambiguous/main.ab" "$work/ambiguous/main.ab" ||
     fail "ambiguous: main.ab was changed" "$work/ambiguous.log"

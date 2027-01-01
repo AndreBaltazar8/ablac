@@ -22,6 +22,8 @@ rm -rf "$stdlib"
 cp -R "${ABLA_STDLIB:-$root/stdlib}" "$stdlib"
 cat "$cases/inspect.ab" >> "$stdlib/abla/runtime/self/entry.ab"
 export ABLA_STDLIB="$stdlib"
+# The blocks a thread takes one by one from its own banks. By default it takes runs of them instead (test-gc-runs.sh).
+export ABLA_GC_RUNS=0
 
 tests=("${@:2}")
 if [[ ${#tests[@]} == 0 ]]; then tests=(mark retire lazy stats checkpoint fork freeze relabel grant main ready double-free inside-free); fi
@@ -31,19 +33,22 @@ for mode in release fast; do
     [[ $mode == release ]] || flags+=(--fast)
     "$compiler" build "$cases/owner.ab" -o "$out/owner-$mode" --no-cache --stdlib-internals "${flags[@]}"
     for test in "${tests[@]}"; do
-        status=0
-        ABLA_MAX_SECONDS=30 tools/run-limited.sh "$out/owner-$mode" "$test" || status=$?
-        if [[ $status == 77 ]]; then
-            echo "native array cache: no wipe-on-fork marker ($mode)"
-            break
-        fi
         expected=42
         # A trap: an illegal instruction.
         [[ $test != *-free ]] || expected=132
-        if [[ $status != "$expected" ]]; then
-            echo "native array cache: $test ($mode) exited $status" >&2
-            exit 1
-        fi
+        # With 16-byte headers, and with 32-byte ones.
+        for compact in 1 0; do
+            status=0
+            ABLA_COMPACT_HEADERS=$compact ABLA_MAX_SECONDS=30 tools/run-limited.sh "$out/owner-$mode" "$test" || status=$?
+            if [[ $status == 77 ]]; then
+                echo "native array cache: no wipe-on-fork marker ($mode)"
+                break 2
+            fi
+            if [[ $status != "$expected" ]]; then
+                echo "native array cache: $test ($mode, ABLA_COMPACT_HEADERS=$compact) exited $status" >&2
+                exit 1
+            fi
+        done
         echo "native array cache: $test ($mode) passed"
     done
 done
