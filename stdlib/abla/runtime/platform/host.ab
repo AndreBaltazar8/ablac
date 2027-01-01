@@ -2908,7 +2908,9 @@ var __ablaRuntimeHostGcTrace: bool = __ablaRuntimeHostGcTraceConfigured()
 // The state takes the low six bits (0..47), leaving 58 bits for the reverse slot.
 // The registry names payload starts. Its bit 0 marks a large block, bit 1 is
 // the parallel sweep's garbage tag, and bit 2 marks a compact native block.
-// A region has no registry slot: state 63 names its owner at payload - 24.
+// A region has no registry slot: state 63 names its owner at payload - 24. Above the state is the block's layout where that costs nothing:
+// an object's and an adopted string's. Any other block says 0, which a reader takes word by word. The size a block was placed with, or
+// shortened to, stays at payload - 32 when it is freed, so that a page can be read block by block.
 /// The native header width for small class allocations, or zero before configuration.
 var __ablaRuntimeHostSmallClassHeaderWidth: int = 0
 
@@ -3687,14 +3689,17 @@ trusted fun __ablaRuntimeHostRegionPagesRelease(pageAddress: int): void {
     }
 }
 
+/// The state word of a region's block of `layout`.
+private @inline trusted fun __ablaRuntimeHostRegionState(layout: int): int = 63 | (layout << 6)
+
 /// Takes the block at `offset` of a region's page, which has room for it, and returns its payload address.
-private @inline trusted fun __ablaRuntimeHostRegionPlace(regionState: int, page: int, offset: int, size: int): int {
+private @inline trusted fun __ablaRuntimeHostRegionPlace(regionState: int, page: int, offset: int, size: int, state: int): int {
     val header = page + 32 + offset
     ablaRuntimeStoreI64(page + 16, offset + size + 32)
-    ablaRuntimeStoreI64(header, 0)
+    ablaRuntimeStoreI64(header, size)
     ablaRuntimeStoreI64(header + 8, regionState)
     ablaRuntimeStoreI64(header + 16, size)
-    ablaRuntimeStoreI64(header + 24, 63)
+    ablaRuntimeStoreI64(header + 24, state)
     ablaRuntimeStoreI64(regionState + 16, ablaRuntimeLoadI64(regionState + 16) + size)
     header + 32
 }
@@ -3727,7 +3732,7 @@ private val __ablaRuntimeHostRegionReserveBytes: int = 65536
     val offset = (ablaRuntimeLoadI64(page + 16) + 15) & -16
     if (size + 32 > ablaRuntimeLoadI64(page + 8) - offset) return 0
     if (ablaRuntimeAtomicCompareExchangeI64(region + 24, left, left - size) != left) return 0
-    __ablaRuntimeHostRegionPlace(region, page, offset, size)
+    __ablaRuntimeHostRegionPlace(region, page, offset, size, 63)
 }
 
 // The most that a region has reserved once room returned to it without the lock, and so the most that a kept one has. Enough for a
@@ -3906,7 +3911,51 @@ trusted fun __ablaRuntimeHostRegionAllocate(size: int): int {
         ablaRuntimeStoreI64(regionState + 8, page)
         offset = 0
     }
-    __ablaRuntimeHostRegionPlace(regionState, page, offset, size)
+    __ablaRuntimeHostRegionPlace(regionState, page, offset, size, 63)
+}
+
+// Checked regions wait for this many safe points before the next check.
+var __ablaRuntimeHostRegionCheckWait: int = 0
+
+/// Under stress, reads every page of the calling thread's open regions block by block and traps when a header is wrong: each block names
+/// its region and a layout, the blocks fill the page's used bytes exactly, and their sizes add up to what the region counts as live.
+/// One safe point in 64 blocks read, so that a large region does not cost its whole size at each.
+@noinline
+trusted fun __ablaRuntimeHostRegionCheck(): void {
+    if (__ablaRuntimeHostRegionCheckWait > 0) {
+        __ablaRuntimeHostRegionCheckWait = __ablaRuntimeHostRegionCheckWait - 1
+        return
+    }
+    // Another thread may free a block of an array behind a Mutex, under the lock.
+    val mutex = __ablaRuntimeHostHeapLock()
+    var blocks = 0
+    var region = __ablaRuntimeHostRegionLoad()
+    while (region != 0) {
+        var live = 0
+        var page = ablaRuntimeLoadI64(region + 8)
+        while (page != 0) {
+            val used = ablaRuntimeLoadI64(page + 16)
+            if (used < 0 || used > ablaRuntimeLoadI64(page + 8)) ablaRuntimeTrap()
+            var end = 0
+            while (end < used) {
+                val header = page + 32 + ((end + 15) & -16)
+                val extent = ablaRuntimeLoadI64(header)
+                val size = ablaRuntimeLoadI64(header + 16)
+                val packed = ablaRuntimeLoadI64(header + 24)
+                if (ablaRuntimeLoadI64(header + 8) != region || (packed & 63) != 63 || (packed >>> 6) >= 16) ablaRuntimeTrap()
+                if (extent <= 0 || extent > used || size != 0 && size != extent) ablaRuntimeTrap()
+                live = live + size
+                blocks = blocks + 1
+                end = header - page + extent
+            }
+            if (end != used) ablaRuntimeTrap()
+            page = ablaRuntimeLoadI64(page)
+        }
+        if (live != ablaRuntimeLoadI64(region + 16) - ablaRuntimeLoadI64(region + 40)) ablaRuntimeTrap()
+        region = ablaRuntimeLoadI64(region)
+    }
+    __ablaRuntimeHostHeapUnlock(mutex)
+    __ablaRuntimeHostRegionCheckWait = blocks >>> 6
 }
 
 // Blocks of up to 512 bytes, header included, go on a list by size when freed (8 bytes apart,
@@ -4151,7 +4200,7 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
                 val offset = (ablaRuntimeLoadI64(page + 16) + 15) & -16
                 if (size + 32 <= ablaRuntimeLoadI64(page + 8) - offset &&
                     size <= limit - __ablaRuntimeHostLiveBytes) {
-                    val payload = __ablaRuntimeHostRegionPlace(region, page, offset, size)
+                    val payload = __ablaRuntimeHostRegionPlace(region, page, offset, size, __ablaRuntimeHostRegionState(layout))
                     __ablaRuntimeHostCountAllocated(size)
                     __ablaRuntimeHostRegionLiveBytes = __ablaRuntimeHostRegionLiveBytes + size
                     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
@@ -4758,8 +4807,11 @@ trusted fun __ablaRuntimePlatformMemorySetLayout(
     layout: int
 ): void {
     if (address == 0 || layout < 0 || layout >= 16) ablaRuntimeTrap()
-    // A region's block has no layout to change, and stays one until its region ends.
-    if ((ablaRuntimeLoadI64(address - 8) & 63) == 63) return
+    // A region's block stays one until its region ends.
+    if ((ablaRuntimeLoadI64(address - 8) & 63) == 63) {
+        ablaRuntimeStoreI64(address - 8, __ablaRuntimeHostRegionState(layout))
+        return
+    }
     if (__ablaRuntimeHostRunIn(address) && __ablaRuntimeHostStopMisses()) {
         val held = __ablaRuntimeHostHeapLock()
         __ablaRuntimeHostCacheRelabel(address, false, layout)
@@ -7703,7 +7755,10 @@ trusted fun __ablaRuntimeHostPressureCheck(live: int, threshold: int): int {
     if (threshold < 0 && __ablaRuntimeHostPollMargin(live, threshold) > 0) {
         if (!__ablaRuntimeHostCachePlatform() || ablaRuntimeAtomicLoadI64(hostCacheCreditGrossAddress()) == 0) return 0
     }
-    if (__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress())) return 0
+    if (__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress())) {
+        if (__ablaRuntimeHostGcStress) __ablaRuntimeHostRegionCheck()
+        return 0
+    }
     // Stress with a stride (memorySetStressStride): only every n-th safe point collects, unless a stop is under way.
     if (threshold == 0 && __ablaRuntimeHostGcStressStride > 1 && __ablaRuntimeHostGcStress &&
         (ablaRuntimeAtomicLoadI64(__ablaRuntimeHostStwAddress()) & 1) == 0) {
@@ -7875,6 +7930,7 @@ trusted fun __ablaRuntimePlatformRegionShrink(address: int, keep: int): bool {
     if (keep > 0 && keep <= size && address + size == page + 32 + ablaRuntimeLoadI64(page + 16)) {
         val freed = size - keep
         ablaRuntimeStoreI64(address - 16, keep)
+        ablaRuntimeStoreI64(address - 32, keep)
         ablaRuntimeStoreI64(page + 16, ablaRuntimeLoadI64(page + 16) - freed)
         ablaRuntimeStoreI64(region + 16, ablaRuntimeLoadI64(region + 16) - freed)
         if (own) __ablaRuntimeHostRegionReturn(region, freed)

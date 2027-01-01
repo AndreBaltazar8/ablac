@@ -4,7 +4,8 @@
 # a method) declared outside a region and grown inside it, and an outer region's array grown in an inner one, each read
 # after another region reused the memory. Also the last raw block of a region giving back its unused end (shrink.ab).
 # Each program builds fast and for release, and runs plainly, with GC stress and with ABLA_MEMORY_RESET_POISON=1 (a
-# stale read then finds the poison word).
+# stale read then finds the poison word). Then the headers of a region's blocks (blocks.ab): a safe point under stress reads every page block by
+# block, and notices a wrong one.
 set -euo pipefail
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
@@ -38,4 +39,19 @@ if [[ $status != 101 ]] || ! grep -q 'memory limit exceeded' "$out/limit.log"; t
     echo "first stage: expected a memory-limit panic, got $status" >&2
     exit 1
 fi
-echo 'region growth: outer containers keep the storage they grew inside regions'
+for mode in --fast ""; do
+    # shellcheck disable=SC2086
+    "$compiler" build tests/cases/region-growth/blocks.ab -o "$out/blocks" $mode --stdlib-internals --no-cache >"$out/blocks.log" 2>&1 ||
+        { cat "$out/blocks.log" >&2; exit 1; }
+    for environment in ABLA_GC_STRESS=0 ABLA_GC_STRESS=1; do
+        result=$(env "$environment" "$root/tools/run-limited.sh" "$out/blocks" 2>&1) || result="failed: $result"
+        [[ $result == 'blocks bad 0' ]] || { echo "blocks (mode '$mode', $environment): got $result" >&2; exit 1; }
+    done
+    for broken in extent region count; do
+        if (ulimit -c 0; ABLA_GC_STRESS=1 "$root/tools/run-limited.sh" "$out/blocks" "$broken") >"$out/blocks.log" 2>&1; then
+            echo "blocks (mode '$mode'): a wrong $broken passes the check" >&2
+            exit 1
+        fi
+    done
+done
+echo 'region growth: outer containers keep the storage they grew inside regions, and every block of a region can be read from its header'

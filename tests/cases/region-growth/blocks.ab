@@ -1,0 +1,58 @@
+// A region's blocks can be read one after another from their headers: each keeps its extent when it is freed or shortened. An object and an
+// adopted string name their layout (5 and 1); any other block says 0.
+// With the argument "extent", "region" or "count" one word is made wrong, which a safe point under ABLA_GC_STRESS=1 must notice.
+import "abla/io"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory"
+
+// Allocates, so it has a safe point.
+@noinline
+fun point(seed: int): int {
+    val made: array<int> = []
+    for (step in 0 until 40) made.append(seed + step)
+    made[39] - seed
+}
+
+trusted fun layoutOf(address: int): int =
+    if ((ablaRuntimeLoadI64(address - 8) & 63) == 63) ablaRuntimeLoadI64(address - 8) >>> 6 else -1
+
+trusted fun extentOf(address: int): int = ablaRuntimeLoadI64(address - 32)
+
+trusted fun blocks(broken: string): int = region {
+    var bad = 0
+    for (layout in 0 until 11) {
+        val address = __ablaRuntimeAllocateLayout(48 + layout, layout)
+        // What a collection would read must be valid.
+        for (word in 0 until 7) ablaRuntimeStoreI64(address + word * 8, 0)
+        if (layoutOf(address) != (if (layout == 5) 5 else 0) || extentOf(address) != 48 + layout) bad += 1
+    }
+    val freed = __ablaRuntimeAllocateLayout(100, 10)
+    __ablaRuntimeFree(freed)
+    if (extentOf(freed) != 100 || ablaRuntimeLoadI64(freed - 16) != 0) bad += 1
+    val short = __ablaRuntimeAllocateLayout(1000, 10)
+    if (!__ablaRuntimePlatformRegionShrink(short, 11)) bad += 1
+    if (extentOf(short) != 11) bad += 1
+    ablaRuntimeStoreU8(short + 10, 0)
+    for (at in 0 until 10) ablaRuntimeStoreU8(short + at, 65)
+    val text = adoptNativeString(short, 10)
+    if (layoutOf(short) != 1 || text != "AAAAAAAAAA") bad += 1
+    // A block too large for what is left of a page gets one of its own.
+    val large = __ablaRuntimeAllocateLayout(3000000, 10)
+    if (extentOf(large) != 3000000 || layoutOf(large) != 0) bad += 1
+    if (broken == "extent") ablaRuntimeStoreI64(short - 32, 27)
+    if (broken == "region") ablaRuntimeStoreI64(freed - 24, 0)
+    if (broken == "count") ablaRuntimeStoreI64(freed - 16, 100)
+    for (round in 0 until 50) if (point(round) != 39) bad += 1
+    bad
+}
+
+trusted fun main: int {
+    val broken = if (processArgumentCount() > 0) processArgument(0) else ""
+    var bad = 0
+    for (round in 0 until 3) bad += blocks(broken)
+    println("blocks bad $bad")
+    bad
+}
