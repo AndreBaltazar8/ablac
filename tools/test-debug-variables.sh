@@ -65,7 +65,7 @@ fi
 session=$(< "$out/session.txt")
 missing=()
 for expected in 'x = 2' 'y = 3' '"pt"' 'length = 2' 'total = 5' 'ratio = 3.75' '"pt=5"' '= 50' \
-    'probe.describe' 'probe.main.lambda' 'probe.main' 'tag = 1' 'word0 =' 'word1 ='; do
+    'probe.describe' 'probe.main.lambda' 'probe.main' 'tag = 1' 'size = 1'; do
     [[ $session == *"$expected"* ]] || missing+=("$expected")
 done
 # The linker merges the program's and the runtime's name indexes: gdb drops a section that holds two.
@@ -112,7 +112,7 @@ else
 fi
 echo "debug variables ($debugger): arrays of instances, bools, numbers and universal values read by their kind"
 
-# Captured variables, and each local only where it lives.
+# The values of each kind by the types the source gives them, captured variables, and each local only where it lives.
 if [[ $debugger == gdb ]]; then
     source_file="$project_root/tests/cases/debug-variables/values.ab"
     "$compiler" build "$source_file" --fast -g --no-cache -o "$out/values"
@@ -123,6 +123,14 @@ if [[ $debugger == gdb ]]; then
     text() { say "$1" "*$2.data@$2.length"; }
     at() { commands+=(-ex "tbreak values.ab:$(line "$1")" -ex continue); }
     commands=(-ex 'set pagination off' -ex 'break values.main' -ex run)
+    at values
+    say home customer.home.number; text street customer.home.street; say work customer.work; say scores 'customer.scores.data[1]'
+    say chain customer.chain.next.value; say held customer.shape.class; say shape shape.class; say side '(*(Square_ref)&shape).side'
+    say found found.class; say missing missing.class
+    say color color; say wire wire; say field customer.color.value; say ratio customer.ratio
+    text nickname nickname.value; say null noName.tag; say score score.value
+    say ages ages.size; say rui 'ages.values.data[1]'; say visits 'customer.visits.table.values.data[0]'
+    commands+=(-ex 'echo type\040' -ex 'whatis box' -ex 'echo type\040' -ex 'whatis ages')
     at lambda
     say calls calls; text label label
     at 'after lambda'
@@ -135,8 +143,30 @@ if [[ $debugger == gdb ]]; then
     say declared late
     limited gdb -q -batch -nx "${commands[@]}" "$out/values" > "$out/values.session" 2>&1 || true
     sed -E 's/0x[0-9a-f]+ </</; s/\((void \*|[A-Za-z]+_ref)\) //' "$out/values.session" | sed -nE \
-        '/^(home|street|work|scores|chain|held|shape|found|missing|color|wire|field|ratio|nickname|null|score|ages|rui|visits|total|theme|title|type|calls|label|after|shadowing|shadowed|declared|value) /p; /^(inner|outer):/p; s/^Value returned is \$1 = /finish /p' > "$out/values.seen"
+        '/^(home|street|work|scores|chain|held|shape|side|found|missing|color|wire|field|ratio|nickname|null|score|ages|rui|visits|total|theme|title|type|calls|label|after|shadowing|shadowed|declared|value) /p; /^(inner|outer):/p; s/^Value returned is \$1 = /finish /p' > "$out/values.seen"
     diff -u - "$out/values.seen" <<'EXPECTED' || { cat "$out/values.session" >&2; exit 1; }
+home 12
+street "Rua Nova"
+work 0x0
+scores 5
+chain 2
+held <Circle>
+shape <Square>
+side 8
+found <Ok<int>>
+missing <Err<int>>
+color Green
+wire High
+field Blue
+ratio 1.5
+nickname "aninha"
+null 1
+score 9
+ages 2
+rui 42
+visits 3
+type type = struct Box<string>
+type type = struct Map<string, int>
 calls 41
 label "sum"
 after 43
@@ -154,7 +184,7 @@ EXPECTED
     sed -nE 's/^([0-9]+)[[:space:]].*/\1/p' "$out/steps.session" > "$out/steps.seen"
     [[ $(wc -l < "$out/steps.seen") -ge 4 ]] && sort -n -u -c "$out/steps.seen" ||
         { echo 'debug variables (gdb): next went back to an earlier line' >&2; cat "$out/steps.session" >&2; exit 1; }
-    echo "debug variables (gdb): captured variables and scopes read as written"
+    echo "debug variables (gdb): fields, interfaces, enums, nullables, maps, captured variables and scopes read as written"
 fi
 
 # Stop at one non-inlined call per iteration and inspect the caller. The

@@ -14,6 +14,7 @@ import "abla/sys/linux/fs"
 import "../../parser.ab"
 import "abla/unsafe/memory"
 import "analysis.ab"
+import "functions.ab"
 import "../../sema.ab"
 import "abla/text"
 import "abla/bytes"
@@ -167,6 +168,28 @@ noescape extern:"c" fun LLVMDIBuilderCreateMemberType(
     builder: i64*, scope: i64*, name: cstring, nameLength: int, file: i64*, line: i32, sizeInBits: int,
     alignInBits: i32, offsetInBits: int, flags: i32, type: i64*
 ): i64*
+noescape extern:"c" fun LLVMDIBuilderCreateGlobalVariableExpression(
+    builder: i64*, scope: i64*, name: cstring, nameLength: int, linkage: cstring, linkageLength: int, file: i64*,
+    line: i32, type: i64*, localToUnit: i32, expression: i64*, declaration: i64*, alignInBits: i32
+): i64*
+noescape extern:"c" fun LLVMGlobalSetMetadata(global: i64*, kind: i32, metadata: i64*): void
+noescape extern:"c" fun LLVMDIBuilderCreateEnumerator(
+    builder: i64*, name: cstring, nameLength: int, value: int, unsigned: i32
+): i64*
+noescape extern:"c" fun LLVMDIBuilderCreateEnumerationType(
+    builder: i64*, scope: i64*, name: cstring, nameLength: int, file: i64*, line: i32, sizeInBits: int,
+    alignInBits: i32, elements: i64*, elementCount: i32, classType: i64*
+): i64*
+noescape extern:"c" fun LLVMDIBuilderCreateBitFieldMemberType(
+    builder: i64*, scope: i64*, name: cstring, nameLength: int, file: i64*, line: i32, sizeInBits: int,
+    offsetInBits: int, storageOffsetInBits: int, flags: i32, type: i64*
+): i64*
+// A structure to refer to before its members are made; LLVMMetadataReplaceAllUsesWith puts the finished one in its place.
+noescape extern:"c" fun LLVMDIBuilderCreateReplaceableCompositeType(
+    builder: i64*, tag: i32, name: cstring, nameLength: int, scope: i64*, file: i64*, line: i32, runtimeLanguage: i32,
+    sizeInBits: int, alignInBits: i32, flags: i32, uniqueId: cstring, uniqueIdLength: int
+): i64*
+noescape extern:"c" fun LLVMMetadataReplaceAllUsesWith(temporary: i64*, replacement: i64*): void
 noescape extern:"c" fun LLVMDIBuilderCreateTypedef(
     builder: i64*, type: i64*, name: cstring, nameLength: int, file: i64*, line: i32, scope: i64*, alignInBits: i32
 ): i64*
@@ -232,7 +255,9 @@ class BootstrapLlvmDebug(
     val localScopes: array<array<i64*>> = [],
     // The subprogram of each of those scopes, and the scopes that are in a for loop.
     val loopOwners: Map<int, int> = Map(),
-    val loopBlocks: Map<int, bool> = Map()
+    val loopBlocks: Map<int, bool> = Map(),
+    // The program's classes by name, without those whose values are the runtime's own (a Channel, a TVar).
+    val classes: Map<string, int> = Map()
 )
 
 fun bootstrapLlvmDebugDisabled(): BootstrapLlvmDebug =
@@ -537,10 +562,15 @@ fun bootstrapLlvmDebugBegin(
     // Every type a parameter or local of the program has, made now: the cache cannot grow while a function is
     // emitted (BootstrapLlvmDebug.typesSealed).
     if (variables) {
+        for (index in 0 until program.classes.size) {
+            if (program.classes[index].objects) debug.classes.set(program.classes[index].name, index)
+        }
         for (code in ["bool", "int", "u64", "i32", "u32", "i16", "u16", "i8", "u8", "char", "float", "f32"]) {
             bootstrapLlvmDebugScalarType(debug, code)
         }
         bootstrapLlvmDebugValueType(debug)
+        for (name in bootstrapIrDebugEnums.keys()) bootstrapLlvmDebugEnumType(debug, name)
+        for (name in bootstrapIrDebugConforming.keys()) bootstrapLlvmDebugInstanceReference(debug, program, name)
         val emptyScopes: array<i64*> = []
         val emptyStarts: array<int> = []
         for (lowered in program.functions) {
@@ -573,11 +603,14 @@ fun bootstrapLlvmDebugPointerType(var debug: BootstrapLlvmDebug, pointee: i64*, 
     LLVMDIBuilderCreatePointerType(debug.builder, pointee, 64, i32(64), i32(0), name, name.size)
 
 // A structure of members (name, offset and size in bytes, type), `size` bytes in all.
+// With `header`, the first is a class's word of an instance: the descriptor's address in its low 62 bits.
 trusted fun bootstrapLlvmDebugStructType(var debug: BootstrapLlvmDebug, name: string, size: int,
-    names: array<string>, offsets: array<int>, sizes: array<int>, types: array<i64*>): i64* {
+    names: array<string>, offsets: array<int>, sizes: array<int>, types: array<i64*>, header: bool = false): i64* {
     val members = llvmPointerVector(names.size)
     for (index in 0 until names.size) {
-        members.set(index, LLVMDIBuilderCreateMemberType(debug.builder, debug.unitFile, names[index],
+        members.set(index, if (header && index == 0) LLVMDIBuilderCreateBitFieldMemberType(debug.builder, debug.unitFile,
+            names[0], names[0].size, debug.unitFile, i32(0), 62, 0, 0, i32(0), types[0])
+            else LLVMDIBuilderCreateMemberType(debug.builder, debug.unitFile, names[index],
             names[index].size, debug.unitFile, i32(0), sizes[index] * 8, i32(8), offsets[index] * 8, i32(0),
             types[index]))
     }
@@ -636,7 +669,7 @@ fun bootstrapLlvmDebugNamedValueType(var debug: BootstrapLlvmDebug, type: string
     val key = "named $type"
     val known = debug.types.get(key)
     if (known != null) return known
-    val shown = if (type.startsWith("nullable:")) "${type.slice(9, type.size)}?" else type
+    val shown = bootstrapLlvmDebugShownType(type)
     val made = LLVMDIBuilderCreateTypedef(debug.builder, bootstrapLlvmDebugValueType(debug), shown, shown.size,
         debug.unitFile, i32(0), debug.unitFile, i32(0))
     if (!debug.typesSealed) debug.types.set(key, made)
@@ -649,17 +682,14 @@ private fun bootstrapLlvmDebugInstanceReference(var debug: BootstrapLlvmDebug, p
     val key = "reference $name"
     val known = debug.types.get(key)
     if (known != null) return known
-    for (irClass in program.classes) {
-        if (irClass.name == name) {
-            val shown = "${name}_ref"
-            val made = LLVMDIBuilderCreateTypedef(debug.builder,
-                bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugClassType(debug, irClass), ""), shown, shown.size,
-                debug.unitFile, i32(0), debug.unitFile, i32(0))
-            if (!debug.typesSealed) debug.types.set(key, made)
-            return made
-        }
-    }
-    nativeNullPointer()
+    val index = debug.classes.get(name) ?? -1
+    if (index < 0) return nativeNullPointer()
+    val shown = "${bootstrapSourceVisibleType(name)}_ref"
+    val made = LLVMDIBuilderCreateTypedef(debug.builder,
+        bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugClassType(debug, program, program.classes[index]), ""),
+        shown, shown.size, debug.unitFile, i32(0), debug.unitFile, i32(0))
+    if (!debug.typesSealed) debug.types.set(key, made)
+    made
 }
 
 // An array's object (stdlib/abla/runtime/self/entry.ab): its length, its capacity (whose top byte is `kind`) and its elements. How they
@@ -695,27 +725,136 @@ fun bootstrapLlvmDebugArrayType(var debug: BootstrapLlvmDebug, program: Bootstra
     made
 }
 
-// A class's instance (ir.ab, BootstrapIrClass): the 16-byte header (its class's descriptor, its extension
-// fields), then each field at its place, by the kind it is stored as. A reference field is a pointer: the place
-// does not say to which class.
-fun bootstrapLlvmDebugClassType(var debug: BootstrapLlvmDebug, irClass: BootstrapIrClass): i64* {
+// A type's name as the source writes it, from its normalized text.
+private fun bootstrapLlvmDebugShownType(type: string): string = if (type == "f64") "float" else bootstrapShownCodeType(type)
+
+// An enum (by its declaration's name), each variant with its name and number. Null for another type.
+private trusted fun bootstrapLlvmDebugEnumType(var debug: BootstrapLlvmDebug, type: string): i64* {
+    val key = "enum $type"
+    val known = debug.types.get(key)
+    if (known != null) return known
+    val variants = bootstrapIrDebugEnums.get(type) ?? []
+    if (variants.size < 3) return nativeNullPointer()
+    val underlying = bootstrapNormalizeType(variants[0])
+    val count = variants.size / 2
+    val elements = llvmPointerVector(count)
+    for (index in 0 until count) {
+        val name = variants[1 + index * 2]
+        elements.set(index, LLVMDIBuilderCreateEnumerator(debug.builder, name, name.size,
+            bootstrapLlvmParseInteger(variants[2 + index * 2]), i32(if (underlying.startsWith("u")) 1 else 0)))
+    }
+    val shown = bootstrapLlvmDebugShownType(type)
+    val made = LLVMDIBuilderCreateEnumerationType(debug.builder, debug.unitFile, shown, shown.size, debug.unitFile, i32(0),
+        bootstrapLlvmDebugScalarSize(underlying) * 8, i32(0), elements.pointer(), i32(count),
+        bootstrapLlvmDebugScalarType(debug, underlying))
+    elements.drop()
+    if (!debug.typesSealed) debug.types.set(key, made)
+    made
+}
+
+private fun bootstrapLlvmDebugScalarSize(type: string): int =
+    if (type == "bool" || type == "i8" || type == "u8" || type == "char") 1
+    else if (type == "i16" || type == "u16") 2
+    else if (type == "i32" || type == "u32" || type == "f32") 4 else 8
+
+// A universal value known to be a T, or a T or null, T a number, a bool, a string or an enum: its tag (1 is null), then
+// the T. Null for another type.
+private fun bootstrapLlvmDebugNullableType(var debug: BootstrapLlvmDebug, type: string): i64* {
+    val known = debug.types.get("box $type")
+    if (known != null) return known
+    val element = if (bootstrapIsNullableType(type)) bootstrapNullableElementType(type) else type
+    val text = element == "string"
+    val enumeration = bootstrapLlvmDebugEnumType(debug, element)
+    val value = if (text) bootstrapLlvmDebugStringType(debug)
+        else if (!pointerIsNull(enumeration)) enumeration
+        else bootstrapLlvmDebugScalarType(debug, element)
+    if (pointerIsNull(value)) return value
+    val half = bootstrapLlvmDebugScalarType(debug, "u32")
+    val size = if (text) 16 else if (!pointerIsNull(enumeration))
+        bootstrapLlvmDebugScalarSize(bootstrapNormalizeType((bootstrapIrDebugEnums.get(element) ?? ["i64"])[0]))
+        else bootstrapLlvmDebugScalarSize(element)
+    val made = bootstrapLlvmDebugStructType(debug, bootstrapLlvmDebugShownType(type), 24, ["tag", "flags", "value"],
+        [0, 4, 8], [4, 4, size], [half, half, value])
+    if (!debug.typesSealed) debug.types.set("box $type", made)
+    made
+}
+
+// A map's table (stdlib/abla/runtime/self/entry.ab, __ablaRuntimeMapEmpty): four universal values, the arrays of its
+// keys and of its values in insertion order, its slots, and how many entries are live. A removed entry's key is null.
+private fun bootstrapLlvmDebugMapType(var debug: BootstrapLlvmDebug, program: BootstrapIrProgram, type: string): i64* {
+    val known = debug.types.get(type)
+    if (known != null) return known
+    val shown = bootstrapLlvmDebugShownType(type)
+    val keys = bootstrapLlvmDebugArrayType(debug, program, "array:${bootstrapMapKeyType(type)}")
+    val values = bootstrapLlvmDebugArrayType(debug, program, "array:${bootstrapMapValueType(type)}")
+    val made = bootstrapLlvmDebugStructType(debug, shown, 96, ["size", "keys", "values"], [80, 8, 32], [8, 8, 8],
+        [bootstrapLlvmDebugScalarType(debug, "int"), bootstrapLlvmDebugPointerType(debug, keys, ""),
+         bootstrapLlvmDebugPointerType(debug, values, "")])
+    if (!debug.typesSealed) debug.types.set(type, made)
+    made
+}
+
+// A pointer to what a reference (an instance's, an array's or a map's address) of Abla type `type` refers to. A map's
+// object holds its table's address. An interface's instance has an unknown class, which its header names.
+private fun bootstrapLlvmDebugReferenceType(var debug: BootstrapLlvmDebug, program: BootstrapIrProgram, type: string): i64* {
+    val element = if (bootstrapIsNullableType(type)) bootstrapNullableElementType(type) else type
+    if (bootstrapIsArrayType(element))
+        return bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugArrayType(debug, program, element), "")
+    if (bootstrapIsMapType(element)) {
+        val key = "reference $element"
+        val known = debug.types.get(key)
+        if (known != null) return known
+        val made = bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugStructType(debug,
+            "${bootstrapLlvmDebugShownType(element)}_object", 24, ["table"], [16], [8],
+            [bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugMapType(debug, program, element), "")]), "")
+        if (!debug.typesSealed) debug.types.set(key, made)
+        return made
+    }
+    val instance = bootstrapLlvmDebugInstanceReference(debug, program, element)
+    if (!pointerIsNull(instance)) return instance
+    bootstrapLlvmDebugPointerType(debug, bootstrapLlvmDebugInstanceType(debug, if (element == "") "instance" else element), "")
+}
+
+// An instance of a class that its type, an interface, does not tell: its header.
+private fun bootstrapLlvmDebugInstanceType(var debug: BootstrapLlvmDebug, type: string): i64* {
+    val key = "instance $type"
+    val known = debug.types.get(key)
+    if (known != null) return known
+    val made = bootstrapLlvmDebugStructType(debug, bootstrapLlvmDebugShownType(type), 16, ["class", "extension"], [0, 8], [8, 8],
+        [bootstrapLlvmDebugPointerType(debug, nativeNullPointer(), ""), bootstrapLlvmDebugScalarType(debug, "u64")], true)
+    if (!debug.typesSealed) debug.types.set(key, made)
+    made
+}
+
+// A class's instance (ir.ab, BootstrapIrClass): the 16-byte header (its class's descriptor, whose symbol is the class's
+// name, and its extension fields), then each field at its place, by the kind it is stored as and the type it declares.
+fun bootstrapLlvmDebugClassType(var debug: BootstrapLlvmDebug, program: BootstrapIrProgram, irClass: BootstrapIrClass): i64* {
     val key = "class ${irClass.name}"
     val known = debug.types.get(key)
     if (known != null) return known
-    val word = bootstrapLlvmDebugScalarType(debug, "u64")
+    val shown = bootstrapLlvmDebugShownType(irClass.name)
+    // A field can lead back to this class: it refers to this until the structure is made.
+    val temporary = LLVMDIBuilderCreateReplaceableCompositeType(debug.builder, i32(19), shown, shown.size, debug.unitFile,
+        debug.unitFile, i32(0), i32(0), irClass.size * 8, i32(64), i32(0), "", 0)
+    if (!debug.typesSealed) debug.types.set(key, temporary)
     val names = ["class", "extension"]
     val offsets = [0, 8]
     val sizes = [8, 8]
-    val types = [word, word]
+    val types = [bootstrapLlvmDebugPointerType(debug, nativeNullPointer(), ""), bootstrapLlvmDebugScalarType(debug, "u64")]
     for (field in 0 until irClass.fields.size) {
         val place = irClass.fieldPlaces[field]
         val kind = bootstrapIrFieldPlaceKind(place)
         val floating = (place / 562949953421312) % 4
+        val parameter = if (field < irClass.fieldParameters.size) irClass.fieldParameters[field] else -1
+        val type = if (parameter >= 0 && parameter < irClass.parameterTypes.size)
+            bootstrapNormalizeType(irClass.parameterTypes[parameter]) else ""
         names.append(irClass.fields[field])
         offsets.append(place % 4294967296)
         if (kind == BOOTSTRAP_IR_FIELD_WORD) {
-            sizes.append(8)
-            types.append(if (floating == 2) bootstrapLlvmDebugScalarType(debug, "float")
+            // An f32 is the word's low half.
+            sizes.append(if (floating == 1) 4 else 8)
+            types.append(if (floating == 1) bootstrapLlvmDebugScalarType(debug, "f32")
+                else if (floating == 2) bootstrapLlvmDebugScalarType(debug, "float")
                 else bootstrapLlvmDebugScalarType(debug, "int"))
         } else if (kind == BOOTSTRAP_IR_FIELD_BOOL) {
             sizes.append(1)
@@ -725,15 +864,24 @@ fun bootstrapLlvmDebugClassType(var debug: BootstrapLlvmDebug, irClass: Bootstra
             types.append(bootstrapLlvmDebugStringType(debug))
         } else if (kind == BOOTSTRAP_IR_FIELD_REFERENCE || kind == BOOTSTRAP_IR_FIELD_NULLABLE_REFERENCE) {
             sizes.append(8)
-            types.append(bootstrapLlvmDebugPointerType(debug, nativeNullPointer(), ""))
+            types.append(bootstrapLlvmDebugReferenceType(debug, program, type))
         } else {
             sizes.append(24)
-            types.append(bootstrapLlvmDebugValueType(debug))
+            types.append(bootstrapLlvmDebugBoxType(debug, type))
         }
     }
-    val made = bootstrapLlvmDebugStructType(debug, irClass.name, irClass.size, names, offsets, sizes, types)
+    val made = bootstrapLlvmDebugStructType(debug, shown, irClass.size, names, offsets, sizes, types, true)
+    LLVMMetadataReplaceAllUsesWith(temporary, made)
     if (!debug.typesSealed) debug.types.set(key, made)
     made
+}
+
+// A universal value of Abla type `type` ("" unknown).
+private fun bootstrapLlvmDebugBoxType(var debug: BootstrapLlvmDebug, type: string): i64* {
+    val typed = bootstrapLlvmDebugNullableType(debug, type)
+    if (!pointerIsNull(typed)) typed
+    else if (type == "") bootstrapLlvmDebugValueType(debug)
+    else bootstrapLlvmDebugNamedValueType(debug, type)
 }
 
 class BootstrapLlvmDebugPlace(
@@ -764,16 +912,21 @@ fun bootstrapLlvmDebugValuePlace(var debug: BootstrapLlvmDebug, program: Bootstr
         for (operation in held.operations) operations.append(operation)
         return BootstrapLlvmDebugPlace(held.type, operations)
     }
-    val nullable = type.startsWith("nullable:")
-    val name = if (nullable) type.slice(9, type.size) else type
-    for (irClass in program.classes) {
-        if (irClass.name == name) {
-            val object = bootstrapLlvmDebugClassType(debug, irClass)
-            return if (nullable) BootstrapLlvmDebugPlace(bootstrapLlvmDebugPointerType(debug, object, ""), [35, 8])
-                else BootstrapLlvmDebugPlace(object, [35, 8, 6])
-        }
-    }
-    BootstrapLlvmDebugPlace(bootstrapLlvmDebugNamedValueType(debug, type), [])
+    // A map's own table, two addresses away: the value's word, the object's data.
+    if (bootstrapIsMapType(type))
+        return BootstrapLlvmDebugPlace(bootstrapLlvmDebugMapType(debug, program, type), [35, 8, 6, 35, 16, 6])
+    val nullable = bootstrapIsNullableType(type)
+    val name = if (nullable) bootstrapNullableElementType(type) else type
+    val index = debug.classes.get(name) ?? -1
+    val abstract = bootstrapIrDebugInterfaces.has(name)
+    if (nullable && (index >= 0 || abstract || bootstrapIsArrayType(name) || bootstrapIsMapType(name)))
+        return BootstrapLlvmDebugPlace(bootstrapLlvmDebugReferenceType(debug, program, name), [35, 8])
+    if (index >= 0)
+        return BootstrapLlvmDebugPlace(bootstrapLlvmDebugClassType(debug, program, program.classes[index]), [35, 8, 6])
+    if (abstract) return BootstrapLlvmDebugPlace(bootstrapLlvmDebugInstanceType(debug, name), [35, 8, 6])
+    val enumeration = bootstrapLlvmDebugEnumType(debug, type)
+    if (!pointerIsNull(enumeration)) return BootstrapLlvmDebugPlace(enumeration, [35, 8])
+    BootstrapLlvmDebugPlace(bootstrapLlvmDebugBoxType(debug, type), [])
 }
 
 private fun bootstrapLlvmDebugDeclarationLine(debug: BootstrapLlvmDebug, functionId: int, position: int): int {
@@ -945,9 +1098,11 @@ trusted fun bootstrapLlvmDebugDeclareVariable(var debug: BootstrapLlvmDebug, bac
     if (!debug.enabled || !debug.variables || pointerIsNull(storage)) return
     val subprogram = bootstrapLlvmDebugVariableScope(debug, functionId, local)
     if (pointerIsNull(subprogram)) return
-    // (The lowered type of a lambda's capture is "unknown".)
-    val declared = if (argument > 0) bootstrapIrDebugVariables.get("$position/${argument - 1}") else null
-    val place = if (scalar != "") BootstrapLlvmDebugPlace(bootstrapLlvmDebugScalarType(debug, scalar), [])
+    // (The lowered type of an enum's variable is its integer, that of a lambda's capture "unknown".)
+    val declared = if (argument > 0) bootstrapIrDebugVariables.get("$position/${argument - 1}")
+        else bootstrapIrDebugVariables.get("$position:$name")
+    val place = if (scalar != "") BootstrapLlvmDebugPlace(if (declared != null)
+        bootstrapLlvmDebugEnumType(debug, declared) else bootstrapLlvmDebugScalarType(debug, scalar), [])
         else bootstrapLlvmDebugValuePlace(debug, program, declared ?? type)
     if (pointerIsNull(place.type)) return
     val file = debug.functionFiles[functionId]
@@ -985,6 +1140,17 @@ fun bootstrapLlvmDebugFunctionName(
     if (file >= 0 && file < bootstrapIrSourceFiles.size)
         "${bootstrapLlvmDebugModuleName(bootstrapIrSourceFiles[file])}.$label"
     else label
+}
+
+// Describes `global` to the debugger as a variable `name` of `type`, which `operations` lead to from its address.
+private trusted fun bootstrapLlvmDebugDescribeGlobal(debug: BootstrapLlvmDebug, global: i64*, name: string, file: i64*,
+    line: int, type: i64*, operations: array<int>): void {
+    val words = llvmPointerVector(operations.size + 1)
+    for (at in 0 until operations.size) words.set(at, nativePointerFromAddress(operations[at]))
+    val expression = LLVMDIBuilderCreateExpression(debug.builder, words.pointer(), operations.size)
+    words.drop()
+    LLVMGlobalSetMetadata(global, i32(0), LLVMDIBuilderCreateGlobalVariableExpression(debug.builder, debug.unit, name,
+        name.size, "", 0, file, i32(line), type, i32(1), expression, nativeNullPointer(), i32(0)))
 }
 
 // Gives a lowered function's LLVM body its subprogram. Called before its
@@ -1111,7 +1277,7 @@ trusted fun bootstrapLlvmDebugValueName(value: i64*): string {
 // Abla functions after their declarations and, on native targets, keeps
 // frame pointers.
 fun bootstrapLlvmDebugFinish(
-    debug: BootstrapLlvmDebug,
+    var debug: BootstrapLlvmDebug,
     backend: BootstrapLlvmBackend,
     program: BootstrapIrProgram,
     identities: BootstrapLlvmFunctionIdentities,
@@ -1202,6 +1368,23 @@ fun bootstrapLlvmDebugFinish(
             )
         }
         function = LLVMGetNextFunction(function)
+    }
+    // A class's descriptor gets a symbol with the class's name, which a debugger prints for an instance's `class`.
+    if (debug.variables) {
+        for (irClass in program.classes) {
+            val descriptor = LLVMGetNamedGlobal(backend.module, "abla_class_${bootstrapLlvmStableClassId(irClass.name)}")
+            if (!pointerIsNull(descriptor) && LLVMGetLinkage(descriptor) == llvmPrivateLinkage()) {
+                val name = bootstrapLlvmDebugShownType(irClass.name)
+                LLVMSetLinkage(descriptor, llvmInternalLinkage())
+                LLVMSetValueName2(descriptor, name, name.size)
+                // An interface's value names only its class: the class's type comes along with its descriptor, for
+                // `print *(Circle_ref)&shape`, where no variable or field mentions it.
+                val reference = if (bootstrapIrDebugConforming.has(irClass.name))
+                    bootstrapLlvmDebugInstanceReference(debug, program, irClass.name) else nativeNullPointer()
+                if (!pointerIsNull(reference)) bootstrapLlvmDebugDescribeGlobal(debug, descriptor, "$name.class",
+                    debug.unitFile, 0, reference, [])
+            }
+        }
     }
     // Readable symbols: the module-qualified Abla name on the body, and with
     // a ".boxed" suffix on its value-ABI wrapper. Only internal definitions

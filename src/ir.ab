@@ -360,13 +360,45 @@ var bootstrapIrKeepsRoots: bool = true
 // Whether this is a development build with debug information: lowering then keeps for the debugger what its output no
 // longer tells.
 var bootstrapIrDebugTypes: bool = false
-// The source type of a parameter whose lowered type hides it, by `<its function's position>/<index>`: the cell of a
-// lambda's capture.
+// The source type of a variable whose lowered type hides it, by `<its function's position>/<index>` for a parameter (the
+// cell of a lambda's capture, an enum), `<position>:<name>` for a local and `global:<name>` (an enum).
 var bootstrapIrDebugVariables: Map<string, string> = Map()
+// The interfaces' names, the classes that conform to one, and each enum's underlying type with its variants' names and
+// numbers in turn.
+var bootstrapIrDebugInterfaces: Map<string, bool> = Map()
+var bootstrapIrDebugConforming: Map<string, bool> = Map()
+var bootstrapIrDebugEnums: Map<string, array<string>> = Map()
 
 fun bootstrapIrBeginDebugTypes(enabled: bool): void {
     bootstrapIrDebugTypes = enabled
     bootstrapIrDebugVariables.clear()
+    bootstrapIrDebugInterfaces.clear()
+    bootstrapIrDebugConforming.clear()
+    bootstrapIrDebugEnums.clear()
+}
+
+private fun bootstrapIrNoteDebugTypes(declarations: array<BootstrapDeclaration>): void {
+    for (declaration in declarations) {
+        if (declaration.kind == "interface") bootstrapIrDebugInterfaces.set(declaration.name, true)
+        else if (declaration.kind == "class" && declaration.conformances.size > 0) bootstrapIrDebugConforming.set(declaration.name, true)
+        else if (bootstrapDeclarationIsEnum(declaration)) {
+            val variants: array<string> = [declaration.resultType]
+            for (variant in declaration.annotationArguments[0].children) {
+                variants.append(variant.text)
+                variants.append(variant.children[0].text)
+            }
+            bootstrapIrDebugEnums.set(declaration.name, variants)
+        }
+    }
+}
+
+private fun bootstrapIrNoteDebugVariable(key: string, type: string): void {
+    val core = bootstrapNormalizeType(type)
+    if (bootstrapIrDebugEnums.has(core)) bootstrapIrDebugVariables.set(key, core)
+}
+
+private fun bootstrapIrNoteDebugParameters(position: int, types: array<string>): void {
+    for (index in 0 until types.size) bootstrapIrNoteDebugVariable("$position/$index", types[index])
 }
 
 // A lambda's captures in cells: their lowered type is "unknown".
@@ -376,7 +408,8 @@ private fun bootstrapIrNoteDebugCaptures(lowerer: BootstrapLowerer, position: in
         if (!lowerer.nameIsBound(cells, parameters[index])) continue
         val type = types[index]
         val held = bootstrapNormalizeType(if (bootstrapIsCaptureCellType(type)) type.slice(8, type.size) else type)
-        bootstrapIrDebugVariables.set("$position/$index", "cell:${lowerer.lowerRuntimeType(held)}")
+        bootstrapIrDebugVariables.set("$position/$index", "cell:${if (bootstrapIrDebugEnums.has(held)) held
+            else lowerer.lowerRuntimeType(held)}")
     }
 }
 // The lowered name of the function (or global) whose body is being lowered,
@@ -1320,7 +1353,10 @@ class BootstrapIrClass(
     val size: int = 16,
     // Whether every value of it is an object (bootstrapIrReferenceTag's 8). A
     // runtime value's class (TVar, Channel, Frozen) has the runtime's own values.
-    val objects: bool = false
+    val objects: bool = false,
+    // The declaration's parameter types as written, by `fieldParameters` (a hidden extension field has none). Debug
+    // information names a field's class with them.
+    val parameterTypes: array<string> = []
 )
 
 // An instance's layout: a 16-byte header (+0 its class's descriptor + 2^62,
@@ -9850,6 +9886,7 @@ class BootstrapLowerer(
             functionName =
                 "extension_${declaration.extensionOwner}_${declaration.name}"
         } else functionName = functionName
+        if (bootstrapIrDebugTypes) bootstrapIrNoteDebugParameters(functionPosition, functionParameterTypes)
         val loweredFunction = bootstrapFinalizeIrFunction(
             functionName,
             functionParameters,
@@ -10094,6 +10131,7 @@ class BootstrapLowerer(
         methodLowerer.dropTemporaries(bodyMark)
         methodLowerer.dropTemporaries(defaultMark)
         methodLowerer.emitOwnedParameterDrops()
+        if (bootstrapIrDebugTypes) bootstrapIrNoteDebugParameters(methodPosition, methodParameterTypes)
         val loweredMethod = bootstrapFinalizeIrFunction(
             "${owner.name}_${method.name}",
             methodParameters,
@@ -10279,6 +10317,7 @@ class BootstrapLowerer(
     }
 
     fun prepareLayouts(parsed: BootstrapParseResult, var classes: array<BootstrapIrClass>, var natives: array<BootstrapIrNative>) {
+        if (bootstrapIrDebugTypes) bootstrapIrNoteDebugTypes(parsed.declarations)
         val firstC: Map<string, int> = Map()
         val slotFields = bootstrapIrExtensionSlotFields(parsed.declarations, this.affineTypes)
         var index = 0
@@ -10321,7 +10360,8 @@ class BootstrapLowerer(
                     fieldParameters,
                     places,
                     size,
-                    bootstrapIrReferenceTag(this.declarations, this.typeDeclarations, declaration.name) == 8
+                    bootstrapIrReferenceTag(this.declarations, this.typeDeclarations, declaration.name) == 8,
+                    declaration.parameterTypes
                 ))
             }
             // Native signatures are also the scalar ABI source of truth for
@@ -11733,8 +11773,11 @@ fun bootstrapLowerLambdaFunction(
     // Only ordinary lambdas, never moved closures or generated step functions.
     val snapshotCaptures = if (expression.kind == "lambda" && symbolPrefix == "" &&
         !lambdaLowerer.usedTrust) captureValues.size else 0
-    if (bootstrapIrDebugTypes) bootstrapIrNoteDebugCaptures(lowerer, bootstrapIrSourcePositionOf(bootstrapIrSourceFile, expression.begin),
-        lambdaParameters, lambdaParameterTypes, capturedCells)
+    if (bootstrapIrDebugTypes) {
+        val position = bootstrapIrSourcePositionOf(bootstrapIrSourceFile, expression.begin)
+        bootstrapIrNoteDebugParameters(position, lambdaAbiParameterTypes)
+        bootstrapIrNoteDebugCaptures(lowerer, position, lambdaParameters, lambdaParameterTypes, capturedCells)
+    }
     val lambdaFunction = bootstrapFinalizeIrFunction(
         lambdaName,
         lambdaParameters,
@@ -12032,6 +12075,7 @@ fun bootstrapLowerLocal(
     val span = if (bootstrapIrDebugTypes) lowerer.blockEnd - expression.begin else 0
     val storage = if (span > 0) "local_${lowerer.nextValue}e${span}_${expression.text}"
         else "local_${lowerer.nextValue}_${expression.text}"
+    if (bootstrapIrDebugTypes) bootstrapIrNoteDebugVariable("$bootstrapIrSourcePosition:${expression.text}", localType)
     lowerer.locals.append(expression.text)
     lowerer.localTypes.append(localType)
     lowerer.localStorage.append(storage)
@@ -14400,6 +14444,7 @@ fun bootstrapLowerFor(
         lowerer.localTypes.append("capture:$elementType")
     } else lowerer.localTypes.append(elementType)
     lowerer.localStorage.append(iteratorStorage)
+    if (bootstrapIrDebugTypes) bootstrapIrNoteDebugVariable("$bootstrapIrSourcePosition:$iteratorName", elementType)
     lowerer.localScopes.append(lowerer.currentScope)
     lowerer.localBorrowSources.append("")
     if (affineArray && !iteratorCaptured) {

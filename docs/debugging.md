@@ -262,11 +262,15 @@ as Abla wrote them (tools/test-debug-variables.sh):
 | --- | --- |
 | `int`, `float`, `bool` (and the sized integers) | the number or bool |
 | `string` | `{data = "pt=5", length = 4}` (a rope's `data` is null) |
-| an instance of a class | its fields: `{class = …, extension = 0, x = 2, y = 3}` (the first two are its header) |
-| a nullable instance | a pointer to it: `print *maybe` |
+| an `enum` | the variant's name: `Green` |
+| an instance of a class | its fields: `{class = 0x… <Point>, extension = 0, x = 2, y = 3}` (the first two are its header). A field that holds another instance is a pointer to it: `print customer.home.number` |
+| a value of an interface, a `Result` | the header alone, which names the class it has: `{class = 0x… <Circle>, extension = 0}`. Read its fields through that class: `print *(Circle_ref)&shape` |
+| a nullable instance | a pointer to it, `0x0` for null: `print *maybe` |
+| a nullable string, number, bool or enum | `{tag, flags, value}`, where `tag` 1 is null: `print nickname.value` |
+| a `Map` | `{size, keys, values}`, the two arrays in the order the keys were added: `print ages.keys.data[0]`, `print ages.values.data[0]` |
 | an array | a pointer to `{length, capacity, kind, data, …}`. Its elements: `print *items.data@items.length` (gdb), `parray 3 items->data` (lldb) |
 | `array<Item>`, `array<Item?>` | the same; each element of `data` is a pointer to an instance: `print *items.data[0]`, `print items.data[0].cents` |
-| any other value (a nullable string, a `Map`, ...) | the universal value `{tag, flags, word0, word1}` (`tag` 1 is null), its type named as Abla writes it (`string?`, `Map`) |
+| any other value (`any`, a function, a `Set`, ...) | the universal value `{tag, flags, word0, word1}` (`tag` 1 is null), its type named as Abla writes it |
 
 A local shows from its declaration to the end of its block, so one that hides another shows alone, and the hidden one
 shows again after the block. A variable that a lambda captured shows its current value, in the lambda and in the
@@ -327,15 +331,13 @@ executable line (`tbreak slow.ab:5` if line 4 holds the loop), then
 can omit that line. To stop inside the loop, put its body on a separate
 line and build with `--fast -g`.
 
-The universal value's four words read as numbers (`tag` 1 is a null; its type carries the Abla name, `string?` or
-`Map`). What reads how, without the VS Code extension: gdb shows every row above as it is (a string as
+The universal value's four words read as numbers (`tag` 1 is a null; its type carries the Abla name). What reads how, without the VS Code extension: gdb shows every row above as it is (a string as
 `{data = 0x… "pt=5", length = 4}`); lldb shows a string as `(data = "pt=5", length = 4)`, and arrays as a pointer
 (`parray 3 items->data`). The extension's Abla adapter (abla-lsp, `src/dap-proxy.ts`, over lldb-dap) shows a string
 as its text, an array as `length N` that expands to its elements, and a null `string?` as `null`; a `Map` stays a
 universal value there (its entries are not readable from the debug information).
 
-A field that refers to another instance is an untyped pointer (the layout does
-not say which class). `--fast` still optimizes a little (O1), so a local can
+`--fast` still optimizes a little (O1), so a local can
 read `<optimized out>` after its last use. The calls through the dispatch
 table appear between frames as `<function>.boxed` (`probe.main.lambda.boxed`,
 the entry the table calls) without a line, and `step`/`next` pass through
