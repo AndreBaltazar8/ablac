@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Test programs that share a large library are built as one: a file that imports each of them as a name and runs the one an
 # environment variable names, so the library is compiled once and every case still has a process of its own.
 # case_launchers VARIABLE GROUP.ab PROGRAM DIRECTORY: writes DIRECTORY/NAME for each `import "….ab" as …` of GROUP.ab, a script
