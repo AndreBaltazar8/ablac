@@ -879,8 +879,41 @@ private trusted fun __ablaRuntimeWindowsAnchoredVerify(handle: int, joined: int,
     0
 }
 
+// The directory above the open one: openat(directoryFd, "..", O_PATH | O_DIRECTORY), which copyTreeTo walks up by to know what it must not
+// enter. It is the final path of the directory (which has no link in it) without its last name; a drive's or a share's root is its own.
+// Opened by no other flags: a walk down from a held directory takes one name at a time and never "..".
+private trusted fun __ablaRuntimeWindowsOpenParent(directoryFd: int, flags: int): int {
+    val handle = __ablaRuntimeWindowsHandle(directoryFd)
+    if (handle == 0) return -9
+    val path = __ablaRuntimeWindowsPathBuffer()
+    if (path == 0) return -12
+    val count = int(GetFinalPathNameByHandleW(handle, path, 16000, 0))
+    if (count == 0) return -38
+    if (count >= 16000) return -36
+    // The root: `\\?\C:\` (the separator at 6), or `\\?\UNC\server\share` (up to the second separator after UNC\).
+    var root = 6
+    if (count > 7 && ablaRuntimeLoadU8(path + 8) == 85 && ablaRuntimeLoadU8(path + 10) == 78 && ablaRuntimeLoadU8(path + 12) == 67) {
+        root = 8
+        var separators = 0
+        while (root < count) {
+            if (ablaRuntimeLoadU8(path + root * 2) == 92 && ablaRuntimeLoadU8(path + root * 2 + 1) == 0) separators = separators + 1
+            if (separators == 2) break
+            root = root + 1
+        }
+    }
+    var end = count
+    while (end > root && (ablaRuntimeLoadU8(path + end * 2) != 92 || ablaRuntimeLoadU8(path + end * 2 + 1) != 0)) end = end - 1
+    // A drive's root keeps its separator ("C:" alone is the drive's current directory).
+    if (end <= root) end = if (root + 1 < count) root + 1 else count
+    ablaRuntimeStoreU8(path + end * 2, 0)
+    ablaRuntimeStoreU8(path + end * 2 + 1, 0)
+    __ablaRuntimeWindowsOpenWide(path, flags, false)
+}
+
 // openat(directoryFd, name, flags) from a directory descriptor.
 private trusted fun __ablaRuntimeWindowsOpenAt(directoryFd: int, name: int, flags: int): int {
+    // O_PATH (0x200000) | O_DIRECTORY (0x10000)
+    if ((flags & 2162688) == 2162688 && __ablaRuntimeWindowsPathIs(name, "..")) return __ablaRuntimeWindowsOpenParent(directoryFd, flags)
     val joined = __ablaRuntimeWindowsAnchoredWide(directoryFd, name, 16384)
     if (joined < 0) return joined
     __ablaRuntimeWindowsOpenWide(joined, flags, true)

@@ -49,6 +49,19 @@ New-Item -ItemType SymbolicLink -Path remove-tree/inner/link -Target $outside.Fu
 New-Item -ItemType SymbolicLink -Path remove-tree/inner/file -Target (Join-Path $outside.FullName kept.txt) | Out-Null
 Set-Content -LiteralPath remove-tree/inner/readonly.txt -Value text
 Set-ItemProperty -LiteralPath remove-tree/inner/readonly.txt -Name IsReadOnly -Value $true
+# copyTreeTo copies a tree without links, what is read-only included, and refuses one with a junction or a link, copying nothing through it.
+New-Item -ItemType Directory -Path copy-tree/inner -Force | Out-Null
+Set-Content -LiteralPath copy-tree/inner/readonly.txt -Value text
+Set-ItemProperty -LiteralPath copy-tree/inner/readonly.txt -Name IsReadOnly -Value $true
+$copied = Invoke-TestProgram remove-tree.exe -Arguments (Resolve-Path copy-tree).Path, (Join-Path (Get-Location).Path copy-tree-made)
+if ($copied.Out -cne "copy-tree: 1`n" -or (Get-Content -LiteralPath copy-tree-made/inner/readonly.txt) -cne 'text') { throw "copy-tree: $($copied.Out) $($copied.Err)" }
+foreach ($name in 'junction', 'link') {
+    New-Item -ItemType Directory -Path "copy-$name" -Force | Out-Null
+    $type = if ($name -eq 'link') { 'SymbolicLink' } else { 'Junction' }
+    New-Item -ItemType $type -Path "copy-$name/$name" -Target $outside.FullName | Out-Null
+    $copied = Invoke-TestProgram remove-tree.exe -Arguments (Resolve-Path "copy-$name").Path, (Join-Path (Get-Location).Path "copy-$name-made")
+    if ($copied.Out -cne "copy-tree: -1`n" -or (Test-Path -LiteralPath "copy-$name-made/$name/kept.txt")) { throw "copy-tree $name`: $($copied.Out) $($copied.Err)" }
+}
 $removed = Invoke-TestProgram remove-tree.exe -Arguments (Resolve-Path remove-tree).Path
 if ($removed.Out -cne "remove-tree: gone`n" -or (Test-Path -LiteralPath remove-tree)) { throw "remove-tree: $($removed.Out) $($removed.Err)" }
 if ((Get-Content -LiteralPath (Join-Path $outside.FullName kept.txt)) -cne 'kept') { throw 'remove-tree removed what a link leads to' }
