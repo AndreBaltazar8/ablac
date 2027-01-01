@@ -152,6 +152,19 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
         done
     done
 fi
+# A frozen value made while free runs wait to be given back is held until its maker has it.
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    "$compiler" build tests/cases/gc-threads/runs-freeze.ab -o "$output_directory/runs-freeze" --stdlib-internals --no-cache \
+        2> "$output_directory/runs-freeze.log" || { cat "$output_directory/runs-freeze.log" >&2; fail "runs-freeze did not build"; }
+    for case in set plain; do
+        for setting in "ABLA_GC_RUNS=1" "ABLA_GC_RUNS=1 ABLA_GC_WORKERS=1" "ABLA_GC_RUNS=1 ABLA_GC_POISON=1" "ABLA_GC_RUNS=0"; do
+            status=0
+            read -ra exports <<< "$setting"
+            ( export "${exports[@]}"; limited "$output_directory/runs-freeze" "$case" 1000 ) > "$output_directory/runs-freeze.out" 2>&1 < /dev/null || status=$?
+            [[ $status -eq 42 ]] || { cat "$output_directory/runs-freeze.out" >&2; fail "runs-freeze $case under $setting: status $status"; }
+        done
+    done
+fi
 # A thread stopped while it lets a census go first keeps what only its caller holds.
 for mode in "" --fast; do
     "$compiler" build tests/cases/gc-threads/give-way.ab $mode -o "$output_directory/give-way" --no-cache || fail "give-way did not build"

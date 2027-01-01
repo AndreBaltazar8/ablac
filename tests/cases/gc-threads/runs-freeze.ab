@@ -1,0 +1,47 @@
+// A freeze that ends while free runs wait to be given back (what a collection by another thread leaves for a moment): the new frozen
+// group must survive a collection that runs before the caller has it. `set`: this thread says so itself before each freeze, so that it
+// does not depend on luck; `plain`: a peak and the collecting threads make it happen. The second argument is the number of freezes.
+// Built with --stdlib-internals by tools/test-gc-threads.sh.
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/memory"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+trusted extern:"c" fun usleep(microseconds: i32): i32
+trusted fun cell(index: int): int = nativeStaticAllocate(64) + index * 8
+trusted fun over(): bool = ablaRuntimeAtomicLoadI64(cell(0)) != 0
+class Node(val id: int, val name: string, val next: Node?)
+fun chain(id: int, size: int): Node { var at = Node(id, "n$id", null); for (i in 1 until size) at = Node(id + i, "n${id + i}", at); at }
+fun wrong(node: Node, id: int, size: int): int {
+    var at: Node? = node
+    var i = size - 1
+    while (at != null) { val now = at; if (now.id != id + i || now.name != "n${id + i}") return 1; i -= 1; at = now.next }
+    if (i == -1) 0 else 1
+}
+fun peak(count: int): int { val all: array<array<int>> = []; for (i in 0 until count) all.append([i, i + 1, i + 2, i + 3]); all.size }
+trusted fun collects(peaks: bool): int { var n = 0; while (!over()) { if (peaks && n % 4 == 0) peak(30000); memoryCollect(); usleep(i32(150)); n += 1 }; n }
+trusted fun excess(): void { __ablaRuntimeHostRunExcess = __ablaRuntimeHostRunPaged }
+trusted fun main: int {
+    val set = processArgument(0) == "set"
+    val rounds = processArgument(1).parseInt() ?? 1000
+    val a = thread { collects(true) }
+    val b = thread { collects(false) }
+    peak(60000)
+    memoryCollect()
+    var bad = 0
+    var frozen = 0
+    for (round in 0 until rounds) {
+        val value = chain(round, 12)
+        if (set) excess()
+        val made = Frozen(value)
+        if (memoryHeapStat(12) == 0) frozen += 1
+        bad += wrong(made.get(), round, 12)
+    }
+    ablaRuntimeAtomicStoreI64(cell(0), 1)
+    await a
+    await b
+    println("freeze-give bad $bad of $frozen frozen, runs ${__ablaRuntimeHostRunCount} given ${__ablaRuntimeHostRunGiven}")
+    if (bad == 0) 42 else 1
+}
