@@ -47,6 +47,12 @@ output=$(run "$output_directory/own-result")
 [[ $output == "status 0" ]] ||
     { echo "generics, own result: $output" >&2; exit 1; }
 
+# A callback lent a container to change: `FnMut(var: array<int>)` was not the type of `{ var xs -> … }`.
+"$compiler" build "$cases/callback-var-container.ab" -o "$output_directory/callback-var-container" --fast
+output=$(run "$output_directory/callback-var-container")
+[[ $output == "status 42" ]] ||
+    { echo "generics, callback with a var container: $output" >&2; exit 1; }
+
 # Direct imports and explicit re-exports select the same visible overloads.
 for module in tools bridge; do
     source_file="$cases/imported-result/$module-main.ab"
