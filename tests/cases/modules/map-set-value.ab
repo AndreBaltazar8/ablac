@@ -1,0 +1,124 @@
+import "abla/io"
+import "abla/map"
+
+class Stats(val name: string, var hits: int = 0)
+sealed interface Shape {}
+class Circle(val r: int): Shape {}
+enum Dir { North, South = 5 }
+resource class Handle(val n: int) { fun drop(): void { dropped += n } }
+var dropped = 0
+
+// The entry of a key, made on the first use, and changed in place.
+fun count(words: array<string>): Map<string, Stats> {
+    val m = Map<string, Stats>()
+    for (word in words) {
+        val stats = m.get(word) ?? m.set(word, Stats(word))
+        stats.hits += 1
+    }
+    m
+}
+
+// Bodies that end in `set` and give nothing.
+fun noType(var m: Map<string, Stats>, k: string) { m.set(k, Stats(k, 1)) }
+fun noTypeIf(var m: Map<string, Stats>, b: bool) { if (b) { m.set("if", Stats("if")) } else m.set("else", Stats("else")) }
+fun declared(var m: Map<string, Stats>): void = m.set("declared", Stats("declared"))
+fun declaredIf(var m: Map<string, int>, b: bool): void { if (b) { m.set("x", 1) } else { m.set("y", 2) } }
+fun declaredElseIf(var m: Map<string, int>, n: int): void = if (n == 1) m.set("one", 1) else if (n == 2) m.set("two", 2) else m.clear()
+fun declaredWhen(var m: Map<string, int>, n: int): void { when (n) { 1 -> m.set("w1", 1) else -> m.set("w2", 2) } }
+fun returned(var m: Map<string, int>, b: bool): void { if (b) return m.set("early", 1)
+    m.set("late", 2) }
+class Cache(val m: Map<string, Stats>) {
+    fun add(k: string) { m.set(k, Stats(k)) }
+    fun put(k: string): void = m.set(k, Stats(k))
+}
+interface Sink { fun take(k: string): void }
+class MapSink(val m: Map<string, int>): Sink { fun take(k: string): void { m.set(k, 9) } }
+
+// A map of resources gives nothing even here.
+fun own(var m: Map<string, Handle>, n: int) = m.set("h", Handle(n))
+
+// Bodies that ask for the value.
+fun asked(var m: Map<string, int>): int { m.set("asked", 7) }
+fun written(var m: Map<string, int>) = m.set("written", 8)
+fun <T> run(var f: FnMut() -> T): T = f()
+fun <T> twice(var f: FnMut() -> T): void { f(); f() }
+fun number(var f: FnMut(string) -> int): int = f("n")
+fun nothing(var f: FnMut(string) -> void): void = f("v")
+
+// Inferring `T` types a lambda more than once.
+fun <T> both(var f: FnMut() -> T, var g: FnMut() -> T): T { f(); g() }
+fun <A, B> after(var f: FnMut() -> A, var g: FnMut(A) -> B): B = g(f())
+
+fun uses(): string {
+    var out = ""
+    val words = count(["a", "b", "a"])
+    for (k in words.keys()) out = "$out$k${words.get(k)?.hits ?? -1} "
+    val lists = Map<int, array<int>>()
+    for (i in 0 until 6) { val xs = lists.get(i % 2) ?? lists.set(i % 2, []); xs.append(i) }
+    out = "$out${lists.get(1)?.size ?? -1} "
+
+    val objects = Map<string, Stats>()
+    noType(objects, "none"); noTypeIf(objects, true); noTypeIf(objects, false); declared(objects)
+    val cache = Cache(objects)
+    cache.add("add"); cache.put("put")
+    val numbers = Map<string, int>()
+    declaredIf(numbers, true); declaredIf(numbers, false)
+    declaredElseIf(numbers, 1); declaredElseIf(numbers, 2); declaredWhen(numbers, 1); declaredWhen(numbers, 3)
+    returned(numbers, true); returned(numbers, false)
+    val sink: Sink = MapSink(numbers)
+    sink.take("sink")
+    out = "$out${asked(numbers)}${written(numbers)} "
+
+    // Lambdas: nothing by default, the value where the type asks for it.
+    val add = { k: string -> objects.set(k, Stats(k)) }
+    add("local")
+    nothing { k -> numbers.set(k, 3) }
+    run { objects.set("run", Stats("run")) }
+    twice { numbers.set("twice", numbers.size) }
+    out = "$out${number { k -> numbers.set(k, 41) } + 1} "
+    // The same generic call, once for its effect and once for the value.
+    val fromRun: int = run { numbers.set("fromRun", 31) }
+    val fromBoth: int = both({ numbers.set("g1", 61) }, { numbers.set("g2", 62) })
+    val fromAfter: int = after({ 5 }, { n -> numbers.set("after", n + 1) })
+    out = "$out$fromBoth $fromAfter "
+    for (x in lists.set(9, [1, 2])) out = "$out$x"
+    out = "$out $fromRun "
+    for (k in numbers.keys()) out = "$out$k=${numbers.get(k) ?? -1} "
+    for (k in objects.keys()) out = "$out$k "
+
+    // Values that change shape when they are stored.
+    val small = Map<string, i32>()
+    val maybe = Map<string, int?>()
+    val floats = Map<string, f32>()
+    val shapes = Map<string, Shape>()
+    val dirs = Map<Dir, Dir>()
+    val texts = Map<string, string>()
+    val a = small.set("a", 5) + i32(1)
+    val b = maybe.set("b", 6)
+    val c = maybe.set("c", null)
+    val d = floats.set("d", 0.1)
+    val round: Shape = Circle(4)
+    val shape = shapes.set("s", round)
+    out = "$out$a ${b ?? -1} ${c == null} ${d == f32(0.1)} ${when (shape) { is Circle -> shape.r }} ${dirs.set(Dir.North, Dir.South)} "
+    val i: i32 = 7
+    out = "$out${small.set("i", i) + 1} ${int(small.set("j", i)) + 1} ${texts.set("t", "x$a").size} "
+    // In the other places a value goes: an argument, a field, an element, another `set`, a branch.
+    val inner = numbers.set("outer", numbers.set("inner", 11) + 1)
+    val pick = if (inner > 3) numbers.set("p", 1) else numbers.set("q", 2)
+    val match = when (pick) { 1 -> numbers.set("m", 21) else -> 0 }
+    out = "$out$inner $pick $match ${[numbers.set("e", 5)][0]} ${Stats("f", numbers.set("f", 6)).hits} ${numbers.get("inner") ?? -1}"
+    out
+}
+
+val built = #uses()
+
+fun main: int {
+    val here = uses()
+    println(here)
+    if (here != built) { println("compile time: $built"); return 1 }
+    // A map owns its resources: `set` gives nothing, and the replaced one is dropped.
+    val handles = Map<string, Handle>()
+    handles.set("h", Handle(1)); own(handles, 2); own(handles, 4)
+    println("$dropped")
+    42
+}

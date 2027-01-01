@@ -926,4 +926,22 @@ fun main { send(Words(["a"]), Channel<string>(4)) }
 AB
 reject --emit-llvm main.ab
 expect 'A thread cannot capture `list` of type `array<string>`.'
+# A function written with `=` returns what `set` stored. With a declared `void` or braces it returns nothing.
+cat >main.ab <<'AB'
+class Stats(val name: string, var hits: int = 0)
+class Cache(val m: Map<string, Stats>) { fun put(k: string) = m.set(k, Stats(k)) }
+fun put(var m: Map<string, Stats>, k: string) = if (k == "") m.clear() else m.set(k, Stats(k))
+fun pick(var m: Map<string, Stats>, k: string) = when (k) { "" -> { m.set("a", Stats(k)) } else -> m.set(k, Stats(k)) }
+fun main {}
+AB
+reject --emit-llvm main.ab
+expect 'If the function returns nothing, declare it `: void` or write its body in braces: `{ … }`.'
+[[ $(grep -cF 'This function returns the value `set` stored, which belongs to the map.' log) == 2 ]] || { cat log; exit 1; }
+cat >main.ab <<'AB'
+class Stats(val name: string, var hits: int = 0)
+class Cache(val m: Map<string, Stats>) { fun put(k: string) { m.set(k, Stats(k)) } }
+fun put(var m: Map<string, Stats>, k: string): void = if (k == "") m.clear() else m.set(k, Stats(k))
+fun main {}
+AB
+"$compiler" check main.ab
 echo 'port diagnostics: ok'

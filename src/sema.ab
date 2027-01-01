@@ -3084,6 +3084,18 @@ fun bootstrapResultIsUsed(declaration: BootstrapDeclaration): bool =
     if (declaration.resultType == "inferred") declaration.expression.kind != "block"
     else bootstrapNormalizeType(declaration.resultType) != "void"
 
+/** Whether an expression that isn't a block is a `set(k, v)`, or an `if` or `when` with one for a branch's value. */
+fun bootstrapEndsInMapSet(value: BootstrapExpression): bool {
+    if (value.kind == "member.call") return value.text == "set" && value.children.size == 3
+    val first = if (value.kind == "if") 1 else if (value.kind == "when") 2 else return false
+    for (child in first until value.children.size) if (value.kind == "if" || child % 2 == 0) {
+        val branch = value.children[child]
+        val last = if (branch.kind == "block" && branch.children.size > 0) branch.children[branch.children.size - 1] else branch
+        if (bootstrapEndsInMapSet(last)) return true
+    }
+    false
+}
+
 /** The last statements a declared `void` body may end in although they have a value. */
 fun bootstrapIsVoidBodyEnd(expression: BootstrapExpression): bool =
     bootstrapIsAssignment(expression) || expression.kind == "call" ||
@@ -12565,6 +12577,11 @@ class BootstrapAnalyzer(
     val contextualLiterals: BootstrapContextualLiterals = bootstrapNoContextualLiterals(),
     // A lambda's nullable result context, keyed by its source span.
     val contextualLambdaResults: Map<string, string> = Map(),
+    // The `m.set(k, v)` in the current function whose value nothing takes (setIsDropped), and whether a `return` takes it.
+    var bodyGivesSet: bool = false,
+    val droppedSets: array<BootstrapExpression> = [],
+    // The lambdas expected to give a result, as in `f { k -> m.set(k, 1) }` for a `(string) -> int`.
+    val valueLambdas: Map<string, bool> = Map(),
     // The member expressions a mutation goes through (`n.items` in
     // `n.items.append(x)`): an extension field the object doesn't have takes
     // its default there, stored, so the mutation stays (bootstrapLowerer).
@@ -20279,6 +20296,10 @@ class BootstrapAnalyzer(
                             bootstrapSemanticHelp(code),
                             "If the function returns nothing, declare `: void` or bind the last expression with `val kept = …`.")
                 }
+                // `fun put(var m: Map<K, V>, k: K) = m.set(k, V())` gave nothing when `set` did.
+                if (source == "nonfresh" && this.currentResultType == "inferred" && bootstrapEndsInMapSet(expression))
+                    this.headline("This function returns the value `set` stored, which belongs to the map.", bootstrapSemanticHelp(code),
+                        "If the function returns nothing, declare it `: void` or write its body in braces: `{ … }`.")
                 if (source == "nonfresh" && bootstrapIsArrayType(actual) &&
                     expression.kind == "block" && expression.children.size > 0) {
                     val last = expression.children[expression.children.size - 1]
@@ -20796,6 +20817,42 @@ class BootstrapAnalyzer(
     // A Map<K, V> method: get (V or null), has, set, remove, keys, values,
     // clear. The map's own type must be known (declared) and its key a string
     // or an int.
+    /** Whether nothing takes the value of `call`, a `m.set(k, v)`: it is a statement, or the end of a body that gives nothing
+     *  (dropSetAtEnd). Only this decides; what it says is recorded for the lowering (BootstrapContextualLiterals.useSet). */
+    fun setIsDropped(call: BootstrapExpression): bool {
+        var index = this.droppedSets.size - 1
+        while (index >= 0) {
+            if (this.droppedSets[index] == call) return true
+            index -= 1
+        }
+        false
+    }
+
+    /** `body` gives nothing where it ends in `m.set(k, v)`, through the branches of a last `if` or `when`. */
+    fun dropSetAtEnd(body: BootstrapExpression): void {
+        if (body.kind == "member.call" && body.text == "set" && body.children.size == 3) this.droppedSets.append(body)
+        else if (body.kind == "block" && body.children.size > 0) {
+            var last = body.children.size - 1
+            // (bootstrapEndVoidBodyAfterAssignment may have added a `return`.)
+            if (last > 0 && body.children[last].kind == "return" && body.children[last].children[0].kind == "missing") last -= 1
+            this.dropSetAtEnd(body.children[last])
+        } else if (body.kind == "if" && body.children.size == 3) {
+            this.dropSetAtEnd(body.children[1])
+            this.dropSetAtEnd(body.children[2])
+        } else if (body.kind == "when") {
+            for (child in 2 until body.children.size) if (child % 2 == 0) this.dropSetAtEnd(body.children[child])
+        }
+        return
+    }
+
+    /** Whether a function gives the value of a last `set`: not one declared `void`, or a `{ … }` without a declared result. */
+    fun settleSetsOfFunction(body: BootstrapExpression): void {
+        this.droppedSets.clear()
+        this.bodyGivesSet = this.currentResultType != "void" && (this.currentResultType != "inferred" || body.kind != "block")
+        if (!this.bodyGivesSet) this.dropSetAtEnd(body)
+        return
+    }
+
     fun inferMapCall(
         expression: BootstrapExpression,
         rawReceiver: string,
@@ -20855,7 +20912,7 @@ class BootstrapAnalyzer(
                         " Use `.get` with the key and supply a default with `??`."
                     else if ((method == "setdefault" || method == "getOrPut" || method == "computeIfAbsent") &&
                         expression.children.size == 3)
-                        " To insert on a miss, check `.has`, store the initial value with `.set` and read it with `.get`. See Group values under a key in Coming from Python."
+                        bootstrapMapInsertHelp(this, expression, value)
                     else if (method == "entry" && expression.children.size == 2)
                         " Use `.get` to read and `.set` with the key and new value to update."
                     else ""
@@ -20952,6 +21009,12 @@ class BootstrapAnalyzer(
                 "remove" -> "bool"
                 "keys" -> "array:$key"
                 "values" -> "${lent}array:$value"
+                // The stored value, for `m.get(k) ?? m.set(k, V())`. The map owns a resource it was given.
+                "set" -> {
+                    val used = expression.children.size == 3 && !this.typeIsAffine(value) && !this.setIsDropped(expression)
+                    this.contextualLiterals.useSet(this.currentSourceIdentity, expression, used)
+                    if (used) value else "void"
+                }
                 else -> "void"
             }
         }
@@ -21106,6 +21169,9 @@ class BootstrapAnalyzer(
             // an assignment there is used (ownership.assignment-value).
             val result = bootstrapFunctionResultType(expected)
             val lambdaKey = "${this.currentSourceIdentity}:${expression.begin}:${expression.end}"
+            if (result == "void" || result == "unknown" || result == "inferred" || bootstrapGenericMentionsParameter(result)) {
+                if (this.valueLambdas.size > 0) this.valueLambdas.remove(lambdaKey)
+            } else this.valueLambdas.set(lambdaKey, true)
             if (bootstrapIsFunctionType(result) || bootstrapIsNullableType(result) || bootstrapIsNarrowIntegerType(result) || this.isInterfaceType(result)) {
                 this.contextualLambdaResults.set(lambdaKey, result)
             } else this.contextualLambdaResults.remove(lambdaKey)
@@ -22068,6 +22134,7 @@ class BootstrapAnalyzer(
                 bootstrapGenericExpect(this, this.currentResultType, declaration.expression)
                 this.contextualizeLambdaParameters(declaration.expression, this.currentResultType)
                 if (declaration.resultType == "inferred") bootstrapCheckInferredLambda(this, declaration.expression)
+                this.settleSetsOfFunction(declaration.expression)
                 val actual = this.infer(declaration.expression)
                 if (bootstrapPossibleDiscard(actual) && declaration.name == "main" && declaration.resultType == "inferred")
                     bootstrapDiscardResult(this, declaration.expression, actual)
@@ -22309,6 +22376,7 @@ class BootstrapAnalyzer(
                 bootstrapGenericExpect(this, this.currentResultType, method.expression)
                 this.contextualizeLambdaParameters(method.expression, this.currentResultType)
                 if (method.resultType == "inferred") bootstrapCheckInferredLambda(this, method.expression)
+                this.settleSetsOfFunction(method.expression)
                 val actual = this.infer(method.expression)
                 this.noteTrustedUnused(method, owner.name)
                 bootstrapRecordBodyResult(
@@ -23235,6 +23303,7 @@ fun bootstrapInferRegion(
     analyzer.regionDepth = analyzer.regionDepth + 1
     analyzer.regionScope = analyzer.currentScope
     val deferredBefore = bootstrapRegionDeferred.size
+    analyzer.dropSetAtEnd(expression.children[0])
     result = analyzer.infer(expression.children[0])
     // A store or retention allowed on a local that a later store tainted (a loop runs it after): X8, flow-insensitively.
     bootstrapRegionTaintClosure()
@@ -23669,7 +23738,12 @@ fun bootstrapInferLambda(
     if (enclosingTrustedBlocks > 0) analyzer.trustNeeded = false
     // A contextual function result has already supplied its parameter types.
     bootstrapCheckInferredLambda(analyzer, body)
+    val outerGivesSet = analyzer.bodyGivesSet
+    analyzer.bodyGivesSet = analyzer.valueLambdas.size > 0 &&
+        analyzer.valueLambdas.has("${analyzer.currentSourceIdentity}:${expression.begin}:${expression.end}")
+    if (!analyzer.bodyGivesSet) analyzer.dropSetAtEnd(body)
     var bodyType = analyzer.infer(body)
+    analyzer.bodyGivesSet = outerGivesSet
     if (enclosingTrustedBlocks > 0) {
         if (analyzer.trustNeeded) analyzer.trustLeaked = true
         analyzer.trustNeeded = enclosingNeeded
@@ -26456,6 +26530,18 @@ private fun bootstrapWarnUnusedHandle(analyzer: BootstrapAnalyzer, binding: Boot
     true
 }
 
+// `m.getOrPut(k) { v }`, written with `get` and `set`. A map of resources gives no stored value back.
+private fun bootstrapMapInsertHelp(var analyzer: BootstrapAnalyzer, call: BootstrapExpression, value: string): string {
+    if (analyzer.typeIsAffine(value))
+        return " To insert on a miss, check `.has`, store the initial value with `.set` and read it with `.get`."
+    val map = bootstrapRepairReceiver(analyzer, call.children[0])
+    val key = bootstrapRepairSource(analyzer, call.children[1])
+    val made = call.children[2]
+    val fresh = if (made.kind == "lambda") "…" else bootstrapRepairSource(analyzer, made)
+    if (map == "" || key == "" || fresh == "") " To insert on a miss, use `.get` with `??` and `.set`, which gives back the value it stored."
+    else " To insert on a miss, use `$map.get($key) ?? $map.set($key, $fresh)`."
+}
+
 // Only value-discarding edges call this. A block used for its value hands
 // its tail to the parent, including an inferred function or lambda result.
 // Only a direct mutation of the ?? temporary loses the update on a miss.
@@ -26488,9 +26574,7 @@ private fun bootstrapLostMapUpdate(var analyzer: BootstrapAnalyzer, call: Bootst
     val dot = source.lastIndexOf(").${call.text}(")
     if (get.children[0].kind == "identifier" && name != "" && key != "" && fresh != "" && dot >= 0 &&
         (get.children[1].kind == "identifier" || get.children[1].kind == "string" || get.children[1].kind == "integer")) {
-        var local = "bucket"
-        while (analyzer.hasVisibleLocal(local) || source.contains(local)) local += "_"
-        help = "Insert first: `if (!$name.has($key)) $name.set($key, $fresh)`, `val $local = $name.get($key) ?? return`, then `$local${source.slice(dot + 1, source.size)}`."
+        help = "Store the fallback too: `($name.get($key) ?? $name.set($key, $fresh))${source.slice(dot + 1, source.size)}`."
     }
     sites.append(BootstrapStatementWarning(analyzer.currentSourceIdentity, call.begin, call.end,
         "W_LOST_MAP_UPDATE", method = help))
@@ -26625,6 +26709,8 @@ fun bootstrapInferBlock(
             bootstrapDroppedAtomic(analyzer, inferred)
         analyzer.lastIfThenNever = false
         analyzer.lastIfElseNever = false
+        if (statement + 1 < expression.children.size && inferred.kind == "member.call" && inferred.text == "set")
+            analyzer.droppedSets.append(inferred)
         result = analyzer.infer(inferred)
         // Prefer a more specific identity warning for the same written comparison.
         if (statement + 1 < expression.children.size && inferred.kind.size <= 2 && bootstrapIsComparisonKind(inferred.kind) &&
@@ -29154,6 +29240,7 @@ fun bootstrapInferReturn(
     // A transaction's body is a closure: `return` would leave only it.
     if (analyzer.atomicDepth > 0) analyzer.fail("stm.control:return@${expression.begin}")
     var returned = "void"
+    if (!analyzer.bodyGivesSet) analyzer.dropSetAtEnd(expression.children[0])
     if (expression.children[0].kind != "missing") {
         if (analyzer.generics.probing && analyzer.currentResultType != "inferred") {
             analyzer.genericExpected = analyzer.currentResultType

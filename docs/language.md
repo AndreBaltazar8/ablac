@@ -723,6 +723,31 @@ fun main {
 // key ada
 ```
 
+`set` gives back the value it stored, where the value is used. So an entry can be made the first time its key comes up:
+
+```abla
+import "abla/io"
+
+class Stats(var files: int = 0, var bytes: int = 0)
+
+fun main {
+    val totals = Map<string, Stats>()
+    for (size in [10, 32]) {
+        val stats = totals.get("txt") ?? totals.set("txt", Stats())
+        stats.files += 1
+        stats.bytes += size
+    }
+    val txt = totals.get("txt") ?? return
+    println("${txt.files} files, ${txt.bytes} bytes")
+}
+// output:
+// 2 files, 42 bytes
+```
+
+As the last statement of a body without a declared result type, or of one declared `void`, `set` gives nothing, and so does a
+`return m.set(k, v)` there. In `fun f() = m.set(k, v)`, which has no body, the value is used. A map of resources owns what it
+stores, so there `set` never gives the value back.
+
 For a `Map<K, int>`, `counts.addTo(key, delta)` adds an `int` and returns `void`.
 A missing key starts at zero and is inserted even when `delta` is zero. An
 existing key keeps its place. The sum wraps just like ordinary `int` addition.

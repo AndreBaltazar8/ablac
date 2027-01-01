@@ -144,9 +144,8 @@ fun main {
     val groups = Map<string, array<int>>()
     for (status in [200, 404, 201]) {
         val key = if (status >= 200 && status <= 299) "ok" else "other"
-        val group = groups.get(key) ?? []
+        val group = groups.get(key) ?? groups.set(key, [])
         group.append(status)
-        groups.set(key, group)
     }
     val ok = groups.get("ok") ?? []
     println("${ok.size}")

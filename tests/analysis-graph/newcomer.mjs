@@ -86,7 +86,7 @@ check('port-digit', 'fun f(s: string): bool = s[0].isDigit()\nfun main {}', ['UT
 check('port-int-digit', 'fun f(n: int): bool = n.isDigit()\nfun main {}', [], 'ASCII digit');
 
 for (const [name, arg] of [['setdefault','"a", []'],['getOrPut','"a", { [] }'],['computeIfAbsent','"a", { k -> [] }']])
-    check('port-' + name, 'fun main { val m = Map<string,array<int>>(); m.' + name + '(' + arg + ') }', ['insert on a miss']);
+    check('port-' + name, 'fun main { val m = Map<string,array<int>>(); m.' + name + '(' + arg + ') }', ['m.get("a") ?? m.set("a", ' + (name == 'setdefault' ? '[]' : '…') + ')']);
 check('port-not-map', 'class M\nfun main { val m = M(); m.setdefault("a", 1) }', [], 'insert on a miss');
 
 check('port-dict', 'fun main { val vars = {"a": 5, "b": 3} }', ['Map<string,int>()', 'vars.set("a", 5)']);

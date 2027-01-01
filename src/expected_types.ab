@@ -650,8 +650,23 @@ class BootstrapContextualLiterals(
     val byPlace: Map<string, string> = Map(),
     // How many entries are an integer type or "widen": the rewrite of integer operands reads them only when there are some.
     val integerRewrites: array<int> = [],
-    val outputCalls: Map<int, array<BootstrapExpression>> = Map()
+    val outputCalls: Map<int, array<BootstrapExpression>> = Map(),
+    // The `m.set(k, v)` whose value is used, by where each begins: they lower as the value stored ("map.stored").
+    val usedSets: Map<int, array<BootstrapExpression>> = Map()
 ) {
+    /** Records whether the value of `call`, a `m.set(k, v)` in `source`, is `used`, in place of what was recorded before. */
+    fun useSet(source: string, call: BootstrapExpression, used: bool): void {
+        val calls = this.usedSets.get(call.begin)
+        if (calls != null) for (i in 0 until calls.size) if (calls[i] == call) {
+            if (!used) calls[i] = BootstrapExpression("missing", "", call.begin, call.end, [])
+            return
+        }
+        if (!used) return
+        if (calls == null) this.usedSets.set(call.begin, [call]) else calls.append(call)
+        this.sources.append(source)
+        return
+    }
+
     // Match the resolved node itself. Generic instances and expanded code
     // can share offsets while calling different functions.
     fun printArgument(source: string, call: BootstrapExpression): void {
@@ -763,9 +778,14 @@ fun bootstrapContextualLiteralsIn(
             operand = operand + 1
         }
     }
-    if (!changed) return expression
-    BootstrapExpression(expression.kind, text, expression.begin, expression.end,
+    val result = if (!changed) expression else BootstrapExpression(expression.kind, text, expression.begin, expression.end,
         children ?? bootstrapLiteralChildren(expression))
+    if (expression.kind == "member.call" && text == "set" && literals.usedSets.size > 0) {
+        val calls = literals.usedSets.get(expression.begin)
+        if (calls != null) for (call in calls) if (call == expression)
+            return BootstrapExpression("map.stored", "", expression.begin, expression.end, [result])
+    }
+    result
 }
 
 /** `parsed` with the literal types analysis recorded (`literals`) written

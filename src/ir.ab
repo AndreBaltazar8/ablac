@@ -5928,7 +5928,9 @@ class BootstrapLowerer(
     // The managed aliases by source range (isManagedAlias, managedAliasSource), shared with the lowerers this one makes.
     val managedAliasIndex: BootstrapIrManagedAliasIndex = bootstrapIrManagedAliasIndex(),
     // Where the block being lowered ends in its source, or -1.
-    var blockEnd: int = -1
+    var blockEnd: int = -1,
+    // What the last `map.set` stored, read at once by the `map.stored` around that call.
+    var storedMapValue: int = -1
 ) {
     /** The entry of `blockSelections` that holds which statements of `block` its tail's type depends on (the locals
      *  the tail reads, and those their initializers read, transitively: bootstrapBlockTypeSelection), made once per
@@ -7145,6 +7147,9 @@ class BootstrapLowerer(
             return if (this.lowerTypeIsAffine(actual) && !bootstrapIsBorrowType(actual))
                 "borrow:$actual" else actual
         }
+        // A `m.set(k, v)` whose value is used (BootstrapContextualLiterals.usedSet).
+        if (expression.kind == "map.stored")
+            return bootstrapMapValueType(bootstrapBorrowElementType(this.lowerExpressionType(expression.children[0].children[0])))
         if (expression.kind == "interface.cast") return expression.text
         if (expression.kind == "as?") {
             return "nullable:${bootstrapNormalizeType(expression.text)}"
@@ -9308,6 +9313,10 @@ class BootstrapLowerer(
         var result = -1
         if ((kindHead == 105 && kind == "integer")) {
             result = this.emit("const.i64", -1, -1, expression.text)
+        }
+        if ((kindHead == 109 && kind == "map.stored")) {
+            this.lowerExpression(expression.children[0])
+            result = this.storedMapValue
         }
         if ((kindHead == 102 && kind == "float")) {
             result = this.emit("const.f64", -1, -1, expression.text)
@@ -13229,6 +13238,7 @@ fun bootstrapLowerMemberCall(
     } else if (bootstrapIsMapType(owner) &&
         (expression.text == "set" || mapAddTo || expression.text == "clear")) {
         lowerer.emitMany("map.${expression.text}", arguments, "")
+        if (expression.text == "set") lowerer.storedMapValue = arguments[2]
         result = lowerer.emit("const.void", -1, -1, "")
     } else if (bootstrapIsMapType(owner) &&
                bootstrapMapSelectsBuiltin(owner, expression.text)) {

@@ -360,9 +360,7 @@ write('lost.ab', lost)
 for (const args of [['--emit-llvm', 'lost.ab'], ['fix', '--check', 'lost.ab']]) {
   const log = invoke(args).stderr
   assert.equal(log.split('W_LOST_MAP_UPDATE').length - 1, 2, log)
-  assert.ok(log.includes('if (!groups.has(key)) groups.set(key, [])'), log)
-  assert.ok(log.includes('val bucket = groups.get(key) ?? return'), log)
-  assert.ok(log.includes('bucket.append(path)'), log)
+  assert.ok(log.includes('(groups.get(key) ?? groups.set(key, [])).append(path)'), log)
   assert.ok(log.includes('counts.set(key, Map<string,int>())'), log)
 }
 const copyCode = 'W_DISCARDED_ARRAY_COPY'
@@ -474,7 +472,7 @@ for (const i of [0, 1]) {
   const lostDoc = replies[lostVersion + 1].result.documents.find(d => d.uri === uri)
   const updates = lostDoc.diagnostics.filter(d => d.code === 'W_LOST_MAP_UPDATE')
   assert.equal(updates.length, 2)
-  assert.ok(JSON.stringify(updates).includes('bucket.append(path)'))
+  assert.ok(JSON.stringify(updates).includes('groups.set(key, [])).append(path)'))
 }
 for (const i of [0, 1]) {
   const saveDoc = replies[saveVersion + 2 * i + 1].result.documents.find(d => d.uri === uri)

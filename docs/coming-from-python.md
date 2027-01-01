@@ -51,8 +51,8 @@ space stays in the key.
 
 Python’s `groups.setdefault(key, []).append(path)` inserts the list on a
 miss. In Abla, `groups.get(key) ?? []` only supplies a fallback. Appending
-to that temporary array leaves the map empty. Insert first, then read the
-stored array. An existing group keeps its earlier paths.
+to that temporary array leaves the map empty. Store it with `set`, which gives
+the array back. An existing group keeps its earlier paths.
 
 ```abla
 import "abla/io"
@@ -61,8 +61,7 @@ fun main {
     val groups = Map<string, array<string>>()
     val key = "txt"
     for (path in ["a.txt", "b.txt"]) {
-        if (!groups.has(key)) groups.set(key, [])
-        val paths = groups.get(key) ?? return
+        val paths = groups.get(key) ?? groups.set(key, [])
         paths.append(path)
     }
     val saved = groups.get(key) ?? return
