@@ -90,6 +90,8 @@ static int linux_errno(int value) {
     return 101;
   case ECONNRESET:
     return 104;
+  case ENOBUFS:
+    return 105;
   case ENOTCONN:
     return 107;
   case ETIMEDOUT:

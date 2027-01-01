@@ -81,17 +81,17 @@ fun passes(var server: Servers, milliseconds: int): int {
     count
 }
 
-// The soft limit of open descriptors (prlimit64, RLIMIT_NOFILE): sets it unless `limit` is negative, and returns what it was.
-trusted fun descriptorLimit(limit: int): int {
-    val old = nativeByteBuffer(16)
-    linuxSyscall4(302, 0, 7, 0, nativePointerAddress(old.address))
-    val before = old.loadI64(0)
-    if (limit >= 0) {
-        old.storeI64(0, limit)
-        if (linuxSyscall4(302, 0, 7, nativePointerAddress(old.address), 0) != 0) expect(false, "prlimit")
+// Takes every free descriptor of the process, so that accept finds none (the script lowers the limit).
+fun everyDescriptor(): array<SocketPoller> {
+    val taken: array<SocketPoller> = []
+    var free = true
+    while (free && taken.size < 2000) {
+        val poller = socketPoller()
+        free = poller.descriptor >= 0
+        if (free) taken.append(move(poller))
     }
-    old.close()
-    before
+    expect(!free, "run this with a limit of open descriptors under 2000 (ulimit -n 256)")
+    taken
 }
 
 fun full(kind: int): void {
@@ -117,14 +117,10 @@ fun exhausted(kind: int): void {
     val name = names[kind]
     val server = servers(kind, 100)
     val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
-    // The lowest free descriptor is the one accept would take.
-    val probe = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
-    val next = probe.descriptor
-    probe.close()
-    val before = descriptorLimit(next)
+    val taken = everyDescriptor()
     val count = passes(server, 400)
     val open = server.open()
-    descriptorLimit(before)
+    for (i in 0 until taken.size) taken[i].close()
     expect(open == 0, "$name: a client was taken with no descriptor free")
     expect(count < 40, "$name: $count passes in 400 ms without descriptors")
     for (i in 0 until 10) server.step(40)

@@ -705,6 +705,7 @@ test-serial: ablac
 	tools/test-http-peer.sh $(COMPILER)
 	tools/test-http-nodelay.sh $(COMPILER)
 	tools/test-http-event-drip.sh $(COMPILER)
+	tools/test-http-event-overload.sh $(COMPILER)
 	tools/test-websocket-server-drip.sh $(COMPILER)
 	tools/test-http-request-line.sh $(COMPILER)
 	tools/test-http2-review.sh $(COMPILER)
