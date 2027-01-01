@@ -242,7 +242,10 @@ resource class HttpsEventServer(
     var passCount: int = 0,
     val topUpPass: array<int> = [],
     // The router and context of a server made by httpsEventServerContext: it answers each request instead of `handler`.
-    val contextDispatcher: HttpContextDispatcher? = null
+    val contextDispatcher: HttpContextDispatcher? = null,
+    // Why the listener is not watched: -1 until a connection closes (the server is full), a time when to try again (accept found no
+    // descriptor or memory), 0 when it is watched.
+    var acceptRetryAt: int = 0
 ) {
     /// Closes the active sockets, poller and listener when the server is dropped. No handler hears of it: open exchanges get no onAbort (forceStop() or drain() first gives them one).
     fun drop(): void {
@@ -1112,6 +1115,7 @@ fun HttpsEventServer.closeSlot(slot: int): void {
         if (wasHttp2) {
             this.h2[slot] = h2ServerNew()
         }
+        if (this.acceptRetryAt != 0) this.resumeAccept()
     }
     return
 }
@@ -1560,13 +1564,33 @@ fun HttpsEventServer.writeSlot(slot: int): void {
     return
 }
 
+// Whether accept failed for want of a descriptor or memory (ENFILE, EMFILE, ENOBUFS, ENOMEM): the client still waits, and trying again at once fails again.
+private fun httpsEventAcceptExhausted(error: int): bool = error == -23 || error == -24 || error == -105 || error == -12
+
+// A listener with clients waiting stays readable, so a wait for the sockets would return at once for as long as the server cannot take them: it is
+// not watched meanwhile. `retryAt` is acceptRetryAt.
+private fun HttpsEventServer.pauseAccept(retryAt: int): void {
+    if (this.acceptRetryAt == 0) this.poller.modifyDescriptor(this.listener.descriptor, false, false)
+    this.acceptRetryAt = retryAt
+    return
+}
+
+private fun HttpsEventServer.resumeAccept(): void {
+    this.acceptRetryAt = 0
+    if (!this.draining && this.listener.descriptor >= 0) this.poller.modifyDescriptor(this.listener.descriptor, true, false)
+    return
+}
+
 /// Accepts pending connections until the listener would block and assigns each accepted connection a slot.
 trusted fun HttpsEventServer.acceptReady(): void {
     var accepting = !this.draining && this.activeConnections() < this.options.base.maximumConnections
+    if (!accepting && !this.draining) this.pauseAccept(-1)
     while (accepting) {
         val connection = this.listener.accept()
-        if (connection.descriptor < 0) accepting = false
-        else {
+        if (connection.descriptor < 0) {
+            if (httpsEventAcceptExhausted(connection.descriptor)) this.pauseAccept(this.pass + 100)
+            accepting = false
+        } else {
             connection.setNonblocking()
             connection.setNoDelay()
             val descriptor = connection.release()
@@ -1626,8 +1650,14 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
             if (this.topUpReady(slot)) waiting = 0
         }
     }
+    val retry = this.acceptRetryAt
+    if (retry > 0 && waiting > 0 && waiting <= 600000) {
+        val left = retry - linuxMonotonicMilliseconds()
+        if (left < waiting) waiting = if (left > 0) left else 0
+    }
     val events = this.poller.waitCompact(maximumEvents, waiting)
     this.pass = linuxMonotonicMilliseconds()
+    if (retry > 0 && this.pass >= retry) this.resumeAccept()
     this.passCount = this.passCount + 1
     var index = 0
     while (index + 12 <= events.size) {

@@ -223,7 +223,10 @@ resource class HttpEventServer(
     // Whether the connection has had a response refused (httpResponseFieldsError) and logged: one line per connection.
     val refusalLogged: array<bool> = [],
     // The router and context of a server made by httpEventServerContext: it answers each request instead of `router`.
-    val contextDispatcher: HttpContextDispatcher? = null
+    val contextDispatcher: HttpContextDispatcher? = null,
+    // Why the listener is not watched: -1 until a connection closes (the server is full), a time when to try again (accept found no
+    // descriptor or memory), 0 when it is watched.
+    var acceptRetryAt: int = 0
 ) {
     // Closes the open client descriptors when the server is released.
     fun drop(): void {
@@ -465,6 +468,7 @@ fun HttpEventServer.closeSlot(slot: int): void {
         this.needs[slot] = 0
         this.deadlines.deadlineReset(slot)
         this.budget.paused[slot] = false
+        if (this.acceptRetryAt != 0) this.resumeAccept()
     }
     return
 }
@@ -1262,15 +1266,35 @@ fun HttpEventServer.processSlot(slot: int): void {
     return
 }
 
+// Whether accept failed for want of a descriptor or memory (ENFILE, EMFILE, ENOBUFS, ENOMEM): the client still waits, and trying again at once fails again.
+private fun httpEventAcceptExhausted(error: int): bool = error == -23 || error == -24 || error == -105 || error == -12
+
+// A listener with clients waiting stays readable, so a wait for the sockets would return at once for as long as the server cannot take them: it is
+// not watched meanwhile. `retryAt` is acceptRetryAt.
+private fun HttpEventServer.pauseAccept(retryAt: int): void {
+    if (this.acceptRetryAt == 0) this.poller.modifyDescriptor(this.listener.descriptor, false, false)
+    this.acceptRetryAt = retryAt
+    return
+}
+
+private fun HttpEventServer.resumeAccept(): void {
+    this.acceptRetryAt = 0
+    if (!this.draining && this.listener.descriptor >= 0) this.poller.modifyDescriptor(this.listener.descriptor, true, false)
+    return
+}
+
 // Accepts ready clients until accept fails, draining starts, or the connection limit is reached.
 // Trusted: it hands allocateSlot the descriptors its own listener accepted (#1310).
 trusted fun HttpEventServer.acceptReady(): void {
     var accepting = !this.draining && this.activeConnections() <
         this.options.maximumConnections
+    if (!accepting && !this.draining) this.pauseAccept(-1)
     while (accepting) {
         val connection = this.listener.accept()
-        if (connection.descriptor < 0) accepting = false
-        else {
+        if (connection.descriptor < 0) {
+            if (httpEventAcceptExhausted(connection.descriptor)) this.pauseAccept(this.passMilliseconds + 100)
+            accepting = false
+        } else {
             connection.setNonblocking()
             connection.setNoDelay()
             val descriptor = connection.release()
@@ -1568,6 +1592,8 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
     // Re-read the clock here: the caller or a handler may have taken time.
     var due = this.deadlines.next
     if (this.draining && (due == 0 || this.drainDeadlineMilliseconds < due)) due = this.drainDeadlineMilliseconds
+    val retry = this.acceptRetryAt
+    if (retry > 0 && (due == 0 || retry < due)) due = retry
     var wait = if (indefinite) -1 else timeoutMilliseconds
     if (wait > 0 && wait <= 600000 && due != HTTP_EVENT_NEVER && due > 0) {
         val remaining = due - linuxMonotonicMilliseconds()
@@ -1634,6 +1660,7 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
         index = index + 12
     }
     if (accept) this.acceptReady()
+    else if (retry > 0 && this.acceptRetryAt > 0 && this.passMilliseconds >= retry) this.resumeAccept()
     this.budgetEnforce()
     // Only run supplies a signal descriptor. Keep the shared shutdown
     // state entirely out of step's call graph so a worker can use it.
@@ -1811,7 +1838,7 @@ fun HttpEventServer.run(): int {
         // the bounded pass during pressure, drain or a failed watch.
         val due = this.deadlines.next
         var indefinite = canWait && !this.draining &&
-            this.budget.overSince == 0 && !this.budget.waiting
+            this.budget.overSince == 0 && !this.budget.waiting && this.acceptRetryAt <= 0
         val target = if (indefinite && due > 0 && due != HTTP_EVENT_NEVER) due else 0
         if (target != armed && available) {
             if (timer < 0) timer = httpEventTimer(this.poller)

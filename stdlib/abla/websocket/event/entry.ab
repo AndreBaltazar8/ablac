@@ -58,7 +58,10 @@ resource class WebSocketEventServer(
     val closing: array<bool>,
     var draining: bool,
     var drainDeadlineMilliseconds: int,
-    var stopped: bool
+    var stopped: bool,
+    // Why the listener is not watched: -1 until a connection closes (the server is full), a time when to try again (accept found no
+    // descriptor or memory), 0 when it is watched.
+    var acceptRetryAt: int = 0
 ) {
     /// Closes all active client sockets, the poller and the listener.
     fun drop(): void {
@@ -202,6 +205,7 @@ fun WebSocketEventServer.closeSlot(slot: int): void {
         this.fragmentedOpcodes[slot] = 0
         this.fragmentedPayloads[slot] = ""
         this.closing[slot] = false
+        if (this.acceptRetryAt != 0) this.resumeAccept()
     }
     return
 }
@@ -362,10 +366,13 @@ fun WebSocketEventServer.processFrames(slot: int): void {
 trusted fun WebSocketEventServer.acceptReady(): void {
     var accepting = !this.draining && this.activeConnections() <
         this.options.maximumConnections
+    if (!accepting && !this.draining) this.pauseAccept(-1)
     while (accepting) {
         val connection = this.listener.accept()
-        if (connection.descriptor < 0) accepting = false
-        else {
+        if (connection.descriptor < 0) {
+            if (webSocketEventAcceptExhausted(connection.descriptor)) this.pauseAccept(linuxMonotonicMilliseconds() + 100)
+            accepting = false
+        } else {
             connection.setNonblocking()
             val descriptor = connection.release()
             this.allocateSlot(descriptor)
@@ -423,11 +430,35 @@ fun WebSocketEventServer.writeReady(slot: int): void {
     return
 }
 
+// Whether accept failed for want of a descriptor or memory (ENFILE, EMFILE, ENOBUFS, ENOMEM): the client still waits, and trying again at once fails again.
+private fun webSocketEventAcceptExhausted(error: int): bool = error == -23 || error == -24 || error == -105 || error == -12
+
+// A listener with clients waiting stays readable, so a wait for the sockets would return at once for as long as the server cannot take them: it is
+// not watched meanwhile. `retryAt` is acceptRetryAt.
+private fun WebSocketEventServer.pauseAccept(retryAt: int): void {
+    if (this.acceptRetryAt == 0) this.poller.modifyDescriptor(this.listener.descriptor, false, false)
+    this.acceptRetryAt = retryAt
+    return
+}
+
+private fun WebSocketEventServer.resumeAccept(): void {
+    this.acceptRetryAt = 0
+    if (!this.draining && this.listener.descriptor >= 0) this.poller.modifyDescriptor(this.listener.descriptor, true, false)
+    return
+}
+
 /// Waits for socket events for up to the given timeout and returns the number handled.
 fun WebSocketEventServer.step(timeoutMilliseconds: int = 1000): int {
     var maximum = this.options.maximumConnections + 1
     if (maximum > 1024) maximum = 1024
-    val events = this.poller.wait(maximum, timeoutMilliseconds)
+    var timeout = timeoutMilliseconds
+    val retry = this.acceptRetryAt
+    if (retry > 0 && timeout > 0 && timeout <= 600000) {
+        val left = retry - linuxMonotonicMilliseconds()
+        if (left < timeout) timeout = if (left > 0) left else 0
+    }
+    val events = this.poller.wait(maximum, timeout)
+    if (retry > 0 && linuxMonotonicMilliseconds() >= retry) this.resumeAccept()
     var handled = 0
     var index = 0
     while (index < events.events.size) {

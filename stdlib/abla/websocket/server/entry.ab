@@ -244,7 +244,9 @@ resource class WebSocketServer(
     // Reads that cannot complete the frame being received wait in `tails[slot]`, unjoined, until `needs[slot]` bytes are held:
     // joining the whole buffer on every read made a large frame sent in small pieces cost time growing with the square of its size.
     val needs: array<int> = [],
-    val tails: array<ByteBuffer> = []
+    val tails: array<ByteBuffer> = [],
+    // When to watch the listener again after accept found no descriptor or memory; 0 while it is watched.
+    var acceptRetryAt: int = 0
 ) {
     // Frees TLS sessions and closes remaining client descriptors when the server is released.
     fun drop(): void {
@@ -1247,6 +1249,23 @@ fun WebSocketServer.tlsReady(slot: int, readable: bool, writable: bool): void {
 // ---------------------------------------------------------------------------
 // Event loop
 
+// Whether accept failed for want of a descriptor or memory (ENFILE, EMFILE, ENOBUFS, ENOMEM): the client still waits, and trying again at once fails again.
+private fun webSocketServerAcceptExhausted(error: int): bool = error == -23 || error == -24 || error == -105 || error == -12
+
+// A listener with clients waiting stays readable, so a wait for the sockets would return at once for as long as accept fails: it is
+// not watched meanwhile. `retryAt` is acceptRetryAt.
+private fun WebSocketServer.pauseAccept(retryAt: int): void {
+    if (this.acceptRetryAt == 0) this.poller.modifyDescriptor(this.listener.descriptor, false, false)
+    this.acceptRetryAt = retryAt
+    return
+}
+
+private fun WebSocketServer.resumeAccept(): void {
+    this.acceptRetryAt = 0
+    if (!this.draining && this.listener.descriptor >= 0) this.poller.modifyDescriptor(this.listener.descriptor, true, false)
+    return
+}
+
 // Accepts ready client descriptors until the listener drains or no more are available.
 // Trusted: it hands allocateSlot the descriptors its own listener accepted (#1310).
 trusted fun WebSocketServer.acceptReady(): void {
@@ -1255,8 +1274,10 @@ trusted fun WebSocketServer.acceptReady(): void {
         val descriptor = webSocketServerAcceptDescriptor(
             this.listener.descriptor
         )
-        if (descriptor < 0) accepting = false
-        else if (this.activeCount >= this.options.maximumConnections) {
+        if (descriptor < 0) {
+            if (webSocketServerAcceptExhausted(descriptor)) this.pauseAccept(linuxMonotonicMilliseconds() + 100)
+            accepting = false
+        } else if (this.activeCount >= this.options.maximumConnections) {
             // Shed load rather than leaving the listener permanently
             // readable under a level-triggered poller.
             webSocketServerCloseDescriptor(descriptor)
@@ -1328,7 +1349,13 @@ fun WebSocketServer.step(timeoutMilliseconds: int = 0): int {
     var maximumEvents = this.activeCount + 1
     if (maximumEvents < 64) maximumEvents = 64
     if (maximumEvents > 1024) maximumEvents = 1024
+    val retry = this.acceptRetryAt
+    if (retry > 0) {
+        val left = retry - linuxMonotonicMilliseconds()
+        if (left < timeout) timeout = if (left > 0) left else 0
+    }
     val records = this.poller.waitCompact(maximumEvents, timeout)
+    if (retry > 0 && linuxMonotonicMilliseconds() >= retry) this.resumeAccept()
     var index = 0
     while (index + 12 <= records.size) {
         val flags = textReadU32LittleEndian(records, index)

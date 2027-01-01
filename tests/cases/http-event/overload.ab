@@ -1,0 +1,218 @@
+// The event servers wait, rather than spin, while they cannot accept a client: at the connection limit until a connection closes, and out of
+// descriptors until one is free again (the WebSocket server, which turns clients away at its limit, only the second). The waiting client is then served. And clients that send requests without taking the answers: what the
+// server holds for each stays within a read, other clients are answered, and every answer arrives once the client reads. One program, servers and clients
+// in one thread. Prints "http-event overload ok".
+import "abla/io"
+import "abla/text"
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/tls"
+import "abla/net"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/websocket/event"
+import "abla/websocket/server"
+
+val big = "0123456789abcdef".repeat(65536)
+val GET = "GET / HTTP/1.1\r\nHost: local\r\n\r\n"
+
+fun answer(request: HttpRequest): HttpResponse = httpText(if (request.path == "/big") big else "hello")
+
+var failures = 0
+
+fun expect(good: bool, what: string): void {
+    if (!good) {
+        println("FAIL $what")
+        failures += 1
+    }
+    return
+}
+
+fun options(connections: int): HttpEventServerOptions = HttpEventServerOptions(connections, 16384, 1048576, 2097152, 100000, 30000, 1000000000, 1000)
+
+// The server under test; the others listen too and stay idle.
+resource class Servers(val kind: int, val plain: HttpEventServer, val https: HttpsEventServer, val events: WebSocketEventServer, val sockets: WebSocketServer) {
+    fun port(): int = when (this.kind) {
+        0 -> this.plain.localPort()
+        1 -> this.https.port()
+        2 -> this.events.listener.localPort()
+        else -> this.sockets.localPort()
+    }
+    fun step(timeout: int): int = when (this.kind) {
+        0 -> this.plain.step(timeout)
+        1 -> this.https.step(timeout)
+        2 -> this.events.step(timeout)
+        else -> this.sockets.step(timeout)
+    }
+    fun open(): int = when (this.kind) {
+        0 -> this.plain.activeConnections()
+        1 -> this.https.activeConnections()
+        2 -> this.events.activeConnections()
+        else -> this.sockets.activeCount
+    }
+}
+
+fun servers(kind: int, connections: int): Servers = Servers(
+    kind, httpEventServerHandler(answer, ipv4Loopback(0), options(connections)),
+    httpsEventServerHandler(answer, ipv4Loopback(0), null, HttpsEventServerOptions(options(connections))),
+    webSocketEventServer(webSocketEventRouter(), ipv4Loopback(0), WebSocketEventOptions(connections, 65536, 1048576, 2097152, 1000)),
+    webSocketServer(ipv4Loopback(0))
+)
+
+val names = ["http", "https", "websocket events", "websocket server"]
+
+// The passes of `milliseconds`, each ready to wait 40 ms: about a tenth of a pass per 4 ms when nothing wakes the server early.
+fun passes(var server: Servers, milliseconds: int): int {
+    val start = linuxMonotonicMilliseconds()
+    var count = 0
+    while (linuxMonotonicMilliseconds() - start < milliseconds) {
+        server.step(40)
+        count += 1
+    }
+    count
+}
+
+// The soft limit of open descriptors (prlimit64, RLIMIT_NOFILE): sets it unless `limit` is negative, and returns what it was.
+trusted fun descriptorLimit(limit: int): int {
+    val old = nativeByteBuffer(16)
+    linuxSyscall4(302, 0, 7, 0, nativePointerAddress(old.address))
+    val before = old.loadI64(0)
+    if (limit >= 0) {
+        old.storeI64(0, limit)
+        if (linuxSyscall4(302, 0, 7, nativePointerAddress(old.address), 0) != 0) expect(false, "prlimit")
+    }
+    old.close()
+    before
+}
+
+fun full(kind: int): void {
+    val name = names[kind]
+    val server = servers(kind, 2)
+    val first = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    val second = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    for (i in 0 until 5) server.step(20)
+    val third = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    val count = passes(server, 400)
+    expect(server.open() == 2, "$name: ${server.open()} connections at a limit of 2")
+    expect(count < 40, "$name: $count passes in 400 ms at the limit")
+    first.close()
+    for (i in 0 until 5) server.step(20)
+    expect(server.open() == 2, "$name: the waiting client was not taken when another left")
+    if (kind < 2) expect(ask(server, third) == "hello", "$name: the waiting client got no answer")
+    second.close()
+    third.close()
+    return
+}
+
+fun exhausted(kind: int): void {
+    val name = names[kind]
+    val server = servers(kind, 100)
+    val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    // The lowest free descriptor is the one accept would take.
+    val probe = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    val next = probe.descriptor
+    probe.close()
+    val before = descriptorLimit(next)
+    val count = passes(server, 400)
+    val open = server.open()
+    descriptorLimit(before)
+    expect(open == 0, "$name: a client was taken with no descriptor free")
+    expect(count < 40, "$name: $count passes in 400 ms without descriptors")
+    for (i in 0 until 10) server.step(40)
+    expect(server.open() >= 1, "$name: the client was not taken once descriptors were free")
+    client.close()
+    return
+}
+
+// The body of the answer to one GET.
+fun ask(var server: Servers, var client: TcpConnection): string {
+    client.setNonblocking()
+    client.write(GET)
+    var got = ""
+    for (i in 0 until 200) {
+        server.step(5)
+        got = got + client.readCompact(65536)
+        if (got.endsWith("hello")) return "hello"
+    }
+    got
+}
+
+// A client that asks for an answer larger than the sockets take and then for many small ones, until it can send no more.
+fun unread(kind: int): void {
+    val name = names[kind]
+    val server = servers(kind, 100)
+    val clients: array<TcpConnection> = []
+    val requests: array<string> = []
+    val sent = [0, 0, 0, 0]
+    val line = "GET /big HTTP/1.1\r\nHost: local\r\n\r\n".repeat(12) + GET.repeat(60000)
+    for (i in 0 until 4) {
+        val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+        client.setNonblocking()
+        clients.append(move(client))
+    }
+    var most = 0
+    val start = linuxMonotonicMilliseconds()
+    var idle = 0
+    while (idle < 20 && linuxMonotonicMilliseconds() - start < 10000) {
+        var moved = false
+        for (i in 0 until 4) {
+            if (sent[i] < line.size) {
+                val end = if (sent[i] + 65536 < line.size) sent[i] + 65536 else line.size
+                val written = clients[i].writeResult(line.slice(sent[i], end)).written
+                sent[i] = sent[i] + written
+                if (written > 0) moved = true
+            }
+        }
+        server.step(0)
+        idle = if (moved) 0 else idle + 1
+        val held = if (kind == 0) server.plain.heldRequestBytes() else server.https.heldRequestBytes()
+        if (held > most) most = held
+    }
+    expect(idle >= 20, "$name: clients that read nothing could go on sending")
+    expect(most <= 4 * (131072 + 16384), "$name: $most request bytes held for four clients")
+    val count = passes(server, 400)
+    expect(count < 40, "$name: $count passes in 400 ms while answers wait")
+    val good = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    expect(ask(server, good) == "hello", "$name: another client got no answer")
+    good.close()
+    // The first client reads, sends the rest, and gets every answer whole.
+    var small = 0
+    var bytes = 0
+    var carry = ""
+    val reading = linuxMonotonicMilliseconds()
+    while (small < 60000 && linuxMonotonicMilliseconds() - reading < 60000) {
+        if (sent[0] < line.size) {
+            val end = if (sent[0] + 65536 < line.size) sent[0] + 65536 else line.size
+            sent[0] = sent[0] + clients[0].writeResult(line.slice(sent[0], end)).written
+        }
+        server.step(0)
+        val part = clients[0].readCompact(1048576)
+        bytes = bytes + part.size
+        if (part.size > 0) {
+            val text = carry + part
+            var at = text.indexOf("\r\n\r\nhello")
+            var from = 0
+            while (at >= 0) {
+                small += 1
+                from = at + 9
+                at = text.indexOf("\r\n\r\nhello", from)
+            }
+            val keep = if (text.size - from > 8) text.size - 8 else from
+            carry = text.slice(keep, text.size)
+        }
+    }
+    expect(small == 60000, "$name: $small of 60000 small answers")
+    expect(bytes > 12 * big.size, "$name: $bytes bytes of answers")
+    return
+}
+
+fun main: int {
+    for (kind in 0 until 3) full(kind)
+    for (kind in 0 until 4) exhausted(kind)
+    for (kind in 0 until 2) unread(kind)
+    if (failures > 0) return 1
+    println("http-event overload ok")
+    0
+}
