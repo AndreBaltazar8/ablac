@@ -332,14 +332,16 @@ kem_read() { # object, architecture (default x86_64)
     if $check "$arch" "$object" "${specs[@]}" > "$out/$arch-kem-nofollow.log" 2>&1; then
         echo "ct: the SHA-3 and ML-KEM fixtures didn't need following their calls" >&2; exit 1
     fi
-    local leak
-    for leak in ct_mlkem_leak_branch:@0 ct_mlkem_leak_index:@0,@1 ct_sha3_leak_branch:@0; do
+    local leak leaks_kem=(ct_mlkem_leak_branch:@0 ct_mlkem_leak_index:@0,@1 ct_sha3_leak_branch:@0)
+    # The vector kernels run on these two.
+    if [[ $arch == x86_64 || $arch == aarch64 ]]; then leaks_kem+=(ct_mlkem_vector_leak_branch:@0 ct_mlkem_vector_leak_index:@0,@1); fi
+    for leak in "${leaks_kem[@]}"; do
         if $check --follow-calls "$arch" "$object" "$leak" > "$out/$arch-kem-leak.log" 2>&1; then
             echo "ct: the checker missed $leak on $arch" >&2; exit 1
         fi
         grep -q '^LEAK' "$out/$arch-kem-leak.log" || { cat "$out/$arch-kem-leak.log" >&2; echo "ct: $leak was refused, not found" >&2; exit 1; }
     done
-    echo "ok   $arch SHA-3 and ML-KEM: ${#specs[@]} entries read with their calls followed, 3 leaks caught"
+    echo "ok   $arch SHA-3 and ML-KEM: ${#specs[@]} entries read with their calls followed, ${#leaks_kem[@]} leaks caught"
 }
 
 # Two rules of the checker, with hand-written controls: cqto defines rdx from rax (a secret left in rdx is not a secret

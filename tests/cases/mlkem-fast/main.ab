@@ -1,0 +1,202 @@
+// abla/crypto/mlkem against the module it was before its coefficients became 16-bit words and its transforms, products and sampling went to vectors (old-mlkem.ab):
+// the vector kernels and the scalar ones (which other targets run) on random and extreme polynomials, the two reductions on every 16-bit value, packing at every
+// width, and whole operations on random seeds and messages, with decapsulation keys and ciphertexts of random bytes among them. tools/test-mlkem-fast.sh appends the
+// module's secret core (between its BEGIN and END lines) to this file, whose functions are private there. Prints "mlkem-fast ok".
+import "abla/crypto"
+import "abla/crypto/alloc"
+import "abla/crypto/mlkem" as new
+import "abla/ct"
+import "abla/integer"
+import "abla/io"
+import "abla/process/arguments"
+import "abla/simd"
+import "abla/simd/raw.ab"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "old-mlkem.ab" as old
+
+var failures = 0
+var seed = 88172645463325252
+
+fun next(below: int): int {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >>> 7)
+    seed = seed ^ (seed << 17)
+    (seed >>> 11) % below
+}
+
+fun randomBytes(count: int): string {
+    val bytes: array<int> = []
+    for (i in 0 until count) bytes.append(next(256))
+    cryptoByteString(bytes)
+}
+
+fun fail(what: string): void {
+    failures = failures + 1
+    if (failures < 20) println("FAIL $what")
+}
+
+fun floorMod(x: int): int = ((x % 3329) + 3329) % 3329
+
+// Every 16-bit value through the reductions; Montgomery's product on the largest factors a transform or a product gives it, and on random ones.
+fun reductions(): void {
+    for (x in -32768 until 32768) {
+        val lanes = i16x8Splat(i16(x))
+        val reduced = int(mlkemBarrett(lanes).get(3))
+        if (reduced < 0 || reduced > 3329 || floorMod(reduced) != floorMod(x)) fail("Barrett of $x: $reduced")
+        if (int(mlkemCanonical(lanes).get(5)) != floorMod(x)) fail("canonical $x")
+        if (x > -3329 && x < 3329 && int(mlkemLift(lanes).get(0)) != floorMod(x)) fail("lift of $x")
+    }
+    for (round in 0 until 200000) {
+        val small = (round & 3) == 3
+        val limit = if (small) 4095 else 26632
+        val x = if ((round & 7) == 0) limit else if ((round & 7) == 1) -limit else next(2 * limit + 1) - limit
+        val z = if ((round & 15) < 4) (if (small) 4095 else 3328) else next(if (small) 4096 else 3329)
+        val factor = i16x8Splat(i16(z))
+        val product = int(mlkemMontgomery(i16x8Splat(i16(x)), factor, mlkemFactor(factor)).get(7))
+        if (product <= -3329 || product >= 3329 || floorMod(product * 65536) != floorMod(x * z)) fail("Montgomery $x * $z: $product")
+    }
+}
+
+/** A polynomial in both forms: 16 bits a coefficient at `a`, 32 at `b`. */
+trusted fun fill(round: int, below: int, a: int, b: int): void {
+    for (i in 0 until 256) {
+        val value = when (round % 8) {
+            0 -> below - 1
+            1 -> if ((i >> (round / 8 % 8) & 1) == 0) 0 else below - 1
+            2 -> if (i == round / 8 % 256) below - 1 else 0
+            3 -> 0
+            else -> next(below)
+        }
+        ablaUnsafeStoreU16(nativePointerFromAddress(a + i * 2), value)
+        ablaUnsafeStoreU32(nativePointerFromAddress(b + i * 4), value)
+    }
+}
+
+trusted fun same(what: string, round: int, a: int, b: int): void {
+    for (i in 0 until 256) {
+        if (ablaUnsafeLoadU16(nativePointerFromAddress(a + i * 2)) != ablaUnsafeLoadU32(nativePointerFromAddress(b + i * 4))) {
+            fail("$what at round $round, coefficient $i")
+            return
+        }
+    }
+}
+
+trusted fun sameBytes(what: string, round: int, a: int, b: int, count: int): void {
+    for (i in 0 until count) {
+        if (ablaUnsafeLoadU8(nativePointerFromAddress(a + i)) != ablaUnsafeLoadU8(nativePointerFromAddress(b + i))) {
+            fail("$what at round $round, byte $i")
+            return
+        }
+    }
+}
+
+trusted fun kernels(rounds: int): void {
+    val area = cryptoAllocate(8192)
+    val a = area
+    val b = area + 512
+    val r = area + 1024
+    val copy = area + 1536
+    val a32 = area + 2048
+    val b32 = area + 3072
+    val r32 = area + 4096
+    val bytes = area + 5120
+    val bytes32 = area + 5632
+    for (round in 0 until rounds) {
+        for (vector in [true, false]) {
+            if (vector && !mlkemVectors()) continue
+            val name = if (vector) "vector" else "scalar"
+            fill(round, 3329, a, a32)
+            if (vector) mlkemNttVector(a) else mlkemNttScalar(a)
+            old.mlkemNtt(a32)
+            same("$name transform", round, a, a32)
+            fill(round, 3329, a, a32)
+            if (vector) mlkemInvNttVector(a) else mlkemInvNttScalar(a)
+            old.mlkemInvNtt(a32)
+            same("$name inverse transform", round, a, a32)
+            // The first factor can be a decapsulation key's, 12 bits and not checked.
+            fill(round, 4096, a, a32)
+            fill(round / 8, 3329, b, b32)
+            fill(round / 64, 3329, r, r32)
+            if (vector) mlkemBasemulAddVector(r, a, b) else mlkemBasemulAddScalar(r, a, b)
+            old.mlkemBasemulAdd(r32, a32, b32)
+            same("$name product", round, r, r32)
+            for (i in 0 until 128) {
+                ablaUnsafeStoreU8(nativePointerFromAddress(bytes + i), if (round < 256) round else next(256))
+            }
+            if (vector) mlkemCbd2Vector(a, bytes) else mlkemCbd2Scalar(a, bytes)
+            old.mlkemCbd2(a32, bytes)
+            same("$name sampling", round, a, a32)
+        }
+        fill(round, 3329, a, a32)
+        fill(round / 8, 3329, b, b32)
+        mlkemPolyAdd(r, a, b)
+        old.mlkemPolyAdd(r32, a32, b32)
+        same("sum", round, r, r32)
+        mlkemPolySub(r, a, b)
+        old.mlkemPolySub(r32, a32, b32)
+        same("difference", round, r, r32)
+        mlkemScale(a)
+        old.mlkemScale(a32)
+        same("scale", round, a, a32)
+        for (d in [1, 4, 10, 12]) {
+            fill(round, 3329, a, a32)
+            if (d < 12) {
+                mlkemCompress(a, d)
+                old.mlkemCompress(a32, d)
+                same("compress $d", round, a, a32)
+            }
+            mlkemPack(bytes, a, d)
+            old.mlkemPack(bytes32, a32, d)
+            sameBytes("pack $d", round, bytes, bytes32, 32 * d)
+            for (i in 0 until 384) ablaUnsafeStoreU8(nativePointerFromAddress(bytes + i), if (round % 8 == 0) 255 else next(256))
+            mlkemUnpack(a, bytes, d)
+            old.mlkemUnpack(a32, bytes, d)
+            same("unpack $d", round, a, a32)
+            if (d < 12) {
+                mlkemDecompress(a, d)
+                old.mlkemDecompress(a32, d)
+                same("decompress $d", round, a, a32)
+            }
+        }
+        mlkemMessageToPoly(a, bytes)
+        old.mlkemMessageToPoly(a32, bytes)
+        same("message", round, a, a32)
+    }
+    ablaUnsafeFree(nativePointerFromAddress(area))
+}
+
+fun operations(rounds: int): void {
+    for (round in 0 until rounds) {
+        val d = randomBytes(32)
+        val z = randomBytes(32)
+        val key = new.mlkem768KeyGenFromSeeds(d, z).bytes
+        if (key != old.mlkem768KeyGenFromSeeds(d, z).bytes) fail("key generation, round $round")
+        val ek = new.mlkem768EncapsulationKey(key)
+        val message = randomBytes(32)
+        val made = new.mlkem768EncapsulateWithMessage(ek, message)
+        val wanted = old.mlkem768EncapsulateWithMessage(ek, message)
+        if (!made.ok || made.ciphertext != wanted.ciphertext || made.sharedSecret != wanted.sharedSecret) fail("encapsulation, round $round")
+        val opened = new.mlkem768Decapsulate(key, made.ciphertext)
+        if (!opened.ok || opened.bytes != made.sharedSecret) fail("decapsulation, round $round")
+        // A secret vector and a ciphertext of random bytes: 12-bit values of q and above, and a rejection.
+        val strange = randomBytes(1152) + key.slice(1152, 2400)
+        val noise = randomBytes(1088)
+        for (k in [key, strange]) {
+            for (c in [noise, made.ciphertext]) {
+                val got = new.mlkem768Decapsulate(k, c)
+                if (!got.ok || got.bytes != old.mlkem768Decapsulate(k, c).bytes) fail("decapsulation of random bytes, round $round")
+            }
+        }
+    }
+}
+
+fun main: int {
+    val rounds = if (processArgumentCount() > 0) processArgument(0).parseInt() ?? 2048 else 2048
+    if (mlkemVectors()) reductions()
+    kernels(rounds)
+    operations(rounds / 16)
+    if (failures == 0) println("mlkem-fast ok")
+    if (failures == 0) 0 else 1
+}
+
