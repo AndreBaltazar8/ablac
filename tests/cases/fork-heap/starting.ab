@@ -1,0 +1,82 @@
+// A fork while other threads start and join threads and allocate: the lock on the count of started threads, or the heap's, may be held by a
+// thread that is not in the child. The child starts two threads of its own, and a third that hands it a value, and must not wait for ever.
+import "abla/channel"
+import "abla/io"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "abla/runtime/self"
+import "abla/runtime/scalar"
+
+noescape extern:"c" fun fork(): i32
+noescape extern:"c" fun waitpid(pid: i32, status: i64*, options: i32): i32
+noescape extern:"c" fun alarm(seconds: i32): i32
+noescape extern:"c" fun _exit(status: int): void
+
+trusted fun stopWord(): int = nativeStaticAllocate(8)
+
+fun texts(seed: int): int {
+    var total = 0
+    for (round in 0 until 20) total += "text $seed $round".size
+    total
+}
+
+trusted fun starts(seed: int): int {
+    val kind = seed
+    var total = 0
+    while (ablaRuntimeAtomicLoadI64(stopWord()) == 0) {
+        val one = thread { texts(kind) }
+        total += await one
+    }
+    total
+}
+
+// Blocks too large for a thread's own batches: each takes the heap's lock.
+trusted fun fills(): int {
+    var total = 0
+    while (ablaRuntimeAtomicLoadI64(stopWord()) == 0) {
+        val block = ablaRuntimePointerAddress(__ablaRuntimeHostMalloc(3000 + total % 5000))
+        __ablaRuntimeHostFree(ablaRuntimePointerFromAddress(block))
+        total += 16
+    }
+    total
+}
+
+fun child(): int {
+    val one = thread { texts(1) }
+    val two = thread { texts(1) }
+    if (await one != await two) return 1
+    val values = Channel<int>(1)
+    val three = thread { values.send(7) }
+    val got = values.receive()
+    await three
+    if (got == 7) 0 else 2
+}
+
+trusted fun main: int {
+    val status = nativeStaticAllocate(8)
+    val a = thread { starts(1) }
+    val b = thread { starts(2) }
+    val c = thread { starts(3) }
+    val d = thread { fills() }
+    val e = thread { fills() }
+    var failures = 0
+    for (round in 0 until 3000) {
+        val process = fork()
+        if (process == 0) {
+            alarm(5)
+            _exit(child())
+        }
+        ablaRuntimeStoreI64(status, 0)
+        val waited = waitpid(process, nativePointerFromAddress(status), 0)
+        val code = ablaRuntimeLoadI64(status) & 4294967295
+        if (waited != process || code != 0) failures += 1
+    }
+    ablaRuntimeAtomicStoreI64(stopWord(), 1)
+    await a
+    await b
+    await c
+    await d
+    await e
+    println("forks 3000 failures $failures")
+    if (failures == 0) 0 else 1
+}
