@@ -750,10 +750,12 @@ fun save(x: Item = Holder(Item(1)).item): void { stored.append(x) }
 A managed field view of a temporary can currently be kept after the statement and observes its owner's
 drop effects; do not assume it extends the temporary owner's lifetime.
 
-These rules also apply to compile-time evaluation under `#`. There are still
-known gaps: temporary resources passed through interface calls,
-interface default bodies, and some built-in container methods can leak rather
-than drop. Bind the resource to a `val` or transfer it to `own` instead.
+These rules also apply to compile-time evaluation under `#`.
+
+Known gap: some methods called on a temporary array or map of resources never
+drop them, such as `makeItems().isEmpty()`, `any`, `has`, `keys` and
+`values`, or the elements `takeAt` leaves behind. Give the array or map a name
+first: `val items = makeItems()`.
 
 ## Collections of resources
 
@@ -1083,7 +1085,8 @@ fun main {
 
 `Mutex<T>` holds its lock for the whole callback passed to `with`. The
 callback can be a named function or a lambda with exactly one `var` parameter of the payload
-type. Return a scalar or finish with `void` so the exclusive reference cannot escape the lock.
+type. It can return a value that is new or that it took out, such as a number, a copied list
+or an element from `takeAt`, but not something the payload still holds.
 For file jobs, [return an index](concurrency.md#two-workers-ordered-results) and do I/O after the lock is released.
 
 ```abla
