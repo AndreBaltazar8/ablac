@@ -566,7 +566,13 @@ cc host.c -L. -lsample -Wl,-rpath,'$ORIGIN' -o host
 For Windows, from any host, add `--target x86_64-windows` (or `aarch64-windows`)
 and name the output `sample.dll`. The DLL needs no C runtime and no clang
 to build. Load it with `LoadLibrary` and find each export with
-`GetProcAddress`. The build writes no import library (`.lib`).
+`GetProcAddress`. There is no import library (`.lib`) yet. If your linker
+needs one, list the exports in `sample.def` and run LLVM's `llvm-dlltool`:
+
+```sh
+printf 'LIBRARY sample.dll\nEXPORTS\n  apply_offset\n  greet\n' > sample.def
+llvm-dlltool -m i386:x86-64 -d sample.def -l sample.lib
+```
 
 If the linker reports an undefined reference, check the exact symbol
 in `libsample.so.abi.json`. A regular function without `@export` or
