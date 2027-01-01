@@ -1960,10 +1960,41 @@ fun bootstrapSubparserTextEnd(tokens: array<BootstrapToken>, position: int, sour
     if (index < tokens.size) tokens[index].begin() else source.size
 }
 
+// Where the binding named at token `at` starts to hold: after its initializer, or
+// after the header of a `for`. What they read of that name is the outer one's.
+fun bootstrapBindingStart(tokens: array<BootstrapToken>, at: int, forVariable: bool): int {
+    var index = at + 1
+    var depth = 0
+    var begun = forVariable
+    while (index < tokens.size) {
+        val kind = tokens[index].kind()
+        if (kind == BOOTSTRAP_TOKEN_END) return index
+        if (kind == BOOTSTRAP_TOKEN_LPAREN || kind == BOOTSTRAP_TOKEN_LBRACKET || kind == BOOTSTRAP_TOKEN_LBRACE) depth = depth + 1
+        else if (kind == BOOTSTRAP_TOKEN_RPAREN || kind == BOOTSTRAP_TOKEN_RBRACKET || kind == BOOTSTRAP_TOKEN_RBRACE) {
+            if (depth == 0) return index
+            depth = depth - 1
+        } else if (depth == 0 && kind == BOOTSTRAP_TOKEN_SEMICOLON) return index
+        else if (depth == 0 && kind == BOOTSTRAP_TOKEN_EQUAL) begun = true
+        else if (depth == 0 && kind == BOOTSTRAP_TOKEN_NEWLINE && !forVariable) {
+            if (!begun) return index
+            var next = index
+            while (next < tokens.size && tokens[next].kind() == BOOTSTRAP_TOKEN_NEWLINE) next = next + 1
+            // The value may start on the next line, and a line that starts with `.`, `?.`, `??` or `else` goes on with it.
+            val goesOn = next < tokens.size && (tokens[index - 1].kind() == BOOTSTRAP_TOKEN_EQUAL ||
+                tokens[next].kind() == BOOTSTRAP_TOKEN_DOT || tokens[next].kind() == BOOTSTRAP_TOKEN_QUESTION ||
+                tokens[next].kind() == BOOTSTRAP_TOKEN_ELSE)
+            if (!goesOn) return index
+            index = next - 1
+        }
+        index = index + 1
+    }
+    index
+}
+
 // Whether `name`, used at token `use` of declaration `owner`, is one that
 // declaration binds there (bootstrapDeclarationBoundNamesIn says only that it
 // binds it somewhere). A `val`/`var`/`own` binding, or a `for` variable, holds
-// to the end of the block it stands in; every other binding (a parameter, a
+// from the end of its initializer or header (bootstrapBindingStart) to the end of the block it stands in; every other binding (a parameter, a
 // field, a lambda's parameter) holds throughout. A declaration with a receiver
 // has its class's members as well: those hold throughout, so the caller
 // takes the whole-declaration answer there.
@@ -2016,13 +2047,13 @@ fun bootstrapNameBoundAt(
                 bootstrapTokenText(source, tokens[index - 1]) == "own"
             val forVariable = previous == BOOTSTRAP_TOKEN_LPAREN && next == BOOTSTRAP_TOKEN_IN
             if (previous == BOOTSTRAP_TOKEN_VAL || previous == BOOTSTRAP_TOKEN_VAR || previousOwn) {
-                if (index <= use) {
+                if (index == use || (index < use && bootstrapBindingStart(tokens, index, false) <= use)) {
                     ends.append(depth)
                     headers.append(-1)
                     entered.append(true)
                 }
             } else if (forVariable) {
-                if (index <= use) {
+                if (index == use || (index < use && bootstrapBindingStart(tokens, index, true) <= use)) {
                     ends.append(depth + 1)
                     headers.append(parens - 1)
                     entered.append(false)
