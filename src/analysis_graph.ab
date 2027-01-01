@@ -1243,8 +1243,33 @@ fun BootstrapAnalysisService.graphDropSide(): void {
     this.graphSideLoadKey = null
     this.graphSidePath = ""
     this.graphSideText = ""
+    this.graphSideComparedRevision = -1
     this.graphSideDiagnostics = null
     this.graphSideDocument = null
+}
+
+/** Whether a file the side entry's answer read has another text now (edited, closed or changed on disk), which its own text doesn't
+ *  show. An answer that stopped before typing may miss a file that is there now: outdated by any change. Asked once a revision, so an
+ *  answer that can't be made again (over the memory budget) isn't asked for forever. */
+private fun BootstrapAnalysisService.graphSideOutdated(): bool {
+    if (this.graphSideText == "" || this.graphSideComparedRevision == this.revision) return false
+    this.graphSideComparedRevision = this.revision
+    val side = this.graphSideQueryIndex ?? return true
+    if (side.hierarchy == null) return true
+    val open: Map<string, bool> = Map()
+    for (document in this.overlays) {
+        if (!document.active) continue
+        val path = bootstrapAnalysisGraphPath(document.path)
+        open.set(path, true)
+        val read = side.documents.get(path)
+        if (read != null && read.getString("text") != document.text) return true
+    }
+    for (path in side.documents.keys()) {
+        if (open.has(path) || !this.graphWorkspaceFile(path)) continue
+        val read = side.documents.get(path)
+        if (read != null && read.getString("text") != Path(path).readText()) return true
+    }
+    false
 }
 
 /** graphSnapshotRun for the side entry, with the identity root and the entry override put back afterwards however it ends. */
@@ -1272,6 +1297,7 @@ fun BootstrapAnalysisService.graphTypeOutside(): void {
     if (!held && path != "" && Path(path).info().isFile()) text = Path(path).readText()
     if (path == "" || text == this.graphSideText) return
     this.graphSideText = text
+    this.graphSideComparedRevision = this.revision
     this.graphSideDiagnostics = null
     this.graphSideDocument = null
     val before = memoryLiveBytes()
@@ -1339,6 +1365,8 @@ fun BootstrapAnalysisService.graphWithOutsideDocuments(snapshot: Json, delta: bo
     val kept: Map<string, BootstrapAnalysisOutsideDocument> = Map()
     val added: array<Json> = []
     val fingerprints: Map<string, string> = Map()
+    // Typed from other files than there are now: its parse errors only, and typed again on the next idle analyze, as after its own edit.
+    if (this.graphSideOutdated()) this.graphSideText = ""
     for (document in this.overlays) {
         if (!document.active) continue
         val path = bootstrapAnalysisGraphPath(document.path)
