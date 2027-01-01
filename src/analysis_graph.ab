@@ -24,6 +24,7 @@ import "staged_parser.ab"
 import "subparser_apply.ab"
 import "abla/json"
 import "abla/bytes"
+import "abla/fs/path"
 import "abla/sys/linux/fs"
 import "abla/sys/linux/io"
 import "abla/text"
@@ -149,57 +150,18 @@ fun bootstrapAnalysisGraphStable(document: BootstrapAnalysisGraphDocument, id: s
     if (known != null) known else id
 }
 
-fun bootstrapAnalysisGraphUriValid(uri: string): bool {
-    if (uri.size < 8 || uri.slice(0, 8) != "file:///") return false
-    var index = 8
-    while (index < uri.size) {
-        val byte = uri[index]
-        if (byte == 0 || byte == 35 || byte == 63 || byte < 32) return false
-        if (byte == 37) {
-            if (index + 2 >= uri.size) return false
-            val high = bootstrapAnalysisHexDigit(uri[index + 1])
-            val low = bootstrapAnalysisHexDigit(uri[index + 2])
-            if (high < 0 || low < 0 || high * 16 + low == 0) return false
-            index = index + 2
-        }
-        index = index + 1
-    }
-    true
-}
+fun bootstrapAnalysisGraphUriValid(uri: string): bool = bootstrapFileUriValidIn(uri, pathHostIsWindows())
 
-fun bootstrapAnalysisGraphPath(value: string): string =
-    bootstrapAbsoluteModulePath(if (value.size >= 7 && value.slice(0, 7) == "file://")
+/** The path the graph knows `value` (a path or a `file:` URI) by. On Windows one file has many spellings (`C:\x`, `c:/x`, `file:///c%3A/x`):
+ *  all give the same path, a module's (bootstrapNormalizeModulePath). */
+fun bootstrapAnalysisGraphPath(value: string): string {
+    val path = bootstrapAbsoluteModulePath(if (value.size >= 7 && value.slice(0, 7) == "file://")
         bootstrapAnalysisUriPath(value) else value)
-
-private fun bootstrapAnalysisUriPlain(byte: int): bool =
-    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
-        (byte >= 48 && byte <= 57) || byte == 47 || byte == 45 ||
-        byte == 46 || byte == 95 || byte == 126
-
-fun bootstrapAnalysisGraphUri(path: string): string {
-    val absolute = bootstrapAbsoluteModulePath(path)
-    var index = 0
-    while (index < absolute.size && bootstrapAnalysisUriPlain(absolute[index])) index += 1
-    if (index == absolute.size) return "file://$absolute"
-
-    val hex = "0123456789ABCDEF"
-    val result = byteBuffer()
-    result.appendText("file://")
-    var start = 0
-    while (index < absolute.size) {
-        val byte = absolute[index]
-        if (!bootstrapAnalysisUriPlain(byte)) {
-            if (start < index) result.appendText(absolute.slice(start, index))
-            result.appendByteValue(37)
-            result.appendByteValue(hex[byte / 16])
-            result.appendByteValue(hex[byte % 16])
-            start = index + 1
-        }
-        index += 1
-    }
-    if (start < absolute.size) result.appendText(absolute.slice(start, absolute.size))
-    result.toText()
+    if (pathHostIsWindows()) bootstrapNormalizeModulePath(path) else path
 }
+
+fun bootstrapAnalysisGraphUri(path: string): string =
+    bootstrapPathFileUriIn(bootstrapAbsoluteModulePath(path), pathHostIsWindows())
 
 fun bootstrapAnalysisGraphEntry(value: string): string {
     val path = bootstrapAnalysisGraphPath(value)
@@ -1318,11 +1280,10 @@ fun BootstrapAnalysisService.graphTypeOutside(): void {
         this.graphUnchangedSinceLoad(mainEntry)) {
         this.graphRestampHeld(mainIndex)
     }
-    val uri = bootstrapAnalysisGraphUri(path)
     val documents = answer.get("documents")
     if (answer.has("entry") && documents.isArray()) {
         for (document in documents.values) {
-            if (document.getString("uri") == uri) {
+            if (bootstrapAnalysisGraphPath(document.getString("uri")) == path) {
                 this.graphSideDiagnostics = document.get("diagnostics")
                 this.graphSideDocument = document
             }

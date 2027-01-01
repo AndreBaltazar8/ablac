@@ -4,6 +4,7 @@
 // the module graph (sema.ab is compiled alone by some tools and tests).
 import "abla/sys/linux/fs"
 import "abla/fs/path"
+import "abla/bytes"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 import "generic_types.ab"
@@ -163,7 +164,7 @@ fun bootstrapNormalizeModulePath(original: string): string = bootstrapNormalizeM
 
 // bootstrapNormalizeModulePath by the POSIX (`windows` false) or the Windows syntax, whatever the host.
 fun bootstrapNormalizeModulePathIn(original: string, windows: bool): string {
-    val value = if (windows) pathToCanonical(original, true) else original
+    val value = if (windows) bootstrapWindowsRootCase(pathToCanonical(original, true)) else original
     val root = pathRootLength(value, windows)
     val absolute = root > 0
     var output = value.slice(0, root)
@@ -197,6 +198,111 @@ fun bootstrapNormalizeModulePathIn(original: string, windows: bool): string {
     }
     if (output == "") output = "."
     output
+}
+
+// A `/`-separated Windows path with its drive letter in upper case and a share's server in lower case: editors and launchers write
+// either (VS Code `c:`, Windows itself `C:`), and the system never tells them apart. The names after the root are kept as written.
+private fun bootstrapWindowsRootCase(path: string): string {
+    if (path.size >= 2 && path[1] == 58 && path[0] >= 97 && path[0] <= 122) return "${path.slice(0, 1).uppercase()}${path.slice(1, path.size)}"
+    if (path.size < 3 || path[0] != 47 || path[1] != 47 || path[2] == 63 || path[2] == 46) return path
+    var end = 2
+    while (end < path.size && path[end] != 47) end += 1
+    "${path.slice(0, end).lowercase()}${path.slice(end, path.size)}"
+}
+
+private fun bootstrapHexDigit(value: int): int =
+    if (value >= 48 && value <= 57) value - 48
+    else if (value >= 65 && value <= 70) value - 65 + 10
+    else if (value >= 97 && value <= 102) value - 97 + 10
+    else -1
+
+/** The path a `file:` URI names, its percent escapes decoded (text with no `file://` is decoded as it is). On Windows, by the Windows
+ *  syntax and normalized as a module's path: `file:///c%3A/x` and `file:///C:/x` are `C:/x`, `file://server/share/x` is
+ *  `//server/share/x`. */
+fun bootstrapFileUriPathIn(uri: string, windows: bool): string {
+    val begin = if (uri.size >= 7 && uri.slice(0, 7) == "file://") 7 else 0
+    val decoded = byteBuffer()
+    var index = begin
+    while (index < uri.size) {
+        if (uri[index] == 37 && index + 2 < uri.size) {
+            val high = bootstrapHexDigit(uri[index + 1])
+            val low = bootstrapHexDigit(uri[index + 2])
+            if (high >= 0 && low >= 0) {
+                decoded.appendByteValue(high * 16 + low)
+                index = index + 3
+                continue
+            }
+        }
+        decoded.appendByteValue(uri[index])
+        index = index + 1
+    }
+    val text = decoded.toText()
+    if (!windows || begin == 0) return text
+    var path = pathToCanonical(text, true)
+    if (path.startsWith("localhost/")) path = path.slice(9, path.size)
+    // `/C:/x` is the drive's path; what has no leading slash starts with a server's name.
+    if (path.startsWith("/") && pathRootLength(path.slice(1, path.size), true) >= 2 && path[2] == 58) path = path.slice(1, path.size)
+    else if (!path.startsWith("/")) path = "//$path"
+    bootstrapNormalizeModulePathIn(path, true)
+}
+
+/** Whether `uri` is a `file:` URI of an absolute path on this host, with no query or fragment and no broken escape; on Windows it
+ *  names a drive or a share. */
+fun bootstrapFileUriValidIn(uri: string, windows: bool): bool {
+    if (uri.size < 8 || uri.slice(0, 7) != "file://" || (!windows && uri[7] != 47)) return false
+    var index = 7
+    while (index < uri.size) {
+        val byte = uri[index]
+        if (byte == 0 || byte == 35 || byte == 63 || byte < 32) return false
+        if (byte == 37) {
+            if (index + 2 >= uri.size) return false
+            val high = bootstrapHexDigit(uri[index + 1])
+            val low = bootstrapHexDigit(uri[index + 2])
+            if (high < 0 || low < 0 || high * 16 + low == 0) return false
+            index = index + 2
+        }
+        index = index + 1
+    }
+    !windows || pathIsAbsolute(bootstrapFileUriPathIn(uri, true), true)
+}
+
+private fun bootstrapUriPlain(byte: int): bool =
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) || byte == 47 || byte == 45 ||
+        byte == 46 || byte == 95 || byte == 126
+
+/** The `file:` URI of an absolute path: every byte but letters, digits and `/-._~` escaped. On Windows `file:///C:/x`, the drive's
+ *  colon as it is, and `file://server/share/x`. */
+fun bootstrapPathFileUriIn(absolute: string, windows: bool): string {
+    val path = if (windows) bootstrapNormalizeModulePathIn(absolute, true) else absolute
+    var scheme = "file://"
+    var start = 0
+    if (windows && path.size >= 2 && path[1] == 58) {
+        scheme = "file:///${path.slice(0, 2)}"
+        start = 2
+    } else if (windows && path.startsWith("//")) {
+        start = 2
+    }
+    var index = start
+    while (index < path.size && bootstrapUriPlain(path[index])) index += 1
+    if (index == path.size) return "$scheme${if (start == 0) path else path.slice(start, path.size)}"
+
+    val hex = "0123456789ABCDEF"
+    val result = byteBuffer()
+    result.appendText(scheme)
+    while (index < path.size) {
+        val byte = path[index]
+        if (!bootstrapUriPlain(byte)) {
+            if (start < index) result.appendText(path.slice(start, index))
+            result.appendByteValue(37)
+            result.appendByteValue(hex[byte / 16])
+            result.appendByteValue(hex[byte % 16])
+            start = index + 1
+        }
+        index += 1
+    }
+    if (start < path.size) result.appendText(path.slice(start, path.size))
+    result.toText()
 }
 
 // A relative path that climbs above its base ("../…") can name the same file in

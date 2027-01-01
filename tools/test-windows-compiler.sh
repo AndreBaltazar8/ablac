@@ -7,6 +7,8 @@
 #   - `--version` prints its version;
 #   - `fmt` rewrites a file;
 #   - compile-time code captures processes (src/ct_process.ab through the runtime's spawn): its --version, past a limit, a missing one;
+#   - `analyze --stdio` serves a whole editor session (tests/windows-editor): started with no scratch directory given and leaving none
+#     behind, files opened as editors spell them on Windows, edited, hovered, closed;
 #   - `build` finds its standard library beside its own image (/proc/self/exe) and takes a program through parsing, analysis
 #     and IR to its first LLVM call, which the stub fails: an LLVM error, not a missing toolchain or a refused system call.
 # Without Wine (or lld-link, llvm-mc, llvm-ar) the undefined-symbol check still runs and the rest is skipped with a message.
@@ -125,4 +127,14 @@ grep -q "capture limit: failure='output-limit' exit=-\?[0-9]* read=4 *$" "$out/c
     fail "a capture past its limit: $(grep -m1 'capture limit' "$out/capture.out")"
 grep -q "capture missing: failure='launch'" "$out/capture.out" ||
     fail "a capture of a missing program: $(grep -m1 'capture missing' "$out/capture.out")"
-echo "windows-compiler: ablac.exe (a stub LLVM) runs --version, fmt, compile-time process captures and build up to its first LLVM call under Wine, its toolchain found beside it"
+# An editor's session. TEMP as Windows sets it, no TMPDIR: the service makes its private directory there and removes it.
+if command -v node > /dev/null; then
+    mkdir -p "$out/temporary"
+    env -u ABLA_SYSROOT -u ABLA_STDLIB -u TMPDIR -u ABLA_ANALYSIS_SCRATCH \
+        TEMP="Z:${root//\//\\}\\${out//\//\\}\\temporary" TMP='C:\missing' \
+        node tests/windows-editor/session.mjs "$out/work/my editor project" \
+        "$root/tools/windows/wine-run.sh" "$out/package/bin/ablac.exe" analyze --stdio > "$out/editor.out" 2>&1 ||
+        fail "the editor session: $(tail -25 "$out/editor.out")"
+    [[ -z $(ls -A "$out/temporary") ]] || fail "the analysis service left $(ls -A "$out/temporary")"
+fi
+echo "windows-compiler: ablac.exe (a stub LLVM) runs --version, fmt, an editor's analysis session, compile-time process captures and build up to its first LLVM call under Wine, its toolchain found beside it"
