@@ -563,6 +563,11 @@ cc host.c -L. -lsample -Wl,-rpath,'$ORIGIN' -o host
 ./host
 ```
 
+For Windows, from any host, add `--target x86_64-windows` (or `aarch64-windows`)
+and name the output `sample.dll`. The DLL needs no C runtime and no clang
+to build. Load it with `LoadLibrary` and find each export with
+`GetProcAddress`. The build writes no import library (`.lib`).
+
 If the linker reports an undefined reference, check the exact symbol
 in `libsample.so.abi.json`. A regular function without `@export` or
 `@exportChecked` stays hidden. If the loader cannot find the library

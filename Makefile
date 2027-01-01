@@ -602,6 +602,7 @@ test-serial: ablac
 	tools/test-windows-libc.sh $(COMPILER)
 	tools/test-windows-system-roots.sh $(COMPILER)
 	tools/test-windows-programs.sh $(COMPILER)
+	tools/test-windows-dll.sh $(COMPILER)
 	tools/test-windows-syscalls.sh $(COMPILER)
 	tools/test-windows-crash.sh $(COMPILER)
 	tools/test-module-path-identity.sh $(COMPILER)

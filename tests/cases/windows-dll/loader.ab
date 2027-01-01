@@ -1,0 +1,46 @@
+// Loads the DLL beside it (tests/cases/windows-dll/library.ab) and calls its exports, last the one that panics: exit 101.
+import "abla/io"
+import "abla/runtime/platform/windows"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+private trusted noescape extern:"intrinsic" fun ablaUnsafeCallAddressPointerPointer(address: int, first: i64*, second: i64*): int
+
+trusted fun call(library: int, name: string, first: int, second: int): int {
+    val address = GetProcAddress(library, nativeCStringAddress(name))
+    if (address == 0) {
+        println("$name is not exported")
+        return -1
+    }
+    // Two 64-bit words in the integer registers, whatever they hold.
+    ablaUnsafeCallAddressPointerPointer(address, nativePointerFromAddress(first), nativePointerFromAddress(second))
+}
+
+trusted fun main {
+    val name = "library.dll"
+    val wide = nativeByteBuffer(64)
+    for (i in 0..(name.size - 1)) {
+        wide.store(i * 2, name[i])
+        wide.store(i * 2 + 1, 0)
+    }
+    wide.store(name.size * 2, 0)
+    wide.store(name.size * 2 + 1, 0)
+    val library = LoadLibraryExW(nativePointerAddress(wide.pointerAt(0)), 0, 0)
+    wide.close()
+    if (library == 0) {
+        println("the library did not load: ${int(GetLastError())}")
+        return
+    }
+    println("add_two ${call(library, "add_two", 38, 2)}")
+    println("work ${call(library, "work", 3000, 5)}")
+    println("work ${call(library, "work", 3000, 6)}")
+    val first = thread { call(library, "measure", 2000, 1) }
+    val second = thread { call(library, "measure", 2000, 2) }
+    val third = thread { call(library, "measure", 2000, 3) }
+    val one = await first
+    val two = await second
+    val three = await third
+    println("measure $one $two $three")
+    println("addTwo ${call(library, "addTwo", 1, 1)}")
+    println("bad ${call(library, "bad", 7, 1)}")
+}

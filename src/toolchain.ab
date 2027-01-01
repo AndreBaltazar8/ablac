@@ -399,9 +399,10 @@ fun bootstrapRunLinker(command: LinuxCommand): int {
 
 /** The Windows executable of a freestanding program (the x86_64-windows-freestanding target): the program's object linked by lld-link with
  *  the PE entry point the target names, against an import library for each DLL listed in runtime/windows/imports (written
- *  here, beside the output, from the names in the list: src/coff_import.ab), /brepro so that the same inputs give the same bytes. */
+ *  here, beside the output, from the names in the list: src/coff_import.ab), /brepro so that the same inputs give the same bytes.
+ *  With `library` it links a DLL that exports the functions `exports` and has no entry point: a library's runtime starts at the first call. */
 fun bootstrapLinkWindowsExecutable(target: BootstrapTargetDescriptor, objectPath: string, publishPath: string, compiler: bool = false,
-    outputPath: string = "", linkErrors: string = ""): int {
+    outputPath: string = "", linkErrors: string = "", library: bool = false, exports: array<string> = []): int {
     val architecture = bootstrapTripleArchitecture(target.llvmTriple)
     val lists: array<string> = []
     for (entry in Path(bootstrapRuntimeRoot()).child("windows").child("imports").entries()) {
@@ -420,8 +421,15 @@ fun bootstrapLinkWindowsExecutable(target: BootstrapTargetDescriptor, objectPath
     Path(work).createDirectories()
     val link = linuxCommand("lld-link")
     link.argument("/nologo")
-    link.argument("/subsystem:console")
-    link.argument("/entry:${target.entrySymbol}")
+    if (library) {
+        link.argument("/dll")
+        link.argument("/noentry")
+        link.argument("/noimplib")
+        for (symbol in exports) link.argument("/export:$symbol")
+    } else {
+        link.argument("/subsystem:console")
+        link.argument("/entry:${target.entrySymbol}")
+    }
     link.argument("/nodefaultlib")
     link.argument("/machine:${if (architecture == "aarch64") "arm64" else "x64"}")
     link.argument("/brepro")
@@ -430,7 +438,7 @@ fun bootstrapLinkWindowsExecutable(target: BootstrapTargetDescriptor, objectPath
     link.argument("/threads:1")
     // A hosted program's main thread and its threads get the 8 MiB the Linux ones have (the runtime's deep recursions); a program that
     // links LLVM (`compiler`: ablac.exe) the 128 MiB its Linux launcher gives it (bootstrapEnsureCompilerStack reads it back).
-    if (target.hosted) link.argument(if (compiler) "/stack:134217728" else "/stack:8388608")
+    if (target.hosted && !library) link.argument(if (compiler) "/stack:134217728" else "/stack:8388608")
     // A freestanding image carries no base relocations (it holds no absolute addresses), so it is linked fixed: no DYNAMIC_BASE and no
     // HIGH_ENTROPY_VA flag without a .reloc to back them, RELOCS_STRIPPED set, loaded at its preferred base. (An image flagged
     // DYNAMIC_BASE with no relocation table is atypical, and a suspect for the first windows-run job.) The hosted target, whose data holds
@@ -8016,6 +8024,12 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         status = bootstrapLinkWindowsExecutable(target, objectPath, publishPath)
         if (status != 0) failureKind = "reported"
     }
+    val windowsLibrary = target.linkerFlavor == "lld-link" && target.hosted && artifact == "shared-library"
+    if (status == 0 && windowsLibrary) {
+        status = bootstrapLinkWindowsExecutable(target, objectPath, publishPath,
+            library = true, exports = bootstrapNativeAbiExportSymbols(abiManifest))
+        if (status != 0) failureKind = "reported"
+    }
     if (status == 0 && !rawTarget && artifact == "static-library") {
         val archive = bootstrapOwnOrPathToolCommand("llvm-ar")
         archive.argument("rcs")
@@ -8024,7 +8038,7 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
         if (appleStatic) archive.argument(hostPath)
         status = bootstrapRunTool(archive)
     }
-    if (status == 0 && target.hosted && artifact == "shared-library") {
+    if (status == 0 && target.hosted && artifact == "shared-library" && !windowsLibrary) {
         // An x86-64 Linux library carries its own memory and jump routines and makes its system calls itself (#806). It
         // names a library only for a symbol it leaves undefined: the loader (ld-linux) for __tls_get_addr, which a
         // dlmopen namespace needs named too, libc or libpthread for a C function or a thread it uses (as needed).
