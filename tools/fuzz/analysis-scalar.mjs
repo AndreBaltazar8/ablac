@@ -18,6 +18,10 @@
 // before it) and written to <work>/failure-<seed>/ (the texts, and the first differing path).
 //
 //   node tools/fuzz/analysis-scalar.mjs COMPILER --seeds A-B [--edits N] [--work DIR]
+//   node tools/fuzz/analysis-scalar.mjs COMPILER --seeds A-B --interrupts
+//     the replaying service's analyses are also stopped midway (interruptAnalysis), and what it answers afterwards must still equal
+//     the other's. On even seeds it stops by itself, at a later place each time (ABLA_ANALYSIS_STOP_STEP); on odd ones another
+//     edit arrives while an analyze runs: a decoy, the analyze and the real edit are sent without waiting for an answer.
 //   node tools/fuzz/analysis-scalar.mjs COMPILER --control    the replaying service is told to differ from its cold analysis
 //     (ABLA_ANALYSIS_CHECK=2, the service's own self-test) on one seed: the run must report it; then, for each later slice, three
 //     edits of its function must agree without the plant with at least one rechecked alone, and be reported with it
@@ -38,8 +42,10 @@ let seeds = [1, 1];
 let edits = 12;
 let work = path.resolve('build/fuzz-analysis-scalar');
 let control = false;
+let interrupts = false;
 for (let i = 1; i < argv.length; i += 2) {
     if (argv[i] === '--control') { control = true; seeds = [1, 1]; edits = 4; i -= 1; continue; }
+    if (argv[i] === '--interrupts') { interrupts = true; i -= 1; continue; }
     if (argv[i] === '--seeds') seeds = argv[i + 1].split('-').map(Number);
     else if (argv[i] === '--edits') edits = Number(argv[i + 1]);
     else if (argv[i] === '--work') work = path.resolve(argv[i + 1]);
@@ -67,7 +73,7 @@ const chance = (p) => random() < p;
 
 // ---- the service
 class Session {
-    constructor(project, env, log) { this.id = 0; this.project = project; this.env = env; this.log = path.join(project, log); }
+    constructor(project, env, log, stops = false) { this.stops = stops; this.id = 0; this.project = project; this.env = env; this.log = path.join(project, log); }
     async start() {
         const stderr = fs.openSync(this.log, 'w');
         this.process = spawn(compiler, ['analyze', '--stdio'], { stdio: ['pipe', 'pipe', stderr], env: this.env });
@@ -75,15 +81,32 @@ class Session {
         this.exit = new Promise((resolve) => this.process.on('close', resolve));
         this.lines = readline.createInterface({ input: this.process.stdout })[Symbol.asyncIterator]();
         await this.rpc('initialize', { workspaceRoots: [this.project], clientName: 'fuzz-analysis-scalar', clientVersion: '1',
-            analysisMode: 'graph-v2', unusedImports: true });
+            analysisMode: 'graph-v2', unusedImports: true, ...(this.stops ? { interruptAnalysis: true } : {}) });
         return this;
     }
-    async rpc(method, params) {
+    /** One analyze's answer. A stopped one is asked again, as a client does; the service must get through in the end. */
+    async analyze(params) {
+        for (let tries = 0; tries < 4; tries++) {
+            const answer = await this.rpc('analyze', params);
+            if (!this.stops || answer.error?.code !== 'stale_revision') return answer;
+            counts.stopped += 1;
+        }
+        throw new Error('analyze: stopped four times with no edit in between');
+    }
+    send(method, params) {
         this.id += 1;
         this.process.stdin.write(JSON.stringify({ schema: 1, id: this.id, method, params }) + '\n');
+    }
+    async rpc(method, params) {
+        this.send(method, params);
+        return await this.answer(method);
+    }
+    async answer(method) {
         const next = await this.lines.next();
         if (next.done) throw new Error(`${method}: the service ended: ${fs.readFileSync(this.log, 'utf8').slice(-2000)}`);
-        return JSON.parse(next.value);
+        // One service is asked more often than the other: the numbers are no part of an answer.
+        const { id, ...answer } = JSON.parse(next.value);
+        return answer;
     }
     async close() {
         try { await this.rpc('shutdown', {}); } catch { /* reported by the caller */ }
@@ -309,22 +332,30 @@ function firstDifference(a, b, where = '') {
     return `${where}: differs`;
 }
 
-const counts = { scalar: 0, interface: 0, inert: 0, analyses: 0 };
+const counts = { scalar: 0, interface: 0, inert: 0, analyses: 0, stopped: 0 };
 // By step family (SLICES, 'loop' for a loop body elsewhere, 'scalar'): edits, and edits the replay rechecked as one scalar body.
 const families = {};
 // The families the last sequence rechecked, whether tallied or not (the controls read it).
 let lastRechecked = {};
 
 /** Runs one sequence of (file, text) edits through both services; the first difference found, or null. */
-async function runSequence(project, steps, tally, plant = control) {
+async function runSequence(project, steps, tally, plant = control, seed = 0) {
     const trace = { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1' };
     delete trace.ABLA_ANALYSIS_INCREMENTAL_TYPING;
     delete trace.ABLA_ANALYSIS_CHECK;
-    const replay = await new Session(project, { ...trace, ABLA_ANALYSIS_INCREMENTAL_TYPING: '2', ABLA_ANALYSIS_CHECK: plant ? '2' : '1' }, 'replay.stderr').start();
+    const replay = await new Session(project, { ...trace, ABLA_ANALYSIS_INCREMENTAL_TYPING: '2', ABLA_ANALYSIS_CHECK: plant ? '2' : '1',
+        ...(interrupts && seed % 2 === 0 ? { ABLA_ANALYSIS_STOP_STEP: String(1 + (seed / 2) % 4) } : {}) }, 'replay.stderr', interrupts).start();
     const full = await new Session(project, { ...trace, ABLA_ANALYSIS_INCREMENTAL_TYPING: '0', ABLA_ANALYSIS_CHECK: '0' }, 'full.stderr').start();
     const sessions = [replay, full];
     const versions = new Map();
-    let revision;
+    // Each service's own: an interrupted one has looked at the project another number of times, and its revisions count that. The
+    // comparison leaves them out then.
+    let revisions;
+    const comparable = (answer) => {
+        if (!interrupts || !answer.result) return answer;
+        const { revision, since, ...result } = answer.result;
+        return { ...answer, result };
+    };
     let problem = null;
     let seen = 0;
     let rechecks = 0;
@@ -333,6 +364,27 @@ async function runSequence(project, steps, tally, plant = control) {
         for (let at = 0; at <= steps.length && problem === null; at++) {
             if (at > 0) {
                 const { file, text } = steps[at - 1];
+                if (interrupts && seed % 2 === 1 && versions.has(file)) {
+                    // The decoy is another step's text of the same file, so the stopped analysis has types of its own to leave behind.
+                    const others = steps.filter((step) => step.file === file && step.text !== text);
+                    const version = versions.get(file) + 1;
+                    versions.set(file, version);
+                    const decoy = { uri: uri(file), version, text: others.length > 0 ? others[at % others.length].text : text + '\n// decoy\n' };
+                    const changed = { uri: uri(file), version: version + 1, text: text + '\n' };
+                    versions.set(file, version + 1);
+                    replay.send('document/change', decoy);
+                    replay.send('analyze', {});
+                    // Anywhere from before the analysis starts to after its end.
+                    await new Promise((resolve) => setTimeout(resolve, [0, 2, 5, 10, 20, 40][at % 6]));
+                    replay.send('document/change', changed);
+                    const answers = [await replay.answer('document/change'), await replay.answer('analyze'), await replay.answer('document/change')];
+                    if (answers[1].error?.code === 'stale_revision') counts.stopped += 1;
+                    else if ('error' in answers[1]) problem = `step ${at}: the decoy's analyze: ${JSON.stringify(answers[1].error)}`;
+                    for (const answer of [answers[0], answers[2], await full.rpc('document/change', decoy), await full.rpc('document/change', changed)]) {
+                        if ('error' in answer) problem = `step ${at}: ${JSON.stringify(answer.error)}`;
+                    }
+                    if (problem) break;
+                }
                 const version = (versions.get(file) ?? 0) + 1;
                 versions.set(file, version);
                 for (const s of sessions) {
@@ -341,7 +393,7 @@ async function runSequence(project, steps, tally, plant = control) {
                 }
                 if (problem) break;
             }
-            const [actual, expected] = await Promise.all(sessions.map((s) => s.rpc('analyze', {})));
+            const [actual, expected] = await Promise.all(sessions.map((s) => s.analyze({})));
             counts.analyses += tally ? 1 : 0;
             // the replay's trace line for this step (written while it answered `analyze`)
             const now = (replay.stderr().match(/rechecked one scalar body/g) ?? []).length;
@@ -355,24 +407,24 @@ async function runSequence(project, steps, tally, plant = control) {
                 }
             }
             rechecks = now;
-            const difference = firstDifference(actual, expected);
+            const difference = firstDifference(comparable(actual), comparable(expected));
             if (difference) { problem = `step ${at}: analyze ${difference}`; break; }
-            if (revision !== undefined) {
-                const [delta, ref] = await Promise.all(sessions.map((s) => s.rpc('analyze', { since: revision })));
-                const d = firstDifference(delta, ref);
+            if (revisions !== undefined) {
+                const [delta, ref] = await Promise.all(sessions.map((s, which) => s.analyze({ since: revisions[which] })));
+                const d = firstDifference(comparable(delta), comparable(ref));
                 if (d) { problem = `step ${at}: since ${d}`; break; }
             }
-            revision = actual.result?.revision;
+            revisions = [actual.result?.revision, expected.result?.revision];
             // queries at each name of the edited text (or of dep.ab at the start)
             const file = at > 0 ? steps[at - 1].file : path.join(project, 'dep.ab');
             const text = at > 0 ? steps[at - 1].text : fs.readFileSync(file, 'utf8');
             const names = [...text.matchAll(/[A-Za-z_][A-Za-z_0-9]*/g)].filter((m) => !/^(fun|val|var|if|else|return|int|i32|string|bool|true|false|import|class|for|in|until|while|do|break|continue)$/.test(m[0]));
             const chosen = names.length <= 6 ? names : Array.from({ length: 6 }, () => pick(names));
             for (const name of chosen) {
-                const editor = { uri: uri(file), offset: bytes(text.slice(0, name.index)), revision };
+                const editor = { uri: uri(file), offset: bytes(text.slice(0, name.index)) };
                 for (const method of ['query/definition', 'query/hover', 'query/references']) {
-                    const [found, ref] = await Promise.all(sessions.map((s) => s.rpc(method, editor)));
-                    const d = firstDifference(found, ref);
+                    const [found, ref] = await Promise.all(sessions.map((s, which) => s.rpc(method, { ...editor, revision: revisions[which] })));
+                    const d = firstDifference(comparable(found), comparable(ref));
                     if (d) { problem = `step ${at}: ${method} at ${name[0]}@${editor.offset}: ${d}`; break; }
                 }
                 if (problem) break;
@@ -503,7 +555,7 @@ for (let seed = seeds[0]; seed <= seeds[1]; seed++) {
     const project = path.join(work, `seed${seed}`);
     writeProject(project, initialFunctions());
     const steps = makeSteps(project, edits);
-    const problem = await runSequence(project, steps, true);
+    const problem = await runSequence(project, steps, true, control, seed);
     if (problem === null) { console.log(`seed ${seed}: ${steps.length} edits agree`); continue; }
     failed += 1;
     // the failing step, then the shortest sequence that still differs
@@ -512,7 +564,7 @@ for (let seed = seeds[0]; seed <= seeds[1]; seed++) {
     for (const candidate of [kept.slice(-1), kept.slice(-2)]) {
         if (candidate.length === 0 || candidate.length >= kept.length) continue;
         writeProject(project, initialFunctions());
-        if (await runSequence(project, candidate, false) !== null) { kept = candidate; break; }
+        if (await runSequence(project, candidate, false, control, seed) !== null) { kept = candidate; break; }
     }
     const out = path.join(work, `failure-${seed}`);
     fs.rmSync(out, { recursive: true, force: true });
@@ -523,7 +575,8 @@ for (let seed = seeds[0]; seed <= seeds[1]; seed++) {
     console.log(`seed ${seed}: DIFFERS ${problem.slice(0, 400)}`);
     console.log(`  kept ${kept.length} of ${steps.length} edits in ${out}`);
 }
-console.log(`analysis-scalar: ${counts.analyses} analyses; replay rechecked ${counts.scalar} scalar bodies, ${counts.interface} interfaces with dependents, ${counts.inert} type-inert edits; ${failed} seeds differ`);
+console.log(`analysis-scalar: ${counts.analyses} analyses; replay rechecked ${counts.scalar} scalar bodies, ${counts.interface} interfaces with dependents, ${counts.inert} type-inert edits;${interrupts ? ` ${counts.stopped} stopped;` : ''} ${failed} seeds differ`);
+if (interrupts && counts.stopped === 0) { console.error('analysis-scalar: no analysis was stopped (the run reached nothing)'); process.exit(1); }
 console.log(`analysis-scalar: rechecked alone, by family: ${Object.entries(families).map(([name, n]) => `${name} ${n.rechecked}/${n.edits}`).join(', ')}`);
 if (control) {
     if (failed === 0) { console.error('analysis-scalar: control: a planted difference was not reported'); process.exit(1); }

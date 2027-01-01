@@ -1,0 +1,198 @@
+// long_text_check (#648): the text, map and sorting paths that choose by size (abla/text, abla/map, abla/array/sort), each against a slow
+// reference in the generated program. Strings around 8, 128, 1024 and 4096 bytes are split on one byte (dense, sparse, dense only after
+// the first KiB) or several, joined again and padded with one byte or a code point; a map loses entries, its keys, values and entries
+// are read, and it changes after that; lists around 1, 4 and 8 elements are mapped, sliced and sorted, with null among them.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+val FUZZ_TEXT_SIZES: array<int> = [0, 1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1023, 1024, 1025, 1031, 4095, 4096, 4097, 4103]
+
+fun FuzzGen.longTextSplit(index: int, var lines: array<string>, step: int): void {
+    val size = this.r.pickInt(FUZZ_TEXT_SIZES)
+    val separator = this.r.pick([",", ",", "\\n", "a", "\\u{0}", "\\u{7f}", ", ", ",,", "é", "ab"])
+    // A separator about every `every` bytes, none before byte `from`.
+    val every = this.r.pickInt([1, 2, 3, 9, 15, 16, 17, 40, 300])
+    val from = this.r.pickInt([0, 0, 0, 500, 1016, 1024])
+    val filler = this.r.pick(["x", "x", "é", "日", "\\u{1}", "-", "b"])
+    lines.append("    val t$step = ltMake$index($size, \"$separator\", $every, $from, \"$filler\")")
+    lines.append("    bad = bad + ltSplit$index(\"split $step\", t$step, \"$separator\")")
+    return
+}
+
+fun FuzzGen.longTextPad(index: int, var lines: array<string>, step: int): void {
+    val size = this.r.pickInt([0, 1, 8, 63, 64, 65, 128, 1025])
+    val length = size + this.r.pickInt([-3, -1, 0, 1, 2, 3, 4, 7, 8, 9, 64, 1000])
+    val pad = this.r.pick([" ", "0", "é", "日", "ab", "x日", "", "\\u{0}"])
+    lines.append("    bad = bad + ltPad$index(\"pad $step\", ltMake$index($size, \",\", 5, 0, \"x\"), $length, \"$pad\")")
+    return
+}
+
+fun FuzzGen.longTextMap(index: int, var lines: array<string>, step: int): void {
+    val textKeys = this.r.chance(0.5)
+    val value = this.r.pick(["int", "int?", "bool", "string", "string?", "LtItem$index", "LtItem$index?", "f64"])
+    val made = if (value == "int" || value == "int?") "i * 3" else if (value == "bool") "i % 3 == 0" else if (value.startsWith("string")) "\"v\$i\""
+        else if (value == "f64") "0.5" else "LtItem$index(i)"
+    val item = if (value.endsWith("?")) "if (i % ${this.r.range(2, 4)} == ${this.r.range(0, 1)}) null else $made" else made
+    val shown = when (value) {
+        "int" -> "\"\$v\""
+        "int?" -> "\"\${v ?? -1}\""
+        "bool" -> "\"\$v\""
+        "string" -> "v"
+        "string?" -> "v ?? \"-\""
+        "f64" -> "if (v == 0.5) \"h\" else \"?\""
+        "LtItem$index" -> "\"\${v.n}\""
+        else -> "\"\${v?.n ?? -1}\""
+    }
+    val name = "ltMap${index}_$step"
+    val key = if (textKeys) "string" else "int"
+    val made2 = if (textKeys) "\"k\$i\"" else "i * 7"
+    val count = this.r.pickInt([0, 1, 2, 4, 5, 8, 9, 17, 40])
+    // Gone: one of every `gone` keys, and the first `head`.
+    val gone = this.r.pickInt([1, 2, 3, 100])
+    val head = this.r.pickInt([0, 0, 1, 3])
+    lines.insertDeclaration(
+        "fun ${name}V(v: $value): string = $shown\n" +
+        "fun ${name}M(i: int): $value = $item\n" +
+        "fun $name(): string {\n" +
+        "    val m: Map<$key, $value> = Map()\n" +
+        "    for (i in 0 until $count) m.set($made2, ${name}M(i))\n" +
+        "    for (i in 0 until $count) if (i < $head || i % $gone == ${gone - 1}) m.remove($made2)\n" +
+        "    val keys = m.keys()\n" +
+        "    val values = m.values()\n" +
+        "    val entries = m.entries()\n" +
+        "    val none = ${name}M(1)\n" +
+        "    for (i in 0 until $count) m.set($made2, ${name}M(i + 1))\n" +
+        "    m.clear()\n" +
+        "    values.append(none)\n" +
+        "    var at = 0\n" +
+        "    for (i in 0 until $count) {\n" +
+        "        if (i < $head || i % $gone == ${gone - 1}) continue\n" +
+        "        val want = ${name}V(${name}M(i))\n" +
+        "        if (at >= keys.size || keys[at] != $made2) return \"; map $step key \$i\"\n" +
+        "        if (${name}V(values[at]) != want) return \"; map $step value \$i\"\n" +
+        "        if (entries[at].key != $made2 || ${name}V(entries[at].value) != want) return \"; map $step entry \$i\"\n" +
+        "        at = at + 1\n" +
+        "    }\n" +
+        "    if (keys.size != at || values.size != at + 1 || entries.size != at || m.size != 0) return \"; map $step sizes \${keys.size} \${values.size} \${entries.size} \$at\"\n" +
+        "    if (${name}V(values[at]) != ${name}V(${name}M(1))) return \"; map $step last\"\n" +
+        "    \"\"\n" +
+        "}")
+    lines.append("    bad = bad + $name()")
+    return
+}
+
+/** Puts a declaration before the check's own function, which is the last one begun. */
+fun array<string>.insertDeclaration(text: string): void {
+    var at = this.size - 1
+    while (!this[at].startsWith("fun c")) at = at - 1
+    this.append("")
+    var index = this.size - 1
+    while (index > at) {
+        this[index] = this[index - 1]
+        index = index - 1
+    }
+    this[at] = text
+    return
+}
+
+fun FuzzGen.longTextSort(index: int, var lines: array<string>, step: int): void {
+    val size = this.r.pickInt([0, 1, 2, 4, 5, 7, 8, 9, 10, 33])
+    val seed = this.r.range(1, 1000)
+    val spread = this.r.pickInt([2, 5, 1000])
+    lines.append("    bad = bad + ltSort$index(\"sort $step\", $size, $seed, $spread)")
+    return
+}
+
+fun FuzzGen.longTextCheck(index: int): FuzzCheck {
+    val x = index
+    val lines: array<string> = [
+        "class LtItem$x(val n: int)",
+        "fun ltMake$x(size: int, separator: string, every: int, from: int, filler: string): string {",
+        "    val b = byteBuffer()",
+        "    var next = from",
+        "    while (b.size() < size) {",
+        "        if (b.size() >= next) { b.appendText(separator); next = b.size() + every - 1 } else b.appendText(filler)",
+        "    }",
+        "    b.toText()",
+        "}",
+        // Byte by byte, each piece compared in place.
+        "fun ltSplit$x(step: string, s: string, separator: string): string {",
+        "    val pieces = s.split(separator)",
+        "    var begin = 0",
+        "    var at = 0",
+        "    var count = 0",
+        "    while (at <= s.size) {",
+        "        var here = at + separator.size <= s.size",
+        "        for (j in 0 until separator.size) if (here && s[at + j] != separator[j]) here = false",
+        "        if (here || at == s.size) {",
+        "            if (count >= pieces.size) return \"; \$step few \$count\"",
+        "            val piece = pieces[count]",
+        "            if (piece.size != at - begin) return \"; \$step size \$count\"",
+        "            for (j in 0 until piece.size) if (piece[j] != s[begin + j]) return \"; \$step byte \$count\"",
+        "            count = count + 1",
+        "            at = if (here) at + separator.size else at + 1",
+        "            begin = at",
+        "            if (!here) break",
+        "        } else at = at + 1",
+        "    }",
+        "    if (pieces.size != count) return \"; \$step many \$count \${pieces.size}\"",
+        "    if (pieces.join(separator) != s) return \"; \$step join\"",
+        "    val wide = pieces.join(\"<>\")",
+        "    if (wide.size != s.size + (count - 1) * (2 - separator.size) || wide.split(\"<>\").size != count) return \"; \$step wide\"",
+        "    val exact = s.splitExact(separator, count)",
+        "    if (exact == null || exact.join(separator) != s || s.splitExact(separator, count + 1) != null) return \"; \$step exact\"",
+        "    \"\"",
+        "}",
+        "fun ltPad$x(step: string, s: string, length: int, pad: string): string {",
+        "    var fill = \"\"",
+        "    var at = 0",
+        "    while (pad.size > 0) {",
+        "        val lead = pad[at]",
+        "        val unit = if (lead < 128) 1 else if (lead < 224) 2 else 3",
+        "        if (s.size + fill.size + unit > length) break",
+        "        fill = fill + pad.slice(at, at + unit)",
+        "        at = (at + unit) % pad.size",
+        "    }",
+        "    if (s.padStart(length, pad) != fill + s) return \"; \$step start\"",
+        "    if (s.padEnd(length, pad) != s + fill) return \"; \$step end\"",
+        "    \"\"",
+        "}",
+        // Sorts are stable, and null and objects go through mapped and slice.
+        "fun ltSort$x(step: string, size: int, seed: int, spread: int): string {",
+        "    val items: array<LtItem$x> = []",
+        "    var state = seed",
+        "    for (i in 0 until size) { state = (state * 1103515245 + 12345) % 2147483648; items.append(LtItem$x((state / 65536) % spread * 1000 + i)) }",
+        "    val byKey = items.sortedByKey { item -> item.n / 1000 }",
+        "    val byText = items.sortedByKey { item -> \"\${item.n / 1000 + 1000}\" }",
+        "    val byLess = items.sortedBy { a, b -> a.n / 1000 < b.n / 1000 }",
+        "    if (byKey.size != size || byText.size != size || byLess.size != size) return \"; \$step sizes\"",
+        "    for (i in 0 until size) {",
+        "        if (byText[i].n != byKey[i].n || byLess[i].n != byKey[i].n) return \"; \$step differ \$i\"",
+        "        if (i > 0 && byKey[i - 1].n >= byKey[i].n) return \"; \$step order \$i\"",
+        "    }",
+        "    val holes = items.mapped { item -> if (item.n % 3 == 0) null else item.n }",
+        "    for (begin in 0 until size + 1) {",
+        "        val part = holes.slice(begin, size)",
+        "        if (part.size != size - begin) return \"; \$step slice \$begin\"",
+        "        for (i in 0 until part.size) {",
+        "            val n = items[begin + i].n",
+        "            if ((part[i] ?? -1) != (if (n % 3 == 0) -1 else n)) return \"; \$step hole \$begin \$i\"",
+        "        }",
+        "    }",
+        "    \"\"",
+        "}",
+        "fun c$x(): string {",
+        "    var bad = \"\""]
+    for (step in 0 until this.r.range(6, 14)) {
+        val kind = this.r.below(5)
+        if (kind < 2) this.longTextSplit(index, lines, step)
+        else if (kind == 2) this.longTextPad(index, lines, step)
+        else if (kind == 3) this.longTextMap(index, lines, step)
+        else this.longTextSort(index, lines, step)
+    }
+    lines.append("    val actual = \"\${bad.size}\"\n    if (actual != \"0\") return \"FUZZ_ORACLE_FAILURE:\" + bad")
+    lines.append("    \"ok\"")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}

@@ -1,0 +1,676 @@
+// object_array_check and row_array_check (#648): how an array stores elements that are references. An array of instances holds
+// 8-byte addresses until a null, or in an array<any> a value of another kind, turns it into boxed values; the library's copies,
+// sorts, removals, map snapshots and reservations each pick or keep a kind, and every collector reads it. A check has three arrays
+// of one element type, reached by name, through an array of the three, through lambdas that captured them and through generic code,
+// and applies random operations; some also run in a region, in a Map's values, or in an array made by `#`. The generator
+// keeps the same arrays itself, identities included (an instance or row in two places changes in both), so after most operations
+// the program compares an array with what the generator holds and reports each step that differs.
+//   object_array_check  a class, an interface of two classes with different layouts, both also nullable, and any
+//   row_array_check     arrays of strings and of arrays (of int, string and nullable instances), also nullable
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+val FUZZ_STORE_OBJECTS: array<string> = ["A", "A?", "I", "I?", "any"]
+val FUZZ_STORE_ROWS: array<string> = ["str", "str?", "row", "row?", "strs", "objs", "objs?", "frow", "map", "map?", "deep", "deep?",
+    "any:row", "any:frow", "any:map", "any:deep"]
+
+// The operations. Elements that can change (a `var` field, a row) may not be copied from one place to another, only made, changed in
+// place and moved; array<any> has the built-in methods alone.
+val FUZZ_STORE_COPIES: array<string> = ["append", "append", "set", "set", "bulk", "bulk", "last", "take", "take", "cut", "reserve",
+    "copy", "copy", "filter", "mapped", "sorted", "key", "swap", "lambda", "lambda", "holder", "region", "region", "outgrow", "outgrow", "collect", "map", "map",
+    "insert", "literal", "rebuild", "move", "freeze"]
+val FUZZ_STORE_CHANGES: array<string> = ["append", "append", "set", "set", "bulk", "bulk", "last", "take", "take", "cut", "reserve",
+    "bump", "bump", "bump", "lambda", "lambda", "region", "outgrow", "collect", "map", "map", "literal", "rebuild", "move", "move", "freeze"]
+val FUZZ_STORE_ANY: array<string> = ["append", "append", "set", "set", "bulk", "bulk", "take", "take", "cut", "reserve", "lambda", "pool", "pool", "self",
+    "region", "region", "outgrow", "collect", "map", "literal", "move"]
+
+/** What an element refers to: an instance (kind A or B), a string, or a row whose cells are `row`. */
+class StoreCell(val kind: string, var n: int, val row: array<int>)
+
+/** The generator's arrays. An element is an index into `cells`, -1 for null, or for any -2 (7), -3 ("t") and -4 (true). */
+class StoreModel(
+    val shape: string,
+    val changes: bool,
+    val index: int,
+    val cells: array<StoreCell>,
+    val lists: array<array<int>>,
+    val pool: array<int>,
+    val lines: array<string>,
+    var step: int
+)
+
+/** Emitted as wd<index>: the empty string, a short one and one too long to be stored inline. */
+fun fuzzStoreWord(n: int): string =
+    if (n % 3 == 0) "w$n" else if (n % 3 == 1) "w$n-abcdefghijklmnopqrstuvwxyz" else ""
+
+fun fuzzStoreNullable(shape: string): bool = shape.endsWith("?") || shape.startsWith("any")
+
+fun StoreModel.isAny(): bool = this.shape.startsWith("any")
+
+fun StoreModel.base(): string = if (this.isAny()) "any" else if (this.shape.endsWith("?")) this.shape.slice(0, this.shape.size - 1) else this.shape
+
+/** The arrays or maps the elements are, or for `any:row` some of them: "" when they are none. */
+fun StoreModel.rowKind(): string {
+    val kind = if (this.shape.startsWith("any:")) this.shape.slice(4, this.shape.size) else this.base()
+    if (["row", "strs", "objs", "frow", "map", "deep"].contains(kind)) kind else ""
+}
+
+fun StoreModel.rowType(): string = when (this.rowKind()) {
+    "row" -> "array<int>"
+    "strs" -> "array<string>"
+    "frow" -> "array<f64>"
+    "map" -> "Map<int, int>"
+    "deep" -> "array<array<int>>"
+    else -> "array<OaA${this.index}?>"
+}
+
+/** One cell of a row: in the program, where `n` is an int expression, and as sh<index> prints it. */
+fun StoreModel.cellText(n: string): string = when (this.rowKind()) {
+    "strs" -> "wd${this.index}($n)"
+    "frow" -> "f64($n) + 0.5"
+    "deep" -> "[$n]"
+    "objs" -> "OaA${this.index}($n, \"r\")"
+    else -> n
+}
+
+fun StoreModel.cellShown(cell: int): string = when (this.rowKind()) {
+    "strs" -> fuzzStoreWord(cell)
+    "frow" -> "$cell.5"
+    "deep" -> "${cell}d"
+    "objs" -> if (cell < 0) "_" else "A$cell:r"
+    else -> "$cell"
+}
+
+/** The call that puts a cell after the `size` a row has. */
+fun StoreModel.cellAdded(size: int, text: string): string = if (this.rowKind() == "map") "set($size, $text)" else "append($text)"
+
+fun StoreModel.type(): string {
+    val base = this.base()
+    val name = if (base == "A") "OaA${this.index}" else if (base == "I") "OaI${this.index}" else if (base == "str") "string" else
+        if (base == "any") "any" else this.rowType()
+    if (this.shape.endsWith("?")) "$name?" else name
+}
+
+fun StoreModel.isRow(): bool = !this.isAny() && this.rowKind() != ""
+
+fun StoreModel.line(text: string): void {
+    this.lines.append("    $text")
+    return
+}
+
+/** What sh<index> prints for an element. */
+fun StoreModel.shown(element: int): string {
+    if (element == -1) return "_"
+    if (element == -2) return "i7"
+    if (element == -3) return "st"
+    if (element == -4) return "bt"
+    val kind = this.cells[element].kind
+    val n = this.cells[element].n
+    if (kind == "A") return "A$n:${fuzzStoreWord(n % 50)}"
+    if (kind == "B") return "B${fuzzStoreWord(n % 50)}:$n"
+    if (kind == "str") return fuzzStoreWord(n)
+    var text = "["
+    for (cell in this.cells[element].row) text = text + this.cellShown(cell) + ","
+    text + "]"
+}
+
+/** What dump<index> prints for an array: its size, the first and last elements and a hash of them all. */
+fun StoreModel.dumpOf(list: array<int>): string {
+    var hash = 7
+    var out = "${list.size}"
+    var at = 0
+    for (element in list) {
+        val text = this.shown(element)
+        if (at < 4 || at >= list.size - 2) out = out + " " + text
+        for (byte in text) hash = (hash * 31 + byte) % 1000003
+        hash = (hash * 31 + 9) % 1000003
+        at = at + 1
+    }
+    out + "#$hash"
+}
+
+/** The program's check that `expression`, an array, holds `list`. */
+fun StoreModel.expect(expression: string, list: array<int>): void {
+    this.line("bad = bad + chk${this.index}(\"step ${this.step}\", dump${this.index}($expression), \"${this.dumpOf(list)}\")")
+}
+
+/** The same for the model's own array `k`. */
+fun StoreModel.expectList(expression: string, k: int): void {
+    val list = fuzzStoreCopy(this.lists[k])
+    this.expect(expression, list)
+}
+
+/** A new instance, string or row: its element; `text` is the expression that makes it. */
+class StoreMade(val element: int, val text: string)
+
+fun FuzzGen.storeNew(var model: StoreModel): StoreMade {
+    val index = model.index
+    val n = this.r.range(0, 999)
+    val element = model.cells.size
+    val base = model.base()
+    if (base == "str") {
+        model.cells.append(StoreCell("str", n, []))
+        // A literal, or a string built while the program runs.
+        return StoreMade(element, if (this.r.chance(0.3)) "\"${fuzzStoreWord(n)}\"" else "wd$index($n)")
+    }
+    if (model.rowKind() != "") {
+        val row: array<int> = []
+        val count = this.r.pickInt([0, 1, 2, 3, 9])
+        for (i in 0 until count) row.append(if (base == "objs" && (n + i) % 3 == 1) -1 else n + i)
+        model.cells.append(StoreCell("row", 0, row))
+        val text = "mkRow$index($n, $count)"
+        if (base != "any") return StoreMade(element, text)
+        model.line("pl$index.append($text)")
+        model.pool.append(element)
+        return StoreMade(element, "pl$index[${model.pool.size - 1}]")
+    }
+    if (base == "I" && this.r.chance(0.5)) {
+        model.cells.append(StoreCell("B", n, []))
+        return StoreMade(element, "OaB$index(wd$index(${n % 50}), $n, 0.5)")
+    }
+    model.cells.append(StoreCell("A", n, []))
+    val text = "OaA$index($n, wd$index(${n % 50}))"
+    if (base == "any") {
+        // An `any` is shown by comparing it with the instances made so far.
+        model.line("pl$index.append($text)")
+        model.pool.append(element)
+        return StoreMade(element, "pl$index[${model.pool.size - 1}]")
+    }
+    StoreMade(element, text)
+}
+
+/** An element to store: new, null, one that an array already holds, or for any a scalar. */
+fun FuzzGen.storeValue(var model: StoreModel): StoreMade {
+    if (fuzzStoreNullable(model.shape) && this.r.chance(0.2)) return StoreMade(-1, "null")
+    if (model.isAny() && this.r.chance(0.2)) {
+        val which = this.r.range(0, 2)
+        return StoreMade(-2 - which, ["7", "\"t\"", "true"][which])
+    }
+    if (!model.changes && this.r.chance(0.3)) {
+        val from = this.r.range(0, 2)
+        if (model.lists[from].size > 0) {
+            val at = this.r.below(model.lists[from].size)
+            return StoreMade(model.lists[from][at], "a$from[$at]")
+        }
+    }
+    this.storeNew(model)
+}
+
+/** The same but never one an array holds: a call may not take an array and one of its elements. */
+fun FuzzGen.storeFresh(var model: StoreModel): StoreMade =
+    if (fuzzStoreNullable(model.shape) && this.r.chance(0.2)) StoreMade(-1, "null") else this.storeNew(model)
+
+/** What mk<index>(i) makes: the emitted function and this agree. */
+fun StoreModel.bulk(i: int): int {
+    val base = this.base()
+    if (this.isAny()) return if (i % 5 == 2) -2 else if (i % 7 == 3) -1 else this.pool[i % 2]
+    if (fuzzStoreNullable(this.shape) && i % 7 == 3) return -1
+    val element = this.cells.size
+    if (this.isRow()) {
+        val row: array<int> = []
+        for (j in 0 until i % 3) row.append(if (base == "objs" && (i + j) % 3 == 1) -1 else i + j)
+        this.cells.append(StoreCell("row", 0, row))
+    } else this.cells.append(StoreCell(if (base == "str") "str" else if (base == "I" && i % 2 == 1) "B" else "A", i, []))
+    element
+}
+
+/** The value of an index or map store. Those do not take a class where the elements are an interface, as `append` does: a typed local first. */
+fun StoreModel.widened(text: string): string {
+    if (this.base() != "I" || !text.startsWith("Oa")) return text
+    this.line("val u${this.lines.size}: ${this.type()} = $text")
+    "u${this.lines.size - 1}"
+}
+
+/** The classes and functions of one check. */
+fun StoreModel.declarations(): array<string> {
+    val x = this.index
+    val type = this.type()
+    val base = this.base()
+    val nullable = fuzzStoreNullable(this.shape)
+    val field = if (this.changes) "var" else "val"
+    val bumped = if (this.changes) "; fun bump(d: int): void" else ""
+    val bump = if (this.changes) "    fun bump(d: int): void { this.n = this.n + d; return }" else ""
+    val out: array<string> = [
+        "fun wd$x(n: int): string = if (n % 3 == 0) \"w\$n\" else if (n % 3 == 1) \"w\$n-abcdefghijklmnopqrstuvwxyz\" else \"\"",
+        "interface OaI$x { fun tag(): string$bumped }",
+        "class OaA$x(${field} n: int, val s: string): OaI$x {",
+        "    fun tag(): string = \"A\${this.n}:\${this.s}\"",
+        bump,
+        "}",
+        "class OaB$x(val s: string, ${field} n: int, val f: f64): OaI$x {",
+        "    fun tag(): string = \"B\${this.s}:\${this.n}\"",
+        bump,
+        "}",
+        "class OaH$x<T>(val items: array<T>) {",
+        "    fun put(item: T): void { items.append(item); return }",
+        if (this.changes) "" else "    fun swap(i: int, j: int): void { val kept = items[i]; items[i] = items[j]; items[j] = kept; return }",
+        "}",
+        "fun <T> put$x(var items: array<T>, own item: T): void { items.append(item); return }",
+        "fun <T> insert$x(var items: array<T>, index: int, item: T): void {",
+        "    items.append(item)",
+        "    var at = items.size - 1",
+        "    while (at > index) { items[at] = items[at - 1]; at -= 1 }",
+        "    items[index] = item",
+        "    return",
+        "}",
+        "fun chk$x(step: string, got: string, want: string): string = if (got == want) \"\" else \"; \$step \$got\"",
+        "fun churn$x(count: int): int {",
+        "    var kept = 0",
+        "    for (i in 0 until count) { val item = OaA$x(i, \"churn\$i\"); kept += item.s.size }",
+        "    kept",
+        "}"]
+    val kind = this.rowKind()
+    if (kind != "") {
+        val cell = (if (kind == "objs") "if ((n + i) % 3 == 1) null else " else "") + this.cellText("n + i")
+        val rowType = this.rowType()
+        out.append("fun mkRow$x(n: int, count: int): $rowType {")
+        out.append("    val row: $rowType = " + (if (kind == "map") "Map()" else "[]"))
+        out.append("    for (i in 0 until count) row." + (if (kind == "map") "set(i, $cell)" else "append($cell)"))
+        out.append("    row")
+        out.append("}")
+        out.append("fun shRow$x(x: $rowType): string {")
+        out.append("    var out = \"[\"")
+        out.append("    for (cell in x" + (if (kind == "map") ".values()" else "") + ") out += " + when (kind) {
+            "strs" -> "cell + \",\""
+            "deep" -> "\"\${cell[0]}d,\""
+            "objs" -> "(cell?.tag() ?? \"_\") + \",\""
+            else -> "\"\$cell,\""
+        })
+        out.append("    out + \"]\"")
+        out.append("}")
+    }
+    if (base == "any") out.append("val pl$x: array<" + (if (kind == "") "OaA$x" else this.rowType()) + "> = []")
+    out.append("fun sh$x(x: $type): string {")
+    if (nullable) out.append("    if (x == null) return \"_\"")
+    if (base == "any") {
+        out.append("    for (item in pl$x) if (x == item) return " + (if (kind == "") "item.tag()" else "shRow$x(item)"))
+        out.append("    if (x == 7) \"i7\" else if (x == \"t\") \"st\" else if (x == true) \"bt\" else \"?\"")
+    } else if (base == "str") out.append("    x")
+    else if (this.isRow()) out.append("    shRow$x(x)")
+    else out.append("    x.tag()")
+    out.append("}")
+    for (line in [
+        "fun dump$x(xs: array<$type>): string {",
+        "    var hash = 7",
+        "    var out = \"\${xs.size}\"",
+        "    var at = 0",
+        "    for (x in xs) {",
+        "        val text = sh$x(x)",
+        "        if (at < 4 || at >= xs.size - 2) out = out + \" \" + text",
+        "        for (byte in text) hash = (hash * 31 + byte) % 1000003",
+        "        hash = (hash * 31 + 9) % 1000003",
+        "        at = at + 1",
+        "    }",
+        "    out + \"#\$hash\"",
+        "}"]) out.append(line)
+    val made = if (this.isRow()) "mkRow$x(i, i % 3)" else if (base == "str") "wd$x(i)" else
+        if (base == "I") "if (i % 2 == 1) OaB$x(wd$x(i % 50), i, 0.5) else OaA$x(i, wd$x(i % 50))" else
+        if (base == "any") "if (i % 5 == 2) 7 else if (i % 7 == 3) null else pl$x[i % 2]" else "OaA$x(i, wd$x(i % 50))"
+    out.append("fun mk$x(i: int): $type {")
+    if (nullable && base != "any") out.append("    if (i % 7 == 3) return null")
+    if (base == "I") {
+        out.append("    if (i % 2 == 1) return OaB$x(wd$x(i % 50), i, 0.5)")
+        out.append("    OaA$x(i, wd$x(i % 50))")
+    } else if (base == "any") {
+        out.append("    if (i % 5 == 2) return 7")
+        out.append("    if (i % 7 == 3) return null")
+        out.append("    pl$x[i % 2]")
+    } else out.append("    $made")
+    out.append("}")
+    out
+}
+
+fun fuzzStoreCopy(list: array<int>): array<int> {
+    val copy: array<int> = []
+    for (element in list) copy.append(element)
+    copy
+}
+
+/** One random operation on the program's arrays and on the model's. */
+fun FuzzGen.storeStep(var model: StoreModel): void {
+    val x = model.index
+    val k = this.r.range(0, 2)
+    val size = model.lists[k].size
+    val name = if (this.r.chance(0.25)) "gg[$k]" else "a$k"
+    val v = "v${model.step}"
+    val op = this.r.pick(if (model.isAny()) FUZZ_STORE_ANY else if (model.changes) FUZZ_STORE_CHANGES else FUZZ_STORE_COPIES)
+    if (op == "append" || ((op == "set" || op == "last" || op == "take" || op == "swap") && size == 0)) {
+        val generic = !model.isAny() && this.r.chance(0.3)
+        val made = if (generic) this.storeFresh(model) else this.storeValue(model)
+        model.line(if (generic) "put$x<${model.type()}>($name, ${made.text})" else "$name.append(${made.text})")
+        model.lists[k].append(made.element)
+    } else if (op == "set") {
+        val at = this.r.below(size)
+        val made = this.storeValue(model)
+        val stored = model.widened(made.text)
+        model.line("$name[$at] = $stored")
+        model.lists[k][at] = made.element
+    } else if (op == "bulk") {
+        val from = this.r.range(0, 400)
+        val count = this.r.pickInt([3, 4, 5, 8, 9, 17, 40, 70])
+        model.line("for (i in $from until ${from + count}) $name.append(mk$x(i))")
+        for (i in from until from + count) model.lists[k].append(model.bulk(i))
+    } else if (op == "last") {
+        model.line("val $v = $name.removeLast()")
+        val gone = model.lists[k].removeLast()
+        model.line("churn$x(20)")
+        model.line("bad = bad + chk$x(\"step ${model.step}\", sh$x($v), \"${model.shown(gone)}\")")
+    } else if (op == "take") {
+        // The first and the last have ways of their own: half of the time one between them.
+        val at = if (size > 2 && this.r.chance(0.5)) this.r.range(1, size - 2) else this.r.below(size)
+        model.line("val $v = $name.${if (model.isAny()) "takeAt" else this.r.pick(["takeAt", "removeAt"])}($at)")
+        val gone = model.lists[k].takeAt(at)
+        model.line("bad = bad + chk$x(\"step ${model.step}\", sh$x($v), \"${model.shown(gone)}\")")
+    } else if (op == "cut") {
+        val to = if (this.r.chance(0.2)) 0 else this.r.range(0, size)
+        model.line(if (to == 0) "$name.clear()" else "$name.truncate($to)")
+        model.lists[k].truncate(to)
+    } else if (op == "reserve") {
+        model.line("$name.reserve(${this.r.pickInt([0, 1, size, size + 1, size + 40])})")
+    } else if (op == "copy") {
+        val from = (k + this.r.range(1, 2)) % 3
+        val begin = this.r.range(0, model.lists[from].size)
+        val end = this.r.range(begin, model.lists[from].size)
+        // A whole other array, or a part of one. Two names may mean one array only through gg, which k avoids.
+        val whole = this.r.chance(0.4)
+        model.line("$name.appendAll(" + (if (whole) "a$from" else "a$from.slice($begin, $end)") + ")")
+        val source = fuzzStoreCopy(model.lists[from])
+        var at = if (whole) 0 else begin
+        val stop = if (whole) source.size else end
+        while (at < stop) {
+            model.lists[k].append(source[at])
+            at = at + 1
+        }
+    } else if (op == "filter") {
+        val limit = this.r.pickInt([0, 1, 4, 6, 9])
+        model.line("val $v = $name.filter { x -> sh$x(x).size > $limit }")
+        val kept: array<int> = []
+        for (element in model.lists[k]) if (model.shown(element).size > limit) kept.append(element)
+        model.expect(v, kept)
+        // What the copy gets must not reach the original.
+        val made = this.storeValue(model)
+        model.line("$v.append(${made.text})")
+        kept.append(made.element)
+        model.expect(v, kept)
+    } else if (op == "mapped") {
+        model.line("val $v = $name.mapped { x -> x }")
+        model.expectList(v, k)
+        model.line("val t$v = $name.mapped { x -> sh$x(x) }")
+        var total = 0
+        for (element in model.lists[k]) total = (total * 7 + model.shown(element).size) % 10007
+        model.line("var s$v = 0")
+        model.line("for (text in t$v) s$v = (s$v * 7 + text.size) % 10007")
+        model.line("bad = bad + chk$x(\"step ${model.step}\", \"\${s$v}\", \"$total\")")
+    } else if (op == "sorted" || op == "key") {
+        // Stable, by size: equal ones must keep their order.
+        if (op == "sorted") model.line("val $v = $name.sortedBy { x, y -> sh$x(x).size < sh$x(y).size }")
+        else model.line("val $v = $name.sortedByKey { x -> sh$x(x).size }")
+        val order: array<int> = []
+        for (element in model.lists[k]) {
+            order.append(element)
+            var at = order.size - 1
+            while (at > 0 && model.shown(order[at - 1]).size > model.shown(element).size) {
+                order[at] = order[at - 1]
+                at = at - 1
+            }
+            order[at] = element
+        }
+        model.expect(v, order)
+        if (this.r.chance(0.5)) {
+            model.line("$name.clear()")
+            model.line("$name.appendAll($v)")
+            model.lists[k].clear()
+            for (element in order) model.lists[k].append(element)
+        }
+    } else if (op == "swap") {
+        val i = this.r.below(size)
+        val j = this.r.below(size)
+        model.line("OaH$x<${model.type()}>(a$k).swap($i, $j)")
+        val kept = model.lists[k][i]
+        model.lists[k][i] = model.lists[k][j]
+        model.lists[k][j] = kept
+    } else if (op == "bump") {
+        // Changes what an element refers to, wherever else it is held.
+        val at = if (size == 0) -1 else this.r.below(size)
+        val element = if (at < 0) -1 else model.lists[k][at]
+        val d = this.r.range(1, 9)
+        if (element >= 0 && model.base() != "str") {
+            if (model.isRow()) {
+                val n = this.r.range(0, 99)
+                val nullCell = model.base() == "objs" && this.r.chance(0.4)
+                val added = model.cellAdded(model.cells[element].row.size, if (nullCell) "null" else model.cellText("$n"))
+                if (fuzzStoreNullable(model.shape) && this.r.chance(0.5)) model.line("$name[$at]?.$added")
+                else if (fuzzStoreNullable(model.shape)) {
+                    // A nullable row can't be changed where it stands but through `?.`: out, changed, and in again at the end.
+                    model.line("val $v = $name.takeAt($at)")
+                    model.line("$v?.$added")
+                    model.line("$name.append(move($v))")
+                    val moved = model.lists[k].takeAt(at)
+                    model.lists[k].append(moved)
+                } else model.line("$name[$at].$added")
+                model.cells[element].row.append(if (nullCell) -1 else n)
+            } else {
+                if (fuzzStoreNullable(model.shape) && this.r.chance(0.5)) model.line("$name[$at]?.bump(${d * 50})")
+                else if (fuzzStoreNullable(model.shape)) {
+                    // As for a nullable row.
+                    model.line("val $v = $name.takeAt($at)")
+                    model.line("$v?.bump(${d * 50})")
+                    model.line("$name.append(move($v))")
+                    val moved = model.lists[k].takeAt(at)
+                    model.lists[k].append(moved)
+                } else model.line("$name[$at].bump(${d * 50})")
+                model.cells[element].n = model.cells[element].n + d * 50
+            }
+        }
+    } else if (op == "self") {
+        // An array that holds itself, twice, beside what another one holds.
+        val times = this.r.pickInt([1, 4, 9])
+        model.line("val $v: array<any> = [a0, a1]")
+        model.line("for (i in 0 until $times) { $v.append($v); $v.append(i) }")
+        model.line("memoryCollect()")
+        model.line("var n$v = 0")
+        model.line("for (item in $v) if (item == $v) n$v = n$v + 1 else if (item == a0) n$v = n$v + 100")
+        model.line("bad = bad + chk$x(\"step ${model.step}\", \"\${$v.size} \${n$v}\", \"${2 + 2 * times} ${100 + times}\")")
+    } else if (op == "pool") {
+        // A row that lists of any hold, changed under its own type.
+        if (model.rowKind() != "") {
+            val at = this.r.below(model.pool.size)
+            val element = model.pool[at]
+            val n = this.r.range(0, 99)
+            model.line("pl$x[$at].${model.cellAdded(model.cells[element].row.size, model.cellText("$n"))}")
+            model.cells[element].row.append(n)
+        }
+    } else if (op == "lambda") {
+        if (this.r.chance(0.5) || size == 0) {
+            val made = this.storeValue(model)
+            model.line("val $v = { item: ${model.type()} -> a$k.append(item) }")
+            model.line("$v(${made.text})")
+            model.lists[k].append(made.element)
+        } else {
+            val at = this.r.below(size)
+            val made = this.storeValue(model)
+            model.line("val $v = { at: int -> sh$x(a$k[at]) }")
+            val stored = model.widened(made.text)
+            model.line("a$k[$at] = $stored")
+            model.lists[k][at] = made.element
+            model.line("bad = bad + chk$x(\"step ${model.step}\", $v($at), \"${model.shown(made.element)}\")")
+        }
+    } else if (op == "holder") {
+        val made = this.storeValue(model)
+        val more = this.storeValue(model)
+        model.line("val $v = OaH$x<${model.type()}>([${made.text}])")
+        model.line("$v.put(${more.text})")
+        model.line("$v.items.appendAll(a$k)")
+        val held = [made.element, more.element]
+        for (element in model.lists[k]) held.append(element)
+        model.expect("$v.items", held)
+    } else if (op == "region") {
+        // Built, grown and boxed in the region; it may also hold what the outer arrays do. Only a number leaves.
+        val from = this.r.range(0, 90)
+        val count = this.r.pickInt([1, 4, 9, 33])
+        val held: array<int> = []
+        for (i in from until from + count) held.append(model.bulk(i))
+        val outer = size > 0 && this.r.chance(0.5)
+        val at = if (outer) this.r.below(size) else 0
+        if (outer) held.append(model.lists[k][at])
+        val cut = this.r.range(0, held.size)
+        var total = 0
+        for (position in 0 until cut) for (byte in model.shown(held[position])) total = (total * 31 + byte) % 1000003
+        model.line("val $v = region { val xs: array<${model.type()}> = []; for (i in $from until ${from + count}) xs.append(mk$x(i)); " +
+            (if (outer) "xs.append(a$k[$at]); " else "") + "xs.truncate($cut); var total = 0; " +
+            "for (item in xs) for (byte in sh$x(item)) total = (total * 31 + byte) % 1000003; total }")
+        model.line("bad = bad + chk$x(\"step ${model.step}\", \"\${$v}\", \"$total\")")
+    } else if (op == "outgrow") {
+        // An array from outside grows in the region: its new elements are ones it or another held, or it only makes room. A second region
+        // then uses the same memory again.
+        val times = this.r.pickInt([1, 5, 30])
+        val from = this.r.range(0, 2)
+        val source = fuzzStoreCopy(model.lists[from])
+        var body = "$name.reserve(${size + times})"
+        if (!model.changes && !model.isAny() && source.size > 0 && from != k) {
+            body = "for (i in 0 until $times) $name.append(a$from[i % ${source.size}])"
+            for (i in 0 until times) model.lists[k].append(source[i % source.size])
+        }
+        model.line("val $v = region { $body; $name.size }")
+        model.line("val w$v = region { val xs: array<${model.type()}> = []; for (i in 0 until ${size + times + 40}) xs.append(mk$x(i)); xs.size }")
+        model.line("bad = bad + chk$x(\"step ${model.step}\", \"\${$v} \${w$v}\", \"${model.lists[k].size} ${size + times + 40}\")")
+    } else if (op == "collect") {
+        model.line(this.r.pick(["memoryCollect()", "churn$x(400)"]))
+    } else if (op == "map") {
+        // A Map's values are an array too: set over, removed and compacted, then copied out in order.
+        val keys: array<int> = []
+        val held: array<int> = []
+        val from = this.r.range(0, 90)
+        val count = this.r.pickInt([2, 7, 20])
+        val every = this.r.pickInt([1, 2, 3])
+        model.line("val $v: Map<int, ${model.type()}> = Map()")
+        model.line("for (i in $from until ${from + count}) $v.set(i % 11, mk$x(i))")
+        for (i in from until from + count) {
+            val element = model.bulk(i)
+            var found = -1
+            for (at in 0 until keys.size) if (keys[at] == i % 11) found = at
+            if (found >= 0) held[found] = element else {
+                keys.append(i % 11)
+                held.append(element)
+            }
+        }
+        model.line("for (i in 0 until 11) if (i % 4 < $every) $v.remove(i)")
+        var at = 0
+        while (at < keys.size) {
+            if (keys[at] % 4 < every) {
+                keys.removeAt(at)
+                held.removeAt(at)
+            } else at = at + 1
+        }
+        val made = this.storeValue(model)
+        val stored = model.widened(made.text)
+        model.line("$v.set(77, $stored)")
+        held.append(made.element)
+        model.expect("$v.values()", held)
+    } else if (op == "move") {
+        // Taken out of one array and put into another, or back.
+        val from = this.r.range(0, 2)
+        if (model.lists[from].size > 0) {
+            val at = this.r.below(model.lists[from].size)
+            model.line("val $v = a$from.takeAt($at)")
+            model.line("a$k.append(${if (model.changes) "move($v)" else v})")
+            val moved = model.lists[from].takeAt(at)
+            model.lists[k].append(moved)
+        }
+    } else if (op == "freeze") {
+        // A read-only copy (native hosts; elsewhere the value itself), read again after other lists were made and dropped.
+        model.line("val $v = Frozen($name).get()")
+        model.expectList("$v", k)
+        model.line("for (i in 0 until ${this.r.pickInt([1, 40, 300])}) { val xs: array<${model.type()}> = []; for (j in 0 until 9) xs.append(mk$x(j)); if (xs.size != 9) bad = \"short\" }")
+        model.expectList("$v", k)
+    } else if (op == "insert") {
+        val at = this.r.range(0, size)
+        val made = this.storeFresh(model)
+        model.line("insert$x<${model.type()}>($name, $at, ${made.text})")
+        model.lists[k].append(made.element)
+        var i = model.lists[k].size - 1
+        while (i > at) {
+            model.lists[k][i] = model.lists[k][i - 1]
+            i = i - 1
+        }
+        model.lists[k][at] = made.element
+    } else if (op == "literal") {
+        val texts: array<string> = []
+        val held: array<int> = []
+        for (i in 0 until this.r.range(1, 5)) {
+            val made = this.storeValue(model)
+            texts.append(made.text)
+            held.append(made.element)
+        }
+        model.line("val $v: array<${model.type()}> = [${textJoin(texts, ", ")}]")
+        model.expect(v, held)
+        if (model.changes || model.isAny()) {
+            model.line("while ($v.size > 0) $name.append($v.takeAt(0))")
+        } else model.line("$name.appendAll($v)")
+        for (element in held) model.lists[k].append(element)
+    } else if (op == "rebuild") {
+        // Emptied by removals, its capacity and kind stay; then filled again.
+        model.line("while ($name.size > 0) $name.removeLast()")
+        model.lists[k].clear()
+        val made = this.storeValue(model)
+        model.line("$name.append(${made.text})")
+        model.lists[k].append(made.element)
+    }
+    if (this.r.chance(0.6)) model.expectList("a$k", k)
+}
+
+fun FuzzGen.storeCheck(shape: string, index: int): FuzzCheck {
+    val changes = !shape.startsWith("any") && shape != "str" && shape != "str?" && (!shape.startsWith("A") && !shape.startsWith("I") || this.r.chance(0.35))
+    val model = StoreModel(shape, changes, index, [], [[], [], []], [], [], 0)
+    val type = model.type()
+    // An array made by `#`: read back from the program's data, then copied or changed in place.
+    val lifted = !changes && !shape.startsWith("any") && this.r.chance(0.5)
+    val from = this.r.range(0, 90)
+    val count = this.r.pickInt([1, 4, 10])
+    val head = model.declarations()
+    if (lifted) {
+        head.append("fun made$index(): array<$type> { val xs: array<$type> = []; for (i in $from until ${from + count}) xs.append(mk$index(i)); xs }")
+        head.append("val lifted$index = #made$index()")
+    }
+    head.append("fun c$index(): string {")
+    model.line("var bad = \"\"")
+    if (shape.startsWith("any")) {
+        this.storeNew(model)
+        this.storeNew(model)
+    }
+    for (k in 0 until 3) {
+        val texts: array<string> = []
+        val wanted = this.r.pickInt([0, 0, 1, 3])
+        for (i in 0 until wanted) {
+            val made = if (fuzzStoreNullable(shape) && this.r.chance(0.3)) StoreMade(-1, "null") else this.storeNew(model)
+            texts.append(made.text)
+            model.lists[k].append(made.element)
+        }
+        model.line("val a$k: array<$type> = [${textJoin(texts, ", ")}]")
+    }
+    if (lifted) {
+        model.line("a2.appendAll(lifted$index)")
+        for (i in from until from + count) model.lists[2].append(model.bulk(i))
+        model.expectList("a2", 2)
+    }
+    model.line("val gg = [a0, a1, a2]")
+    for (step in 0 until this.r.range(5, 14)) {
+        model.step = step + 1
+        this.storeStep(model)
+    }
+    model.step = 99
+    model.line("memoryCollect()")
+    for (k in 0 until 3) model.expectList("gg[$k]", k)
+    model.line("if (bad != \"\") return \"FUZZ_ORACLE_FAILURE:\" + bad")
+    model.line("val actual = dump$index(a0)")
+    model.line("if (actual != \"${model.dumpOf(model.lists[0])}\") return \"FUZZ_ORACLE_FAILURE:\" + actual")
+    model.line("actual")
+    for (line in model.lines) head.append(line)
+    head.append("}")
+    FuzzCheck(head, "c$index()", "str", index)
+}
+
+fun FuzzGen.objectArrayCheck(index: int): FuzzCheck = this.storeCheck(this.r.pick(FUZZ_STORE_OBJECTS), index)
+
+fun FuzzGen.rowArrayCheck(index: int): FuzzCheck = this.storeCheck(this.r.pick(FUZZ_STORE_ROWS), index)

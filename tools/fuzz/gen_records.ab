@@ -1,0 +1,221 @@
+// record_json_check (#648): jsonDecodeAs and jsonEncodeAs (abla/json/records) over generic classes nested in each other, in arrays and behind
+// null. The generator draws a type of its check's classes, a value of it, and writes the value's JSON itself: the text the program reads
+// has the keys shuffled, unknown fields, spaces, and nullable or defaulted fields left out; the text expected back has every field in
+// declaration order. Then one place of the same value is damaged and the error's code and path are compared.
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+import "./oracle.ab"
+
+/** A type: `name` is int, string, bool, f64, array, nullable, or a class of the check (Leaf, One, Two, Wrap). */
+class RecordType(val name: string, val arguments: array<RecordType>)
+
+/** What the generator writes for one value: the text to read, the text expected back, and a damaged text with its error. */
+class RecordValue(val input: string, val output: string, val broken: string, val code: string, val path: string)
+
+fun RecordType.source(index: int): string {
+    if (this.name == "array") return "array<${this.arguments[0].source(index)}>"
+    if (this.name == "nullable") return "${this.arguments[0].source(index)}?"
+    if (this.name == "Leaf") return "RjLeaf$index"
+    if (this.arguments.size == 0) return this.name
+    val parts: array<string> = []
+    for (argument in this.arguments) parts.append(argument.source(index))
+    "Rj${this.name}$index<${textJoin(parts, ", ")}>"
+}
+
+fun fuzzRecordPlain(name: string): RecordType = RecordType(name, [])
+
+/** A copy, so a type can stand in two places. */
+fun RecordType.again(): RecordType {
+    val parts: array<RecordType> = []
+    for (argument in this.arguments) parts.append(argument.again())
+    RecordType(this.name, parts)
+}
+
+/** A `T?` where T may be null already is T. */
+fun fuzzRecordNullable(type: RecordType): RecordType =
+    if (type.name == "nullable") type.again() else RecordType("nullable", [type.again()])
+
+fun FuzzGen.recordType(depth: int): RecordType {
+    if (depth <= 0) return fuzzRecordPlain(this.r.pick(["int", "string", "bool", "f64", "Leaf"]))
+    val pick = this.r.range(0, 9)
+    if (pick < 2) return RecordType("array", [this.recordType(depth - 1)])
+    if (pick < 3) return fuzzRecordNullable(this.recordType(depth - 1))
+    if (pick < 5) return RecordType("One", [this.recordType(depth - 1)])
+    if (pick < 7) return RecordType("Two", [this.recordType(depth - 1), this.recordType(depth - 2)])
+    if (pick < 9) return RecordType("Wrap", [this.recordType(depth - 2)])
+    this.recordType(0)
+}
+
+/** A class's fields after its type arguments are put in place, as declared in recordJsonCheck. */
+fun RecordType.fieldNames(): array<string> {
+    if (this.name == "Leaf") return ["n", "s"]
+    if (this.name == "One") return ["a", "list", "z"]
+    if (this.name == "Two") return ["x", "y", "label"]
+    ["one", "two", "more"]
+}
+
+fun RecordType.fieldTypes(): array<RecordType> {
+    if (this.name == "Leaf") return [fuzzRecordPlain("int"), fuzzRecordPlain("string")]
+    val t = this.arguments[0]
+    if (this.name == "One") return [t.again(), RecordType("array", [t.again()]), fuzzRecordPlain("int")]
+    if (this.name == "Two") return [fuzzRecordNullable(t), this.arguments[1].again(), fuzzRecordNullable(fuzzRecordPlain("string"))]
+    [RecordType("One", [t.again()]), fuzzRecordNullable(RecordType("Two", [t.again(), RecordType("array", [t.again()])])),
+        RecordType("array", [RecordType("One", [fuzzRecordNullable(t)])])]
+}
+
+fun RecordType.isClass(): bool = this.name == "Leaf" || this.name == "One" || this.name == "Two" || this.name == "Wrap"
+
+/** A field's text when it is left out: its default, null, or "" when it may not be. */
+fun RecordType.absent(field: int): string {
+    if (this.name == "One" && field == 2) return "7"
+    if (this.name == "Two" && field == 2) return "\"none\""
+    if (this.fieldTypes()[field].name == "nullable") "null" else ""
+}
+
+fun fuzzRecordWrong(type: RecordType): RecordValue {
+    if (type.name == "int") return RecordValue("", "", "1.5", "json.type", "")
+    if (type.name == "string") return RecordValue("", "", "3", "json.type", "")
+    if (type.name == "bool") return RecordValue("", "", "\"true\"", "json.type", "")
+    if (type.name == "f64") return RecordValue("", "", "\"1\"", "json.type", "")
+    if (type.name == "array") return RecordValue("", "", "{}", "json.type", "")
+    RecordValue("", "", "[]", "json.type", "")
+}
+
+/** A value of `type`. `path` is where it stands, for the damaged text's error. */
+fun FuzzGen.recordValue(type: RecordType, path: string): RecordValue {
+    if (type.name == "nullable") {
+        if (this.r.chance(0.35)) return RecordValue("null", "null", "", "", "")
+        return this.recordValue(type.arguments[0], path)
+    }
+    if (!type.isClass() && type.name != "array") {
+        var text = ""
+        var output = ""
+        if (type.name == "int") text = this.r.pick(["0", "-1", "9223372036854775807", "-9223372036854775808", "42", "1000000"])
+        if (type.name == "bool") text = this.r.pick(["true", "false"])
+        if (type.name == "f64") text = this.r.pick(["0.5", "-2.25", "1.5", "1024.125"])
+        output = text
+        if (type.name == "string") {
+            val plain = this.r.pick(["", "a", "tea", "é", "日本語", "😀", "a\"b", "back\\slash", "line\nbreak", "0123456789abcdef0123456789é"])
+            output = fuzzJsonString(plain, false)
+            text = if (this.r.chance(0.4)) fuzzJsonString(plain, true) else output
+        }
+        if (this.r.chance(0.5)) return RecordValue(text, output, "", "", "")
+        if (this.r.chance(0.3)) return RecordValue(text, output, "null", "json.null", path)
+        val wrong = fuzzRecordWrong(type)
+        return RecordValue(text, output, wrong.broken, wrong.code, path)
+    }
+    val space = this.r.pick(["", "", " ", "\n  "])
+    if (type.name == "array") {
+        val inputs: array<string> = []
+        val outputs: array<string> = []
+        var broken = -1
+        var inner = RecordValue("", "", "", "", "")
+        for (i in 0 until this.r.pickInt([0, 1, 2, 3, 5])) {
+            val value = this.recordValue(type.arguments[0], "$path[$i]")
+            inputs.append(value.input)
+            outputs.append(value.output)
+            if (value.broken != "" && (broken < 0 || this.r.chance(0.5))) {
+                broken = i
+                inner = value
+            }
+        }
+        val input = "[" + textJoin(inputs, ",$space") + "]"
+        val output = "[" + textJoin(outputs, ",") + "]"
+        if (broken < 0) {
+            val wrong = fuzzRecordWrong(type)
+            return RecordValue(input, output, wrong.broken, wrong.code, path)
+        }
+        inputs[broken] = inner.broken
+        return RecordValue(input, output, "[" + textJoin(inputs, ",$space") + "]", inner.code, inner.path)
+    }
+    val names = type.fieldNames()
+    val types = type.fieldTypes()
+    val outputs: array<string> = []
+    val members: array<string> = []
+    val damaged: array<string> = []
+    var code = ""
+    var where = ""
+    for (field in 0 until names.size) {
+        val value = this.recordValue(types[field], "$path.${names[field]}")
+        val absent = type.absent(field)
+        if (absent != "" && this.r.chance(0.3)) {
+            outputs.append("\"${names[field]}\":$absent")
+        } else {
+            outputs.append("\"${names[field]}\":${value.output}")
+            members.append("\"${names[field]}\":$space${value.input}")
+            // One damaged place only: what follows the first error is never read.
+            val take = code == "" && value.broken != ""
+            if (code == "" && absent == "" && this.r.chance(0.1)) {
+                code = "json.missing"
+                where = "$path.${names[field]}"
+            } else {
+                damaged.append("\"${names[field]}\":" + (if (take) value.broken else value.input))
+                if (take) {
+                    code = value.code
+                    where = value.path
+                } else if (code == "" && this.r.chance(0.1)) {
+                    // Any field so far once more, its first letter perhaps escaped.
+                    val twice = names[this.r.below(field + 1)]
+                    if (textJoin(damaged, ",").contains("\"$twice\":") || twice == names[field]) {
+                        val key = if (this.r.chance(0.5)) twice else "\\u" + fuzzHex4(twice[0]) + twice.slice(1, twice.size)
+                        damaged.append("\"$key\":" + value.input)
+                        code = "json.duplicate"
+                        where = "$path.$twice"
+                    }
+                }
+            }
+        }
+    }
+    val order = this.r.permutation(members.size, members.size)
+    val shuffled: array<string> = []
+    for (at in order) {
+        if (this.r.chance(0.15)) shuffled.append("\"extra$at\":" + this.r.pick(["null", "[1,{\"a\":[]}]", "{\"n\":1}", "\"x\"", "-1e3"]))
+        shuffled.append(members[at])
+    }
+    val input = "{" + textJoin(shuffled, ",$space") + "}"
+    val output = "{" + textJoin(outputs, ",") + "}"
+    if (code == "") {
+        val wrong = fuzzRecordWrong(type)
+        return RecordValue(input, output, wrong.broken, wrong.code, path)
+    }
+    RecordValue(input, output, "{" + textJoin(damaged, ",") + "}", code, where)
+}
+
+fun FuzzGen.recordJsonCheck(index: int): FuzzCheck {
+    var type = this.recordType(3)
+    while (!type.isClass() && type.name != "array") type = this.recordType(3)
+    var value = this.recordValue(type, "$")
+    var tries = 0
+    // Small enough for the compile-time modes and the default limits.
+    while (value.input.size > 1500 && tries < 20) {
+        value = this.recordValue(type, "$")
+        tries = tries + 1
+    }
+    val name = type.source(index)
+    val lines: array<string> = [
+        "class RjLeaf$index(val n: int, val s: string)",
+        "class RjOne$index<T>(val a: T, val list: array<T>, val z: int = 7)",
+        "class RjTwo$index<A, B>(var x: A?, val y: B, val label: string? = \"none\")",
+        "class RjWrap$index<T>(val one: RjOne$index<T>, val two: RjTwo$index<T, array<T>>?, val more: array<RjOne$index<T?>>)",
+        "fun rjRead$index(text: string): string {",
+        "    val parsed = jsonDecodeAs<$name>(text)",
+        "    if (parsed is Err) return \"error \${parsed.error.code} \${parsed.error.message}\"",
+        "    val encoded = jsonEncodeAs(parsed.value)",
+        "    if (encoded is Err) return \"encode \${encoded.error.message}\"",
+        "    encoded.value",
+        "}",
+        "fun c$index(): string {",
+        "    val expected = ${fuzzLiteral(value.output)}",
+        "    val first = rjRead$index(${fuzzLiteral(value.input)})",
+        "    if (first != expected) return \"FUZZ_ORACLE_FAILURE:\" + first",
+        "    val second = rjRead$index(first)",
+        "    if (second != expected) return \"FUZZ_ORACLE_FAILURE:again \" + second"]
+    if (value.broken != "") {
+        lines.append("    val refused = rjRead$index(${fuzzLiteral(value.broken)})")
+        lines.append("    if (!refused.startsWith(${fuzzLiteral("error ${value.code} ${value.path} ")})) return \"FUZZ_ORACLE_FAILURE:refused \" + refused")
+    }
+    lines.append("    \"\${first.size}\"")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}

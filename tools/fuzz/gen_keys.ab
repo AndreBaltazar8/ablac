@@ -1,0 +1,105 @@
+// key_sort_check (#648): sortedByKey, which picks its way by the size of the array and the width of its keys (abla/array/sort), and the
+// texts of byte buffers, which are copied or shared by their length (abla/bytes). A sorted array is checked against what sorting means:
+// every element once, no key before a smaller one, equal keys in the order they had, NaN last. A text is checked against `+`.
+import "./prng.ab"
+import "./gen.ab"
+import "./gen_text.ab"
+
+/** Keys of element `i` of `size`, from the pseudo-random int `s` (0 until 2^31), for int keys. */
+val FUZZ_KEY_INTS: array<string> = ["s % 3", "s % 300", "s % 70000", "s * 4294967296 + s", "i", "-i", "if (i == size / 2) 0 else i", "7",
+    "if (s % 5 == 0) -9223372036854775808 else if (s % 5 == 1) 9223372036854775807 else s % 9 - 4",
+    "(s % 4) * 1152921504606846976 + s % 3", "9223372036854775807 - s % 1000", "s % 256 * 72057594037927936 + i / 2"]
+val FUZZ_KEY_I32: array<string> = ["i32(s % 7 - 3)", "i32(s - 1073741824)", "if (s % 3 == 0) i32(-2147483648) else i32(2147483647)", "i32(s % 65536)"]
+val FUZZ_KEY_F64: array<string> = ["f64(s % 9 - 4) * 0.5", "if (s % 4 == 0) 0.0 / zero else f64(s % 5)", "if (s % 2 == 0) zero else 0.0 - zero",
+    "if (s % 7 == 0) 1.0 / zero else if (s % 7 == 1) -1.0 / zero else f64(s) * 1.0e-300", "f64(s) * 1.0e290 - 1.0e299", "1.0 + f64(s % 3) * 0.0000000000000003"]
+val FUZZ_KEY_TEXT: array<string> = ["\"\${s % 50}\"", "\"shared-start-\${s % 900}\"", "\"abcdefgh\".slice(0, s % 9)", "\"k\\u{0}\".slice(0, 1 + s % 2)",
+    "\"same-eight-bytes-\" + (if (s % 2 == 0) \"\" else \"é\") + \"12345678\${s % 20}\"", "if (s % 3 == 0) \"\" else \"\\u{ff}\${s % 4}\"", "\"equal\""]
+
+fun FuzzGen.keySort(index: int, var lines: array<string>, step: int): void {
+    val type = this.r.pick(["int", "int", "int", "i32", "f64", "string", "string"])
+    val key = this.r.pick(if (type == "int") FUZZ_KEY_INTS else if (type == "i32") FUZZ_KEY_I32 else if (type == "f64") FUZZ_KEY_F64 else FUZZ_KEY_TEXT)
+    val size = this.r.pickInt([0, 1, 2, 3, 7, 8, 9, 16, 17, 31, 33, 63, 64, 65, 100, 128, 129, 200, 256, 257, 400, 700])
+    val descending = this.r.chance(0.4)
+    val name = "ksKey${index}_$step"
+    lines.insertDeclaration("fun $name(i: int, size: int, s: int): $type { ${if (key.contains("zero")) "val zero = f64(size - size); " else ""}$key }")
+    lines.append("    bad = bad + ksSort$index(\"sort $step\", $size, ${this.r.range(1, 99999)}, $name, $descending)")
+    return
+}
+
+/** Texts taken from buffers as they grow, and kept: none changes when its buffer does. */
+fun FuzzGen.bufferTexts(index: int, var lines: array<string>, step: int): void {
+    // In a region the buffer and its texts live inside it: only the number of wrong ones leaves.
+    val region = this.r.chance(0.35)
+    if (region) lines.append("    var wrong$step = 0")
+    if (region) lines.append("    region {")
+    lines.append("    val b$step = byteBuffer()")
+    lines.append("    var s$step = \"\"")
+    if (this.r.chance(0.4)) lines.append("    b$step.appendText(\"e\")\n    s$step = \"e\"")
+    for (piece in 0 until this.r.range(1, 5)) {
+        val size = this.r.pickInt([0, 1, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 31, 32, 33, 34, 47, 63, 64, 65, 127, 128, 200, 1025])
+        val way = this.r.below(4)
+        if (way == 0) lines.append("    for (i in 0 until $size) b$step.appendByteValue(97 + i % 26)")
+        else if (way == 1) lines.append("    b$step.appendText(ksAbc$index($size))")
+        else if (way == 2) lines.append("    val other$step$piece = byteBuffer()\n    other$step$piece.appendText(ksAbc$index($size))\n    b$step.appendBuffer(other$step$piece)")
+        else lines.append("    for (i in 0 until $size) b$step.appendByte(\"abcdefghijklmnopqrstuvwxyz\".slice(i % 26, i % 26 + 1))")
+        lines.append("    s$step = s$step + ksAbc$index($size)")
+        if (region) lines.append("    val t$step$piece = b$step.toText()\n    if (t$step$piece != s$step || t$step$piece.size != s$step.size) wrong$step = wrong$step + 1")
+        else lines.append("    ksKept$index.append(b$step.toText())\n    ksWant$index.append(s$step)")
+    }
+    lines.append("    b$step.appendText(\"ZZZ\")")
+    val end = "b$step.size() != s$step.size + 3 || b$step.toText() != s$step + \"ZZZ\""
+    if (region) lines.append("    if ($end) wrong$step = wrong$step + 1\n    }\n    if (wrong$step != 0) bad = bad + \"; region text $step\"")
+    else lines.append("    if ($end) bad = bad + \"; text $step\"")
+    return
+}
+
+fun FuzzGen.keySortCheck(index: int): FuzzCheck {
+    val x = index
+    val lines: array<string> = [
+        "class KsItem$x<K>(val key: K, val at: int)",
+        "val ksKept$x: array<string> = []",
+        "val ksWant$x: array<string> = []",
+        "fun ksAbc$x(size: int): string {",
+        "    var out = \"\"",
+        "    while (out.size + 26 <= size) out = out + \"abcdefghijklmnopqrstuvwxyz\"",
+        "    out + \"abcdefghijklmnopqrstuvwxyz\".slice(0, size - out.size)",
+        "}",
+        "fun <K: Ordered> ksSort$x(step: string, size: int, seed: int, make: (int, int, int) -> K, descending: bool): string {",
+        "    val items: array<KsItem$x<K>> = []",
+        "    var state = seed",
+        "    for (i in 0 until size) { state = (state * 1103515245 + 12345) % 2147483648; items.append(KsItem$x(make(i, size, state / 8), i)) }",
+        "    var calls = 0",
+        "    val sorted = items.sortedByKey({ item -> calls = calls + 1; item.key }, descending)",
+        "    if (calls != size || sorted.size != size) return \"; \$step \$calls calls \${sorted.size}\"",
+        "    val seen = filledArray(size, false)",
+        "    for (i in 0 until size) {",
+        "        val b = sorted[i]",
+        "        if (seen[b.at] || items[b.at] != b || items[i].at != i) return \"; \$step twice \$i\"",
+        "        seen[b.at] = true",
+        "        if (i > 0) {",
+        "            val a = sorted[i - 1]",
+        "            val nanA = a.key != a.key",
+        "            val nanB = b.key != b.key",
+        "            if (nanA && !nanB) return \"; \$step nan \$i\"",
+        "            if (!nanA && !nanB && (if (descending) a.key < b.key else b.key < a.key)) return \"; \$step order \$i\"",
+        "            val same = nanA && nanB || !nanA && !nanB && !(a.key < b.key) && !(b.key < a.key)",
+        "            if (same && a.at >= b.at) return \"; \$step tie \$i\"",
+        "        }",
+        "    }",
+        "    \"\"",
+        "}",
+        "fun c$x(): string {",
+        "    var bad = \"\"",
+        "    ksKept$x.clear()",
+        "    ksWant$x.clear()"]
+    for (step in 0 until this.r.range(4, 9)) {
+        if (this.r.chance(0.55)) this.keySort(index, lines, step) else this.bufferTexts(index, lines, step)
+    }
+    for (line in [
+        "    memoryCollect()",
+        "    for (i in 0 until ksKept$x.size) if (ksKept$x[i] != ksWant$x[i] || ksKept$x[i].size != ksWant$x[i].size) bad = bad + \"; kept \$i\"",
+        "    val actual = \"\${bad.size}\"\n    if (actual != \"0\") return \"FUZZ_ORACLE_FAILURE:\" + bad",
+        "    \"ok\"",
+        "}"]) lines.append(line)
+    FuzzCheck(lines, "c$index()", "str", index)
+}

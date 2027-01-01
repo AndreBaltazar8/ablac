@@ -320,16 +320,39 @@ fun fuzzMinimise(runner: FuzzRunner, options: FuzzOptions, prelude: string, seed
             }
             var lines = fuzzCopyLines(check.lines)
             var tag = 0
-            var got = fuzzStill(runner, options, prelude, seed, key, check, lines, "base")
+            // An oracle that fails alike in every mode goes on failing when its check loses a line: nothing to shrink by.
+            val modesDiffer = fuzzModesDiffer(results, key)
+            var got = fuzzStill(runner, options, prelude, seed, key, check, lines, "base", modesDiffer)
             if (got == "") {
                 report.append("  $key: disagreement does not reproduce alone")
+            } else if (!modesDiffer) {
+                report.append("  $key: every mode gives the same wrong result: $got")
+                for (line in lines) report.append("    $line")
             } else {
+                // Runs of lines first, halving, from the check's own function on: a check of a hundred lines takes some dozens of builds.
+                var body = 1
+                for (at in 0 until lines.size) if (lines[at].startsWith("fun $key(")) body = at + 1
+                var run = (lines.size - body) / 2
+                while (run > 1) {
+                    var begin = body
+                    while (begin + run < lines.size - 1) {
+                        val candidate: array<string> = []
+                        for (line in 0 until lines.size) if (line < begin || line >= begin + run) candidate.append(lines[line])
+                        tag = tag + 1
+                        val trial = fuzzStill(runner, options, prelude, seed, key, check, candidate, "$tag", modesDiffer)
+                        if (trial != "") {
+                            lines = candidate
+                            got = trial
+                        } else begin = begin + run
+                    }
+                    run = run / 2
+                }
                 // Drop body lines one at a time while the same check still disagrees; repeat the pass until none can go (a
                 // line that a later one reads can go once that later one has; the Python made one pass).
                 var shrinking = true
                 while (shrinking) {
                     shrinking = false
-                    var at = 1
+                    var at = body
                     while (at < lines.size - 2) {
                         val candidate: array<string> = []
                         var line = 0
@@ -338,7 +361,7 @@ fun fuzzMinimise(runner: FuzzRunner, options: FuzzOptions, prelude: string, seed
                             line = line + 1
                         }
                         tag = tag + 1
-                        val trial = fuzzStill(runner, options, prelude, seed, key, check, candidate, "$tag")
+                        val trial = fuzzStill(runner, options, prelude, seed, key, check, candidate, "$tag", modesDiffer)
                         if (trial != "") {
                             lines = candidate
                             got = trial
@@ -365,7 +388,7 @@ fun fuzzMinimise(runner: FuzzRunner, options: FuzzOptions, prelude: string, seed
 
 /** The verdict when the one check with these lines still makes `key` differ and every mode built; else "". */
 fun fuzzStill(runner: FuzzRunner, options: FuzzOptions, prelude: string, seed: int, key: string, check: FuzzCheck,
-    lines: array<string>, tag: string): string {
+    lines: array<string>, tag: string, modesDiffer: bool): string {
     val directory = "$FUZZ_WORK/min$seed-$key-$tag"
     val got = runner.allModes(directory, prelude, [FuzzCheck(lines, check.call, check.ty, check.index)], !(options.hostedTasks || options.libc))
     var ok = fuzzVerdict(got) != ""
@@ -378,6 +401,7 @@ fun fuzzStill(runner: FuzzRunner, options: FuzzOptions, prelude: string, seed: i
             if (id == key) ok = true
         }
     }
+    if (modesDiffer && !fuzzModesDiffer(got, key)) ok = false
     if (!options.keep) fuzzRemove("${runner.root}/$directory")
     if (ok) fuzzVerdict(got) else ""
 }

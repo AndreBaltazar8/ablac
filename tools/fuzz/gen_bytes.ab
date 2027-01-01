@@ -1,0 +1,116 @@
+// byte_array_check (#648): ByteArray (abla/bytes) against the generator's own bytes. Sizes around the word and page edges, `set` with
+// bytes at and past both ends of 0 through 255 (refused ones must not write), `fill` with empty, whole and edge ranges, `finish` and use
+// of the emptied array, arrays held in an array, a class and lambdas, and one made by `#`, whose bytes the program changes through
+// the portable form. An index or range out of bounds panics: fuzzPanicBodies (campaigns.ab).
+import "abla/text"
+import "./prng.ab"
+import "./gen.ab"
+
+val FUZZ_BYTE_SIZES: array<int> = [0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097]
+val FUZZ_BYTE_VALUES: array<int> = [0, 1, 127, 128, 254, 255, 256, -1, -128, 511, 4294967296, -9223372036854775807]
+
+fun fuzzByteHash(bytes: array<int>): int {
+    var hash = 7
+    for (byte in bytes) hash = (hash * 31 + byte) % 1000003
+    hash
+}
+
+fun FuzzGen.byteArrayCheck(index: int): FuzzCheck {
+    val lines: array<string> = [
+        "class BaHeld$index(val bytes: ByteArray, var n: int)",
+        "fun baHash$index(b: ByteArray): string {",
+        "    var hash = 7",
+        "    for (i in 0 until b.size()) hash = (hash * 31 + b.get(i)) % 1000003",
+        "    \"\${b.size()}#\$hash\"",
+        "}",
+        "fun baText$index(s: string): string {",
+        "    var hash = 7",
+        "    for (byte in s) hash = (hash * 31 + byte) % 1000003",
+        "    \"\${s.size}#\$hash\"",
+        "}",
+        "fun baChk$index(step: string, got: string, want: string): string = if (got == want) \"\" else \"; \$step \$got\"",
+        "fun baMade$index(size: int, fill: int): ByteArray {",
+        "    val b = byteArray(size, fill)",
+        "    for (i in 0 until size) if (i % 3 == 1) b.set(i, (i * 7) % 256)",
+        "    b",
+        "}"]
+    // Four arrays: a local, one in an array, one in an instance and one made by `#`.
+    val model: array<array<int>> = []
+    val names = ["b0", "bs[0]", "held.bytes", "baLifted$index"]
+    val makes: array<string> = []
+    for (k in 0 until 4) {
+        val size = if (k == 3) this.r.pickInt([0, 1, 8, 33]) else this.r.pickInt(FUZZ_BYTE_SIZES)
+        val fill = this.r.pickInt([0, 1, 127, 128, 255])
+        val bytes: array<int> = []
+        val plain = k < 3 && this.r.chance(0.5)
+        for (i in 0 until size) bytes.append(if (!plain && i % 3 == 1) (i * 7) % 256 else fill)
+        model.append(bytes)
+        makes.append(if (plain) "byteArray($size, $fill)" else "baMade$index($size, $fill)")
+    }
+    lines.append("val baLifted$index = #${makes[3]}")
+    lines.append("fun c$index(): string {")
+    lines.append("    var bad = \"\"")
+    lines.append("    val b0 = ${makes[0]}")
+    lines.append("    val bs: array<ByteArray> = [${makes[1]}]")
+    lines.append("    val held = BaHeld$index(${makes[2]}, 1)")
+    lines.append("    val kept: array<string> = []")
+    val finished: array<string> = []
+    for (step in 1 until this.r.range(7, 18)) {
+        val k = this.r.range(0, 3)
+        val name = names[k]
+        val size = model[k].size
+        val op = this.r.pick(["set", "set", "set", "set", "get", "fill", "fill", "fill", "fill", "fill", "renew", "lambda", "lambda", "collect", "all",
+            if (step > 6) "finish" else "fill"])
+        // An index at an end, one in from it, beside a word's edge, or anywhere.
+        val at = if (size == 0) 0 else this.r.pickInt([0, size - 1, size / 2, this.r.below(size), if (size > 8) 8 else 0, if (size > 7) 7 else 0])
+        if (op == "set" && size > 0) {
+            val value = this.r.pickInt(FUZZ_BYTE_VALUES)
+            val fits = value >= 0 && value <= 255
+            lines.append("    bad = bad + baChk$index(\"step $step\", \"\${$name.set($at, $value)},\${$name.get($at)}\", \"$fits,${if (fits) value else model[k][at]}\")")
+            if (fits) model[k][at] = value
+        } else if (op == "get" && size > 0) {
+            lines.append("    bad = bad + baChk$index(\"step $step\", \"\${$name.get($at)}\", \"${model[k][at]}\")")
+        } else if (op == "fill") {
+            // Mostly a byte that is taken and a range that holds something; the other ones are soon checked.
+            val value = if (this.r.chance(0.75)) this.r.range(0, 255) else this.r.pickInt(FUZZ_BYTE_VALUES)
+            val fits = value >= 0 && value <= 255
+            val begin = this.r.pickInt([0, at, at, this.r.range(0, size), this.r.range(0, size), size])
+            val end = this.r.pickInt([begin, size, size, this.r.range(begin, size), this.r.range(begin, size)])
+            lines.append("    bad = bad + baChk$index(\"step $step\", \"\${$name.fill($begin, $end, $value)}\", \"$fits\")")
+            if (fits) for (i in begin until end) model[k][i] = value
+        } else if (op == "finish") {
+            lines.append("    kept.append($name.finish())")
+            finished.append("$size#${fuzzByteHash(model[k])}")
+            model[k].clear()
+            lines.append("    bad = bad + baChk$index(\"step $step\", \"\${$name.size()},\${$name.finish().size},\${$name.fill(0, 0, 9)}\", \"0,0,true\")")
+        } else if (op == "renew" && k == 1) {
+            val fresh = this.r.pickInt([0, 5, 40])
+            lines.append("    bs[0] = byteArray($fresh, 200)")
+            model[1].clear()
+            for (i in 0 until fresh) model[1].append(200)
+        } else if (op == "lambda" && size > 0 && k < 3) {
+            val value = this.r.range(0, 255)
+            val receiver = if (k == 1) "bs[0]" else name
+            lines.append("    val f$step = { at: int, value: int -> if ($receiver.set(at, value)) $receiver.get(at) else -1 }")
+            lines.append("    bad = bad + baChk$index(\"step $step\", \"\${f$step($at, $value)}\", \"$value\")")
+            model[k][at] = value
+        } else if (op == "collect") {
+            lines.append("    memoryCollect()")
+        } else {
+            lines.append("    bad = bad + baChk$index(\"step $step\", baHash$index($name), \"$size#${fuzzByteHash(model[k])}\")")
+        }
+    }
+    lines.append("    memoryCollect()")
+    for (k in 0 until 4) {
+        lines.append("    bad = bad + baChk$index(\"end $k\", baHash$index(${names[k]}), \"${model[k].size}#${fuzzByteHash(model[k])}\")")
+    }
+    for (i in 0 until finished.size) {
+        lines.append("    bad = bad + baChk$index(\"kept $i\", baText$index(kept[$i]), \"${finished[i]}\")")
+    }
+    lines.append("    if (bad != \"\") return \"FUZZ_ORACLE_FAILURE:\" + bad")
+    lines.append("    val actual = baHash$index(b0)")
+    lines.append("    if (actual != \"${model[0].size}#${fuzzByteHash(model[0])}\") return \"FUZZ_ORACLE_FAILURE:\" + actual")
+    lines.append("    actual")
+    lines.append("}")
+    FuzzCheck(lines, "c$index()", "str", index)
+}
