@@ -1,6 +1,7 @@
 // The four hex digits of a \uXXXX escape: each digit position takes every byte value in turn, the other
 // three being valid digits. A byte decodes iff it is 0-9, A-F or a-f (the bytes next to those ranges
-// must not), and the decoded scalar is the one the digits spell, in its UTF-8 form.
+// must not), and the decoded scalar is the one the digits spell, in its UTF-8 form. Then surrogate pairs, escapes cut short by
+// the closing quote, and UTF-8 sequences as written: read and written back exactly when they are valid.
 import "abla/json"
 import "abla/bytes"
 
@@ -19,11 +20,88 @@ private fun expectedText(scalar: int): string {
         out.appendByteValue(192 | (scalar >> 6))
         out.appendByteValue(128 | (scalar & 63))
     } else {
-        out.appendByteValue(224 | (scalar >> 12))
+        if (scalar < 65536) out.appendByteValue(224 | (scalar >> 12))
+        else {
+            out.appendByteValue(240 | (scalar >> 18))
+            out.appendByteValue(128 | ((scalar >> 12) & 63))
+        }
         out.appendByteValue(128 | ((scalar >> 6) & 63))
         out.appendByteValue(128 | (scalar & 63))
     }
     out.toText()
+}
+
+private fun escape(value: int): string {
+    val digits = "0123456789abcdef"
+    val out = byteBuffer()
+    out.appendText("\\u")
+    for (shift in [12, 8, 4, 0]) out.appendByteValue(digits[(value >> shift) & 15])
+    out.toText()
+}
+
+private fun reads(body: string, expected: string): bool {
+    val parsed = jsonParse("\"$body\"")
+    parsed.succeeded && parsed.value.asString() == expected
+}
+
+// Every size of scalar at its edges, as one escape or a pair, and each half alone.
+private fun pairsBad(): int {
+    var bad = 0
+    for (scalar in [1, 127, 128, 2047, 2048, 4095, 4096, 55295, 57344, 65535]) {
+        if (!reads("a${escape(scalar)}b", "a${expectedText(scalar)}b")) bad += 1
+    }
+    for (high in [0, 1, 63, 64, 511, 1023]) for (low in [0, 1, 63, 64, 511, 1023]) {
+        if (!reads("${escape(55296 + high)}${escape(56320 + low)}", expectedText(65536 + high * 1024 + low))) bad += 1
+        if (jsonParse("\"${escape(55296 + high)}\"").succeeded || jsonParse("\"${escape(56320 + low)}\"").succeeded) bad += 1
+        if (jsonParse("\"${escape(56320 + low)}${escape(55296 + high)}\"").succeeded) bad += 1
+    }
+    // The closing quote among the digits, and an escaped quote or backslash next to an escape.
+    for (body in ["\\u", "\\u1", "\\u12", "\\u123", "\\ud83c\\u", "\\ud83c\\u12", "\\u12\",\"34", "\\u123\",\"b"]) {
+        if (jsonParse("[\"$body\"]").succeeded) bad += 1
+    }
+    if (!reads("\\u0041\\\"\\\\u0041", "A\"\\u0041")) bad += 1
+    // A string that ends with an escape, with another one right after it.
+    val two = jsonParse("[\"\\u0041\",\"b\",\"\\n\",\"c\"]")
+    if (!two.succeeded || two.value.size() != 4 || two.value.values[0].asString() != "A" || two.value.values[1].asString() != "b" ||
+        two.value.values[2].asString() != "\n") bad += 1
+    bad
+}
+
+// Whether bytes[0 until size] are one valid UTF-8 sequence, from the scalar they spell.
+private fun sequenceValid(bytes: array<int>, size: int): bool {
+    val lead = bytes[0]
+    val need = if (lead >= 240 && lead < 248) 4 else if (lead >= 224 && lead < 240) 3 else if (lead >= 192 && lead < 224) 2 else 0
+    if (need == 0 || need != size) return false
+    var scalar = lead - (if (need == 4) 240 else if (need == 3) 224 else 192)
+    for (index in 1 until size) {
+        if (bytes[index] < 128 || bytes[index] >= 192) return false
+        scalar = scalar * 64 + bytes[index] - 128
+    }
+    val least = if (need == 4) 65536 else if (need == 3) 2048 else 128
+    scalar >= least && scalar < 1114112 && !(scalar >= 55296 && scalar < 57344)
+}
+
+// Every lead byte with the second bytes at each rule's edge, whole and cut short, after a short and a long ASCII start.
+private fun sequencesBad(): int {
+    var bad = 0
+    for (start in ["", "0123456789012345678901234567890123456789"]) for (lead in 128 until 256) {
+        for (second in [127, 128, 143, 144, 159, 160, 191, 192]) for (last in [127, 128, 191, 192]) for (size in 1 until 5) {
+            val bytes = [lead, second, if (size == 3) last else 128, last]
+            val out = byteBuffer()
+            out.appendText(start)
+            for (byte in bytes) out.appendByteValue(byte)
+            // A part of a longer text: the bytes after its end may not complete a sequence.
+            val text = out.toText().slice(0, start.size + size)
+            // A lead with no continuation, or ASCII 127 after a whole sequence, is no single sequence: only one-sequence texts are asked.
+            var ascii = false
+            for (index in 1 until size) if (bytes[index] < 128) ascii = true
+            val valid = sequenceValid(bytes, size)
+            if (!valid && ascii && sequenceValid(bytes, size - 1)) continue
+            if (jsonAppendStringPortable(byteBuffer(), text) != valid) bad += 1
+            if (reads(text, text) != valid) bad += 1
+        }
+    }
+    bad
 }
 
 fun main: int {
@@ -52,5 +130,8 @@ fun main: int {
             }
         }
     }
-    if (bad == 0) 42 else 1
+    if (bad != 0) return 1
+    if (pairsBad() != 0) return 2
+    if (sequencesBad() != 0) return 3
+    42
 }

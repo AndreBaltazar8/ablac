@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The four hex digits of a JSON \uXXXX escape: every byte value at every digit position decodes
-# or is refused exactly as the digit rules say (tests/cases/json-hex-quad), fast and release,
-# with and without GC stress.
+# or is refused exactly as the digit rules say, and so do surrogate pairs and raw UTF-8 sequences
+# (tests/cases/json-hex-quad), fast and release, with and without GC stress.
 set -euo pipefail
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
@@ -19,4 +19,4 @@ for mode in --fast ""; do
         [[ $status -eq 42 ]] || { echo "json hex quad: status $status (mode '$mode', stress $stress)" >&2; exit 1; }
     done
 done
-echo 'JSON hex quad: every byte at every digit position decodes or is refused as the digit rules say'
+echo 'JSON hex quad: every byte at every digit position decodes or is refused as the digit rules say, and so do pairs and raw UTF-8'

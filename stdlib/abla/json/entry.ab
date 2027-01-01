@@ -753,24 +753,18 @@ fun jsonSkipWhitespace(var state: JsonParserState): void {
     return
 }
 
-private fun jsonHexValue(byte: int): int {
-    val digit = byte - 48
-    if (digit >= 0 && digit <= 9) return digit
-    // Letters fold with `| 32` (A to F and a to f only: no other byte folds into 97 to 102).
-    val letter = (byte | 32) - 97
-    if (letter >= 0 && letter <= 5) letter + 10 else -1
-}
-
-private fun jsonHexQuad(source: string, offset: int): int {
+private @inline fun jsonHexQuad(source: string, offset: int): int {
     if (offset < 0 || offset + 4 > source.size) return -1
     val packed = textReadU32LittleEndian(source, offset)
-    val first = jsonHexValue(packed & 255)
-    val second = jsonHexValue((packed >> 8) & 255)
-    val third = jsonHexValue((packed >> 16) & 255)
-    val fourth = jsonHexValue((packed >> 24) & 255)
-    // A byte that is not a hex digit gives -1, which sets every bit of the or.
-    if ((first | second | third | fourth) < 0) -1
-    else (first << 12) | (second << 8) | (third << 4) | fourth
+    // All four digits at once. In each byte the top bit of `letters` says A to F (either case), of `digits` 0 to 9: adding
+    // 128 - c sets it from the character c on, and no sum carries into the next byte, as the bytes are below 128.
+    val upper = packed & 0xdfdfdfdf
+    val letters = (upper + 0x3f3f3f3f) & ~(upper + 0x39393939) & 0x80808080
+    val digits = (packed + 0x50505050) & ~(packed + 0x46464646) & 0x80808080
+    if ((packed & 0x80808080) != 0 || (letters | digits) != 0x80808080) return -1
+    val values = (packed & 0x0f0f0f0f) + (letters >> 7) * 9
+    val pairs = ((values << 4) | (values >> 8)) & 0x00ff00ff
+    ((pairs & 255) << 8) | (pairs >> 16)
 }
 
 // Returns the decoded JSON string and advances the cursor, recording a parse error if it encounters invalid input.
@@ -908,7 +902,10 @@ trusted fun jsonParseEscapedNative(var state: JsonParserState, begin: int): stri
     while (!closed && end < scanLimit) {
         val byte = ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + end))
         if (byte == 34) closed = true
-        else end = end + (if (byte == 92) 2 else 1)
+        else if (byte != 92) end = end + 1
+        // A whole \u escape: a quote among its digits makes it invalid, which the decoding below finds.
+        else end = end + (if (end + 1 < source.size &&
+            ablaUnsafeLoadU8(nativePointerFromAddress(sourceAddress + end + 1)) == 117) 6 else 2)
     }
     if (!closed) return ""
     val capacity = if (end - begin < maximum) end - begin else maximum
@@ -949,17 +946,22 @@ trusted fun jsonParseEscapedNative(var state: JsonParserState, begin: int): stri
                             else if (scalar < 65536) 3 else 4
                         if (written + length > capacity) valid = false
                         if (valid) {
-                            val lead = if (length == 1) scalar
-                                else if (length == 2) 192 | (scalar >> 6)
-                                else if (length == 3) 224 | (scalar >> 12)
-                                else 240 | (scalar >> 18)
-                            ablaUnsafeStoreU8(nativePointerFromAddress(destination + written), lead)
-                            var index = 1
-                            while (index < length) {
-                                ablaUnsafeStoreU8(nativePointerFromAddress(destination + written +
-                                    index),
-                                    128 | ((scalar >> ((length - index - 1) * 6)) & 63))
-                                index = index + 1
+                            val at = destination + written
+                            if (length == 1) ablaUnsafeStoreU8(nativePointerFromAddress(at), scalar)
+                            else {
+                                var last = at + 1
+                                if (length == 2) ablaUnsafeStoreU8(nativePointerFromAddress(at), 192 | (scalar >> 6))
+                                else {
+                                    if (length == 3) ablaUnsafeStoreU8(nativePointerFromAddress(at), 224 | (scalar >> 12))
+                                    else {
+                                        ablaUnsafeStoreU8(nativePointerFromAddress(at), 240 | (scalar >> 18))
+                                        ablaUnsafeStoreU8(nativePointerFromAddress(at + 1), 128 | ((scalar >> 12) & 63))
+                                        last = at + 2
+                                    }
+                                    ablaUnsafeStoreU8(nativePointerFromAddress(last), 128 | ((scalar >> 6) & 63))
+                                    last = last + 1
+                                }
+                                ablaUnsafeStoreU8(nativePointerFromAddress(last), 128 | (scalar & 63))
                             }
                             written = written + length
                         }
