@@ -24456,36 +24456,40 @@ fun bootstrapInferCall(
         // A name the program does not see: where the standard library declares it (`println`, abla/io).
         if (privateModule == "") {
             // (In a --visibility-report too, for `ablac fix-imports` to add the import.)
-            val modules = bootstrapStandardCallModules(analyzer, expression.text, resolvedArgumentTypes)
-            bootstrapVisibilityReportStandard(analyzer.currentSourceIdentity, expression.text, modules)
-            val help = bootstrapStandardImportHelp(expression.text, modules)
+            // Declarations are indexed without type arguments: `Deque<int>()` is looked up as `Deque`.
+            val plainName = bootstrapGenericCalleeName(expression.text)
+            val modules = bootstrapStandardCallModules(analyzer, plainName, resolvedArgumentTypes)
+            bootstrapVisibilityReportStandard(analyzer.currentSourceIdentity, plainName, modules)
+            val help = bootstrapStandardImportHelp(plainName, modules)
             // A runtime name on a target with no runtime: why, once (a near name would mislead).
             val runtimeHelp = bootstrapRuntimeNeutralTargetHelp(expression.text)
-            val qualified = if (localType == "") bootstrapQualifiedCallHelp(analyzer, expression.text) else ""
+            val qualified = if (localType == "") bootstrapQualifiedCallHelp(analyzer, plainName) else ""
             if (checked != null) analyzer.diagnostics = "${analyzer.diagnostics}help: $checked\n"
             else if (qualified != "") analyzer.diagnostics = "${analyzer.diagnostics}$qualified"
             else if (runtimeHelp != "") analyzer.diagnostics = "${analyzer.diagnostics}$runtimeHelp"
-            else if (help != "") analyzer.diagnostics = "${analyzer.diagnostics}$help"
+            // (bootstrapMissingFunctionRepair has already given a channel's import, with the capacity it needs.)
+            else if (help != "" && ((!bootstrapCollectSentences && analyzer.display == null) || !expression.text.startsWith("Channel<")))
+                analyzer.diagnostics = "${analyzer.diagnostics}$help"
             else if (bootstrapRuntimeNeutralTarget == "" || !bootstrapIsRuntimeName(expression.text)) {
                 val besideFiles = if (localType != "") [] else bootstrapSiblingDeclarationFiles(
-                    bootstrapGenericSourceFile(analyzer.currentSourceIdentity), expression.text)
+                    bootstrapGenericSourceFile(analyzer.currentSourceIdentity), plainName)
                 if (bootstrapIsNullableFunctionType(localType)) {
                     // A function value that may be null: it is called after a check, not as a declared function.
                     analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapNullableFunctionCallHelp(expression.text, localType, expression.text)}\n"
                 } else if (besideFiles.size > 0) {
                     // Declared in a file beside this one that no module of the program imports.
-                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapSiblingDeclarationHelp(expression.text, besideFiles)}\n"
+                    analyzer.diagnostics = "${analyzer.diagnostics}help: ${bootstrapSiblingDeclarationHelp(plainName, besideFiles)}\n"
                 } else {
                     // A misspelling of a function or class this module can call (`aera` for `area`); a tie names each.
                     // The parseInt hint can decline a shadowed name. Fall back only if no hint was emitted.
                     val before = analyzer.diagnostics.size
-                    val near = analyzer.suggestVisibleNames(expression.text, true)
+                    val near = analyzer.suggestVisibleNames(plainName, true)
                     // A file name is not an argument for the stdin reader.
                     val stdin = expression.text == "readFile" && resolvedArgumentTypes.size == 1 &&
                         resolvedArgumentTypes[0] == "string" && near.size == 1 && near[0] == "readLine" &&
                         bootstrapFunctionFrom(analyzer, "readLine", "io")
                     if (near.size > 0 && !stdin) analyzer.diagnostics =
-                        "${analyzer.diagnostics}help: no function or class named `${expression.text}` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
+                        "${analyzer.diagnostics}help: no function or class named `$plainName` is visible here; did you mean ${bootstrapNameChoices(near)}?\n"
                     else if (expression.text == "parseInt" && resolvedArgumentTypes.size == 1 &&
                         resolvedArgumentTypes[0] == "string") bootstrapSuggestParseInt(analyzer, expression.children[0])
                     if (fallback && analyzer.diagnostics.size == before) analyzer.diagnostics =
@@ -25856,8 +25860,9 @@ fun bootstrapInferMemberCall(
             else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline("No method called `${bootstrapShortDiagnosticCode(expression.text)}` is visible on `${bootstrapShownCodeType(receiver)}`.",
                 bootstrapUnknownMethodHelp(receiver, expression.text), bootstrapMissingMethodRepair(analyzer, receiver, expression))
             analyzer.fail("method.unknown:${receiver}.${expression.text}@$nameBegin")
+            val plainMethod = bootstrapGenericCalleeName(expression.text)
             val module = bootstrapStandardMethodModule(
-                receiver, expression.text
+                receiver, plainMethod
             )
             if (bootstrapIsNullableFunctionType(fieldType)) {
                 // A field holding a function that may be null: no method of that name, and the field is called after a check.
@@ -25874,21 +25879,21 @@ fun bootstrapInferMemberCall(
                 analyzer.diagnostics = "${analyzer.diagnostics}help: `contains` is written for integers, floats, `bool` and `string` elements, where `==` compares values (on an object, an array or a map `==` is identity, so equal-looking values would never be found); for any other element type write `xs.any { x -> ... }` with the comparison you mean\n"
             } else if (module != "") {
                 analyzer.diagnostics =
-                    "${analyzer.diagnostics}help: `${expression.text}` is declared in $module; add `import \"$module\"`\n"
+                    "${analyzer.diagnostics}help: `$plainMethod` is declared in $module; add `import \"$module\"`\n"
                 bootstrapVisibilityReportStandard(
-                    analyzer.currentSourceIdentity, "${bootstrapShownType(receiver)}.${expression.text}", [module]
+                    analyzer.currentSourceIdentity, "${bootstrapShownType(receiver)}.$plainMethod", [module]
                 )
             } else if (expression.text == "sortBy" && suppliedCount == 1 && bootstrapIsArrayType(receiver)) {
                 analyzer.diagnostics = "${analyzer.diagnostics}help: `sortedBy` returns a copy and compares two elements, for example `xs.sortedBy { a, b -> key(a) < key(b) }`\n"
             } else {
                 // A misspelled method (`p.lenght()` for `length`).
                 val before = analyzer.diagnostics.size
-                val near = analyzer.suggestMethod(receiver, expression.text)
+                val near = analyzer.suggestMethod(receiver, plainMethod)
                 // Path.name() takes no argument. Keep the moveTo repair for rename(destination).
                 val rename = near == "name" && expression.text == "rename" && suppliedCount == 1 &&
                     receiver == "Path" && bootstrapCliTypeFrom(analyzer, receiver, "sys/linux/fs")
                 if (near != "" && !rename) analyzer.diagnostics =
-                    "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` has no method `${expression.text}`; did you mean `$near`?\n"
+                    "${analyzer.diagnostics}help: `${bootstrapShownType(receiver)}` has no method `$plainMethod`; did you mean `$near`?\n"
                 else if (rawReceiver == "string" && suppliedCount == 0 &&
                     (expression.text == "toInt" || expression.text == "toIntOrNull")) bootstrapSuggestParseInt(analyzer, expression.children[0])
                 if (fallback && analyzer.diagnostics.size == before) analyzer.diagnostics =
