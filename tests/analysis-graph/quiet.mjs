@@ -156,6 +156,70 @@ for (const [name, text] of full) {
 }
 await session.close();
 
+// A binding of an integer, an integer result and a comment in a method keep the check as they do in a function. Not in a generic class or
+// method, a method with an inferred result, or a block inside the body.
+const classes = `class Meter(val start: int) {
+    fun read(): int {
+        val low = start + 1
+        low * 2
+    }
+    fun limit(): int {
+        val low = start
+        100
+    }
+    fun guess() {
+        val first = start
+        val second = first
+    }
+    fun <T> pick(item: T): T {
+        val spare = start
+        item
+    }
+    fun nested(): int {
+        if (start > 3) {
+            val deep = start
+            return deep
+        }
+        start
+    }
+}
+class Box<T>(val item: T) {
+    fun size(): int {
+        val one = 1
+        one
+    }
+}
+fun main: int = Meter(20).read() + Meter(1).limit() + Meter(2).pick(3) + Meter(4).nested() + Box("a").size()
+`;
+const methodEdits = [
+    ['an integer binding in a method', '        val low = start + 1\n', '        val low = start + 1\n        val fresh = 7\n', true],
+    ['an integer binding first in a method', 'fun read(): int {\n', 'fun read(): int {\n        val fresh = 7\n', true],
+    ['a method\'s integer result', '        100\n', '        2500\n', true],
+    ['an integer binding in a method with an inferred result', '        val first = start\n', '        val first = start\n        val fresh = 7\n', false],
+    ['an integer binding in a generic method', '        val spare = start\n', '        val spare = start\n        val fresh = 7\n', false],
+    ['an integer binding in a method of a generic class', '        val one = 1\n', '        val one = 1\n        val fresh = 7\n', false],
+    ['an integer binding in a block inside a method', '            val deep = start\n', '            val deep = start\n            val fresh = 7\n', false],
+    ['a binding used after it', '        val low = start + 1\n        low * 2\n', '        val low = start + 1\n        val fresh = 7\n        fresh * 2\n', false],
+];
+const classFile = path.join(root, 'classes.ab');
+fs.writeFileSync(classFile, classes);
+const methods = new Session(classFile);
+await methods.rpc('initialize', { workspaceRoots: [root], clientName: 'quiet', clientVersion: '1', analysisMode: 'graph-v2' });
+await methods.rpc('analyze', { roots: [classFile] });
+for (const [name, from, to, keeps] of methodEdits) {
+    const before = await methods.set(classes, `${name}, before`);
+    assert.ok(before.answer.complete && !before.answer.documents.some((d) => d.diagnostics.some((x) => x.code.startsWith('E_'))), `${name}: the program has errors`);
+    const now = swap(classes, from, to);
+    const edited = await methods.set(now, name);
+    assert.equal(edited.kept, keeps, `${name}: ${keeps ? 'checked again' : 'the earlier check was kept'}\n${edited.log}`);
+    // Changing the number afterwards: only where the binding is the body's first statement.
+    if (keeps && now.includes('{\n        val fresh = 7')) {
+        const changed = await methods.set(now.replace('fresh = 7', 'fresh = 12'), `${name}, changed`);
+        assert.ok(changed.kept, `${name}, changed: checked again\n${changed.log}`);
+    }
+}
+await methods.close();
+
 // A file that a parser of its own or a compile-time run reads: always in full, though the edited comment is outside that code.
 const readers = {
     json: 'import "abla/json"\n\n// Note.\nfun main: int = ($json { "a": 1 }).getInt("a")\n',
@@ -172,4 +236,4 @@ for (const [name, text] of Object.entries(readers)) {
     assert.ok(!(await reader.set(swap(text, 'Note.', 'Another note.'), name)).kept, `${name}: the earlier check was kept`);
     await reader.close();
 }
-console.log(`analysis quiet: ${kept.length} edits and their undoing keep the check, ${full.length + Object.keys(readers).length} do not`);
+console.log(`analysis quiet: ${kept.length} edits and their undoing keep the check, ${full.length + Object.keys(readers).length} do not; ${methodEdits.length} edits in methods`);

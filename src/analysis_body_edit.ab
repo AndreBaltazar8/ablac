@@ -284,33 +284,39 @@ private fun bootstrapAnalysisBetweenStatements(before: string, after: string,
     false
 }
 
+// Whether the edit only adds to, or changes in, the body of `declaration` what bootstrapAnalysisPlainBodyChange allows.
+private fun bootstrapAnalysisPlainFunctionChange(declaration: BootstrapDeclaration, change: BootstrapAnalysisBodyInsert,
+    before: string, after: string): bool {
+    val body = declaration.expression
+    if (declaration.kind != "fun" || declaration.resultType == "inferred" ||
+        declaration.typeParameters.size != 0 || declaration.annotations.size != 0 ||
+        declaration.extensionOwner != "" || declaration.generatedNamespace != "" ||
+        body.kind != "block" || body.begin >= change.at || body.end <= change.at + change.size ||
+        body.children.size == 0) return false
+    // At the first line after the opening brace, the comment and its
+    // newline only extend the separators consumed by parseBlockBody.
+    // This excludes raw strings, continuations and subparser bodies.
+    if (change.comment) return (body.begin + 2 == change.at && body.children[0].begin >= change.at + change.size) ||
+        bootstrapAnalysisBetweenStatements(before, after, declaration, change)
+    if (change.name == "") {
+        val result = body.children[body.children.size - 1]
+        return declaration.resultType == "int" && result.kind == "integer" &&
+            result.begin == change.at && result.end == change.at + change.size
+    }
+    body.children.size >= 2 && (bootstrapAnalysisInsertedInteger(body.children[0], change) ||
+        bootstrapAnalysisBetweenStatements(before, after, declaration, change))
+}
+
+/** Whether the edit is a comment, a binding of an integer or an integer result in the body of a function or of a method of a class,
+ *  neither of them generic or annotated. */
 fun bootstrapAnalysisPlainBodyChange(parsed: BootstrapParseResult, change: BootstrapAnalysisBodyInsert,
     before: string, after: string): bool {
     if (parsed.errors != 0 || parsed.extensionErrors != 0) return false
     for (declaration in parsed.declarations) {
-        val body = declaration.expression
-        if (declaration.kind != "fun" || declaration.resultType == "inferred" ||
-            declaration.typeParameters.size != 0 || declaration.annotations.size != 0 ||
-            declaration.extensionOwner != "" || declaration.generatedNamespace != "" ||
-            body.kind != "block" || body.begin >= change.at || body.end <= change.at + change.size ||
-            body.children.size == 0) continue
-        // At the first line after the opening brace, the comment and its
-        // newline only extend the separators consumed by parseBlockBody.
-        // This excludes raw strings, continuations and subparser bodies.
-        if (change.comment) {
-            if (body.begin + 2 == change.at && body.children[0].begin >= change.at + change.size) return true
-            if (bootstrapAnalysisBetweenStatements(before, after, declaration, change)) return true
-            continue
-        }
-        if (change.name == "") {
-            val result = body.children[body.children.size - 1]
-            if (declaration.resultType == "int" && result.kind == "integer" &&
-                result.begin == change.at && result.end == change.at + change.size) return true
-            continue
-        }
-        if (body.children.size < 2) continue
-        if (bootstrapAnalysisInsertedInteger(body.children[0], change) ||
-            bootstrapAnalysisBetweenStatements(before, after, declaration, change)) return true
+        if (bootstrapAnalysisPlainFunctionChange(declaration, change, before, after)) return true
+        if (declaration.kind != "class" || declaration.typeParameters.size != 0 || declaration.annotations.size != 0 ||
+            declaration.generatedNamespace != "") continue
+        for (method in declaration.methods) if (bootstrapAnalysisPlainFunctionChange(method, change, before, after)) return true
     }
     false
 }
