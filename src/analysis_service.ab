@@ -111,6 +111,8 @@ class BootstrapAnalysisService(
     var graphSideText: string = "",
     // The revision the files it read were last compared at (graphSideOutdated).
     var graphSideComparedRevision: int = -1,
+    // The request being answered typed an outside document (bootstrapAnalysisCollectsAhead).
+    var graphOutsideTyped: bool = false,
     var graphSideDiagnostics: Json? = null,
     // The whole document of the outside answer (symbols, occurrences, imports and diagnostics), for the text graphSideText.
     var graphSideDocument: Json? = null,
@@ -2372,9 +2374,10 @@ val BOOTSTRAP_ANALYSIS_AHEAD_MILLISECONDS = 20
 /** Whether to collect now, with the reply written, so that the next analysis doesn't have to: it is likely to add the `needed`
  *  bytes the last one did, and they don't fit in what is left of the step. Collecting after every analysis made the small ones
  *  slower (an analysis just after a collection takes longer). One that allocates more than two steps collects on its way in any
- *  case, and a collection here only kept the next request waiting. */
-fun bootstrapAnalysisCollectsAhead(needed: int): bool =
-    needed <= 2 * bootstrapAnalysisStep && memoryLiveBytes() + needed > memoryHeapStat(13) + bootstrapAnalysisStep
+ *  case, and a collection here only kept the next request waiting. An idle one that typed an outside document (`outside`) says
+ *  nothing of what the next edit allocates: what it left is collected whatever it took. */
+fun bootstrapAnalysisCollectsAhead(needed: int, outside: bool): bool =
+    (outside || needed <= 2 * bootstrapAnalysisStep) && memoryLiveBytes() + needed > memoryHeapStat(13) + bootstrapAnalysisStep
 
 /** Collects between two requests. With ABLA_ANALYSIS_INCREMENTAL_TRACE=1 it prints `abla-analysis-idle collected <live bytes> <ms>`. */
 fun bootstrapAnalysisCollectAhead(): void {
@@ -2452,6 +2455,7 @@ fun bootstrapAnalysisServiceLoop(): int {
             } else {
                 val method = parsed.value.getString("method")
                 service.queryInputPending = standardInput.pending.size > 0
+                service.graphOutsideTyped = false
                 val live = memoryLiveBytes()
                 val allocated = memoryHeapStat(142)
                 val collections = memoryHeapStat(14)
@@ -2477,7 +2481,7 @@ fun bootstrapAnalysisServiceLoop(): int {
             if (response != "" && linuxWriteStandardOutputAll(response)) linuxPrintStandardOutput("\n")
             bootstrapAnalysisSampleAllocation("written")
             // Not while the editor is sending more: a request that arrives during the collection waits for its end.
-            if (needed > 0 && idle > 0 && bootstrapAnalysisCollectsAhead(needed) &&
+            if (needed > 0 && idle > 0 && bootstrapAnalysisCollectsAhead(needed, service.graphOutsideTyped) &&
                 !standardInput.ready(BOOTSTRAP_ANALYSIS_AHEAD_MILLISECONDS)) bootstrapAnalysisCollectAhead()
         }
     }

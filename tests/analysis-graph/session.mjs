@@ -4762,13 +4762,19 @@ async function collectsAhead() {
     fs.rmSync(path.join(root, name), { recursive: true, force: true });
     const text = (value) => `import "dep.ab"\nfun main: int = answer() + ${value}\n`;
     const p = fixture(name, { 'main.ab': text(0), 'dep.ab': 'fun answer: int {\n    42\n}\n' });
-    const run = async (label, step, idle) => {
+    const run = async (label, step, idle, outside = false) => {
         const s = await start(p, { mode: 'graph-v2', log: `${label}.stderr`, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1',
             ABLA_ANALYSIS_ALLOCATION_TRACE: '1', ABLA_ANALYSIS_INCREMENTAL_TYPING: '0', ABLA_ANALYSIS_COLLECTION_GROWTH_MB: String(step), ABLA_ANALYSIS_IDLE_RELEASE_MS: idle } });
         const replies = [];
         for (let version = 1; version <= 8; version++) {
             await succeeded(s, version === 1 ? 'document/open' : 'document/change', { uri: uri(path.join(p, 'main.ab')), version, text: text(version) });
+            // A file the program does not import, typed by the idle analyze after the reply.
+            if (outside) await succeeded(s, version === 1 ? 'document/open' : 'document/change', { uri: uri(path.join(p, 'check.ab')), version, text: `import "dep.ab"\nfun check: int = answer() + ${version}\n` });
             replies.push(await s.analyze());
+            if (outside) {
+                assert.deepEqual(replies.at(-1).deferred, ['outside-types']);
+                await s.analyze();
+            }
             await new Promise((resolve) => setTimeout(resolve, 150));
         }
         await s.close();
@@ -4792,6 +4798,8 @@ async function collectsAhead() {
     assert.ok(on.during <= 1 && on.ahead > 1, `on: ${on.during} during, ${on.ahead} ahead`);
     assert.ok(roomy.during === 0 && roomy.ahead === 0, `roomy: ${roomy.during} during, ${roomy.ahead} ahead`);
     assert.ok(tight.during > 0 && tight.ahead === 0, `tight: ${tight.during} during, ${tight.ahead} ahead`);
+    const outside = await run('outside', 16, '60000', true);
+    assert.ok(outside.ahead > 1, `outside: ${outside.during} during, ${outside.ahead} ahead`);
     for (const other of [on, roomy, tight]) other.replies.forEach((reply, index) => sameReply(reply, off.replies[index]));
 }
 
