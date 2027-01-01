@@ -764,6 +764,7 @@ test-serial: ablac
 	tools/test-http2-stream-server.sh $(COMPILER)
 	tools/test-crypto-pure.sh $(COMPILER)
 	tools/test-secret-copies.sh $(COMPILER)
+	tools/test-curve-constants.sh $(COMPILER)
 	tools/test-sha2-differential.sh $(COMPILER)
 	tools/test-crypto-chacha.sh $(COMPILER)
 	tools/test-crypto-pss.sh $(COMPILER)

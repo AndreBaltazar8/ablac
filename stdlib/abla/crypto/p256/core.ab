@@ -38,11 +38,24 @@ import "abla/unsafe/memory/raw"
 import "abla/text"
 import "abla/crypto/result"
 
-private val P256_PRIME = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
-private val P256_PRIME_MINUS_TWO = "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd"
-private val P256_ORDER = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
-private val P256_ORDER_MINUS_TWO = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"
-private val P256_B = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+private val P256_PRIME_MINUS_TWO =
+    "\xff\xff\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfd"
+private val P256_ORDER_MINUS_TWO =
+    "\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xbc\xe6\xfa\xad\xa7\x17\x9e\x84\xf3\xb9\xca\xc2\xfc\x63\x25\x4f"
+// The field's prime 2^256 - 2^224 + 2^192 + 2^96 - 1 and the order of the group (SP 800-186, 3.2.1.3) as bnModulusKnown takes them, and the curve's b in
+// Montgomery form; tests/cases/crypto-pure/curve-constants.ab makes the three again from the numbers.
+private val P256_FIELD_BLOCK =
+    "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\xff\xff\xff\xff" +
+    "\x01\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xfb\xff\xff\xff\xfe\xff\xff\xff\xff\xff\xff\xff\xfd\xff\xff\xff" +
+    "\x04\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff" +
+    "\x00\x00\x00\x00"
+private val P256_ORDER_BLOCK =
+    "\x51\x25\x63\xfc\xc2\xca\xb9\xf3\x84\x9e\x17\xa7\xad\xfa\xe6\xbc\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\xff\xff\xff\xff" +
+    "\x4f\xbc\x00\xee\xa2\xee\x79\xbe\x95\x4c\x24\x83\xa6\x6f\xbd\x49\x9c\x79\x99\x46\x59\xec\x6b\x2b\x39\xb2\x45\x28\x20\x56\xd9\xf3" +
+    "\x94\x2d\xe1\x66\xaf\xda\x9c\x03\x3d\x35\x46\x0c\x7b\x61\xe8\x58\x52\x05\x19\x43\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff" +
+    "\x00\x00\x00\x00"
+private val P256_B_MONTGOMERY =
+    "\xdf\xbd\xc4\x29\x62\xdf\x9c\xd8\x90\x30\x84\x78\xcd\x05\xf0\xac\xd6\x2e\x21\xf7\xab\x20\xa2\xe5\x34\x48\x87\x04\x1d\x06\x30\xdc"
 private val P256_GX = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
 private val P256_GY = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
 
@@ -52,16 +65,10 @@ class P256Curve(val field: BnModulus, val order: BnModulus, val work: int)
 
 /// Allocates and returns the field modulus, scalar modulus and scratch storage for a P-256 operation.
 trusted fun p256Open(): P256Curve {
-    val prime = hexDecode(P256_PRIME)
-    val order = hexDecode(P256_ORDER)
-    val field = bnModulusFrom(ablaUnsafeStringAddress(prime), 32, P256_WORDS)
-    val scalar = bnModulusFrom(ablaUnsafeStringAddress(order), 32, P256_WORDS)
+    val field = bnModulusKnown(P256_FIELD_BLOCK, P256_WORDS)
+    val scalar = bnModulusKnown(P256_ORDER_BLOCK, P256_WORDS)
     val work = bnAllocate(P256_WORK_WORDS)
-    val plainB = bnAllocate(P256_WORDS)
-    val b = hexDecode(P256_B)
-    bnFromBytes(plainB, P256_WORDS, ablaUnsafeStringAddress(b), 32)
-    bnEncode(field, work + P256_B_AT, plainB)
-    bnRelease(plainB, P256_WORDS)
+    ablaUnsafeCopyMemory(work + P256_B_AT, ablaUnsafeStringAddress(P256_B_MONTGOMERY), 32)
     P256Curve(field, scalar, work)
 }
 
@@ -923,40 +930,51 @@ trusted fun p256FixedBaseMultiply(f: int, work: int, out: int, table: int, scala
 // END P256 SECRET CORES
 
 
-// The comb of p256FixedBaseMultiply: entry idx (1 to 15) is the sum over the bits j of idx of 2^(64 j) G, as affine x || y (tools/p256/comb-table.ab prints them;
-// tests/cases/p256/comb.ab checks each against the general scalar multiplication). Entry 0 is the point at infinity.
+// The comb of p256FixedBaseMultiply: entry idx (1 to 15) is the sum over the bits j of idx of 2^(64 j) G, as affine x || y, each 32 bytes in Montgomery form
+// as little-endian words (tools/p256/comb-table.ab prints them; tests/cases/crypto-pure/curve-constants.ab checks each against the general scalar
+// multiplication). Entry 0 is the point at infinity.
 private val P256_COMB =
-    "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5" +
-    "0fa822bc2811aaa58492592e326e25de29493baaad651f7e90e75cb48e14db63bff44ae8f5dba80d6f4ad4bcb3df188b34b1a65050fe82f5e41124545f462ee7" +
-    "300a4bbc89d6726fb257c0de95e02789e96c98fd0d35f1fa93391ce2097992af72aac7e0d09b46447f1ddb25ff1e3c6f5bb1eeada9d806a5aa54a291c08127a0" +
-    "447d739beedb5e67fb982fd588c6766efc35ff7dc297eac357c84fc9d789bd852d4825ab834131eee12e9d953a4aaff73d349b95a7fae5000c7e33c972e25b32" +
-    "ef9519328a9c72ffddc6068bb91dfc60ef7fbd2b1a0a11b713949c932a1d367f611e9fc37dbb2c9bc1ee9807022c219c23183b0895ca1740196035a77376d8a8" +
-    "550663797b51f5d87dea6482e11238bf2936df5ec6c9bc36cae2b1920b57f4bc157164848aecb8510afa40018d9d50e59fb3d576dbdefbe144ffe216348a964c" +
-    "eb5d7745b21141eaa2e8f483f43e43917ccd84e70d715f26e48ecafffc5cde01eafd72ebdbecc17b0990e6a158006cee85f22cfe2844b645cac917e2731a3479" +
-    "a6d39677a78492762736ff8344315fc596439591a3c6b94a6cf20ffb313728be674f84749b0b881666b8babd2d27ecdf824a920c2284059bf2bab833c357f5f4" +
-    "4e769e7672c9ddad31855f7db8c7fedb74e02f080203a56b2df48c04677c8a3e42b99082de8306631ec0057206947281fb9ae16f3b9122a5a4c36165b824bbb0" +
-    "78878ef61c6ce04d7fdc1ca008a1c478d1f89e799c0ce1316ef95150dda868b9b6cb3f5d7b72c321de53142c12309def6ace570ebde08d4f9c62b9121fe0d976" +
-    "0c88bc4d716b1287595c5220812ffcae5b82dd5bd54fb4967f991ed2c31a3573dd5ddea3f3901dc618d1b5b39c04e6aa7c8181f4df2564f33a57bf635f48aca8" +
-    "68f344af6b317466efe0a423083e49f343a0a28c42ba792fe96a79fb3e72ad0c31b9c405f8540a20604ed93c24d67ff3668bfc2271f5c626cdfe17db3fb24d4a" +
-    "4052bf4b6f461db9663c62c3edbad7a00d1a10144ec39c28d36b4789a2582e7ffecf4d5190b0fc61862be6bd71d70cc8e724f33999bfcc5b235a27c3188d25eb" +
-    "1eddbae2c802e41a123202a8f62bff7aafdf5cc08526a7a474346c10a1d4cfac43104d86560ebcfc0c45f45273db33a036e06b7e4c7019178fa0af2dd603f844" +
-    "b48e26b484f7a21c0a4a46fb6aaf363a66b0de3225c4744b9615b5110d1d78e5fac015404d4d3dab64131bcdfed6f668c004e4048b7b0f9806ebb0f621a01b2d"
+    "\x3c\x14\xa9\x18\xd4\x30\xe7\x79\x01\xb6\xed\x5f\xfc\x95\xba\x75\x10\x25\x62\x77\x2b\x73\xfb\x79\xc6\x55\x37\xa5\x76\x5f\x90\x18" +
+    "\x0a\x56\x95\xce\x57\x53\xf2\xdd\x5c\xe4\x19\xba\xe4\xb8\x4a\x8b\x25\xf3\x21\xdd\x88\x86\xe8\xd2\x85\x5d\x88\x25\x18\xff\x71\x85" +
+    "\xbb\xd2\xa0\x16\xc5\x2f\x92\x4f\x99\x34\x62\x1a\x6c\xc1\x5c\x0d\x8b\x2c\xc6\x57\x3a\xcf\x41\x92\x7f\x66\x1b\xfd\x61\x69\x5e\x2f" +
+    "\x97\x17\xa0\xf5\x0b\xc7\x15\x5c\x92\x61\x95\x60\x4d\xb4\x20\x3d\x52\xdb\x1f\x07\x37\x1b\x91\x04\x7b\x0f\x6f\x8d\x16\xf9\x48\xf6" +
+    "\xbc\xbb\x37\xe1\x47\x68\x56\x9e\xec\x0b\x6a\x8a\x9e\x46\x34\xe4\x63\x34\xd7\x79\x61\x27\xc4\xb1\x15\x00\x3d\x13\x85\x02\xbe\x5a" +
+    "\xab\x7d\x4c\xc0\x7c\x83\xaa\x92\x07\x0c\x26\x43\x4c\x9f\x3d\x57\x37\xcc\xe6\x78\x62\x15\x93\x0c\x83\x73\x6f\x6b\x5b\x72\xbb\x94" +
+    "\x25\x09\xe2\xbf\x44\xc2\xa8\x62\x67\xe8\xdc\x8f\xc3\x9a\xc1\x91\x63\x70\x38\xdd\xd5\xa5\x96\x5a\xf6\x24\xd3\x21\xd4\x87\xd5\x61" +
+    "\xea\x73\x71\xa3\xa2\x73\x76\xe8\x65\x8b\x77\x53\x08\x80\x84\x23\x3e\xb4\xba\x05\x1e\x44\xf8\x10\xbe\xef\x21\x46\x12\xfe\x11\xfa" +
+    "\xfd\x9f\xb1\x2c\x2b\x1f\x89\x1c\x23\x3c\x92\xb1\x5b\x8d\xba\x01\x8e\xca\xc5\x8a\x67\x3d\xd0\xb6\xdc\xbe\x13\x1f\x4c\xb0\x6e\x58" +
+    "\x09\xed\xe8\x27\xe5\xc6\x35\x0c\xe2\xed\x19\x18\x3c\xa3\x81\x1e\xfa\x52\xc6\x56\xc0\xd6\x8f\x27\x11\x4f\x86\x70\x08\xac\xd5\x19" +
+    "\xd5\x33\xb5\xd2\x34\x77\x57\x62\xc0\xdd\xbd\xa1\xf6\x8a\x3b\x67\x93\xc2\x9e\xa7\x9a\x7c\x7e\x57\xb1\x66\xb2\xc3\x51\xe6\x6d\xbb" +
+    "\xb3\x59\x52\xb6\x3a\x30\xe9\xe7\x80\x74\x3a\xd0\xd3\xaf\xa0\xd6\x27\xfc\x3c\x9b\xd1\x83\xac\xc5\x9b\xb9\x18\x5d\x9a\x61\xb4\x60" +
+    "\x1c\xaa\xe5\x1a\xe1\x38\x6a\xbd\x58\x36\xe7\x49\x2b\x65\xb7\xb8\xed\x87\x5f\xee\x14\x00\x13\x0b\xcd\xff\xeb\xae\xb2\x27\x0f\x9d" +
+    "\x55\x0a\x73\x7a\x31\x46\x92\xca\x3a\xc8\xbb\xdd\x2f\x5b\x95\x9c\x71\x9a\x01\xac\xe0\xdf\xc1\x07\x8d\xc4\x6e\x35\x6d\x56\x4a\x24" +
+    "\x6a\xb1\xf8\xf4\x0e\x41\xf8\x56\x6a\x26\x7b\xc4\xfe\x1a\x24\x97\xc1\x87\x9c\x6d\x8e\x6b\x40\x0a\x1b\xab\x42\xcd\x02\x3e\x3f\x80" +
+    "\x69\xec\xdb\x04\xa8\x09\x03\x7f\x5f\xd0\xba\x3b\xf7\x85\x3b\xa8\x7f\x19\x8e\xad\x73\x72\x09\xc6\xc1\xad\x67\x50\x0e\x44\x97\xc0" +
+    "\x34\xab\x79\xc3\xf2\x56\x6a\x84\xd1\xf8\x1d\x84\x8b\x06\xee\xa8\xef\x68\x6c\x17\x59\x44\x31\x20\x30\x1f\x5f\x91\xd5\x32\xaf\xf1" +
+    "\x50\xbd\x75\x5d\x31\x75\xc3\x99\xbc\x67\x2f\xf7\xba\xff\x7c\x83\x3f\x72\xd7\x48\x18\xa4\x13\x06\x8b\x1c\xd4\xe2\x30\xf1\xd0\x23" +
+    "\x2b\x5a\xbe\xd5\x25\xe2\x93\xed\xc6\xf3\x34\x59\x83\x99\xe7\x6f\xfc\x6f\x62\x22\x26\x09\x14\x43\x6a\x21\x90\x79\xd9\xb4\xbb\x50" +
+    "\x3e\xc6\x7e\xe5\xc6\x91\x81\x37\xb2\xcd\x1d\x18\x40\x2c\x42\x65\xf6\xe0\x36\x02\x9b\x09\xa8\x41\xc3\x49\xfe\x01\x18\x01\x10\x2b" +
+    "\x93\x15\x39\x9b\xc5\xb5\x68\xfc\xfc\x70\x82\x59\xa2\xf5\x85\xc3\xbb\xdc\x9a\xd1\xaa\xf3\x44\x71\x0c\xae\xfb\x83\x99\x89\x55\xdd" +
+    "\xf4\x2f\xb8\x74\x8e\x8b\xb8\x93\xc9\x34\xe7\x71\x40\x3c\xe0\xd2\x2a\x32\xc0\x43\xaf\x9e\x7a\x9a\x41\x60\x9d\x14\x51\xc5\xe4\xe6" +
+    "\xfe\x21\xec\x80\xfe\x4b\xe1\x5f\x82\xbe\x55\xc2\x6a\x11\xce\xf6\x67\x5d\x4a\x2f\x07\x5a\xbc\x98\xaf\x63\x7e\xdb\x48\x71\xd2\xfa" +
+    "\xb3\x05\xab\x29\xac\xb6\xc0\x90\xe6\x1a\x25\x4e\x3c\xa8\xa9\x37\x7d\xde\xaa\xc2\x75\xc8\x7d\x0a\x84\x1a\x0e\x9f\xe3\x7d\x38\x77" +
+    "\xd7\x0d\x6c\xa5\x49\xcc\x9e\x1e\x74\x6c\x08\x46\xd8\xfc\xcf\xa5\xce\xae\x05\xf5\x08\x14\x7a\x8f\x7e\xc4\xf0\xbe\xc0\x85\x7b\xb3" +
+    "\x8f\x6a\x0e\xcc\xe4\xb6\x96\x35\x23\x8f\x38\x6b\xbf\x4b\x6d\xfd\x4e\xef\x9c\xc3\xfa\x53\xa4\xab\xd5\x28\xf6\xf9\xc8\x5a\x13\x9c" +
+    "\xbe\xf8\xc8\x95\x94\x72\x1c\x0a\xbf\x62\xf3\x3b\x80\xc4\x61\x29\xac\xd4\x63\xdf\x03\x84\x41\x9e\x00\xe9\xec\x91\xcb\xf9\x09\xc1" +
+    "\x05\x57\x94\x58\xd0\x95\xd0\xc2\xc0\x85\xeb\xdd\x96\x3d\x08\xb9\x9b\x44\x40\x7a\x8d\x2b\x69\x84\xe1\x1e\xee\x2e\x4f\x34\xc3\x9b" +
+    "\x74\x30\x91\x42\x56\xe3\x5a\x0d\xb1\x42\xa5\x48\x27\x1b\x49\x55\x2a\x73\x10\xb3\x65\xa6\x9c\x46\xc1\x4c\x1a\x5f\x52\x1d\x59\x29" +
+    "\x3f\x98\x4f\xb8\x6b\x5b\x6f\xe7\xe1\x84\x5f\x9f\x41\xef\x7e\xbe\x89\xa1\xba\x80\x96\xd4\x00\x12\x2c\x33\xef\x18\x1f\x55\x76\x63"
 
 /** The sixteen entries (24 limbs each, projective, Montgomery form) of the comb at `table`. */
 private trusted fun p256CombTable(c: P256Curve, table: int): void {
     for (j in 0 until 24) ablaUnsafeStoreU32(bnPointer(table + j * 4), 0)
     bnCopy(table + 32, c.field.one(), P256_WORDS)
-    val plain = bnAllocate(P256_WORDS)
+    val points = ablaUnsafeStringAddress(P256_COMB)
     for (idx in 1 until 16) {
-        val bytes = hexDecode(P256_COMB.slice((idx - 1) * 128, idx * 128))
         val entry = table + idx * 96
-        bnFromBytes(plain, P256_WORDS, ablaUnsafeStringAddress(bytes), 32)
-        bnEncode(c.field, entry, plain)
-        bnFromBytes(plain, P256_WORDS, ablaUnsafeStringAddress(bytes) + 32, 32)
-        bnEncode(c.field, entry + 32, plain)
+        ablaUnsafeCopyMemory(entry, points + (idx - 1) * 64, 64)
         bnCopy(entry + 64, c.field.one(), P256_WORDS)
     }
-    bnRelease(plain, P256_WORDS)
 }
 // A table of sixteen multiples of a point, 0 P to 15 P (24 limbs each), and u1 G + u2 Q on public scalars (ECDSA verification), both outside the region
 // the constant-time test reads: nothing here is secret, so the loop shares its doublings between the two scalars and skips the zero digits.
@@ -1017,7 +1035,7 @@ trusted fun p256IsZero(value: int): bool {
 /** `out` = `z` ^ (p - 2) (Montgomery form in and out): the inverse, zero for zero. The exponent is public, so the bits are branched on. */
 private trusted fun p256FInvert(c: P256Curve, out: int, z: int): void {
     val tm = c.work + P256_MUL
-    val exponent = hexDecode(P256_PRIME_MINUS_TWO)
+    val exponent = P256_PRIME_MINUS_TWO
     bnCopy(out, c.field.one(), P256_WORDS)
     for (bit in 0 until 256) {
         p256FMul(out, out, out, tm)
@@ -1290,7 +1308,7 @@ private @noinline trusted fun p256EcdsaSignWork(privateKey: string, message: str
             p256ToAffine(c, point, x, y)
             // r = x mod n (x is below p, which is below 2 n); s = k^-1 (e + r d) mod n.
             bnConditionalSubtractBody(x, x, secretU32(u32(0)), order.value(), P256_WORDS, order.scratch())
-            bnExpPublic(order, inverse, k, hexDecode(P256_ORDER_MINUS_TWO))
+            bnExpPublic(order, inverse, k, P256_ORDER_MINUS_TWO)
             p256MultiplyPlain(order, product, x, d)
             p256Add(order.memory, product, product, e)
             p256MultiplyPlain(order, product, product, inverse)
@@ -1391,7 +1409,7 @@ trusted fun p256EcdsaVerifyDigestRaw(publicKey: string, digest: string, signatur
             val x = bnAllocate(P256_WORDS)
             val y = bnAllocate(P256_WORDS)
             p256DigestScalar(c, digest, e)
-            bnExpPublic(order, w, s, hexDecode(P256_ORDER_MINUS_TWO))
+            bnExpPublic(order, w, s, P256_ORDER_MINUS_TWO)
             p256MultiplyPlain(order, u1, e, w)
             p256MultiplyPlain(order, u2, r, w)
             p256Generator(c, g)

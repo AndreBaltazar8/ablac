@@ -1,0 +1,68 @@
+// The constants that P-256 and Ed25519 keep ready (the prepared blocks of their moduli, b, the table of the generator's multiples) against what the general
+// code makes of the numbers they come from: bnModulusFrom, bnEncode and the scalar multiplication of any point. Prints "curve constants ok".
+import "abla/io"
+import "abla/crypto"
+import "abla/crypto/bignum/core.ab"
+import "abla/crypto/ed25519/core.ab"
+import "abla/crypto/p256/core.ab"
+import "abla/unsafe/memory/raw"
+
+var failures = 0
+fun check(name: string, got: string, want: string): void {
+    if (got == want && got.size > 0) return
+    failures = failures + 1
+    println("FAIL $name\n  kept ${hexEncode(got)}\n  made ${hexEncode(want)}")
+    return
+}
+
+/** The block of a modulus given in big-endian hex, as bnModulusFrom prepares it. */
+trusted fun prepared(hex: string): string {
+    val bytes = hexDecode(hex)
+    val modulus = bnModulusFrom(ablaUnsafeStringAddress(bytes), 32, 8)
+    val block = cryptoBytesAt(modulus.memory, 100)
+    bnModulusRelease(modulus)
+    block
+}
+
+trusted fun p256(): void {
+    check("the field of P-256", P256_FIELD_BLOCK, prepared("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"))
+    check("the order of P-256", P256_ORDER_BLOCK, prepared("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"))
+    check("the exponent p - 2", P256_PRIME_MINUS_TWO, hexDecode("ffffffff00000001000000000000000000000000fffffffffffffffffffffffd"))
+    check("the exponent n - 2", P256_ORDER_MINUS_TWO, hexDecode("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"))
+    val c = p256Open()
+    val plain = bnAllocate(8)
+    val x = bnAllocate(8)
+    val y = bnAllocate(8)
+    val b = hexDecode("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
+    bnFromBytes(plain, 8, ablaUnsafeStringAddress(b), 32)
+    bnEncode(c.field, x, plain)
+    check("b of P-256", P256_B_MONTGOMERY, cryptoBytesAt(x, 32))
+    val g = bnAllocate(24)
+    val point = bnAllocate(24)
+    val table = bnAllocate(16 * 24)
+    p256CombTable(c, table)
+    p256Generator(c, g)
+    for (idx in 1 until 16) {
+        // idx's entry is the sum over its bits j of 2^(64 j) G: word 2j of the scalar is 1.
+        for (w in 0 until 8) ablaUnsafeStoreU32(bnPointer(plain + w * 4), 0)
+        for (j in 0 until 4) if (((idx >> j) & 1) == 1) ablaUnsafeStoreU32(bnPointer(plain + j * 8), 1)
+        p256ScalarMultiply(c.field.memory, c.work, point, g, plain)
+        p256ToAffine(c, point, x, y)
+        bnEncode(c.field, x, x)
+        bnEncode(c.field, y, y)
+        val made = cryptoBytesAt(x, 32) + cryptoBytesAt(y, 32)
+        check("entry $idx of P-256's table", P256_COMB.slice((idx - 1) * 64, idx * 64), made)
+        check("entry $idx as it is used", cryptoBytesAt(table + idx * 96, 96), made + cryptoBytesAt(c.field.one(), 32))
+    }
+    p256Close(c)
+    return
+}
+
+fun main: int {
+    p256()
+    // Ed25519's table and coordinates are checked by tests/cases/ed25519/reference.ab, through the keys and signatures they make.
+    check("the order of Ed25519", ed25519OrderBlock(), prepared("1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed"))
+    if (failures > 0) return 1
+    println("curve constants ok")
+    0
+}
