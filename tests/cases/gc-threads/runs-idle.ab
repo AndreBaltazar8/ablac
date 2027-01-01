@@ -1,0 +1,215 @@
+// A collection takes a batch of a run that its thread has not used since the last one, and leaves a used one (--stdlib-internals, to look
+// at the threads' banks). By argument:
+//   resume   the owner waits in native code meanwhile, another thread fills the batch, and the owner then takes blocks of that size at once
+//   used     a thread that takes one block between collections keeps its batch
+//   ending   threads that end just as collections run
+//   signal   a signal holds the owner at any point of an allocation, also between taking a place and writing its header, while another
+//            thread asks for a collection
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/platform/host.ab"
+import "abla/runtime/platform/thread-blocks.ab"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+import "abla/unsafe/native"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+private trusted noescape extern:"c" fun signal(number: int, handler: i64*): i64*
+private trusted noescape extern:"c" fun pthread_self(): int
+private trusted noescape extern:"c" fun pthread_kill(target: int, number: i32): i32
+
+private trusted fun word(index: int): int = nativeStaticAllocate(8192) + index * 8
+private trusted fun read(index: int): int = ablaRuntimeAtomicLoadI64(word(index))
+private trusted fun set(index: int, value: int): void = ablaRuntimeAtomicStoreI64(word(index), value)
+private trusted fun until2(index: int, value: int): void { while (read(index) < value) usleep(i32(50)) }
+
+// A raw block, which a collection keeps (layout 10), filled with its own number.
+private trusted fun block(number: int): int {
+    val made = __ablaRuntimePlatformAllocateLayout(400, 10)
+    for (at in 0 until 50) ablaRuntimeStoreI64(made + at * 8, number)
+    made
+}
+private trusted fun intact(made: int, number: int): int {
+    for (at in 0 until 50) if (ablaRuntimeLoadI64(made + at * 8) != number) return 0
+    1
+}
+
+// The batches of 400-byte blocks open in all threads' banks.
+private trusted fun open(): int {
+    var found = 0
+    var owner = __ablaRuntimeHostCacheOwners
+    while (owner != 0) {
+        for (kind in 0 until 128) {
+            val bank = owner + 80 + kind * 280
+            if (ablaRuntimeLoadI64(bank + 8) == 2 && ablaRuntimeLoadI64(bank + 40) == 416) found += 1
+        }
+        owner = ablaRuntimeLoadI64(owner)
+    }
+    found
+}
+
+private trusted fun waiter(): int {
+    ablaRuntimeAtomicFetchAddI64(word(0), 1)
+    until2(1, 1)
+    0
+}
+
+private trusted fun resumed(): int {
+    set(10, block(1))
+    set(2, 1)
+    until2(3, 1)
+    for (index in 1 until 20) set(10 + index, block(index + 1))
+    set(2, 2)
+    until2(1, 1)
+    0
+}
+
+private trusted fun resume(): int {
+    val owner = thread { resumed() }
+    until2(2, 1)
+    memoryCollect()
+    val kept = open()
+    memoryCollect()
+    val closed = open()
+    for (index in 0 until 100) set(100 + index, block(1000 + index))
+    set(3, 1)
+    until2(2, 2)
+    for (index in 100 until 200) set(100 + index, block(1000 + index))
+    memoryCollect()
+    var bad = 0
+    for (index in 0 until 20) bad += 1 - intact(read(10 + index), index + 1)
+    for (index in 0 until 200) bad += 1 - intact(read(100 + index), 1000 + index)
+    set(1, 1)
+    await owner
+    println("kept $kept closed $closed bad $bad")
+    // Under stress a collection of its own has closed it already.
+    if ((kept == 1 || processArgument(1) == "stress") && closed == 0 && bad == 0) 42 else 1
+}
+
+private trusted fun used(): int {
+    var lost = 0
+    var taken = 0
+    block(0)
+    for (round in 0 until 50) {
+        memoryCollect()
+        if (round % 2 == 1) { block(round); block(round) } else __ablaRuntimePlatformFree(block(round))
+        taken += 1
+        if (open() != 1) lost += 1
+        memoryCollect()
+        if (open() != 1) lost += 1
+        block(round)
+    }
+    println("taken $taken lost $lost")
+    if (lost == 0) 42 else 1
+}
+
+private trusted fun short(number: int): int {
+    val first = block(number)
+    val text = "short $number"
+    usleep(i32(number % 7 * 100))
+    val second = block(number + 1)
+    val good = intact(first, number) + intact(second, number + 1) + (if (text == "short $number") 1 else 0)
+    __ablaRuntimePlatformFree(first)
+    good - 3
+}
+
+private trusted fun collector(): int {
+    while (read(1) == 0) { memoryCollect(); usleep(i32(20)) }
+    0
+}
+
+private trusted fun ending(): int {
+    val collecting = thread { collector() }
+    var bad = 0
+    for (round in 0 until 150) {
+        val four: array<Thread<int>> = []
+        for (index in 0 until 4) four.append(thread { short(round * 4 + index) })
+        for (one in move(four)) bad += await one
+    }
+    set(1, 1)
+    await collecting
+    memoryCollect()
+    println("bad $bad")
+    if (bad == 0) 42 else 1
+}
+
+// Holds the thread until the collector has asked for its stop and waited a while (by counting: a call to C could let the stop go on).
+// Counts how often it came between a place taken and its header written: the thread clears the header of each block it frees.
+private trusted fun held(number: i32): void {
+    val bank = read(6)
+    if (bank != 0 && ablaRuntimeLoadI64(bank + 8) == 2 && ablaRuntimeLoadI64(bank + 32) - 416 != read(7) &&
+        ablaRuntimeLoadI64(ablaRuntimeLoadI64(bank + 32) - 416 - 16) == 0) ablaRuntimeAtomicFetchAddI64(word(8), 1)
+    val from = memoryHeapStat(14)
+    set(4, 1)
+    var turns = 0
+    while (turns < 300000 && read(5) == 0) turns += 1
+    turns = 0
+    while (turns < 100000) turns += if (read(5) == 7) 2 else 1
+    if (memoryHeapStat(14) != from) ablaRuntimeAtomicFetchAddI64(word(9), 1)
+}
+
+private trusted fun worked(): int {
+    set(20, pthread_self())
+    var bad = 0
+    var number = 0
+    set(7, block(0))
+    var owner = __ablaRuntimeHostCacheOwners
+    while (owner != 0) {
+        for (kind in 0 until 128) {
+            val bank = owner + 80 + kind * 280
+            if (ablaRuntimeLoadI64(bank + 8) == 2 && ablaRuntimeLoadI64(bank + 32) - 416 == read(7)) set(6, bank)
+        }
+        owner = ablaRuntimeLoadI64(owner)
+    }
+    set(2, 1)
+    val last: array<int> = []
+    for (index in 0 until 40) last.append(0)
+    while (read(1) == 0) {
+        val at = number % 40
+        if (last[at] != 0) {
+            bad += 1 - intact(last[at], number - 40)
+            __ablaRuntimePlatformFree(last[at])
+            ablaRuntimeStoreI64(last[at] - 16, 0)
+        }
+        val made = __ablaRuntimePlatformAllocateLayout(400, 10)
+        set(7, made)
+        for (word in 0 until 50) ablaRuntimeStoreI64(made + word * 8, number)
+        last[at] = made
+        number += 1
+    }
+    bad
+}
+
+private trusted fun signalled(): int {
+    signal(10, nativePointerFromAddress(nativeFunctionAddress(held)))
+    val worker = thread { worked() }
+    until2(2, 1)
+    usleep(i32(1000))
+    for (round in 0 until 400) {
+        set(4, 0)
+        set(5, 0)
+        pthread_kill(read(20), i32(10))
+        until2(4, 1)
+        set(5, 1)
+        memoryCollect()
+        usleep(i32(round % 13 * 3))
+    }
+    set(1, 1)
+    val bad = await worker
+    println("bad $bad inside ${read(8)} collected meanwhile ${read(9)}")
+    if (bad == 0 && read(8) > 0 && read(9) == 0) 42 else 1
+}
+
+trusted fun main: int {
+    // Two more threads must run for a thread to take whole batches.
+    val first = thread { waiter() }
+    val second = thread { waiter() }
+    until2(0, 2)
+    val case = processArgument(0)
+    val status = if (case == "resume") resume() else if (case == "used") used() else if (case == "signal") signalled() else ending()
+    set(1, 1)
+    await first
+    await second
+    status
+}

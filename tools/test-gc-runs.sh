@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Small blocks that threads take in whole batches (runs, ABLA_GC_RUNS; only Linux x86-64 has them): open batches at a collection, the
-# heap's walks, checkpoints, a memory limit, frees, memory given back, a freeze, and random work against a model, with runs and without.
-# `give-way`: a thread stopped while it lets a census go first. The programs are in tests/cases/gc-threads.
+# heap's walks, checkpoints, a memory limit, frees, memory given back, batches no longer used, a freeze, and random work against a
+# model, with runs and without. `give-way`: a thread stopped while it lets a census go first. The programs are in tests/cases/gc-threads.
 set -euo pipefail
 
 compiler=${1:-build/ablac}
@@ -88,6 +88,20 @@ if [[ $(uname -sm) == "Linux x86_64" ]]; then
             ( export "$setting" ABLA_GC_RUNS=1; limited "$output_directory/runs-give" "$case" ) \
                 > "$output_directory/runs-give.out" 2>&1 < /dev/null || status=$?
             [[ $status -eq 42 ]] || { cat "$output_directory/runs-give.out" >&2; fail "runs-give $case under $setting: status $status"; }
+        done
+    done
+fi
+# A collection takes the batches that a thread no longer uses, whatever the thread does meanwhile, and leaves the used ones.
+if [[ $(uname -sm) == "Linux x86_64" ]]; then
+    "$compiler" build tests/cases/gc-threads/runs-idle.ab -o "$output_directory/runs-idle" --stdlib-internals --no-cache \
+        2> "$output_directory/runs-idle.log" || { cat "$output_directory/runs-idle.log" >&2; fail "runs-idle did not build"; }
+    for case in resume used ending signal; do
+        for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1" "ABLA_GC_WORKERS=4"; do
+            status=0
+            arguments=("$case"); [[ $setting != ABLA_GC_STRESS=1 ]] || arguments+=(stress)
+            ( export "$setting" ABLA_GC_RUNS=1; limited "$output_directory/runs-idle" "${arguments[@]}" ) \
+                > "$output_directory/runs-idle.out" 2>&1 < /dev/null || status=$?
+            [[ $status -eq 42 ]] || { cat "$output_directory/runs-idle.out" >&2; fail "runs-idle $case under $setting: status $status"; }
         done
     done
 fi

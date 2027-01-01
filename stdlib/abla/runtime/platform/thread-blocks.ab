@@ -577,6 +577,7 @@ private @noinline @runtimeImplementation trusted fun hostCacheAllocate(fixed: in
 // A batch opens in one bank at a time, and all its free places are live from then on. Those the bank has not issued yet are taken out
 // while a collection marks, and when the bank closes the batch. A free clears the live bit; the place is taken again after the
 // batch next opens. A freed pinned place keeps its pinned bit until someone with the heap lock charges it (hostRunNative).
+// A collection refills an open batch where it is, and takes one that its thread has not used since the last collection away.
 //
 // A bank with a batch of a run open has a 2 at 8, and 24 its unissued places from the next one on, 32 that one's payload,
 // 40 the stride, 48 the record. Only its thread changes those, or a collection while that thread is stopped.
@@ -1154,8 +1155,31 @@ trusted fun __ablaRuntimeHostRunsSettle(): void {
     if (__ablaRuntimeHostGcStress || __ablaRuntimeHostGcPollAudit) hostRunsCheck()
 }
 
-/// After the mark, with the world stopped: what is neither marked nor pinned is free. An open batch stays with its bank.
+// Takes the batches that no block came from since the last sweep from their banks, or each thread would keep one for every size it ever
+// used. That sweep left such a bank at its first place, and a place taken moves it on. After the mark, with the world stopped: no thread
+// is between taking a place and writing its header, as there is no safe point there. The unissued places are not live since Settle, and
+// the sweep that follows stops counting them.
+private trusted fun hostRunsCloseUnused(): void {
+    var owner = __ablaRuntimeHostCacheOwners
+    while (owner != 0) {
+        var kind = 0
+        while (kind < hostCacheKinds) {
+            val bank = hostCacheBank(owner, kind)
+            val record = hostRunBank(bank)
+            if (record != 0 && ablaRuntimeLoadI64(bank + 32) == ablaRuntimeLoadI64(record + 32)) {
+                ablaRuntimeStoreI64(record + 40, 0)
+                ablaRuntimeStoreI64(bank + 8, 0)
+                ablaRuntimeStoreI64(owner + 72, ablaRuntimeLoadI64(owner + 72) - (ablaRuntimeLoadI64(bank + 40) - 16) * 32)
+            }
+            kind = kind + 1
+        }
+        owner = ablaRuntimeLoadI64(owner)
+    }
+}
+
+/// After the mark, with the world stopped: what is neither marked nor pinned is free. An open batch in use stays with its bank.
 trusted fun __ablaRuntimeHostRunsSweep(): void {
+    hostRunsCloseUnused()
     val lists = hostRunLists()
     var clear = 0
     while (clear < hostRunListBytes) {
@@ -1258,17 +1282,20 @@ private @noinline @runtimeImplementation trusted fun hostRunsCheck(): void {
     var open = 0
     var owner = __ablaRuntimeHostCacheOwners
     while (owner != 0) {
+        var held = 0
         var kind = 0
         while (kind < hostCacheKinds) {
             val bank = hostCacheBank(owner, kind)
             val record = hostRunBank(bank)
             if (record != 0) {
+                held = held + (ablaRuntimeLoadI64(bank + 40) - 16) * 32
                 hostRunsRequire(ablaRuntimeLoadI64(record + 40) == bank, 1)
                 hostRunsRequire(ablaRuntimeAtomicLoadI64(bank) == hostCacheBatch, 2)
                 open = open + 1
             }
             kind = kind + 1
         }
+        hostRunsRequire(held == ablaRuntimeLoadI64(owner + 72), 22)
         owner = ablaRuntimeLoadI64(owner)
     }
     // The lists: a listed batch is of the list's stride, open in no bank and listed once (a bit above its counted places says so).
