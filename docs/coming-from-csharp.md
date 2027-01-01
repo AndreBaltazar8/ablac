@@ -159,6 +159,9 @@ Don't rely on map order after a delete in C#. Sort the keys for display.
 | `xs.Select(x => x + 1)` | `xs.mapped { x -> x + 1 }` runs immediately |
 | `xs.OrderByDescending(x => x.score)` | Import [`abla/array/sort`](stdlib/arrays.md#sort-by-a-key) and use `xs.sortedByKey({ x: Row -> x.score }, descending = true)` for an array of `Row`. |
 | `new Dictionary<string, int>()` | `Map<string, int>()` |
+| `public int Hits { get; set; } = 0;` | A constructor parameter with a default: `class Counter(val name: string, var hits: int = 0)` |
+| `n.ToString()`, `(double)n` | `"$n"`, `f64(n)` |
+| `new HashSet<string>()`, `new Queue<int>()` | `set<string>()` from [`abla/collections/set`](stdlib/arrays.md#hash-sets), `deque<int>()` from `abla/collections` |
 | `counts.GetValueOrDefault(key)` | `counts.get(key) ?? 0` |
 | `File.ReadAllText(path)` | `Path(path).readTextResult()` from `abla/fs`, check `succeeded` |
 | `File.ReadLines(path)` | [`fileLines(path)`](stdlib/system.md) from `abla/io/lines`, check the open and each read |

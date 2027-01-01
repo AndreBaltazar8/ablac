@@ -549,7 +549,8 @@ are unspecified and may differ between compile time and run time.
 A `string` is immutable UTF-8. `size` is its length in bytes; `text[i]` is
 the byte at `i` as an `int`. `text.slice(begin, end)` copies bytes up to
 but excluding `end`. `text.slice(begin)` uses the string's size as the end
-and evaluates the receiver and start once each. `+` concatenates two strings. `for (b in text)` iterates over the bytes. An
+and evaluates the receiver and start once each. `+` concatenates two strings. `for (b in text)` iterates over the bytes,
+each an `int`, so `"$b"` is a number and not the character: copy text with `slice`. An
 index or a range outside the string panics, like an array index
 (`slice 3..10 out of bounds for string of size 5`).
 `text.getOrNull(i)` from `abla/text` returns `null` on an invalid byte index.
@@ -730,6 +731,7 @@ Use `counts.addTo(word, 1)` to count each word as it arrives.
 `get` returns `V?`; `isEmpty()` and `isNotEmpty()` need no import; `import "abla/map"` adds
 `getOrDefault(key, fallback)` for values that are integers, floats, `bool` or `string` (`m.get(key) ?? fallback` for others); `remove` returns whether the key was present; `keys()`
 and `values()` return arrays in insertion order; `clear()` empties the map.
+The objects in `values()` still belong to the map, so a function can't return `m.values()` of its own map: append each value to a new array and return that.
 For a large read-only loop, take `keys()` and `values()` once each without changing the map between calls, then read both arrays at the same index to avoid allocating a `MapEntry` for every pair.
 A `Map()` with no type takes one from where it goes (`val m: Map<string, int> = Map()`, an argument, a field) or, for a local
 (`var seen = Map()`), from its first `set` or `addTo`. For example, `seen.set("a", true)` makes it a `Map<string, bool>`. Reading one before
@@ -993,7 +995,8 @@ fun main {
   (`E_PARSE_ENUM_EMPTY`) and a variant named `fromValue` (`E_PARSE_ENUM_VARIANT`) are errors.
 - **Arithmetic.** An enum is a nominal integer: `Button.Sm + 1` is the `int` 1, as for any nominal type, and a `Button` is accepted
   where its integer type is wanted (`take(Button.Md)` for an `int` parameter). Use `fromValue` to go back.
-- **Limits.** A variant carries no data. An enum is not a `Map` key (no nominal type is yet). A value an `extern` function returns
+- **Limits.** A variant carries no data. An enum is not a `Map` key (no nominal type is yet): use `b.value` as the
+  key of a `Map<int, V>`, and `Button.fromValue(key)` to go back. A value an `extern` function returns
   that is no variant is not checked: read it with `fromValue`.
 
 ```abla error
@@ -1517,7 +1520,8 @@ fun main {
 - A class body contains methods (`fun`, `operator fun`, `trusted fun`,
   `noescape fun`) and [lazy properties](#lazy-values-by-lazy),
   `val name: T by lazy { body }`, and nothing else: every other property
-  belongs in the constructor (`E_PARSE_CLASS_MEMBER`).
+  belongs in the constructor (`E_PARSE_CLASS_MEMBER`), with a default value
+  if callers may leave it out: `class Counter(val name: string, var hits: int = 0)`.
 - Objects are references: assigning one shares it. Changing an object through
   a parameter needs a `var` parameter, and the compiler checks aliases
   ([ownership.md](ownership.md#changing-objects-through-references)).

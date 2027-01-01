@@ -15210,6 +15210,9 @@ class BootstrapAnalyzer(
             "List" -> "For a list, use `array<T>`, for example `array<string>`."
             "Promise" -> "A `task` produces a `Task<T>`, for example `Task<string>`. It starts when awaited."
             "boolean" -> "Use `bool` for true or false."
+            "float", "double", "Float", "Double" -> "Use `f64` for a floating-point number."
+            "HashMap", "Dictionary" -> "Use `Map<K, V>`, for example `Map<string, int>`."
+            "Date", "DateTime", "LocalDate" -> "For a calendar date, use `UtcDate` from `abla/date`. `utcIso8601Parse` reads `YYYY-MM-DD` as milliseconds and `utcDate` turns those into a `UtcDate`."
             else -> "Check the spelling or import the module that declares this type."
         }
         val at = if (written) this.placeWrittenType(name, begin, end) else begin
@@ -20202,7 +20205,7 @@ class BootstrapAnalyzer(
                     if (last.kind == "member.call" && last.text == "values" && last.children.size == 1)
                         this.headline("The compiler cannot verify that the array from `.values()` is safe to return.",
                             bootstrapSemanticHelp(code),
-                            "If the values borrow from a local map, use them here or pass them to a function before the map goes out of scope.")
+                            "If the values borrow from a local map, use them here or pass them to a function before the map goes out of scope. To return objects, arrays or other values that can be copied, append each to a new array in a loop.")
                 }
                 val optionalView = source != "nonfresh" && bootstrapIsNullableType(this.currentResultType)
                 if (optionalView) {
@@ -20705,7 +20708,8 @@ class BootstrapAnalyzer(
         }
         if (!bootstrapDiagnosticTypeUnavailable(key)) this.headline(
             "A map key must be `string` or `int`, but this key is `${bootstrapShownCodeType(key)}`.",
-            bootstrapSemanticHelp("map.key-type:$key"))
+            bootstrapSemanticHelp("map.key-type:$key"), if (this.enumTypeIndex(key) < 0) "" else
+            "Use the variant's number as the key: declare `Map<int, …>` and pass `.value`. `${bootstrapShownCodeType(key)}.fromValue(key)` gives the variant back.")
         this.fail("map.key-type:$key")
         if (receiver.kind == "identifier" && (bootstrapCollectSentences || this.display != null)) this.noteMapKey(receiver.text, key)
     }
@@ -24469,8 +24473,10 @@ fun bootstrapInferCall(
             if (checked != null) analyzer.diagnostics = "${analyzer.diagnostics}help: $checked\n"
             else if (qualified != "") analyzer.diagnostics = "${analyzer.diagnostics}$qualified"
             else if (runtimeHelp != "") analyzer.diagnostics = "${analyzer.diagnostics}$runtimeHelp"
-            // (bootstrapMissingFunctionRepair has already given a channel's import, with the capacity it needs.)
-            else if (help != "" && ((!bootstrapCollectSentences && analyzer.display == null) || !expression.text.startsWith("Channel<")))
+            // (bootstrapMissingFunctionRepair has already said which call makes one: `Channel<int>(1)`, `set<int>()`.)
+            else if (help != "" && ((!bootstrapCollectSentences && analyzer.display == null) ||
+                (!expression.text.startsWith("Channel<") &&
+                    (!bootstrapPortedCallName(plainName) || bootstrapForeignNameTaken(analyzer, plainName)))))
                 analyzer.diagnostics = "${analyzer.diagnostics}$help"
             else if (bootstrapRuntimeNeutralTarget == "" || !bootstrapIsRuntimeName(expression.text)) {
                 val besideFiles = if (localType != "") [] else bootstrapSiblingDeclarationFiles(
@@ -25859,8 +25865,12 @@ fun bootstrapInferMemberCall(
             if (checked != null) analyzer.headline("The field `${bootstrapShownCodeType(receiver)}.${expression.text}` may still be null here.")
             else if (bootstrapIsNullableFunctionType(fieldType)) analyzer.headline(
                 "The field `${bootstrapShownCodeType(receiver)}.${bootstrapShortDiagnosticCode(expression.text)}` may be null and cannot be called without a check.")
-            else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) analyzer.headline("No method called `${bootstrapShortDiagnosticCode(expression.text)}` is visible on `${bootstrapShownCodeType(receiver)}`.",
-                bootstrapUnknownMethodHelp(receiver, expression.text), bootstrapMissingMethodRepair(analyzer, receiver, expression))
+            else if (!bootstrapWrittenByGenerator(analyzer.currentSourceIdentity)) {
+                val repair = bootstrapMissingMethodRepair(analyzer, receiver, expression)
+                val methods = if (repair == "Check its spelling and any extension imports.") bootstrapMethodList(analyzer, receiver, expression.text) else ""
+                analyzer.headline("No method called `${bootstrapShortDiagnosticCode(expression.text)}` is visible on `${bootstrapShownCodeType(receiver)}`.",
+                    bootstrapUnknownMethodHelp(receiver, expression.text), if (methods == "") repair else methods)
+            }
             analyzer.fail("method.unknown:${receiver}.${expression.text}@$nameBegin")
             val plainMethod = bootstrapGenericCalleeName(expression.text)
             val module = bootstrapStandardMethodModule(
@@ -27171,6 +27181,7 @@ fun bootstrapSuggestNames(name: string, candidates: array<string>): array<string
  *  `array<string>`, `Map<string, int>`, without module prefixes. The one place the human text of an error gets its type names from. */
 fun bootstrapShownType(type: string): string {
     val shown = bootstrapSourceVisibleType(type)
+    if (!bootstrapLegacyDiagnostics && shown.startsWith("borrow:")) return bootstrapShownCodeType(shown.slice(7, shown.size))
     if (shown == "i64") return "int"
     if (shown == "i64?") return "int?"
     if (!bootstrapLegacyDiagnostics && bootstrapIsThreadType(shown)) return "Thread<${bootstrapShownCodeType(bootstrapThreadResultType(shown))}>"
@@ -27643,7 +27654,7 @@ private fun bootstrapIdentifierRepair(analyzer: BootstrapAnalyzer, expression: B
         if (name == "LocalDate" && method == "parse")
             return "For YYYY-MM-DD, use `utcIso8601Parse` from `abla/date`. It returns UTC milliseconds or `null`. After checking for null, pass the time to `utcDate`."
         if (name == "Date" && method == "parse")
-            return "For RFC 3339 timestamps, use `rfc3339Parse` from `abla/date/rfc3339`. It returns UTC milliseconds or `null` for invalid input."
+            return "For RFC 3339 timestamps, use `rfc3339Parse` from `abla/date/rfc3339`. It returns UTC milliseconds or `null` for invalid input. For YYYY-MM-DD, use `utcIso8601Parse` from `abla/date`."
         if (name == "JSON" && method == "stringify")
             return "Use `jsonStringify` from `abla/json` on a `Json` value. For example, `jsonStringify(jsonArray([jsonInteger(1)]))` writes `[1]`."
         if (name == "JSON" && method == "parse")
@@ -27705,8 +27716,36 @@ private fun bootstrapHttpContextRepair(source: string, code: string): string {
     "This dispatcher needs a copyable context. " + bootstrapHttpOwnedServerHelp()
 }
 
+// A collection or conversion of another language. Only these are searched for in the sources, which reads every one of them.
+private fun bootstrapPortedCallName(name: string): bool {
+    for (known in ["Deque", "ArrayDeque", "Queue", "LinkedList", "Stack", "Set", "HashSet", "LinkedHashSet",
+        "float", "double", "Float", "Double", "str", "String", "toString"]) if (known == name) return true
+    false
+}
+
 private fun bootstrapMissingFunctionRepair(analyzer: BootstrapAnalyzer, call: BootstrapExpression, arguments: array<string>): string {
     val name = call.text
+    val plain = bootstrapGenericCalleeName(name)
+    if (bootstrapPortedCallName(plain) && !bootstrapForeignNameTaken(analyzer, plain)) {
+        val element = if (plain == name) "<int>" else name.slice(plain.size, name.size)
+        if (plain == "Deque" || plain == "ArrayDeque" || plain == "Queue" || plain == "LinkedList")
+            return "For a queue, import `abla/collections` and call `deque$element()`. Add with `append` and take with `removeFirstOrNull()`."
+        if (plain == "Stack") return "Use an array as a stack: add with `append`, take with `removeLast()` and read the top with `last()`."
+        if (plain == "Set" || plain == "HashSet" || plain == "LinkedHashSet")
+            return "Import `abla/collections/set` and call `set$element()`, or `setOf(values)` for the elements of an array. Keys are `int` or `string`."
+        if (arguments.size == 1) {
+            val given = bootstrapBorrowElementType(arguments[0])
+            if ((name == "float" || name == "double" || name == "Float" || name == "Double") && bootstrapIsNumericScalarType(given)) {
+                val input = bootstrapRepairSource(analyzer, call.children[0])
+                return if (input == "") "Use `f64` to convert a number to floating point." else "Use `f64($input)` to convert a number to floating point."
+            }
+            if ((name == "str" || name == "String" || name == "toString") && (bootstrapIsNumericScalarType(given) || given == "bool")) {
+                val template = bootstrapAsTemplate(call.children[0], bootstrapRepairSource(analyzer, call.children[0]))
+                val float = if (given == "f64" || given == "f32") " A float also needs `import \"abla/float/text\"`." else ""
+                return (if (template == "") "Use a string template to convert a value to text." else "Use `$template` to convert the value to text.") + float
+            }
+        }
+    }
     if ((name == "random" && arguments.size == 0) ||
         (name == "randomInt" && arguments.size == 2 && arguments[0] == "i64" && arguments[1] == "i64"))
         return bootstrapRandomIntRepair()
@@ -27959,6 +27998,22 @@ private fun bootstrapCookieHelp(): string =
 private fun bootstrapHttpRequestHelp(): string =
     "`httpGet` builds a request. Call `.send(request)` on an HTTP client. Check `.succeeded` and `.complete` on the result before reading `.response.status` or `.response.body`."
 
+// Every public method of a small class, when nothing is near the name written and no module adds it: `HttpFields.first`.
+private fun bootstrapMethodList(var analyzer: BootstrapAnalyzer, receiver: string, method: string): string {
+    val index = analyzer.typeDeclarations.find(receiver)
+    val plain = bootstrapGenericCalleeName(method)
+    if (index < 0 || bootstrapStandardMethodModule(receiver, plain) != "" || analyzer.suggestMethod(receiver, plain) != "") return ""
+    var names = ""
+    var count = 0
+    for (declared in analyzer.declarations[index].methods) {
+        val name = "`${declared.name}`"
+        if (declared.isPrivate || declared.kind != "fun" || declared.name.contains("__") || names.contains(name)) continue
+        names = if (names == "") name else "$names, $name"
+        count += 1
+    }
+    if (count == 0 || count > 8) "" else "Its methods are $names."
+}
+
 private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiver: string, call: BootstrapExpression): string {
     val method = call.text
     val target = call.children[0]
@@ -27995,6 +28050,12 @@ private fun bootstrapMissingMethodRepair(var analyzer: BootstrapAnalyzer, receiv
             return "Choose what happens at month end. To keep the last valid day, cap the day at `dateDaysInMonth(year, month)` before calling `utcMilliseconds`. An extra day rolls into the next month."
         if (method == "inZone" || method == "atZone")
             return "`UtcDate` uses UTC. For a timestamp with a numeric offset, use `rfc3339Parse` from `abla/date/rfc3339`. It cannot look up daylight saving rules for a zone name."
+    }
+    if ((method == "toString" || method == "to_string" || method == "ToString") && call.children.size == 1 &&
+        (bootstrapIsNumericScalarType(receiver) || receiver == "bool")) {
+        val template = bootstrapAsTemplate(target, bootstrapRepairSource(analyzer, target))
+        val float = if (receiver == "f64" || receiver == "f32") " A float also needs `import \"abla/float/text\"`." else ""
+        return (if (template == "") "Use a string template to convert a value to text." else "Use `$template` to convert the value to text.") + float
     }
     if (receiver == "f64" && method == "round" && call.children.size == 1)
         return "For nearest with ties to even, use `roundEven` from `abla/math`. It returns an `f64`. Converting with `int` truncates instead."
@@ -28545,6 +28606,23 @@ private fun bootstrapByteLiteralHelp(expr: BootstrapExpression, text: string): s
     "Single quotes give the byte value `${expr.text}`. For text, use `\"$quoted\"`."
 }
 
+// Whether an operand is the variable of a `for` loop over a string: a byte, whose template would print its number.
+private fun bootstrapStringLoopByte(var analyzer: BootstrapAnalyzer, operand: BootstrapExpression): bool {
+    if (operand.kind != "identifier" || !bootstrapTextContains(analyzer.visibleLocalIdentity(operand.text), ":for:")) return false
+    val loop = bootstrapEnclosingFor(analyzer.currentBody, operand) ?? return false
+    loop.children.size > 0 && analyzer.ownershipExpressionType(loop.children[0]) == "string"
+}
+
+// The innermost `for` whose variable `operand` reads.
+private fun bootstrapEnclosingFor(body: BootstrapExpression, operand: BootstrapExpression): BootstrapExpression? {
+    for (child in body.children) {
+        if (operand.begin < child.begin || operand.end > child.end) continue
+        val inner = bootstrapEnclosingFor(child, operand)
+        if (inner != null) return inner
+    }
+    if (body.kind == "for" && body.text == operand.text) body else null
+}
+
 private fun bootstrapAsTemplate(expr: BootstrapExpression, text: string): string {
     if (text == "") return ""
     if (expr.kind == "identifier") return "\"\$" + text + "\""
@@ -28731,7 +28809,7 @@ fun bootstrapImmutableLocalHelp(name: string, identity: string): string {
 }
 
 /** The help for `left op right` that isn't a sum of numbers of one type: a value that may be null, text with a number, or two types. */
-fun bootstrapArithmeticHelp(analyzer: BootstrapAnalyzer, op: string, leftOperand: BootstrapExpression, rightOperand: BootstrapExpression, left: string, right: string): string {
+fun bootstrapArithmeticHelp(var analyzer: BootstrapAnalyzer, op: string, leftOperand: BootstrapExpression, rightOperand: BootstrapExpression, left: string, right: string): string {
     if ((bootstrapCollectSentences || analyzer.display != null) &&
         (op == "+" || op == "-" || op == "*" || op == "/") &&
         ((left == "i64" && right == "f64") || (left == "f64" && right == "i64"))) {
@@ -28751,8 +28829,18 @@ fun bootstrapArithmeticHelp(analyzer: BootstrapAnalyzer, op: string, leftOperand
         val fallback = if (inner == "string") "\"\"" else if (inner == "f64" || inner == "f32") "0.0" else "0"
         return "`$name` is `$type`, which can be null, so `$op` can't use it yet: check `if ($name != null)` first, or give it a default: `($name ?? $fallback)`"
     }
+    if (op == "+" && bootstrapIsArrayType(left)) {
+        val base = bootstrapRepairReceiver(analyzer, leftOperand)
+        val added = bootstrapRepairSource(analyzer, rightOperand)
+        val method = if (bootstrapIsArrayType(right)) "appendAll" else "append"
+        if (base == "" || added == "" || leftOperand.kind != "identifier")
+            return "`+` does not join arrays. Use `.$method` on the first one, which changes it."
+        return "`+` does not join arrays. Use `$base.$method($added)`, which changes `$base`."
+    }
     if (op == "+" && (left == "string" || right == "string")) {
         val operand = if (left == "string") rightOperand else leftOperand
+        if (bootstrapStringLoopByte(analyzer, operand))
+            return "A `for` loop over a string gives each byte as an `int`. To copy text, take it with `slice`. For one ASCII byte use `utf8Encode(${operand.text})` from `abla/text`."
         val other = if (left == "string") right else left
         if (!bootstrapIsIntegerScalarType(other) && other != "bool" && other != "f64" && other != "f32")
             return "`+` joins two strings. Convert the other operand to text first."
@@ -28838,6 +28926,12 @@ fun bootstrapRuntimeNeutralTargetHelp(name: string): string {
 // The console overloads live in separate modules. Use the same candidate for the diagnostic help and the visibility report.
 fun bootstrapStandardCallModules(analyzer: BootstrapAnalyzer, name: string, arguments: array<string>): array<string> {
     val modules = bootstrapStandardDeclarationModules(name)
+    // abla/math/fast and abla/math/v8 declare abla/math's names again, for programs that choose their results.
+    if (modules.size > 1 && modules[0] == "abla/math") {
+        var variants = true
+        for (module in modules) if (module != "abla/math" && !module.startsWith("abla/math/")) variants = false
+        if (variants) return ["abla/math"]
+    }
     if ((name != "print" && name != "println") || modules.size < 2) return modules
 
     val console = "abla/io"
@@ -30820,6 +30914,9 @@ fun bootstrapInferComparison(
             else if ((expression.kind == "==" || expression.kind == "!=") &&
                 ((left == "string" && right == "null") || (left == "null" && right == "string")))
                 "A `string` cannot be null. If the value can be missing, use `string?` in its declaration."
+            else if ((expression.kind == "==" || expression.kind == "!=") && (left == "null" || right == "null") &&
+                bootstrapIsNumericScalarType(if (left == "null") right else left))
+                "This value is never null. Check the number it uses for \"none\", often 0 or -1, or declare it as `${bootstrapShownCodeType(if (left == "null") right else left)}?`."
             else "")
         analyzer.fail("comparison.type:$left:$right")
     } else if (!wideOrder && expression.kind != "==" && expression.kind != "!=" &&

@@ -18,10 +18,12 @@ fun main {
 }
 AB
 reject ownership.borrow-store:index.assign
-grep -F '`sortedBy` returns a copy' "$out/error" >/dev/null
-grep -F 'Sort immutable keys or indices' "$out/error" >/dev/null
+grep -F '`sortedBy` cannot sort elements that have mutable fields' "$out/error" >/dev/null
+grep -F 'use `sortedByKey`' "$out/error" >/dev/null
 grep -F 'main.ab:5:18' "$out/error" >/dev/null
 if grep -F '__abla' "$out/error"; then exit 1; fi
+sed 's/sortedBy { a, b -> a.key < b.key }/sortedByKey { a -> a.key }/; 1a import "abla/array/sort"' "$out/main.ab" >"$out/by-key.ab"
+"$compiler" --emit-llvm "$out/by-key.ab" >/dev/null
 sed -i 's/var count/val count/' "$out/main.ab"
 "$compiler" --emit-llvm "$out/main.ab" >/dev/null
 

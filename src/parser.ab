@@ -224,6 +224,40 @@ fun bootstrapParserFailExpected(var parser: BootstrapParser, kind: int, found: i
     )
 }
 
+// A field written in the class body, `var hits = 0` with its `val` or `var` at token `keyword`: the constructor parameter it
+// becomes, with the type a literal shows. "" when the tokens there aren't a field on one line.
+private fun bootstrapClassFieldHelp(parser: BootstrapParser, keyword: int): string {
+    val tokens = parser.tokens
+    if (keyword + 2 >= tokens.size || tokens[keyword + 1].kind() != BOOTSTRAP_TOKEN_IDENTIFIER ||
+        (tokens[keyword].kind() != BOOTSTRAP_TOKEN_VAL && tokens[keyword].kind() != BOOTSTRAP_TOKEN_VAR)) return ""
+    var equal = -1
+    var end = keyword + 2
+    while (end < tokens.size && tokens[end].kind() != BOOTSTRAP_TOKEN_NEWLINE && tokens[end].kind() != BOOTSTRAP_TOKEN_SEMICOLON &&
+        tokens[end].kind() != BOOTSTRAP_TOKEN_RBRACE && tokens[end].kind() != BOOTSTRAP_TOKEN_END) {
+        if (equal < 0 && tokens[end].kind() == BOOTSTRAP_TOKEN_EQUAL) equal = end
+        end += 1
+    }
+    val last = if (equal >= 0) equal else end
+    var type = "…"
+    if (tokens[keyword + 2].kind() == BOOTSTRAP_TOKEN_COLON && last > keyword + 3)
+        type = bootstrapParserShown(parser.source.slice(tokens[keyword + 3].begin(), tokens[last - 1].end()))
+    var fallback = ""
+    if (equal >= 0 && end > equal + 1) {
+        val first = tokens[equal + 1].kind()
+        if (type == "…") {
+            if (first == BOOTSTRAP_TOKEN_STRING_START) type = "string"
+            else if (first == BOOTSTRAP_TOKEN_TRUE || first == BOOTSTRAP_TOKEN_FALSE) type = "bool"
+            else if (end == equal + 2 && first == BOOTSTRAP_TOKEN_INTEGER) type = "int"
+            else if (end == equal + 2 && first == BOOTSTRAP_TOKEN_FLOAT) type = "f64"
+        }
+        fallback = " = " + bootstrapParserShown(parser.source.slice(tokens[equal + 1].begin(), tokens[end - 1].end()))
+    }
+    val name = bootstrapTokenText(parser.source, tokens[keyword + 1])
+    val binding = if (tokens[keyword].kind() == BOOTSTRAP_TOKEN_VAR) "var" else "val"
+    val note = if (fallback == "") "" else " A caller can leave out a parameter with a default."
+    "Declare the field in the class's constructor: `$binding $name: $type$fallback`.$note"
+}
+
 @inline
 fun BootstrapParser.expect(kind: int) {
     if (!this.consume(kind)) {
@@ -3648,6 +3682,19 @@ class BootstrapParser(
     fun parseWhen(): BootstrapExpression {
         val start = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_WHEN)
+        if (this.at(BOOTSTRAP_TOKEN_LBRACE)) {
+            // Kotlin's `when { a > b -> … }`. One error for the whole block: reading its conditions as matches gives one for each arm.
+            this.failAt("EXPRESSION", "`when` needs a value to match, as in `when (value) { … }`.", start.begin(), start.end(),
+                "To choose between conditions, write `if (a) … else if (b) … else …`. It gives a value too.")
+            var depth = 0
+            while (!this.at(BOOTSTRAP_TOKEN_END)) {
+                if (this.at(BOOTSTRAP_TOKEN_LBRACE)) depth += 1
+                if (this.at(BOOTSTRAP_TOKEN_RBRACE)) depth -= 1
+                this.position += 1
+                if (depth == 0) break
+            }
+            return BootstrapExpression("invalid", "", start.begin(), this.tokens[this.position - 1].end(), [])
+        }
         this.expect(BOOTSTRAP_TOKEN_LPAREN)
         this.skipSeparators()
         val subject = this.parseExpression()
@@ -5168,13 +5215,14 @@ class BootstrapParser(
         val shape = "a class body declares methods and `val name: T by lazy { body }` only"
         // `var name: T by lazy { … }` is parsed (so what follows parses as before) and refused below.
         val mutable = this.at(BOOTSTRAP_TOKEN_VAR)
+        val keyword = this.position
         this.position = this.position + 1
         val nameToken = this.tokens[this.position]
         if (bootstrapReservedSuspendingWord(nameToken.kind()) && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_COLON) {
             bootstrapParserFailExpected(this, BOOTSTRAP_TOKEN_IDENTIFIER, nameToken.kind())
             this.rejectedFields = this.rejectedFields | (1 << nameToken.kind())
         } else if (!this.at(BOOTSTRAP_TOKEN_IDENTIFIER) || this.tokens[this.position + 1].kind() != BOOTSTRAP_TOKEN_COLON) {
-            this.failAt("CLASS_MEMBER", shape, begin, nameToken.end())
+            this.failAt("CLASS_MEMBER", shape, begin, nameToken.end(), bootstrapClassFieldHelp(this, keyword))
             this.skipToDeclarationEnd()
             return
         }
@@ -5192,7 +5240,7 @@ class BootstrapParser(
         if (!this.atWord("by") || !(this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_IDENTIFIER &&
             bootstrapTokenText(this.source, this.tokens[this.position + 1]) == "lazy") ||
             this.tokens[this.position + 2].kind() != BOOTSTRAP_TOKEN_LBRACE) {
-            this.failAt("CLASS_MEMBER", shape, begin, this.tokens[this.position].end())
+            this.failAt("CLASS_MEMBER", shape, begin, this.tokens[this.position].end(), bootstrapClassFieldHelp(this, keyword))
             this.skipToDeclarationEnd()
             return
         }
@@ -5457,7 +5505,10 @@ class BootstrapParser(
                     } else {
                         this.fail(
                             "CLASS_MEMBER",
-                            "expected a method declaration in class body"
+                            "expected a method declaration in class body",
+                            if (this.position + 1 < this.tokens.size && this.tokens[this.position + 1].kind() == BOOTSTRAP_TOKEN_FUN)
+                                "A method can't be private. Write a private extension function outside the class: `private fun ${declarationName}.method() { … }`."
+                            else bootstrapClassFieldHelp(this, this.position + 1)
                         )
                         this.skipToDeclarationEnd()
                     }

@@ -845,3 +845,94 @@ expect 'required parameter `owner` is missing from `Ticket`'
 absent 'supply a value of type'
 sed 's/Ticket("Late")/Ticket("Late", owner = "Sam")/' main.ab >fixed.ab
 "$compiler" --emit-llvm fixed.ab >/dev/null
+
+# A field in the class body, `when` without a value, and names and operators of other languages.
+echo 'class Counter(val name: string) {
+    var hits = 0
+    val seen: Map<string, int> = Map()
+    private var on = true
+}
+fun size(n: int): string = when {
+    n > 5 -> "big"
+    else -> { "small" }
+}
+fun main { missing() }' >main.ab
+reject --emit-llvm main.ab
+expect '`var hits: int = 0`'
+expect '`val seen: Map<string, int> = Map()`'
+expect '`var on: bool = true`'
+expect '`when` needs a value to match'
+expect '4 parser'
+cat >main.ab <<'AB'
+enum Side { Left, Right }
+fun digits(text: string): string {
+    var out = ""
+    for (c in text) out += c
+    out
+}
+fun main {
+    val stack = Stack<int>()
+    val names = Set<string>()
+    val half = float(3) / 2.0
+    val text = str(3)
+    val more = 5.toString()
+    var xs = [1]
+    xs = xs + [2]
+    xs += 3
+    val sides = Map<Side, int>()
+    sides.set(Side.Left, 1)
+    val none = xs.size != null
+}
+AB
+reject --emit-llvm main.ab
+expect 'Use an array as a stack'
+expect '`set<string>()`'
+expect '`f64(3)`'
+expect 'Use `"${3}"` to convert'
+expect 'Use `"${5}"` to convert'
+expect '`xs.appendAll([2])`'
+expect '`xs.append(3)`'
+expect '`Side.fromValue(key)`'
+expect 'This value is never null'
+expect 'gives each byte as an `int`'
+absent '"$c"'
+cat >main.ab <<'AB'
+class Stack<T>(val items: array<T>)
+fun size(rows: array<string>): int = 1
+fun main {
+    val a = Stack<int>()
+    val names = ["a"].filterBy { x -> true }
+}
+AB
+reject --emit-llvm main.ab
+absent 'Use an array as a stack'
+cat >main.ab <<'AB'
+class Names(val items: array<string>) {
+    fun values(name: string): array<string> = items
+    fun single(name: string): string? = null
+}
+fun due(date: LocalDate): int = 1
+fun half(x: double): int = 1
+fun main { val a = Names([]).first("x") }
+AB
+reject --emit-llvm main.ab
+expect 'Its methods are `values`, `single`.'
+expect '`utcIso8601Parse` reads `YYYY-MM-DD`'
+expect 'Use `f64` for a floating-point number.'
+printf 'class C(val n: int) {\n    private fun hidden(): int = n\n}\nfun main {}\n' >main.ab
+reject --emit-llvm main.ab
+expect '`private fun C.method() { … }`'
+# A borrowed value is shown as the type it borrows.
+cat >main.ab <<'AB'
+import "abla/channel"
+class Words(val values: array<string>)
+fun send(words: Words, out: Channel<string>) {
+    val list = words.values
+    val t = thread { for (n in list) out.send(n) }
+    await t
+}
+fun main { send(Words(["a"]), Channel<string>(4)) }
+AB
+reject --emit-llvm main.ab
+expect 'A thread cannot capture `list` of type `array<string>`.'
+echo 'port diagnostics: ok'

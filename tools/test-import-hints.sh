@@ -34,8 +34,10 @@ if "$compiler" build "$project_root/tests/cases/import-hints/generic.ab" -o "$ou
     exit 1
 fi
 expect 'help: `jsonDecodeAs` is declared in abla/json/records; add `import "abla/json/records"`'
+expect 'help: For a queue, import `abla/collections` and call `deque<int>()`. Add with `append` and take with `removeFirstOrNull()`.'
 expect 'help: Did you mean `wrapped`?'
 expect 'help: `besideOnly` is declared in generic-beside.ab, beside this file, which no module of the program imports; add `import "./generic-beside.ab"`'
 expect 'help: `countBy` is declared in abla/array/count; add `import "abla/array/count"`'
+expect 'help: `min` is declared in abla/math; add `import "abla/math"`'
 expect 'error[E_SEMANTIC]: No function or class called `notDeclaredAnywhere<int>` is visible here.'
 echo "import-hints: println, jsonParse, sha256 and Path (through abla/fs) name their import; an undeclared name gets spelling help"
