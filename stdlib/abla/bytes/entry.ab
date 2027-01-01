@@ -458,3 +458,84 @@ fun ByteBuffer.stableHash(): int = stableTextHash(this.toText())
 
 // Returns a deterministic, noncryptographic fingerprint of the slice. An invalid slice hashes as an empty string.
 fun ByteSlice.stableHash(): int = stableTextHash(this.toText())
+
+// A fixed length buffer. Only finish may publish its storage. As with ByteBuffer
+// the mutable string must never be readable by the caller before then.
+@__abla_trusted_only("error: create a fixed byte array with byteArray(size, fill)")
+@__abla_trusted_fields("storage, portable")
+class ByteArray(var storage: string, var portable: array<int>)
+
+// Creates size bytes initialized to fill. Invalid sizes and fill bytes panic.
+trusted fun byteArray(size: int, fill: int): ByteArray {
+    if (size < 0 || size >= BYTE_BUFFER_MAXIMUM) __ablaRuntimePanic("invalid byte array size: $size")
+    if (fill < 0 || fill > 255) __ablaRuntimePanic("invalid byte: $fill")
+    if (ablaAtCompileTime()) return ByteArray("", filledArray(size, fill))
+    if (size == 0) return ByteArray("", [])
+    // Adopt immediately, before the first user operation can panic. The GC
+    // sees a string throughout, never a bare address stored in the object.
+    val memory = ablaUnsafeAllocate(size + 1)
+    ablaUnsafeSetMemory(memory, fill, size)
+    ablaUnsafeStoreU8(nativePointerFromAddress(ablaUnsafePointerAddress(memory) + size), 0)
+    val storage = adoptNativeString(ablaUnsafePointerAddress(memory), size)
+    ByteArray(storage, [])
+}
+
+// Returns zero after finish.
+@inline trusted fun ByteArray.size(): int =
+    if (this.storage.size != 0) this.storage.size else this.portable.size
+
+// The only nonempty storage comes from adopting the flat native block
+// above. Use ordinary string indexing after the array bounds check.
+// Empty storage also covers a portable value produced at compile time.
+// Reads an unsigned byte. An invalid index panics.
+@inline trusted fun ByteArray.get(i: int): int {
+    val bytes = this.storage
+    if (i < 0 || i >= bytes.size) {
+        if (bytes.size == 0) return this.portable[i]
+        __ablaRuntimePanicArrayIndex(i, bytes.size)
+    }
+    bytes[i]
+}
+
+// An invalid index panics. A value outside 0 through 255 returns false without writing.
+@inline trusted fun ByteArray.set(i: int, value: int): bool {
+    val bytes = this.storage
+    if (i < 0 || i >= bytes.size) {
+        if (bytes.size != 0) __ablaRuntimePanicArrayIndex(i, bytes.size)
+        if (i < 0 || i >= this.portable.size) __ablaRuntimePanicArrayIndex(i, this.portable.size)
+        if (value < 0 || value > 255) return false
+        this.portable[i] = value
+        return true
+    }
+    if (value < 0 || value > 255) return false
+    ablaUnsafeStoreU8(nativePointerFromAddress(ablaUnsafeStringAddress(bytes) + i), value)
+    true
+}
+
+// Fills [begin, end). Invalid ranges panic. An invalid byte leaves the array unchanged.
+trusted fun ByteArray.fill(begin: int, end: int, value: int): bool {
+    val n = this.size()
+    if (begin < 0 || end < begin || end > n) __ablaRuntimePanic("range $begin..$end out of bounds for byte array of size $n")
+    if (value < 0 || value > 255) return false
+    if (begin == end) return true
+    if (this.storage.size == 0) {
+        for (i in begin until end) this.portable[i] = value
+    } else {
+        ablaUnsafeSetMemory(nativePointerFromAddress(ablaUnsafeStringAddress(this.storage) + begin), value, end - begin)
+    }
+    true
+}
+
+// Transfers the bytes to an immutable string and leaves the array empty.
+trusted fun ByteArray.finish(): string {
+    val bytes = this.storage
+    if (bytes.size != 0) {
+        this.storage = ""
+        return bytes
+    }
+    if (this.portable.size == 0) return ""
+    val result = byteBuffer()
+    for (value in this.portable) result.appendByteValue(value)
+    this.portable = []
+    result.toText()
+}

@@ -255,6 +255,32 @@ There are no locale-dependent operations and no large Unicode tables.
 
 ## `abla/bytes`: building strings
 
+When you know the length and need to write by index, use `byteArray(size, fill)`.
+The initial byte must be in 0 through 255. `size()` gives the length.
+`get(i)` returns an unsigned byte as an `int`. `set(i, value)` and
+`fill(begin, end, value)` return false without writing for an invalid byte.
+Indices and ranges are checked and panic if out of bounds. The end is exclusive.
+`finish()` returns all the bytes as a string and empties the array.
+The bytes need not be UTF-8.
+
+```abla
+import "abla/bytes"
+import "abla/io"
+
+fun main {
+    val row = byteArray(4, 255)
+    row.fill(1, 3, 0)
+    row.set(2, 128)
+    val pixels = row.finish()
+    println(pixels[2])
+    println(row.size())
+}
+// output:
+// 128
+// 0
+```
+
+
 Concatenating in a loop copies the string each time. A `ByteBuffer` collects
 pieces and joins them once:
 
