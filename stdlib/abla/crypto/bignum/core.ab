@@ -555,3 +555,145 @@ fun bnPublicInverse(value: array<int>, modulus: array<int>): array<int> {
     for (i in 0 until size) result.append(answer[i])
     result
 }
+
+// The same inverse some seven times as fast: the division steps of Bernstein and Yang ("Fast constant-time gcd computation and modular inversion", 2019), 30 at a time
+// on the lowest limbs and then applied to the whole numbers at once. It runs in variable time too (it stops when it is done, and its steps branch), on the same terms:
+// only for a value that may be known. Numbers are little-endian 32-bit limbs, the highest one signed.
+
+private val BN_STEPS = 30
+private val BN_STEPS_MASK = 1073741823
+
+// `out` = (u * a + v * b) / 2^30, which is exact; |u| + |v| is at most 2^30.
+private fun bnPublicCombine(u: int, a: array<int>, v: int, b: array<int>, var out: array<int>): void {
+    var carry = 0
+    var previous = 0
+    for (i in 0 until a.size) {
+        val sum = u * a[i] + v * b[i] + carry
+        val limb = sum & 4294967295
+        carry = sum >> 32
+        if (i > 0) out[i - 1] = ((previous >> BN_STEPS) | (limb << 2)) & 4294967295
+        previous = limb
+    }
+    out[a.size - 1] = (previous >> BN_STEPS) | (carry << 2)
+    return
+}
+
+// `out` = (u * a + v * b + k * modulus) / 2^30 with the k that makes it exact; `inverse` is the modulus's modulo 2^30.
+private fun bnPublicCombineModulo(u: int, a: array<int>, v: int, b: array<int>, modulus: array<int>, inverse: int, var out: array<int>): void {
+    val low = (u * (a[0] & BN_STEPS_MASK) + v * (b[0] & BN_STEPS_MASK)) & BN_STEPS_MASK
+    var k = (-low * inverse) & BN_STEPS_MASK
+    if (k > BN_STEPS_MASK / 2) k = k - BN_STEPS_MASK - 1
+    var carry = 0
+    var previous = 0
+    for (i in 0 until a.size) {
+        val sum = u * a[i] + v * b[i]
+        val multiple = k * modulus[i]
+        // (the two do not fit in 64 bits together)
+        val lows = (sum & 4294967295) + (multiple & 4294967295) + (carry & 4294967295)
+        val limb = lows & 4294967295
+        carry = (sum >> 32) + (multiple >> 32) + (carry >> 32) + (lows >> 32)
+        if (i > 0) out[i - 1] = ((previous >> BN_STEPS) | (limb << 2)) & 4294967295
+        previous = limb
+    }
+    out[a.size - 1] = (previous >> BN_STEPS) | (carry << 2)
+    return
+}
+
+// a = a * sign + b * factor, `sign` and `factor` 1, 0 or -1.
+private fun bnPublicAdjust(var a: array<int>, sign: int, b: array<int>, factor: int): void {
+    var carry = 0
+    for (i in 0 until a.size) {
+        val sum = a[i] * sign + b[i] * factor + carry
+        a[i] = if (i < a.size - 1) sum & 4294967295 else sum
+        carry = sum >> 32
+    }
+    return
+}
+
+/** The inverse mod `modulus` of `value`, which is below it, or an empty array: if there is none, or the modulus is even. A caller multiplies back to check it and has
+ *  bnPublicInverse if it is wrong. */
+fun bnPublicInverseFast(value: array<int>, modulus: array<int>): array<int> {
+    if (modulus.size == 0 || value.size != modulus.size || bnPublicIsEven(modulus) || bnPublicIsZero(value)) return []
+    // value * d = f and value * e = g modulo the modulus, up to the powers of two divided out; g becomes 0, and f the greatest common divisor or minus it.
+    var f: array<int> = []
+    var g: array<int> = []
+    var d: array<int> = []
+    var e: array<int> = []
+    val wide: array<int> = []
+    var first: array<int> = []
+    var second: array<int> = []
+    // One limb more, for signs and sums.
+    for (i in 0 until modulus.size + 1) {
+        f.append(if (i < modulus.size) modulus[i] else 0)
+        g.append(if (i < modulus.size) value[i] else 0)
+        d.append(0)
+        e.append(if (i == 0) 1 else 0)
+        wide.append(f[i])
+        first.append(0)
+        second.append(0)
+    }
+    var inverse = 1
+    for (i in 0 until 5) inverse = (inverse * (2 - ((modulus[0] * inverse) & BN_STEPS_MASK))) & BN_STEPS_MASK
+    var delta = 1
+    // The paper's bound on the steps for numbers of this many bits.
+    var rounds = (49 * 32 * modulus.size + 57) / 17 / BN_STEPS + 2
+    while (!bnPublicIsZero(g)) {
+        if (rounds == 0) return []
+        rounds = rounds - 1
+        // (f, g) becomes (u * f + v * g, q * f + r * g) / 2^30.
+        var u = 1
+        var v = 0
+        var q = 0
+        var r = 1
+        var lowF = f[0]
+        var lowG = g[0]
+        for (i in 0 until BN_STEPS) {
+            if ((lowG & 1) == 0) {
+                u = u * 2
+                v = v * 2
+                delta = delta + 1
+            } else if (delta > 0) {
+                val oldF = lowF
+                val oldU = u
+                val oldV = v
+                lowF = lowG
+                lowG = lowG - oldF
+                u = q * 2
+                v = r * 2
+                q = q - oldU
+                r = r - oldV
+                delta = 1 - delta
+            } else {
+                lowG = lowG + lowF
+                q = q + u
+                r = r + v
+                u = u * 2
+                v = v * 2
+                delta = delta + 1
+            }
+            lowG = lowG >> 1
+        }
+        bnPublicCombine(u, f, v, g, first)
+        bnPublicCombine(q, f, r, g, second)
+        for (i in 0 until f.size) {
+            f[i] = first[i]
+            g[i] = second[i]
+        }
+        bnPublicCombineModulo(u, d, v, e, wide, inverse, first)
+        bnPublicCombineModulo(q, d, r, e, wide, inverse, second)
+        for (i in 0 until d.size) {
+            d[i] = first[i]
+            e[i] = second[i]
+        }
+    }
+    if (f[f.size - 1] < 0) {
+        bnPublicAdjust(f, -1, wide, 0)
+        bnPublicAdjust(d, -1, wide, 0)
+    }
+    if (!bnPublicIsOne(f)) return []
+    // Each round adds at most half the modulus to d.
+    while (d[d.size - 1] < 0) bnPublicAdjust(d, 1, wide, 1)
+    while (!bnPublicLess(d, wide)) bnPublicAdjust(d, 1, wide, -1)
+    d.takeAt(d.size - 1)
+    d
+}

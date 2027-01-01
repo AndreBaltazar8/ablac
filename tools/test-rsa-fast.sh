@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The big-number code behind RSA (abla/crypto/bignum: fused Montgomery multiplication, 64-bit limbs where the target multiplies 64 x 64 -> 128 and the
 # limb count is even) against the code it replaced (tests/cases/rsa-fast/old-bignum.ab, unchanged): moduli of 1 to 96 limbs, bit for bit, release and --fast;
-# then RSA itself against the openssl command line: keys of 2048 to 4096 bits (and the unbalanced ones of tests/cases/rsa-unbalanced) sign PKCS#1 v1.5 (the same
+# the fast inverse of a public value against the slow one (inverse.ab); then RSA itself against the openssl command line: keys of 2048 to 4096 bits (and the unbalanced ones of tests/cases/rsa-unbalanced) sign PKCS#1 v1.5 (the same
 # bytes as openssl's: the signature is deterministic) and PSS (openssl verifies), and decrypt OAEP made by openssl. Wycheproof's RSA vectors are run by
 # tools/test-crypto.sh; what is read of the code for constant time is in tools/test-ct.sh.
 set -euo pipefail
@@ -22,8 +22,11 @@ for mode in release fast; do
     [[ $mode == fast ]] && reference_arguments=(small)
     result=$(ABLA_MAX_SECONDS=1200 "$root/tools/run-limited.sh" "$out/reference.$mode" "${reference_arguments[@]}") || { echo "rsa-fast reference ($mode): $result" >&2; exit 1; }
     [[ $result == 'rsa-fast reference ok' ]] || { echo "rsa-fast reference ($mode): $result" >&2; exit 1; }
+    "$compiler" build tests/cases/rsa-fast/inverse.ab -o "$out/inverse.$mode" "${flags[@]}"
+    result=$("$root/tools/run-limited.sh" "$out/inverse.$mode" "${reference_arguments[@]}") || { echo "rsa-fast inverse ($mode): $result" >&2; exit 1; }
+    [[ $result == 'rsa-fast inverse ok' ]] || { echo "rsa-fast inverse ($mode): $result" >&2; exit 1; }
 done
-echo "ok   big-number code against the previous implementation: moduli of 1 to 96 limbs (multiplication, residues, lookup, exponentiation), release and --fast"
+echo "ok   big-number code against the previous implementation: moduli of 1 to 96 limbs (multiplication, residues, lookup, exponentiation) and the two inverses of a public value, release and --fast"
 
 "$compiler" build tests/cases/rsa-unbalanced/main.ab -o "$out/test" --no-cache
 printf 'rsa-fast interoperability message' > "$out/message"

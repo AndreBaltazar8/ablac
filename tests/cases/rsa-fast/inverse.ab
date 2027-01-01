@@ -1,0 +1,108 @@
+// The fast inverse of a public value (bnPublicInverseFast) against the slow one (bnPublicInverse), limb for limb: every value modulo every odd modulus below 200; then
+// random and awkward values modulo numbers of 1 to 128 limbs, 512 to 4096 bits among them, also where there is no inverse. Prints "rsa-fast inverse ok".
+import "abla/crypto/bignum/core.ab"
+import "abla/io"
+import "abla/process/arguments"
+
+var compared = 0
+var none = 0
+var state = 20270101
+
+// The next number below `limit` (at most 2^32) of a fixed sequence (xorshift).
+fun next(limit: int): int {
+    state = state ^ (state << 13)
+    state = state ^ ((state >> 7) & 144115188075855871)
+    state = state ^ (state << 17)
+    ((state >> 16) & 4294967295) % limit
+}
+
+fun copied(a: array<int>): array<int> {
+    val out: array<int> = []
+    for (limb in a) out.append(limb)
+    out
+}
+
+// One of 32 random bits, or all zeros or ones now and then.
+fun limb(): int {
+    val kind = next(8)
+    if (kind == 0) 0 else if (kind == 1) 4294967295 else next(4294967296)
+}
+
+fun number(words: int): array<int> {
+    val out: array<int> = []
+    for (i in 0 until words) out.append(limb())
+    out
+}
+
+fun small(value: int, words: int): array<int> {
+    val out: array<int> = []
+    for (i in 0 until words) out.append(if (i == 0) value else 0)
+    out
+}
+
+// `a` * `factor`, cut to the limbs of `a`.
+fun times(a: array<int>, factor: int): array<int> {
+    val out: array<int> = []
+    var carry = 0
+    for (limb in a) {
+        val sum = limb * factor + carry
+        out.append(sum & 4294967295)
+        carry = sum >> 32
+    }
+    out
+}
+
+fun same(value: array<int>, modulus: array<int>): bool {
+    if (!bnPublicLess(value, modulus)) return true
+    compared += 1
+    val slow = bnPublicInverse(value, modulus)
+    val fast = bnPublicInverseFast(value, modulus)
+    if (slow.size == 0) none += 1
+    if (slow.size != fast.size) return false
+    for (i in 0 until slow.size) if (slow[i] != fast[i]) return false
+    true
+}
+
+fun main: int {
+    for (half in 0 until 100) for (value in 0 until half * 2 + 1) {
+        if (!same([value], [half * 2 + 1])) {
+            println("FAIL the inverse of $value modulo ${half * 2 + 1}")
+            return 1
+        }
+    }
+    val sizes = if (processArgumentCount() > 0) [1, 2, 3, 16, 33] else [1, 2, 3, 4, 7, 16, 31, 32, 33, 48, 64, 65, 96, 128]
+    for (words in sizes) for (round in 0 until 12) {
+        var modulus = number(words)
+        modulus[0] = modulus[0] | 1
+        // Most of them full, as an RSA modulus is; some with zero limbs at the top, some of ones only.
+        if (round % 4 != 0) modulus[words - 1] = modulus[words - 1] | 2147483648
+        if (round == 1) for (i in 0 until words) modulus[i] = 4294967295
+        var last = copied(modulus)
+        last[0] = last[0] - 1
+        var power = small(0, words)
+        power[next(words)] = 1 << next(32)
+        // 15 * x modulo 15 * y: no inverse.
+        var factor = number(words)
+        factor[0] = factor[0] | 1
+        factor[words - 1] = factor[words - 1] & 268435455
+        var part = copied(factor)
+        part[words - 1] = part[words - 1] / 2
+        val right = same(number(words), modulus) && same(number(words), modulus) && same(last, modulus) && same(power, modulus) &&
+            same(small(0, words), modulus) && same(small(1, words), modulus) && same(small(2, words), modulus) && same(times(part, 15), times(factor, 15))
+        if (!right) {
+            println("FAIL $words limbs, round $round")
+            return 1
+        }
+        modulus[0] = modulus[0] - 1
+        if (bnPublicInverseFast(small(3, words), modulus).size != 0) {
+            println("FAIL an inverse for an even modulus, $words limbs")
+            return 1
+        }
+    }
+    if (none < 1000 || compared < 10400) {
+        println("FAIL only $compared compared, $none without an inverse")
+        return 1
+    }
+    println("rsa-fast inverse ok")
+    0
+}

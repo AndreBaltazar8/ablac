@@ -542,22 +542,40 @@ private trusted fun rsaBlindingFactors(key: RsaPrivateKey, modulus: BnModulus, f
         bnEncode(modulus, mask, mask)
         bnDecode(modulus, mask, mask)
         rsaMultiplyPlain(modulus, product, factor, mask)
-        val publicProduct = rsaPublicLimbs(product, nWords)
-        val publicModulus = rsaPublicLimbs(modulus.value(), nWords)
-        val inverted = bnPublicInverse(publicProduct, publicModulus)
-        if (inverted.size == nWords) {
-            val held = bnAllocate(nWords)
-            for (i in 0 until nWords) {
-                ablaUnsafeStoreU32(bnPointer(held + i * 4), inverted[i])
-            }
+        val held = bnAllocate(nWords)
+        if (rsaPublicInverse(modulus, held, product)) {
             rsaMultiplyPlain(modulus, inverse, held, mask)
-            bnRelease(held, nWords)
             done = true
         }
+        bnRelease(held, nWords)
     }
     bnRelease(mask, nWords)
     bnRelease(product, nWords)
     done
+}
+
+// `out` = the inverse of `value` modulo the modulus; false if it has none. In variable time, which is acceptable for `value` = r * t only because t is a new random
+// number for every signature: r * t is then as good as random itself and tells nothing of r, nor does the time this takes. The fast inverse is multiplied back, and the
+// slow one stands in if the product is not 1.
+private trusted fun rsaPublicInverse(modulus: BnModulus, out: int, value: int): bool {
+    val words = modulus.words
+    val publicValue = rsaPublicLimbs(value, words)
+    val publicModulus = rsaPublicLimbs(modulus.value(), words)
+    if (rsaStoreLimbs(out, bnPublicInverseFast(publicValue, publicModulus), words)) {
+        val product = bnAllocate(words)
+        rsaMultiplyPlain(modulus, product, out, value)
+        val right = bnPublicIsOne(rsaPublicLimbs(product, words))
+        bnRelease(product, words)
+        if (right) return true
+    }
+    rsaStoreLimbs(out, bnPublicInverse(publicValue, publicModulus), words)
+}
+
+// Stores `limbs` at `address`; false if there are not `words` of them.
+private trusted fun rsaStoreLimbs(address: int, limbs: array<int>, words: int): bool {
+    if (limbs.size != words) return false
+    for (i in 0 until words) ablaUnsafeStoreU32(bnPointer(address + i * 4), limbs[i])
+    true
 }
 
 // A value allowed to be known, as limbs for the variable-time inverse.
