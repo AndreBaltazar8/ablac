@@ -517,16 +517,18 @@ never does imports nothing for it and reads 0 for the times. tools/test-gc-phase
 
 ### Whole batches of small blocks for each thread
 
-On x86-64 Linux, `ABLA_GC_RUNS=1` in the environment of a program lets each thread take small blocks in whole batches,
-so that threads which allocate at the same time share less. It is off by default and has an effect once the program runs at
-least two threads besides its main one. Results are the same either way. A server with four threads used 18% fewer processor
-cycles of its own per request.
+On x86-64 Linux, each thread takes small blocks in whole batches once the program runs at least two threads besides its
+main one, so that threads which allocate at the same time share less. A server with four threads used 18% fewer processor
+cycles of its own per request. `ABLA_GC_RUNS=0` in the environment of a program turns this off; results are the same either
+way. Programs for other systems and processors are built without it.
 
 Blocks of up to 1,024 bytes come from runs: 64 KB of blocks of one size. What is different:
 
 - **Sizes round up to 16 bytes.** `memoryLiveBytes()` and `memoryCensus()` count the rounded size for these blocks, so a
   program shows more live bytes (7.6% in one benchmark, with blocks of up to 512 bytes) and reaches a memory limit earlier.
-- **Batches that a thread has open count as live**, at most 256 KB for each thread.
+- **Batches that a thread has open count as live**, at most 256 KB for each thread. A collection takes back those a thread has
+  not used since the last one, so a thread that waits soon adds nothing: a small server peaked at 18.9 MB instead of 17.7 MB
+  with 64 threads, 7.5 MB instead of 7.4 MB with 16, and 3.6 MB instead of 3.9 MB with 4.
 - **A memory limit** below 4 MB for each running thread keeps the batches off. Near a limit every collection frees little: leave
   about 64 MB and a few more above what the program keeps, or it collects many times. Free runs never count as used, and
   they go back to the system before the limit ends the program.

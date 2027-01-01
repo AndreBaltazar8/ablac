@@ -128,14 +128,15 @@ for mode in "" --fast; do
         [[ $status -eq 42 ]] || { cat "$output_directory/give-way.out" >&2; fail "give-way $mode, runs $runs: status $status"; }
     done
 done
-# Random work against a model, with threads that own whole batches of blocks (ABLA_GC_RUNS=1, for now off by default) and without.
+# Random work against a model, with threads that own whole batches of blocks and without (ABLA_GC_RUNS=0).
 "$compiler" build tests/cases/gc-threads/runs.ab -o "$output_directory/runs" --stdlib-internals --no-cache \
     2> "$output_directory/runs.log" || { cat "$output_directory/runs.log" >&2; fail "runs did not build"; }
 for runs in 1 0; do
     for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1" "ABLA_GC_WORKERS=4"; do
         for seed in 1 2 3; do
             status=0
-            ( export "$setting" ABLA_GC_RUNS=$runs; limited "$output_directory/runs" "$seed" 4 400 3 ) \
+            # They are on by default: the first seed leaves the switch alone.
+            ( export "$setting" ABLA_GC_RUNS=$runs; [[ $runs$seed != 11 ]] || unset ABLA_GC_RUNS; limited "$output_directory/runs" "$seed" 4 400 3 ) \
                 > "$output_directory/runs.out" 2>&1 < /dev/null || status=$?
             [[ $status -eq 42 ]] || { cat "$output_directory/runs.out" >&2; fail "runs $runs, seed $seed under $setting: status $status"; }
             # Batches exist only on Linux x86-64: there the switch must have made some, and none without it.

@@ -154,6 +154,23 @@ What it costs in memory:
 - The sweep stops starting batches once 65,536 free blocks wait in them (about 0.5 MB of arrays). Four threads replacing lists
   in a large heap peak at 407 MB, against 404 MB without prepared batches and 419 to 427 MB without this limit.
 
+### Whole batches (2027-01-01)
+
+Blocks of up to 1,024 bytes now come from runs of 64 KB, of which a thread takes whole batches
+([what that changes](standard-library.md#whole-batches-of-small-blocks-for-each-thread)). The four-thread server uses 18.3% fewer
+user cycles per request (24 code layouts, ± 0.3). Four threads that build and replace rows (an object, a text and a small array),
+without and with runs, on P-cores:
+
+| Rows | Time, ms | Peak memory, MB | Page faults, thousand | Median pause, ms |
+|---:|---:|---:|---:|---:|
+| 1,000 | 1,994 → 633 | 11.5 → 6.2 | 43 → 16 | 0.08 → 0.05 |
+| 10,000 | 2,429 → 695 | 17 → 11 | 52 → 19 | 0.67 → 0.29 |
+| 100,000 | 4,011 → 756 | 153 → 99 | 87 → 53 | 12.6 → 4.6 |
+| 1,000,000 | 3,847 → 1,102 | 500 → 347 | 89 → 147 | 51 → 21 |
+
+The pause is the collector's own work, without the wait for the threads to stop. A program without two threads besides the main one
+doesn't change.
+
 ## Regions for transient data
 
 Use a checked allocation region when temporary objects share a lifetime.
