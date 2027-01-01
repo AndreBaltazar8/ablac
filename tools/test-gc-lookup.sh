@@ -128,5 +128,18 @@ if [[ $(uname -sm) == 'Linux x86_64' ]]; then
             fail "legacy headers, stress=$stress: exit $?, '$legacy'"
         [[ $legacy == "$mixed" ]] || fail "legacy headers, stress=$stress: '$legacy'"
     done
+    # Native blocks resized across 480 bytes, and adopted or freed by another path than the one that made them.
+    sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
+        "$project_root/tests/cases/gc-lookup/crossing.ab" > "$out/crossing.ab"
+    "$compiler" build "$out/crossing.ab" -o "$out/crossing" --fast --no-cache --stdlib-internals
+    for runs in 0 1; do
+        for setting in ABLA_GC_POISON=1 ABLA_GC_REGIONS=1 ABLA_GC_STRESS=1; do
+            crossed=$(env "$setting" ABLA_GC_RUNS=$runs ABLA_COMPACT_HEADERS=1 "$out/crossing") ||
+                fail "crossing 480 bytes, runs $runs, $setting: exit $?, '$crossed'"
+            [[ $crossed == 'crossing bad 0 misfreed 0 grown 0' ]] || fail "crossing 480 bytes, runs $runs, $setting: '$crossed'"
+        done
+        crossed=$(ABLA_GC_RUNS=$runs ABLA_COMPACT_HEADERS=0 "$out/crossing" legacy) ||
+            fail "crossing 480 bytes, runs $runs, long headers: exit $?, '$crossed'"
+    done
 fi
 echo 'gc lookup: from the registry for payload starts, through the directory for interior pointers, under each forced fallback and under stress'

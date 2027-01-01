@@ -40,9 +40,10 @@ for mode in release fast; do
             check "$name ($mode), open regions collected" "$variant" env ABLA_GC_REGIONS=1 "$out/$name-$mode"
         done
     done
+    # (With open regions collected, the lazy body gets by within the limit.)
     build limit "limit-$mode" ${flags[@]+"${flags[@]}"}
     status=0
-    result=$("$out/limit-$mode" 2>&1) || status=$?
+    result=$(ABLA_GC_REGIONS=0 "$out/limit-$mode" 2>&1) || status=$?
     [[ $status -eq 101 && $result == *'memory limit exceeded'* ]] || fail "limit ($mode): status $status: ${result:0:300}"
 done
 if command -v wasmtime > /dev/null; then

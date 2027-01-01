@@ -1,0 +1,161 @@
+// Native blocks on both sides of the short header's limit (480 bytes), made by one path and resized, adopted or freed by another:
+// before threads start, in a thread's batches, in a region. Each free has to find the block's own header, whatever its layout says
+// by then. Run by tools/test-gc-lookup.sh; the argument `legacy` says that every header is the long one.
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "@HOST_PLATFORM@"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+
+private val COUNT = 10
+
+private fun sizeOf(i: int): int = when (i) {
+    0 -> 2
+    1 -> 31
+    2 -> 464
+    3 -> 479
+    4 -> 480
+    5 -> 481
+    6 -> 482
+    7 -> 496
+    8 -> 512
+    else -> 1500
+}
+
+// 0: the waiting threads may end, 1: how many wait, 2: frees that took another length than the block has.
+private trusted fun shared(index: int): int = nativeStaticAllocate(128) + index * 8
+
+private trusted fun waiter(): int {
+    ablaRuntimeAtomicFetchAddI64(shared(1), 1)
+    while (ablaRuntimeAtomicLoadI64(shared(0)) == 0) usleep(i32(200))
+    0
+}
+
+private fun pattern(seed: int, at: int): int = 33 + (seed * 7 + at) % 90
+
+private trusted fun made(size: int, seed: int): int {
+    val block = nativePointerAddress(ablaUnsafeAllocate(size))
+    for (at in 0 until size) ablaRuntimeStoreU8(block + at, pattern(seed, at))
+    block
+}
+
+// Frees a block. An ordinary one goes on the free list of its own length, header and all: with one thread its bytes show there.
+private trusted fun release(block: int, size: int): void {
+    val packed = ablaRuntimeLoadI64(block - 8)
+    var total = 0
+    if (__ablaRuntimeHostHeapMutex == 0 && (packed & 63) != 63) {
+        val entry = ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + (packed >>> 6) * 8)
+        total = (size + __ablaRuntimeHostEntryWidth(entry) + 7) & -8
+    }
+    val before = __ablaRuntimeHostSmallBytes
+    ablaUnsafeFree(nativePointerFromAddress(block))
+    val gained = __ablaRuntimeHostSmallBytes - before
+    if (total != 0 && gained != 0 && gained != total) ablaRuntimeAtomicFetchAddI64(shared(2), 1)
+}
+
+// Another block of `to` bytes with the first bytes of this one, which is freed.
+private trusted fun resized(block: int, from: int, to: int, seed: int): int {
+    val next = nativePointerAddress(ablaUnsafeAllocate(to))
+    val kept = if (from < to) from else to
+    ablaUnsafeCopyMemory(next, block, kept)
+    for (at in kept until to) ablaRuntimeStoreU8(next + at, pattern(seed, at))
+    release(block, from)
+    next
+}
+
+private fun textRight(text: string, size: int, seed: int): bool {
+    if (text.size != size) return false
+    for (at in 0 until size) if (text[at] != pattern(seed, at)) return false
+    true
+}
+
+// An ordinary block's entry says which header it has. Blocks of a batch and of a region have no entry.
+private trusted fun headerRight(block: int, size: int, legacy: bool): bool {
+    val packed = ablaRuntimeLoadI64(block - 8)
+    if (__ablaRuntimeHostRunIn(block) || (packed & 63) == 63 || __ablaRuntimeHostRegistrySlots <= (packed >>> 6)) return true
+    val entry = ablaRuntimeLoadI64(__ablaRuntimeHostRegistry + (packed >>> 6) * 8)
+    (entry & -16) != block || __ablaRuntimeHostEntryWidth(entry) == (if (size <= 480 && !legacy) 16 else 32)
+}
+
+// A table of blocks of every size, COUNT of each, all from one maker. It is a native block itself, so a thread can hand it over.
+private trusted fun make(): int {
+    val table = nativePointerAddress(ablaUnsafeAllocate(COUNT * COUNT * 8))
+    for (i in 0 until COUNT) for (j in 0 until COUNT) ablaRuntimeStoreI64(table + (i * COUNT + j) * 8, made(sizeOf(i), i + j))
+    table
+}
+
+// Takes each block across to another size, and ends it by a free or as a text. Returns how many things were wrong.
+private trusted fun cross(table: int, legacy: bool): int {
+    val texts: array<string> = []
+    var bad = 0
+    for (i in 0 until COUNT) for (j in 0 until COUNT) {
+        val seed = i + j
+        val from = sizeOf(i)
+        val to = sizeOf(j)
+        val first = ablaRuntimeLoadI64(table + (i * COUNT + j) * 8)
+        if (!headerRight(first, from, legacy)) bad += 1
+        val second = resized(first, from, to, seed)
+        if (!headerRight(second, to, legacy)) bad += 1
+        if (seed % 3 == 0) {
+            for (at in 0 until to) if (ablaRuntimeLoadU8(second + at) != pattern(seed, at)) bad += 1
+            release(second, to)
+        } else {
+            // The text's last byte is its NUL.
+            ablaRuntimeStoreU8(second + to - 1, 0)
+            texts.append(adoptNativeString(second, to - 1))
+        }
+    }
+    ablaUnsafeFree(nativePointerFromAddress(table))
+    memoryCollect()
+    var next = 0
+    for (i in 0 until COUNT) for (j in 0 until COUNT) if ((i + j) % 3 != 0) {
+        if (!textRight(texts[next], sizeOf(j) - 1, i + j)) bad += 1
+        next += 1
+    }
+    bad
+}
+
+private trusted fun inRegion(legacy: bool): int = region { cross(make(), legacy) }
+
+private trusted fun all(legacy: bool): int {
+    val long = legacy
+    ablaRuntimeAtomicStoreI64(shared(0), 0)
+    ablaRuntimeAtomicStoreI64(shared(1), 0)
+    var bad = cross(make(), long)
+    val early = make()
+    val first = thread { waiter() }
+    val second = thread { waiter() }
+    while (ablaRuntimeAtomicLoadI64(shared(1)) < 2) usleep(i32(100))
+    // Made here before the threads, finished in one; made in one, finished here; all of it here among them, and in a region.
+    val there = thread { cross(early, long) }
+    bad += await there
+    val maker = thread { make() }
+    bad += cross(await maker, long)
+    bad += cross(make(), long)
+    bad += inRegion(long)
+    val late = make()
+    ablaRuntimeAtomicStoreI64(shared(0), 1)
+    await first
+    await second
+    // Made among the threads, finished without them.
+    bad + cross(late, long) + inRegion(long)
+}
+
+trusted fun main: int {
+    val legacy = processArgumentCount() > 0
+    var bad = all(legacy)
+    memoryCollect()
+    val before = memoryLiveBytes()
+    for (round in 0 until 3) bad += all(legacy)
+    memoryCollect()
+    // A header misread by a free leaves bytes behind, or takes too many.
+    val grown = memoryLiveBytes() - before
+    val misfreed = ablaRuntimeAtomicLoadI64(shared(2))
+    println("crossing bad $bad misfreed $misfreed grown ${if (grown > 20000 || grown < -20000) grown else 0}")
+    if (bad == 0 && misfreed == 0 && grown <= 20000 && grown >= -20000) 0 else 1
+}
