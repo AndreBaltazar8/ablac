@@ -1,6 +1,7 @@
 // Decode directly into ordinary constructor fields. The compiler specializes
 // this template for the requested shape. There is no runtime type lookup.
 import "abla/bytes"
+import "abla/float"
 import "abla/float/text"
 import "abla/json"
 import "abla/result"
@@ -26,10 +27,8 @@ private @noinline fun recordAt(path: string, index: int): string {
     path.slice(0, open) + recordIndex(index) + path.slice(open + 2, path.size)
 }
 
-// The hot path passes a literal such as "$.items[].sku" and the current
-// index. Construct the diagnostic only after a limit or value check fails.
-private @noinline fun recordWriteFailure(kind: int, path: string, index: int): Result<string> {
-    val where = if (index < 0) path else path.replace("[]", recordIndex(index))
+// Construct the diagnostic only after a limit or value check fails.
+private @noinline fun recordWriteFailure(kind: int, where: string): Result<string> {
     when (kind) {
         1 -> failed<string>("depth_limit", "$where nesting limit exceeded")
         2 -> failed<string>("node_limit", "$where node limit exceeded")
@@ -204,37 +203,115 @@ private fun recordSkipped(state: JsonParserState, path: string, key: string, sta
     recordProblem(state, parts.join(""), start, "")
 }
 
-// Reserve only storage. Each field still checks its actual encoded size,
-// including any expansion from escapes, and reports limits in field order.
-private trusted fun recordStartObject(var out: ByteBuffer, limit: int, minimum: int): void {
-    if (!ablaAtCompileTime() && limit >= minimum) out.stageReserve(128)
+// The encoder keeps its position in `at`, an address in the stage of `out`. The compiler passes `room`: the most bytes
+// that recordPut and recordInt write before the next call that takes a room. No other code sees the buffer meanwhile, so
+// its counts hold two addresses, each check's one load: `staged` the end of the stage and `byteCount` the place where the
+// output reaches its limit. recordClose puts the counts back before anything else uses the buffer, and recordOpen returns
+// the position after it. At compile time the position is the number of bytes and the counts stay counts.
+private @noinline trusted fun recordOpen(var out: ByteBuffer, limits: JsonLimits, room: int): int {
+    val at = out.stageReserve(room)
+    out.byteCount = at - out.byteCount + recordLimit(limits)
+    out.staged = ablaUnsafeStringAddress(out.stage) + out.stage.size
+    at
 }
 
-// The writer owns this buffer. Only use the existing stage when both
-// parts fit, otherwise let the ordinary appends grow it in their order.
-private @noinline trusted fun recordIntField(var out: ByteBuffer, prefix: string, value: int): void {
-    if (!ablaAtCompileTime() && value >= 0 && value < 10000 && prefix.size <= 64) {
-        val digits = if (value < 10) 1 else if (value < 100) 2 else if (value < 1000) 3 else 4
-        val length = prefix.size + digits
-        val offset = out.staged
-        val stage = out.stage
-        if (offset >= 0 && offset <= stage.size - length) {
-            val dest = ablaUnsafeStringAddress(stage) + offset
-            ablaUnsafeCopyMemory(dest, ablaUnsafeStringAddress(prefix), prefix.size)
-            var remaining = value
-            var end = dest + length
-            for (i in 0 until digits) {
-                end -= 1
-                ablaUnsafeStoreU8(nativePointerFromAddress(end), 48 + remaining % 10)
-                remaining /= 10
+private @noinline trusted fun recordClose(var out: ByteBuffer, at: int, limits: JsonLimits): void {
+    out.byteCount = at - out.byteCount + recordLimit(limits)
+    out.staged = at - ablaUnsafeStringAddress(out.stage)
+}
+
+// No buffer holds 2^62 bytes, and an address plus a larger limit could wrap.
+private @inline fun recordLimit(limits: JsonLimits): int =
+    if (limits.maximumBytes < 4611686018427387904) limits.maximumBytes else 4611686018427387904
+
+private @noinline fun recordGrow(var out: ByteBuffer, at: int, limits: JsonLimits, room: int): int {
+    if (at != 0) recordClose(out, at, limits)
+    recordOpen(out, limits, room)
+}
+
+private @inline fun recordRoom(var out: ByteBuffer, at: int, limits: JsonLimits, room: int): int {
+    if (ablaAtCompileTime() || at + room <= out.staged) return at
+    recordGrow(out, at, limits, room)
+}
+
+// Whether the output is over its limit with `more` bytes after `at`.
+private @inline fun recordOver(out: ByteBuffer, at: int, more: int, limits: JsonLimits): bool =
+    at + more > (if (ablaAtCompileTime()) limits.maximumBytes else out.byteCount)
+
+private fun recordText(var out: ByteBuffer, at: int, limits: JsonLimits): string {
+    if (!ablaAtCompileTime()) recordClose(out, at, limits)
+    out.toText()
+}
+
+// A call that can allocate comes last in these, so that the usual path needs no GC roots.
+private @noinline fun recordPutEvaluated(var out: ByteBuffer, text: string): int {
+    out.appendText(text)
+    out.size()
+}
+
+private @inline trusted fun recordPut(var out: ByteBuffer, at: int, text: string): int {
+    if (ablaAtCompileTime()) return recordPutEvaluated(out, text)
+    ablaUnsafeCopyMemory(at, ablaUnsafeStringAddress(text), text.size)
+    at + text.size
+}
+
+// Keep the magnitude negative so the minimum int fits too.
+private @noinline trusted fun recordInt(var out: ByteBuffer, at: int, value: int): int {
+    if (ablaAtCompileTime()) return recordPutEvaluated(out, "$value")
+    var start = at
+    var number = -value
+    if (value < 0) {
+        ablaUnsafeStoreU8(nativePointerFromAddress(at), 45)
+        start += 1
+        number = value
+    }
+    var end = start + 1
+    var rest = number
+    while (rest <= -10) {
+        rest /= 10
+        end += 1
+    }
+    var place = end
+    while (place > start) {
+        place -= 1
+        val next = number / 10
+        ablaUnsafeStoreU8(nativePointerFromAddress(place), 48 + next * 10 - number)
+        number = next
+    }
+    end
+}
+
+private @noinline trusted fun recordFloat(var out: ByteBuffer, at: int, value: f64, limits: JsonLimits, room: int): int {
+    val size = if (value < 0.0) -value else value
+    // Prices: at most one decimal of fifteen digits reads back as the value, and it is the shortest text. If that
+    // decimal has up to two places, the product is within a quarter of it, and the division proves it.
+    if (!ablaAtCompileTime() && size < 9999999999999.0 && at + 20 + room <= out.staged) {
+        val n = f64ToInt(size * 100.0 + 0.5)
+        if (f64FromInt(n) / 100.0 == size) {
+            val whole = n / 100
+            var end = at
+            if (value < 0.0) {
+                ablaUnsafeStoreU8(nativePointerFromAddress(at), 45)
+                end += 1
             }
-            out.staged = offset + length
-            out.byteCount += length
-            return
+            end = recordInt(out, end, whole)
+            val cents = n - whole * 100
+            if (cents == 0) return end
+            val tens = cents / 10
+            ablaUnsafeStoreU8(nativePointerFromAddress(end), 46)
+            ablaUnsafeStoreU8(nativePointerFromAddress(end + 1), 48 + tens)
+            if (cents == tens * 10) return end + 2
+            ablaUnsafeStoreU8(nativePointerFromAddress(end + 2), 48 + cents - tens * 10)
+            return end + 3
         }
     }
-    out.appendText(prefix)
-    out.appendInt(value)
+    recordFloatSlow(out, at, value, limits, room)
+}
+
+private @noinline fun recordFloatSlow(var out: ByteBuffer, at: int, value: f64, limits: JsonLimits, room: int): int {
+    if (!ablaAtCompileTime()) recordClose(out, at, limits)
+    out.appendF64(value)
+    if (ablaAtCompileTime()) out.size() else recordOpen(out, limits, room)
 }
 
 private noescape extern:"intrinsic" fun ablaSimdTargetArch(): int
@@ -259,60 +336,52 @@ private @inline trusted fun recordPlain(text: string): bool {
     ablaJsonStringIsPlain(text)
 }
 
-private @noinline trusted fun recordStringField(var out: ByteBuffer, prefix: string, value: string): bool {
-    if (ablaAtCompileTime()) {
-        out.appendText(prefix)
-        return jsonAppendStringPortable(out, value)
-    }
+// Returns the position after the quoted string, or -1 - kind for the
+// recordWriteFailure of that kind.
+private @noinline trusted fun recordString(var out: ByteBuffer, at: int, value: string, limits: JsonLimits, room: int): int {
     val n = value.size
-    val keySize = prefix.size
-    if (recordPlain(value)) {
-        // The plain-string check has already validated UTF-8. Keep long
-        // text as a buffer chunk instead of staging an unbounded copy.
-        if (n > 128 || keySize > 64) {
-            out.appendText(prefix)
-            out.appendText("\"")
-            out.appendText(value)
-            out.appendText("\"")
-            return true
-        }
-        val length = keySize + n + 2
-        // The paired write often fits the stage the preceding field used.
-        // On a miss, reservation can replace the stage and reset its offset.
-        val used = out.staged
-        val stage = out.stage
-        val dest = if (used >= 0 && used <= stage.size - length)
-            ablaUnsafeStringAddress(stage) + used else out.stageReserve(length)
-        val offset = out.staged
-        val source = ablaUnsafeStringAddress(value)
-        ablaUnsafeCopyMemory(dest, ablaUnsafeStringAddress(prefix), keySize)
-        ablaUnsafeStoreU8(nativePointerFromAddress(dest + keySize), 34)
-        if (n != 0) ablaUnsafeCopyMemory(dest + keySize + 1, source, n)
-        ablaUnsafeStoreU8(nativePointerFromAddress(dest + length - 1), 34)
-        out.staged = offset + length
-        out.byteCount += length
-        return true
+    if (n > limits.maximumStringBytes) return -4
+    if (recordOver(out, at, n, limits)) return -1
+    if (ablaAtCompileTime()) return recordStringEvaluated(out, value, limits)
+    val plain = recordPlain(value)
+    val end = at + n + 2
+    if (!plain || n > 128 || end + room > out.staged) return recordStringSlow(out, at, value, plain, limits, room)
+    val source = ablaUnsafeStringAddress(value)
+    ablaUnsafeStoreU8(nativePointerFromAddress(at), 34)
+    // Constant sizes need no call. The two copies overlap.
+    if (n > 16) ablaUnsafeCopyMemory(at + 1, source, n)
+    else if (n >= 8) {
+        ablaUnsafeCopyMemory(at + 1, source, 8)
+        ablaUnsafeCopyMemory(end - 9, source + n - 8, 8)
+    } else if (n >= 4) {
+        ablaUnsafeCopyMemory(at + 1, source, 4)
+        ablaUnsafeCopyMemory(end - 5, source + n - 4, 4)
+    } else for (i in 0 until n) {
+        ablaUnsafeStoreU8(nativePointerFromAddress(at + 1 + i), ablaUnsafeLoadU8(nativePointerFromAddress(source + i)))
     }
-    if (!value.isValidUtf8()) return false
-    out.appendText(prefix)
-    jsonAppendEscapedNative(out, value)
-    true
+    ablaUnsafeStoreU8(nativePointerFromAddress(end - 1), 34)
+    if (recordOver(out, end, 0, limits)) -1 else end
 }
 
-// Array elements and non-null optional values have no key to stage.
-private trusted fun recordStringValue(var out: ByteBuffer, value: string): bool {
-    if (ablaAtCompileTime()) return jsonAppendStringPortable(out, value)
-    val n = value.size
-    if (recordPlain(value)) {
-        if (n < BYTE_BUFFER_LARGE) jsonAppendPlainNative(out, value)
-        else {
-            out.appendText("\"")
-            out.appendText(value)
-            out.appendText("\"")
-        }
-        return true
+private @noinline fun recordStringEvaluated(var out: ByteBuffer, value: string, limits: JsonLimits): int {
+    if (!jsonAppendStringPortable(out, value)) return -5
+    val size = out.size()
+    if (size > limits.maximumBytes) -1 else size
+}
+
+// The plain-string check has already validated UTF-8. Long text
+// becomes a buffer chunk instead of an unbounded copy in the stage.
+private @noinline fun recordStringSlow(var out: ByteBuffer, at: int, value: string, plain: bool,
+    limits: JsonLimits, room: int): int {
+    recordClose(out, at, limits)
+    if (plain) {
+        out.appendText("\"")
+        out.appendText(value)
+        out.appendText("\"")
+    } else {
+        if (!value.isValidUtf8()) return -5
+        jsonAppendEscapedNative(out, value)
     }
-    if (!value.isValidUtf8()) return false
-    jsonAppendEscapedNative(out, value)
-    true
+    val end = recordOpen(out, limits, room)
+    if (recordOver(out, end, 0, limits)) -1 else end
 }

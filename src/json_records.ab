@@ -19,7 +19,11 @@ private class RecordWriter(
     var rootError: string = "",
     var diagnostics: string = "",
     var count: int = 0,
-    var readerScope: int = -1
+    var readerScope: int = -1,
+    val roomLines: array<int> = [],
+    val roomNeeds: array<int> = [],
+    var rooms: array<int> = [],
+    var text: string = ""
 ) {
     // The ordered, flat array has a fixed number of nodes per row.
     // On mismatch the decoded key loop owns validation and diagnostics,
@@ -121,6 +125,41 @@ private class RecordWriter(
         this.lines.append("if ($condition) return recordWriteFailure($kind, $path)")
     }
 
+    // The encoder writes at an address in its buffer's stage and checks for space only where the size isn't known
+    // here: before a string, a float or an array element. Such a call also asks for the space of everything up to the
+    // next one. Its line is written in settle(), when that is known.
+    fun reserve(head: string, need: int = 0): void {
+        this.roomLines.append(this.lines.size)
+        this.roomNeeds.append(need)
+        this.rooms = [this.roomNeeds.size - 1]
+        this.lines.append(head)
+    }
+
+    // Count bytes in every reservation that can come before them: a null or an empty array skips the inner ones.
+    fun take(bytes: int): void {
+        for (room in this.rooms) if (this.roomNeeds[room] + bytes > 1024) {
+            this.reserve("at = recordRoom(out, at, limits, ", bytes)
+            return
+        }
+        for (room in this.rooms) this.roomNeeds[room] += bytes
+    }
+
+    fun settle(): void {
+        for (i in 0 until this.roomLines.size) this.lines[this.roomLines[i]] += "${this.roomNeeds[i]})"
+    }
+
+    // Fixed text is collected until something else has to be written.
+    fun flush(): void {
+        if (this.text == "") return
+        this.take(this.text.size)
+        this.lines.append("at = recordPut(out, at, \"${this.text.replace("\"", "\\\"")}\")")
+        this.text = ""
+    }
+
+    fun guardSize(path: string): void {
+        this.guard("recordOver(out, at, ${this.text.size}, limits)", path, 0)
+    }
+
     // A flat object whose shortest encoding already exceeds the first
     // 64-byte stage can start at the next growth step. Count the opening
     // brace or comma, quoted name and colon per field, plus the final brace.
@@ -133,11 +172,11 @@ private class RecordWriter(
             minimum += if (kind == "string") 2 else if (kind == "bool") 4 else 1
             if (minimum > 128) return
         }
-        if (minimum > 64) this.lines.append("recordStartObject(out, limits.maximumBytes, $minimum)")
+        if (minimum > 64) this.reserve("at = recordRoom(out, at, limits, ", 128)
     }
 
     fun write(type: BootstrapGenericType, input: string, indices: string, label: string,
-        owner: BootstrapDeclaration, field: int, stack: string, depth: int, counted: bool = false, token: string = ""): void {
+        owner: BootstrapDeclaration, field: int, stack: string, depth: int, counted: bool = false, sibling: bool = false): void {
         if (this.diagnostics != "") return
         if (depth > 32 || this.count >= 512) {
             this.reject(owner, field, "$label: the record schema is too large")
@@ -147,38 +186,49 @@ private class RecordWriter(
         this.count += 1
         val v = "v$id"
         val kind = type.head
-        val path = recordWritePath(label, indices)
+        val path = recordPlace(label + indices)
         this.lines.append("val $v = $input")
         if (!counted) {
-            this.guard("limits.maximumDepth < $depth", path, 1)
+            // An object's first field has checked the depth of the others.
+            if (!sibling) this.guard("limits.maximumDepth < $depth", path, 1)
             this.guard("nodes >= limits.maximumNodes", path, 2)
             this.lines.append("nodes += 1")
         }
         if (kind == "nullable" && type.arguments.size == 1) {
-            this.lines.append("if ($v == null) { out.appendText(\"null\") } else {")
+            this.flush()
+            this.take(4)
+            val outside = recordJoin(this.rooms, [])
+            this.lines.append("if ($v == null) { at = recordPut(out, at, \"null\") } else {")
             this.write(type.arguments[0], v, indices, label, owner, field, stack, depth, true)
+            this.flush()
             this.lines.append("}")
+            this.rooms = recordJoin(outside, this.rooms)
         } else if (kind == "array" && type.arguments.size == 1) {
-            this.lines.append("out.appendText(\"[\")\nfor (i$id in 0 until $v.size) {")
-            this.lines.append("if (i$id > 0) out.appendText(\",\")")
+            this.text += "["
+            this.flush()
+            val outside = recordJoin(this.rooms, [])
+            this.lines.append("for (i$id in 0 until $v.size) {")
+            this.reserve("at = recordRoom(out, at, limits, ", 1)
+            this.lines.append("if (i$id > 0) at = recordPut(out, at, \",\")")
             this.write(type.arguments[0], "$v[i$id]", "$indices i$id", "$label[]",
                 owner, field, stack, depth + 1)
-            this.lines.append("}\nout.appendText(\"]\")")
+            this.flush()
+            this.lines.append("}")
+            this.rooms = recordJoin(outside, this.rooms)
+            this.text = "]"
         } else if (recordScalar(kind) != "") {
+            if (kind == "f64") this.guard("!recordFinite($v)", path, 5)
+            this.flush()
             if (kind == "string") {
-                this.guard("$v.size > limits.maximumStringBytes", path, 3)
-                if (token == "") {
-                    this.guard("$v.size > limits.maximumBytes - out.size()", path, 0)
-                    this.guard("!recordStringValue(out, $v)", path, 4)
-                } else {
-                    this.guard("$v.size > limits.maximumBytes - out.size() - ${owner.parameters[field].size + 4}", path, 0)
-                    this.guard("!recordStringField(out, $token, $v)", path, 4)
-                }
-            } else if (kind == "f64") {
-                this.guard("!recordFinite($v)", path, 5)
-                this.lines.append("out.appendF64($v)")
-            } else if (token == "") this.lines.append("ablaJsonWriteValue(out, $v)")
-            else if (kind == "i64") this.lines.append("recordIntField(out, $token, $v)")
+                this.reserve("at = recordString(out, at, $v, limits, ")
+                this.lines.append("if (at < 0) return recordWriteFailure(-1 - at, $path)")
+                return
+            } else if (kind == "f64") this.reserve("at = recordFloat(out, at, $v, limits, ")
+            else {
+                this.take(20)
+                this.lines.append(if (kind == "i64") "at = recordInt(out, at, $v)"
+                    else "at = if ($v) recordPut(out, at, \"true\") else recordPut(out, at, \"false\")")
+            }
         } else {
             if (bootstrapIsSecretType(kind)) {
                 this.reject(owner, field, "$label: a secret cannot be written as JSON")
@@ -188,28 +238,28 @@ private class RecordWriter(
             val instance = recordName(type)
             this.guard("limits.maximumObjectMembers < ${row.parameters.size}", path, 6)
             if (depth == 1 && !counted) this.startObject(type, row)
-            if (row.parameters.size == 0) this.lines.append("out.appendText(\"{\")")
+            if (row.parameters.size == 0) this.text += "{"
+            var longest = 0
             for (i in 0 until row.parameters.size) {
                 val key = row.parameters[i]
-                val childPath = recordWritePath("$label.$key", indices)
+                val childPath = recordPlace("$label.$key$indices")
                 if (!recordPublicField(row, i)) {
                     this.reject(row, i, "$label.$key: expected a public val or var constructor field")
                     return
                 }
-                this.guard("limits.maximumStringBytes < ${key.size}", childPath, 7)
+                if (key.size > longest) {
+                    this.guard("limits.maximumStringBytes < ${key.size}", childPath, 7)
+                    longest = key.size
+                }
                 // A field name is a source identifier. It cannot contain a
-                // quote or escape, so include its punctuation in one append.
-                val prefix = if (i == 0) "{" else ","
-                val child = bootstrapGenericParse(this.fieldType(type, row, i))
-                val pair = key.size <= 60 && (child.head == "i64" || child.head == "string")
-                val fragment = "\"$prefix\\\"$key\\\":\""
-                if (!pair) this.lines.append("out.appendText($fragment)")
-                this.write(child, "$v.$key", indices, "$label.$key", row, i, "$stack$instance|", depth + 1,
-                    false, if (pair) fragment else "")
+                // quote or escape.
+                this.text += (if (i == 0) "{" else ",") + "\"$key\":"
+                this.write(bootstrapGenericParse(this.fieldType(type, row, i)), "$v.$key", indices, "$label.$key",
+                    row, i, "$stack$instance|", depth + 1, false, i > 0)
             }
-            this.lines.append("out.appendText(\"}\")")
+            this.text += "}"
         }
-        this.guard("out.size() > limits.maximumBytes", path, 0)
+        this.guardSize(path)
     }
 
     fun check(path: string, id: int, want: string): void {
@@ -424,6 +474,17 @@ private fun recordPublicField(row: BootstrapDeclaration, i: int): bool {
 
 // Carry index variable names through the schema walk, never in the output
 // loop. More than one dimension needs an expression on the failure edge.
+private fun recordJoin(left: array<int>, right: array<int>): array<int> {
+    val all: array<int> = []
+    for (room in left) all.append(room)
+    for (room in right) {
+        var known = false
+        for (other in left) if (other == room) known = true
+        if (!known) all.append(room)
+    }
+    all
+}
+
 // The reader's place in its input, such as "$[].lines[].sku v0.size v5.size":
 // the indexes are read only when an error needs them.
 private fun recordField(path: string, key: string): string {
@@ -443,19 +504,6 @@ private fun recordPlace(path: string): string {
     var place = "\"${parts[0]}\""
     for (i in 1 until parts.size) place = "recordAt($place, ${parts[i]})"
     place
-}
-
-private fun recordWritePath(label: string, indices: string): string {
-    if (indices == "") return "\"$label\", -1"
-    val names = indices.trim().split(" ")
-    if (names.size == 1) return "\"$label\", ${names[0]}"
-    val pieces = label.split("[]")
-    var result = "\"${pieces[0]}\""
-    for (i in 0 until names.size) {
-        result += " + recordIndex(${names[i]})"
-        if (i + 1 < pieces.size) result += " + \"${pieces[i + 1]}\""
-    }
-    "$result, -1"
 }
 
 private fun recordName(type: BootstrapGenericType): string =
@@ -486,7 +534,8 @@ fun bootstrapJsonRecordBody(type: string, declarations: array<BootstrapDeclarati
     if (operation == "jsonEncodeAs") {
         writer.lines.append("fun write {")
         writer.lines.append("if (!recordLimitsValid(limits)) return failed<string>(\"input_limit\", recordRoot() + \" invalid JSON limits\")")
-        writer.lines.append("val out = byteBuffer()\nvar nodes = 0")
+        writer.lines.append("val out = byteBuffer()\nvar nodes = 0\nvar at = 0")
+        writer.reserve("at = recordRoom(out, at, limits, ", 1)
         writer.write(bootstrapGenericParse(type), "value", "", "$", template, -1, "|", 1)
         // The probe knows which inferred call requested this specialization.
         if (writer.rootError != "") for (call in resolutions) {
@@ -496,7 +545,9 @@ fun bootstrapJsonRecordBody(type: string, declarations: array<BootstrapDeclarati
             }
         }
         if (writer.diagnostics != "") return BootstrapJsonBody(template.expression, writer.diagnostics)
-        writer.lines.append("return Ok<string>(out.toText())\n}")
+        writer.flush()
+        writer.settle()
+        writer.lines.append("return Ok<string>(recordText(out, at, limits))\n}")
     } else {
         writer.lines.append("fun read {")
         writer.lines.append("val state = recordState(source, limits)\nif (state.errorCode.size != 0) return Err<T>(recordProblem(state, recordRoot(), 0, \"value\"))")

@@ -1,0 +1,161 @@
+// jsonEncodeAs writes at a position in its buffer and asks for space only before a string, a float or an array element.
+// Compare it with text joined from separate pieces, where every length of string meets the end of the buffer's storage.
+import "abla/float/text"
+import "abla/io"
+import "abla/json"
+import "abla/json/records"
+import "abla/process/exit"
+import "abla/result"
+import "abla/text"
+
+class Point(val x: int, val y: f64)
+class Row(val text: string, val id: int, val price: f64, val ok: bool, val note: string?, val seen: bool?,
+    val tags: array<string>, val flags: array<bool>, val at: Point, val last: Point?, val marks: array<array<int>>)
+
+fun quoted(text: string): string = jsonStringify(jsonString(text))
+
+fun listed(items: array<string>): string = "[" + items.join(",") + "]"
+
+fun point(p: Point): string = "{\"x\":${p.x},\"y\":" + f64Text(p.y) + "}"
+
+fun expected(rows: array<Row>): string {
+    val all: array<string> = []
+    for (i in 0 until rows.size) {
+        val row = rows[i]
+        val tags: array<string> = []
+        for (tag in row.tags) tags.append(quoted(tag))
+        val flags: array<string> = []
+        for (flag in row.flags) flags.append(if (flag) "true" else "false")
+        val marks: array<string> = []
+        for (mark in row.marks) {
+            val numbers: array<string> = []
+            for (n in mark) numbers.append("$n")
+            marks.append(listed(numbers))
+        }
+        val note = row.note
+        val seen = row.seen
+        val last = row.last
+        all.append("{\"text\":" + quoted(row.text) + ",\"id\":${row.id},\"price\":" + f64Text(row.price) +
+            ",\"ok\":" + (if (row.ok) "true" else "false") + ",\"note\":" + (if (note == null) "null" else quoted(note)) +
+            ",\"seen\":" + (if (seen == null) "null" else if (seen) "true" else "false") + ",\"tags\":" + listed(tags) +
+            ",\"flags\":" + listed(flags) + ",\"at\":" + point(row.at) + ",\"last\":" +
+            (if (last == null) "null" else point(last)) + ",\"marks\":" + listed(marks) + "}")
+    }
+    listed(all)
+}
+
+fun sample(n: int): Row {
+    val fill = "abcdefghijklmnopqrstuvwxyz".repeat(12)
+    val text = if (n % 7 == 3) fill.slice(0, n) + "\"\n" else if (n % 7 == 5) "é" + fill.slice(0, n) else fill.slice(0, n)
+    val lowest = -9223372036854775807 - 1
+    val numbers = [0, 9, 10, -1, -10, 99, 100, 9999, 10000, -123456789, 9223372036854775807, lowest]
+    val floats = [0.0, 1.0, -1.0, 0.01, -0.01, 0.1, 19.99, -250.5, 0.001, 1234.5678, 0.30000000000000004, 1.0e300,
+        -5.0e-324, 9999999999998.99, 9999999999999.5, 123456789012.34]
+    Row(text, numbers[n % numbers.size], floats[n % floats.size], n % 2 == 0,
+        if (n % 3 == 0) null else fill.slice(0, n % 40), if (n % 5 == 0) null else n % 5 < 3,
+        if (n % 4 == 0) [] else [fill.slice(0, n % 11), "", text], if (n % 6 == 0) [] else [true, false],
+        Point(numbers[(n + 5) % numbers.size], floats[(n + 3) % floats.size]),
+        if (n % 3 == 1) null else Point(n, floats[(n + 7) % floats.size]),
+        if (n % 4 == 1) [] else [[], [n], [numbers[(n + 2) % numbers.size], -n]])
+}
+
+fun same(rows: array<Row>): bool {
+    val out = jsonEncodeAs(rows)
+    if (out is Ok) out.value == expected(rows) else false
+}
+
+compile fun staged(): int = if (same([sample(3), sample(5), sample(130)])) 42 else 0
+
+fun limit(bytes: int): JsonLimits = JsonLimits(bytes, 64, 100000, 100000, 100, true)
+
+// Strings alone: the space asked for is the exact size of what follows, with no room left from numbers.
+class Words(val a: string, val b: string?, val c: string?)
+
+fun words(w: Words): string {
+    val b = w.b
+    val c = w.c
+    "{\"a\":" + quoted(w.a) + ",\"b\":" + (if (b == null) "null" else quoted(b)) + ",\"c\":" +
+        (if (c == null) "null" else quoted(c)) + "}"
+}
+
+// The first place whose text ends past the limit.
+fun overrun(rows: array<Words>, bytes: int): string {
+    var size = 1
+    for (i in 0 until rows.size) {
+        val w = rows[i]
+        val b = w.b
+        val c = w.c
+        if (i > 0) size += 1
+        size += 5 + quoted(w.a).size
+        if (size > bytes) return "$[$i].a"
+        size += 5 + (if (b == null) 4 else quoted(b).size)
+        if (size > bytes) return "$[$i].b"
+        size += 5 + (if (c == null) 4 else quoted(c).size)
+        if (size > bytes) return "$[$i].c"
+        size += 1
+        if (size > bytes) return "$[$i]"
+    }
+    if (size + 1 > bytes) "$" else ""
+}
+
+fun checkWords(rows: array<Words>): void {
+    val pieces: array<string> = []
+    for (row in rows) pieces.append(words(row))
+    val out = jsonEncodeAs(rows)
+    if (out is Err || out.value != listed(pieces)) panic("words differ")
+}
+
+fun message(out: Result<string>): string = if (out is Err) out.error.message else ""
+
+compile fun stagedLimit(): int =
+    if (message(jsonEncodeAs([Words("abcd", null, null)], limit(10))) == "$[0].a output exceeds byte limit") 42 else 0
+
+class Deep(val inner: array<Point>)
+
+fun main {
+    val fill = "0123456789".repeat(14)
+    for (n in 0 until 140) for (m in [0, 1, 7, 8, 16, 17, 60]) {
+        val a = fill.slice(0, n)
+        val b = fill.slice(0, m)
+        checkWords([Words(a, null, null), Words(b, a, null), Words(a, null, b), Words(b, b, a), Words(a, null, null)])
+    }
+    val rows = [Words("abcd", null, "x"), Words("a\"b", "0123456789", null)]
+    for (bytes in 1 until 100) {
+        val path = overrun(rows, bytes)
+        val got = message(jsonEncodeAs(rows, limit(bytes)))
+        if (got != (if (path == "") "" else path + " output exceeds byte limit")) panic("limit $bytes gives $got")
+    }
+    if (!jsonEncodeAs(rows, limit(9223372036854775807)).isOk()) panic("the largest limit")
+    val deep = [Deep([Point(1, 1.5)])]
+    val places = ["$[0]", "$[0].inner", "$[0].inner[0]", "$[0].inner[0].x"]
+    for (depth in 1 until 7) {
+        val got = message(jsonEncodeAs(deep, JsonLimits(1000, depth, 100, 100, 100, true)))
+        if (got != (if (depth > places.size) "" else places[depth - 1] + " nesting limit exceeded")) panic("depth $depth gives $got")
+    }
+    for (n in 0 until 300) if (!same([sample(n)])) panic("row $n differs")
+    for (first in 0 until 60) {
+        val rows: array<Row> = []
+        for (n in first until first + 40) rows.append(sample(n * 7 % 300))
+        if (!same(rows)) panic("rows from $first differ")
+    }
+    // The limit is the exact size of the output.
+    for (n in [0, 3, 5, 129, 260]) {
+        val rows = [sample(n), sample(n + 1)]
+        val size = expected(rows).size
+        for (bytes in 1 until size + 3) {
+            val out = jsonEncodeAs(rows, limit(bytes))
+            if (out.isOk() != (bytes >= size)) panic("limit $bytes of $size")
+            if (out is Err && out.error.code != "input_limit") panic("limit $bytes gives ${out.error.code}")
+        }
+    }
+    // Two places at every size, and the neighbours that need more digits.
+    for (scale in [1, 10, 100, 1000, 10000, 1000000, 100000000000, 100000000000000, 10000000000000000, 30000000000000000]) for (i in -250 until 250) {
+        val value = f64(scale * 7 + i) / 100.0
+        for (x in [value, value + 0.001, value * 1.0000000000000002, value / 3.0]) {
+            val out = jsonEncodeAs([Point(i, x)])
+            if (out is Err || out.value != "[{\"x\":$i,\"y\":" + f64Text(x) + "}]") panic("float " + f64Text(x))
+        }
+    }
+    if (#staged() != 42 || #stagedLimit() != 42) panic("compile time differs")
+    println("writer ok")
+}

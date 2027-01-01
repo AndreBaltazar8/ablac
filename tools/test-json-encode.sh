@@ -31,6 +31,14 @@ for mode in release fast; do
 done
 "$compiler" build tests/cases/json-encode/fields.ab -o "$out/fields" --no-cache
 [[ $(tools/run-limited.sh "$out/fields") == "field pairs ok" ]]
+for mode in release fast; do
+    flags=(--no-cache)
+    [[ $mode == fast ]] && flags+=(--fast)
+    "$compiler" build tests/cases/json-encode/writer.ab -o "$out/writer" "${flags[@]}"
+    [[ $(tools/run-limited.sh "$out/writer") == "writer ok" ]]
+done
+ABLA_COMPILE_EVAL=interp "$compiler" build tests/cases/json-encode/writer.ab -o "$out/writer" --no-cache
+[[ $(tools/run-limited.sh "$out/writer") == "writer ok" ]]
 node tests/cases/json-encode/shapes.mjs "$compiler" "$out"
 
 refuse() {
