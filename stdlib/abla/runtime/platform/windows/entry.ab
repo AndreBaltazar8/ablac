@@ -311,8 +311,8 @@ private trusted fun __ablaRuntimeWindowsRemap(base: int, before: int, after: int
 // A Linux descriptor is an index into a table of 64-byte entries (word 0 the handle, 0 when free; word 1 the kind, 1 a file or
 // device, 2 a directory; for a directory word 2 the page holding its search pattern and find data, word 3 the search handle (0
 // before the first entry), word 4 non-zero when the find data waits to be returned; for a socket word 5 non-zero while it is
-// non-blocking); 0, 1 and 2 are the standard handles. Paths are
-// converted to UTF-16 in a buffer of 128 KiB of the thread's own (64 KiB for each of two paths); "/" in a path is kept (kernel32
+// non-blocking; word 7 the reads under way, for a poll: __ablaRuntimeWindowsReadBegin); 0, 1 and 2 are the standard handles.
+// Paths are converted to UTF-16 in a buffer of 128 KiB of the thread's own (64 KiB for each of two paths); "/" in a path is kept (kernel32
 // takes it), so the standard library's POSIX path syntax works unchanged.
 
 private val __ablaRuntimeWindowsFdCount = 4096
@@ -344,6 +344,32 @@ private trusted fun __ablaRuntimeWindowsHandle(fd: int): int {
     if (table == 0) return 0
     ablaRuntimeAtomicLoadI64(table + fd * 64)
 }
+
+// PeekNamedPipe waits while another thread is inside ReadFile on the same pipe, for as long as that read does. So a read counts itself in
+// word 7 of its descriptor's entry, and a poll does not ask a pipe that is being read: a read that still waits has found no byte. Bit 32
+// of the word is a poll's question under way, which a read lets end first (it takes no time then).
+//
+// Two descriptors for one pipe (dup, or a pipe another process reads too) have a word each, and a poll on one can still wait for a read
+// on the other.
+private trusted fun __ablaRuntimeWindowsReadWord(fd: int): int {
+    val table = __ablaRuntimeWindowsFds()
+    if (table == 0 || fd < 0 || fd >= __ablaRuntimeWindowsFdCount) 0 else table + fd * 64 + 56
+}
+
+// Counts a read of `fd` that is about to start, and returns its word for __ablaRuntimeWindowsReadEnd.
+private trusted fun __ablaRuntimeWindowsReadBegin(fd: int): int {
+    val word = __ablaRuntimeWindowsReadWord(fd)
+    if (word == 0) return 0
+    ablaRuntimeAtomicFetchAddI64(word, 1)
+    while (ablaRuntimeAtomicLoadI64(word) >= 4294967296) Sleep(0)
+    word
+}
+
+private trusted fun __ablaRuntimeWindowsReadEnd(word: int): void {
+    if (word != 0) ablaRuntimeAtomicFetchAddI64(word, -1)
+    return
+}
+
 // A free descriptor for `handle` of `kind` (word 2 for a directory), or -24 (EMFILE).
 private trusted fun __ablaRuntimeWindowsOpenFd(handle: int, kind: int, extra: int): int = __ablaRuntimeWindowsOpenFdFrom(handle, kind, extra, 3)
 
@@ -1167,7 +1193,10 @@ private trusted fun __ablaRuntimeWindowsFileCall(number: int, a0: int, a1: int, 
         if (handle == 0) return -9
         val scratch = __ablaRuntimeWindowsScratch()
         ablaRuntimeStoreI64(scratch, 0)
-        if (int(ReadFile(handle, a1, a2, scratch, 0)) == 0) {
+        val reading = __ablaRuntimeWindowsReadBegin(a0)
+        val done = int(ReadFile(handle, a1, a2, scratch, 0))
+        __ablaRuntimeWindowsReadEnd(reading)
+        if (done == 0) {
             // a pipe whose other end is closed (ERROR_BROKEN_PIPE) is the end of the input
             if ((int(GetLastError()) & 4294967295) == 109) return 0
             return __ablaRuntimeWindowsErrno()
@@ -1506,13 +1535,26 @@ private @noinline trusted fun __ablaRuntimeWindowsSocketLinger(set: bool, socket
 }
 
 // What poll(2) answers for the input of `fd` when it is a pipe: 1 (POLLIN) with bytes to read, 16 (POLLHUP) when they are all read and
-// the last writer has closed, 0 to wait; -1 for anything else (a file, a console, the writing end), which a poll calls ready.
+// the last writer has closed, 0 to wait (also while another thread reads it); -1 for anything else (a file, a console, the writing
+// end), which a poll calls ready.
 private trusted fun __ablaRuntimeWindowsPipeInput(fd: int): int {
     val handle = __ablaRuntimeWindowsHandle(fd)
     if (handle == 0 || handle == -1) return -1
+    val word = __ablaRuntimeWindowsReadWord(fd)
+    if (word == 0) return -1
+    while (true) {
+        val seen = ablaRuntimeAtomicCompareExchangeI64(word, 0, 4294967296)
+        if (seen == 0) break
+        // A read is under way. (Of a file too, as what it is can only be asked afterwards: the poll looks again.)
+        if ((seen & 4294967295) != 0) return 0
+        Sleep(0)
+    }
     val available = __ablaRuntimeWindowsScratch()
-    if (int(PeekNamedPipe(handle, 0, 0, 0, available, 0)) != 0) return if (ablaRuntimeLoadI32(available) != 0) 1 else 0
-    if ((int(GetLastError()) & 4294967295) == 109) 16 else -1
+    val asked = int(PeekNamedPipe(handle, 0, 0, 0, available, 0))
+    val failure = if (asked == 0) int(GetLastError()) & 4294967295 else 0
+    ablaRuntimeAtomicFetchAddI64(word, -4294967296)
+    if (asked != 0) return if (ablaRuntimeLoadI32(available) != 0) 1 else 0
+    if (failure == 109) 16 else -1
 }
 
 // How long a poll that has waited `waited` milliseconds for a pipe sleeps before it looks again.
