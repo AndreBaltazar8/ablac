@@ -3614,6 +3614,7 @@ trusted fun __ablaRuntimeHostRegistryGrow(): void {
     if (old != 0) ablaUnsafeCopyMemory(registry, old, oldBytes)
     __ablaRuntimeHostRegistry = registry
     __ablaRuntimeHostRegistryCapacity = capacity - held
+    if (__ablaRuntimeHostSmallClassHeaderWidth == 0) __ablaRuntimeHostConfigureSmallClassHeaderWidth()
     // Not kept by the heap: each registry is twice the last, so no later one fits in it. Nothing reads the old one any more: who
     // holds the registry's address in a local holds the heap's lock or runs while the world is stopped, and does not get here.
     if (ablaHostOwnsRuntime()) __ablaRuntimeHostHeapFreeNow(old)
@@ -3632,8 +3633,8 @@ private trusted fun __ablaRuntimeHostCompactHeadersConfigured(): bool {
     value == 0 || ablaRuntimeLoadU8(value) != 48 || ablaRuntimeLoadU8(value + 1) != 0
 }
 
-/// Called under the heap lock on the first eligible allocation. A static
-/// initializer keeps the allocator out of the lazy export initialization path.
+/// Called under the heap lock when the registry is first made, which the first allocation does: where the registry has room the width is set.
+/// A static initializer keeps the allocator out of the lazy export initialization path.
 @noinline trusted fun __ablaRuntimeHostConfigureSmallClassHeaderWidth(): int {
     val width = if (__ablaRuntimeHostCompactHeadersConfigured()) 16 else 32
     __ablaRuntimeHostSmallClassHeaderWidth = width
@@ -3654,11 +3655,9 @@ trusted fun __ablaRuntimeHostWriteHeader(payload: int, size: int, layout: int, s
     __ablaRuntimeHostRegistrySlots = slot + 1
 }
 
-/// Registers a tracked payload with its native block format.
-trusted fun __ablaRuntimeHostRegister(payload: int, size: int, layout: int, width: int): void {
+/// Registers a tracked payload with its registry flags.
+trusted fun __ablaRuntimeHostRegister(payload: int, size: int, layout: int, flags: int): void {
     // The registry has room: TrackedAllocate made it before it took the block (a refused growth leaves nothing taken).
-    val flags = (((32 - width) >> 2) |
-        (if (size > __ablaRuntimeHostCollectionSmallBytes - 32) 1 else 0))
     __ablaRuntimeHostWriteHeader(payload, size, layout, __ablaRuntimeHostRegistrySlots, flags)
     return
 }
@@ -4169,16 +4168,18 @@ trusted fun __ablaRuntimeHostLayoutCompact(layout: int): bool = layout <= 10 && 
 @inline
 trusted fun __ablaRuntimeHostTrackedAllocate(size: int, layout: int): int {
     if (size > 4611686018427387871) ablaRuntimeTrap()
+    // Room in the registry first: a refused growth (a recovered panic) must not leave a block taken and not registered. The first one
+    // also sets the width read below.
+    if (__ablaRuntimeHostRegistrySlots == __ablaRuntimeHostRegistryCapacity) __ablaRuntimeHostRegistryGrow()
     var width = 32
+    var flags = 0
     if (size <= 480 && __ablaRuntimeHostLayoutCompact(layout)) {
         width = __ablaRuntimeHostSmallClassHeaderWidth
-        if (width == 0) width = __ablaRuntimeHostConfigureSmallClassHeaderWidth()
-    }
-    // Room in the registry first: a refused growth (a recovered panic) must not leave a block taken and not registered.
-    if (__ablaRuntimeHostRegistrySlots == __ablaRuntimeHostRegistryCapacity) __ablaRuntimeHostRegistryGrow()
+        flags = (width & 16) >> 2
+    } else if (size > __ablaRuntimeHostCollectionSmallBytes - 32) flags = 1
     val payload = __ablaRuntimeHostBlockAllocate(size, width) + width
     __ablaRuntimeHostCountAllocated(size)
-    __ablaRuntimeHostRegister(payload, size, layout, width)
+    __ablaRuntimeHostRegister(payload, size, layout, flags)
     if (__ablaRuntimeHostLayoutPinned(layout)) __ablaRuntimeHostAccountPinned(size, 1)
     if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
     __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
@@ -4293,14 +4294,14 @@ trusted fun __ablaRuntimePlatformAllocateLayout(
             val limit: int = if (__ablaRuntimeHostLimit == 0) {
                 4611686018427387903
             } else __ablaRuntimeHostLimit
-            if (free != 0 && width != 0 && slots != __ablaRuntimeHostRegistryCapacity &&
+            if (free != 0 && slots != __ablaRuntimeHostRegistryCapacity &&
                 size <= limit - __ablaRuntimeHostLiveBytes) {
                 ablaRuntimeStoreI64(list, ablaRuntimeLoadI64(free))
                 __ablaRuntimeHostSmallBytes = __ablaRuntimeHostSmallBytes - total
                 if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindHeader(free, width)
                 val payload = free + width
                 __ablaRuntimeHostCountAllocated(size)
-                __ablaRuntimeHostWriteHeader(payload, size, layout, slots, (32 - width) >> 2)
+                __ablaRuntimeHostWriteHeader(payload, size, layout, slots, (width & 16) >> 2)
                 if (__ablaRuntimeHostValgrind()) __ablaRuntimeHostValgrindAllocated(payload, size)
                 __ablaRuntimeHostLiveBytes = __ablaRuntimeHostLiveBytes + size
                 return payload
