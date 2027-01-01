@@ -112,6 +112,32 @@ else
 fi
 echo "debug variables ($debugger): arrays of instances, bools, numbers and universal values read by their kind"
 
+# Captured variables, in the lambda and after it.
+if [[ $debugger == gdb ]]; then
+    source_file="$project_root/tests/cases/debug-variables/values.ab"
+    "$compiler" build "$source_file" --fast -g --no-cache -o "$out/values"
+    line() { grep -n "stop: $1\$" "$source_file" | cut -d: -f1; }
+    # say NAME EXPRESSION: a line `NAME <value>`.
+    commands=()
+    say() { commands+=(-ex "echo $1\\040" -ex "output $2" -ex 'echo \n'); }
+    text() { say "$1" "*$2.data@$2.length"; }
+    at() { commands+=(-ex "tbreak values.ab:$(line "$1")" -ex continue); }
+    commands=(-ex 'set pagination off' -ex 'break values.main' -ex run)
+    at lambda
+    say calls calls; text label label
+    at 'after lambda'
+    say after calls
+    limited gdb -q -batch -nx "${commands[@]}" "$out/values" > "$out/values.session" 2>&1 || true
+    sed -E 's/0x[0-9a-f]+ </</; s/\((void \*|[A-Za-z]+_ref)\) //' "$out/values.session" | sed -nE \
+        '/^(home|street|work|scores|chain|held|shape|found|missing|color|wire|field|ratio|nickname|null|score|ages|rui|visits|total|theme|title|type|calls|label|after|shadowing|shadowed|declared|value) /p; /^(inner|outer):/p; s/^Value returned is \$1 = /finish /p' > "$out/values.seen"
+    diff -u - "$out/values.seen" <<'EXPECTED' || { cat "$out/values.session" >&2; exit 1; }
+calls 41
+label "sum"
+after 43
+EXPECTED
+    echo "debug variables (gdb): captured variables read as written"
+fi
+
 # Stop at one non-inlined call per iteration and inspect the caller. The
 # marker calls after the loops must see none of the loop bindings.
 if [[ $debugger == gdb ]]; then

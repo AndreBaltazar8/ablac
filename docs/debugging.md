@@ -268,6 +268,9 @@ as Abla wrote them (tools/test-debug-variables.sh):
 | `array<Item>`, `array<Item?>` | the same; each element of `data` is a pointer to an instance: `print *items.data[0]`, `print items.data[0].cents` |
 | any other value (a nullable string, a `Map`, ...) | the universal value `{tag, flags, word0, word1}` (`tag` 1 is null), its type named as Abla writes it (`string?`, `Map`) |
 
+A variable that a lambda captured shows its current value, in the lambda and in the
+function that declared it.
+
 An array keeps its elements in one of two forms, which `kind` tells: 0 for universal values, 1 for numbers, 2 for bools, 6 for
 arrays and maps, 7 for instances. `data` has the form that the type starts with. When `kind` is the other one, read the elements under the second name:
 `print items.boxed[0]` where `kind` is 0 (a null was stored in an `array<Item?>`), `print values.words[0]` where an `array<any>`'s
