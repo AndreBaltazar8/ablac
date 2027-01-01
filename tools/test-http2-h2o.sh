@@ -96,11 +96,17 @@ hosts:
             [200, {"content-type" => "text/plain"}, ["slow\n"]]
           end
 EOF
-    : > "$out/h2o.log"
-    h2o -c "$out/h2o.conf" >> "$out/h2o.log" 2>&1 &
-    h2o_pid=$!
-    # A socket on the chosen port can belong to another process or address family.
-    wait_for_h2o_log "h2o server (pid:$h2o_pid) is ready to serve requests" && return 0
+    # Other programs of the same user can hold the locked memory an io_uring needs for a moment: h2o then stops at once, and is started
+    # again for up to a minute.
+    for _ in $(seq 60); do
+        : > "$out/h2o.log"
+        h2o -c "$out/h2o.conf" >> "$out/h2o.log" 2>&1 &
+        h2o_pid=$!
+        # A socket on the chosen port can belong to another process or address family.
+        wait_for_h2o_log "h2o server (pid:$h2o_pid) is ready to serve requests" && return 0
+        grep -F 'io_uring_queue_init:Cannot allocate memory' "$out/h2o.log" > /dev/null || break
+        sleep 1
+    done
     echo "http2 h2o: h2o did not start: $(tail -12 "$out/h2o.log")" >&2
     exit 1
 }

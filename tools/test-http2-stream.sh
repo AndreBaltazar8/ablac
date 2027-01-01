@@ -72,8 +72,20 @@ hosts:
       /:
         file.dir: $root/$out/docroot
 EOF
-h2o -c "$out/h2o.conf" > "$out/h2o.log" 2>&1 &
-pids+=("$!")
+# Other programs of the same user can hold that memory for a moment: h2o then stops at once, and is started again for up to a minute.
+for _ in $(seq 60); do
+    h2o -c "$out/h2o.conf" > "$out/h2o.log" 2>&1 &
+    h2o_pid=$!
+    for _ in $(seq 20); do
+        (exec 3<> "/dev/tcp/127.0.0.1/$h2o_plain") 2> /dev/null && break 2
+        kill -0 "$h2o_pid" 2> /dev/null || break
+        sleep 0.1
+    done
+    kill -0 "$h2o_pid" 2> /dev/null && break
+    grep -F 'io_uring_queue_init:Cannot allocate memory' "$out/h2o.log" > /dev/null || break
+    sleep 1
+done
+pids+=("$h2o_pid")
 wait_listening "$h2o_plain" "${pids[-1]}" "$out/h2o.log"
 wait_listening "$h2o_tls" "${pids[-1]}" "$out/h2o.log"
 sink_plain=$(free_port)
