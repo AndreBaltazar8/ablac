@@ -4,6 +4,8 @@
 # memorySetBackgroundFree(false) (off.ab), memorySetGcWorkers(0) (serial.ab), and memorySetManualCollection() (manual.ab: no background collector).
 # Every variant prints the same result.
 set -euo pipefail
+# Its release programs must be release builds: a --fast one has no background collector.
+unset ABLA_TEST_FAST_BUILDS
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
