@@ -1,4 +1,9 @@
 import "abla/compiler"
+import "abla/array"
+import "../../bytes/at-compile-time.ab"
+import "abla/float"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
 import "../../text/order.ab" as textOrder
 
 /** Stable shallow copy ordered by key. Calls key once per element in input
@@ -14,11 +19,172 @@ fun <T, K: Ordered> array<T>.sortedByKey(var key: FnMut(T) -> K, descending: boo
         return result
     }
     val order = if (#compiler.typeConformsTo(K, "string")) textOrder.indices(keys, descending)
+        else if (#(compiler.typeConformsTo(K, "int") || compiler.typeConformsTo(K, "i32") || compiler.typeConformsTo(K, "f64"))) {
+            if (size > SORT_BY_RANK) scalarOrder(keys, descending) else keyOrder(keys, descending)
+        }
         else keyOrder(keys, descending)
     result.append(this[order[0]])
     if (size > 4) result.reserve(size)
     for (i in 1 until order.size) result.append(this[order[i]])
     result
+}
+
+// Up to this many keys, insertion and the first merges cost less than packing them.
+private val SORT_BY_RANK = 32
+
+// Sorts an int for each key, in the order the keys are to have: ascending, with the NaNs last and both zeros equal.
+private fun scalarOrder(var keys: array<int>, descending: bool): array<int> {
+    if (descending) for (i in 0 until keys.size) keys[i] = ~keys[i]
+    rankOrder(keys)
+}
+
+private fun scalarOrder(keys: array<i32>, descending: bool): array<int> {
+    val ranks: array<int> = []
+    ranks.reserve(keys.size)
+    for (key in keys) ranks.append(if (descending) ~int(key) else int(key))
+    rankOrder(ranks)
+}
+
+// The bits of two floats rarely share their high part: short arrays gain nothing from words.
+private fun scalarOrder(var keys: array<f64>, descending: bool): array<int> {
+    if (keys.size < 150) return keyOrder(keys, descending)
+    val ranks: array<int> = []
+    ranks.reserve(keys.size)
+    for (key in keys) {
+        val bits = f64ToBits(key + 0.0)
+        val rank = if (bits < 0) bits ^ 9223372036854775807 else bits
+        ranks.append(if (key != key) 9223372036854775807 else if (descending) ~rank else rank)
+    }
+    rankOrder(ranks)
+}
+
+// The positions of `ranks` in ascending order, ties in their own. Each rank, less the smallest, shares a word with its position:
+// sorting those integers needs no comparison of two things. Where both do not fit, the word has the rank's high bits, and the
+// ranks that agree in them are put in order afterwards.
+private fun rankOrder(var ranks: array<int>): array<int> {
+    val size = ranks.size
+    var low = ranks[0]
+    var high = low
+    var before = low
+    var ordered = true
+    for (rank in ranks) {
+        if (rank < before) ordered = false
+        if (rank < low) low = rank
+        if (rank > high) high = rank
+        before = rank
+    }
+    if (ordered) {
+        val same: array<int> = []
+        same.reserve(size)
+        for (i in 0 until size) same.append(i)
+        return same
+    }
+    var place = 1
+    while ((1 << place) < size) place += 1
+    // The difference as 64 bits without a sign: it can be past the largest int.
+    var bits = 0
+    var range = high - low
+    while (range != 0) {
+        bits += 1
+        range = range >>> 1
+    }
+    val cut = if (bits + place > 63) bits + place - 63 else 0
+    // The words start out in the order of their positions, and take a pass for every eight bits of rank. A pass costs as much as
+    // about half a merge, and its 256 counts as much as 90 more words.
+    val digits = (bits - cut + 7) / 8
+    if (digits * (size + 90) * 2 > size * place * 3) return keyOrder(ranks, false)
+    val words: array<int> = []
+    words.reserve(size)
+    for (i in 0 until size) words.append(((ranks[i] - low) >>> cut << place) | i)
+    val other = filledArray(size, 0)
+    for (digit in 0 until digits) {
+        if (digit % 2 == 0) digitPass(words, other, place + digit * 8) else digitPass(other, words, place + digit * 8)
+    }
+    val odd = digits % 2 == 1
+    if (odd) positions(other, ranks, place, cut > 0) else positions(words, ranks, place, cut > 0)
+    if (odd) other else words
+}
+
+// Puts the words of `from` in `to` by the eight bits at `shift`, those with the same bits in the order they have.
+private trusted fun digitPass(from: array<int>, var to: array<int>, shift: int): void {
+    if (ablaAtCompileTime()) {
+        digitPassChecked(from, to, shift)
+    } else {
+        val starts = filledArray(256, 0)
+        val source = __ablaRuntimeSortData(from, true)
+        val target = __ablaRuntimeSortData(to, true)
+        val counts = __ablaRuntimeSortData(starts, true)
+        if (source != 0 && target != 0 && counts != 0 && to.size == from.size) {
+            digitPassWords(source, target, counts, from.size, shift)
+            // The counts were reached by address: the array itself lives until here.
+            starts[255] = 0
+        } else digitPassChecked(from, to, shift)
+    }
+}
+
+// digitPass on the words themselves. The arrays are full and private, and the caller holds them: none moves, and every address
+// is inside one of them, as the 256 counts add up to `size`.
+private trusted fun digitPassWords(source: int, target: int, counts: int, size: int, shift: int): void {
+    for (i in 0 until size) {
+        val at = counts + ((ablaRuntimeLoadI64(source + i * 8) >>> shift) & 255) * 8
+        ablaRuntimeStoreI64(at, ablaRuntimeLoadI64(at) + 1)
+    }
+    var total = 0
+    for (i in 0 until 256) {
+        val count = ablaRuntimeLoadI64(counts + i * 8)
+        ablaRuntimeStoreI64(counts + i * 8, total)
+        total += count
+    }
+    for (i in 0 until size) {
+        val word = ablaRuntimeLoadI64(source + i * 8)
+        val at = counts + ((word >>> shift) & 255) * 8
+        val place = ablaRuntimeLoadI64(at)
+        ablaRuntimeStoreI64(target + place * 8, word)
+        ablaRuntimeStoreI64(at, place + 1)
+    }
+}
+
+private fun digitPassChecked(from: array<int>, var to: array<int>, shift: int): void {
+    val starts = filledArray(256, 0)
+    for (word in from) {
+        val value = (word >>> shift) & 255
+        starts[value] += 1
+    }
+    var total = 0
+    for (i in 0 until 256) {
+        val count = starts[i]
+        starts[i] = total
+        total += count
+    }
+    for (word in from) {
+        val value = (word >>> shift) & 255
+        to[starts[value]] = word
+        starts[value] += 1
+    }
+}
+
+// Leaves only the position in each sorted word. With `partial`, first orders each run of words that agree above `place` by the
+// whole rank: its positions ascend, so a run already in order stays as it is.
+private fun positions(var words: array<int>, ranks: array<int>, place: int, partial: bool): void {
+    val mask = (1 << place) - 1
+    var start = 0
+    while (partial && start < words.size) {
+        val top = words[start] >>> place
+        var end = start + 1
+        var ordered = true
+        while (end < words.size && words[end] >>> place == top) {
+            if (ranks[words[end] & mask] < ranks[words[end - 1] & mask]) ordered = false
+            end += 1
+        }
+        if (!ordered) {
+            val run: array<int> = []
+            for (i in start until end) run.append(words[i])
+            val sorted = run.sortedBy { a, b -> ranks[a & mask] < ranks[b & mask] }
+            for (i in start until end) words[i] = sorted[i - start]
+        }
+        start = end
+    }
+    for (i in 0 until words.size) words[i] = words[i] & mask
 }
 
 private @inline fun <K: Ordered> keyBefore(x: K, y: K, descending: bool): bool =

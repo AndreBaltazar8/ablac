@@ -359,7 +359,7 @@ unchanged:
 
 | Function | Result |
 |---|---|
-| `values.sortedBy { a, b -> a.key < b.key }` | A copy ordered by `less`, a strict "comes before" test. Elements neither of which comes before the other keep their order. |
+| `values.sortedBy { a, b -> a.key < b.key }` | A copy ordered by `less`, a strict "comes before" test. Elements neither of which comes before the other keep their order. To order by one field, [`sortedByKey`](#sort-by-a-key) is faster. |
 | `values.sorted()` | A copy in ascending order. Import `abla/array/query` for element types other than `int` and `string`. The element type must satisfy [`Ordered`](../language.md#generic-ordering). |
 
 String values sort in byte order. Floating-point NaNs sort last and retain
@@ -370,11 +370,13 @@ the same string order.
 
 ### Sort by a key
 
-When comparing two elements costs more than reading their keys, use
+To order objects by one field, or when comparing two elements costs more
+than reading their keys, use
 `sortedByKey` from `abla/array/sort`. It calls the block once per
 element in input order and returns a new array. The key must satisfy
 `Ordered`. Ties keep their input order, even with `descending = true`.
 NaNs come last in both directions. A panic in the block stops the sort.
+With number keys it is several times faster than `sortedBy` on long arrays.
 
 ```abla
 import "abla/array/sort"

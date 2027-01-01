@@ -49,6 +49,11 @@ echo 'ok   callback identity, order, mutation and trap'
 # Catch panics in a comparator, transform and key selector, inspect the source, then sort again.
 lib=$out/libsort.so
 if [[ $(uname -s) == Darwin ]]; then lib=$out/libsort.dylib; fi
+for mode in --fast ""; do
+    "$compiler" build tests/cases/array-sort/keys.ab $mode -o "$out/keys" --no-cache
+    result=$("$out/keys") || fail "sortedByKey (${mode:-release}): $result"
+    [[ $result == "sorted keys ok"* ]] || fail "sortedByKey (${mode:-release}): $result"
+done
 "$compiler" build tests/cases/array-sort/collect.ab --emit shared-library -o "$lib"
 clang tests/cases/array-sort/collect.c "$lib" -Wl,-rpath,"$PWD/$out" -o "$out/collect"
 ABLA_GC_STRESS=1 ABLA_GC_POISON=1 "$out/collect" || fail "collection and caught callback panics"
