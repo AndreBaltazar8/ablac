@@ -9359,9 +9359,27 @@ fun bootstrapLlvmCommitLoopGlobal(backend: BootstrapLlvmBackend, state: Bootstra
     return
 }
 
-/** Gives `branch` the llvm.loop node of the `@unroll` loop whose header one of `targets` is (#1296): on a back edge it
- *  asks LLVM's loop unroller to unroll the loop; on the edge into the loop, LLVM ignores it. */
-fun bootstrapLlvmMarkUnroll(backend: BootstrapLlvmBackend, branch: i64*, targets: array<int>, headers: array<int>,
+// The first loop in the native escape decoder scans for the closing quote.
+// Its 39-byte hot path costs ~6% on the Unicode server case if it straddles
+// a cache line. Inlining moves it to different offsets in different programs.
+private fun bootstrapLlvmQuoteScanHeader(function: BootstrapIrFunction): int {
+    if (!bootstrapLlvmDetectReleaseOptimizations || function.name != "jsonParseEscapedNative") return -1
+    val file = bootstrapIrSourcePositionFile(function.position)
+    if (file < 0 || file >= bootstrapIrSourceFiles.size ||
+        bootstrapNormalizeModulePath(bootstrapIrSourceFiles[file]) !=
+            bootstrapNormalizeModulePath(bootstrapStandardLibraryRoot() + "/abla/json/entry.ab")) return -1
+    val seen: array<int> = []
+    for (instruction in function.instructions) {
+        if (instruction.opcode == "label") seen.append(instruction.target)
+        if (instruction.opcode == "jump") {
+            for (label in seen) if (label == instruction.target) return label
+        }
+    }
+    -1
+}
+
+/** Give each incoming branch its target loop hint. LLVM reads it on back edges only. */
+fun bootstrapLlvmMarkLoopHint(backend: BootstrapLlvmBackend, branch: i64*, targets: array<int>, headers: array<int>,
     nodes: array<i64*>): void {
     for (index in 0 until headers.size) {
         for (target in targets) {
@@ -9575,18 +9593,25 @@ fun bootstrapLlvmEmitFunction(
     // value intervals and the loop bounds computed while widening them.
     val intervals = if (collecting) bootstrapLlvmValueIntervals(function) else null
     val loopSafePoints = bootstrapLlvmLoopSafePoints(function, pressure, program, nativeIndex, intervals)
-    // `@unroll` loops (#1296): their headers' labels, from the condition branches' text, and the llvm.loop node every
-    // branch into a header carries (LLVM reads it from the back edges).
-    val unrollHeaders: array<int> = []
-    val unrollNodes: array<i64*> = []
+    // Share the loop metadata plumbing with explicit @unroll hints.
+    val loopHeaders: array<int> = []
+    val loopNodes: array<i64*> = []
     for (instruction in function.instructions) {
         if (instruction.opcode == "branch") {
             val unroll = bootstrapIrUnrollOf(instruction.text)
             if (unroll.header >= 0) {
-                unrollHeaders.append(unroll.header)
-                unrollNodes.append(bootstrapLlvmUnrollLoopNode(backend.context, backend.i32Type, unroll.spec))
+                loopHeaders.append(unroll.header)
+                loopNodes.append(bootstrapLlvmUnrollLoopNode(backend.context, backend.i32Type, unroll.spec))
             }
         }
+    }
+    val scan = bootstrapLlvmQuoteScanHeader(function)
+    if (scan >= 0) {
+        loopHeaders.append(scan)
+        loopNodes.append(bootstrapLlvmLoopHint(backend.context, [
+            LLVMMDStringInContext2(backend.context, "llvm.loop.align", 15),
+            LLVMValueAsMetadata(LLVMConstInt(backend.i32Type, 64, 0))
+        ]))
     }
     // The instructions, call summaries and loop safe points are fixed throughout
     // emission. Count MayCollect or a loop safe point once per instruction.
@@ -10588,7 +10613,7 @@ fun bootstrapLlvmEmitFunction(
             }
             if (!pointerIsNull(target)) {
                 val jump = LLVMBuildBr(backend.builder, target)
-                bootstrapLlvmMarkUnroll(backend, jump, [instruction.target], unrollHeaders, unrollNodes)
+                bootstrapLlvmMarkLoopHint(backend, jump, [instruction.target], loopHeaders, loopNodes)
                 if (instructionIndex == replay && plan != null) {
                     // Restore the original labels and emit the unchanged checked loop.
                     storage.rowValue = -1
@@ -10629,7 +10654,7 @@ fun bootstrapLlvmEmitFunction(
                     )
                 }
                 val branch = LLVMBuildCondBr(backend.builder, condition, yes, no)
-                bootstrapLlvmMarkUnroll(backend, branch, [instruction.target, instruction.alternate], unrollHeaders, unrollNodes)
+                bootstrapLlvmMarkLoopHint(backend, branch, [instruction.target, instruction.alternate], loopHeaders, loopNodes)
             }
             terminated = true
         }

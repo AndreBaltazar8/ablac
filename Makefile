@@ -836,6 +836,7 @@ test-serial: ablac
 	tools/test-adopted-text.sh $(COMPILER)
 	tools/test-net-apis.sh $(COMPILER)
 	tools/test-json-utf8.sh $(COMPILER)
+	tools/test-json-scan-line.sh $(COMPILER)
 	tools/test-json-number-fast.sh $(COMPILER)
 	tools/test-source-keys.sh $(COMPILER)
 	tools/test-json-raw.sh $(COMPILER)
