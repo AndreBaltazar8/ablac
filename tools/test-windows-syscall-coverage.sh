@@ -29,6 +29,9 @@ while IFS= read -r file; do
     esac
     { tr '\n' ' ' < "$file" | grep -oE '(ablaLinuxSyscall|linuxSyscall[0-6])\([[:space:]]*[0-9]+' || true; } |
         awk -v file="$file" '{ sub(/.*\(/, ""); gsub(/[[:space:]]/, ""); print $0 "\t" file }' >> "$out/calls.txt"
+    # `if (<x86-64 numbers>) N else M`: Windows passes the first number.
+    { tr '\n' ' ' < "$file" | grep -oE '(ablaLinuxSyscall|linuxSyscall[0-6])\([[:space:]]*if [^,]*[) ][0-9]+[[:space:]]+else' || true; } |
+        awk -v file="$file" '{ print $(NF - 1) "\t" file }' >> "$out/calls.txt"
 done < <(git ls-files 'stdlib/*.ab' 'src/*.ab')
 sort -u "$out/calls.txt" -o "$out/calls.txt"
 [[ -s $out/calls.txt ]] || { echo "windows syscall coverage: no call site found" >&2; exit 1; }
