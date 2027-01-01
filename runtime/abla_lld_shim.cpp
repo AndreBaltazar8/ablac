@@ -274,7 +274,11 @@ extern "C" int abla_emit_object(const char *bitcode, const char *object, int ver
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
+#include "llvm/ADT/Statistic.h"
+#include "llvm/IR/PassTimingInfo.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/IRPrinter/IRPrintingPasses.h"
+#include "llvm/Support/Valgrind.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Transforms/IPO/ExtractGV.h"
 #include "llvm/Transforms/IPO/GlobalDCE.h"
@@ -317,16 +321,49 @@ extern "C" int abla_shim_version() {
 #include "abla_parallel_prepare.h"
 #include "abla_release_plan.h"
 
+// Present in a build that records a profile, which is written at a normal exit.
+extern "C" __attribute__((weak)) int __llvm_profile_write_file(void);
+
+// Writes opt's output and ends its process: freeing a large module takes opt most of a second, and every object worker waits for it.
+// The same check and the same bytes as the end of opt's own pipeline. Returns where opt has to go on as usual: to report an error,
+// or for a tool that looks at the end of the process.
+static void abla_finish_opt(llvm::Module &module, const std::string &output) {
+#if LLVM_ADDRESS_SANITIZER_BUILD || LLVM_MEMORY_SANITIZER_BUILD || LLVM_THREAD_SANITIZER_BUILD
+    return;
+#endif
+    if (output.empty() || output == "-" || __llvm_profile_write_file || llvm::sys::RunningOnValgrind() || llvm::TimePassesIsEnabled ||
+        llvm::AreStatisticsEnabled() || module.getContext().getDiagHandlerPtr()->HasErrors || llvm::verifyModule(module)) return;
+    // The rename below is for a plain file only, never a device or a link.
+    llvm::sys::fs::file_status status;
+    if (!llvm::sys::fs::status(output, status, false) && status.type() != llvm::sys::fs::file_type::regular_file) return;
+    const std::string written = output + ".new";
+    std::error_code error;
+    llvm::raw_fd_ostream stream(written, error, llvm::sys::fs::OF_None);
+    if (error) return;
+    llvm::WriteBitcodeToFile(module, stream);
+    stream.close();
+    if (stream.has_error() || llvm::outs().has_error() || llvm::sys::fs::rename(written, output)) {
+        stream.clear_error();
+        llvm::sys::fs::remove(written);
+        return;
+    }
+    llvm::errs().flush();
+    _exit(0);
+}
+
 namespace {
 struct AblaPlanPass : llvm::PassInfoMixin<AblaPlanPass> {
-    std::string path;
+    std::string path, output;
     unsigned parts;
-    AblaPlanPass(std::string path, unsigned parts) : path(std::move(path)), parts(parts) {}
+    AblaPlanPass(std::string path, unsigned parts, std::string output) : path(std::move(path)), output(std::move(output)), parts(parts) {}
     llvm::PreservedAnalyses run(llvm::Module &module, llvm::ModuleAnalysisManager &) {
         // Only a complete plan produces hints. Otherwise the parent plans
         // from the finished bitcode, without having to optimize it again.
         std::error_code error;
-        if (abla_write_release_plan(module, path, parts, &llvm::outs(), error)) llvm::outs().flush();
+        if (abla_write_release_plan(module, path, parts, &llvm::outs(), error)) {
+            llvm::outs().flush();
+            abla_finish_opt(module, output);
+        }
         return llvm::PreservedAnalyses::all();
     }
 };
@@ -669,16 +706,26 @@ extern "C" int abla_tool_main(const char *tool, const char *arguments) {
         unsigned parts = 0, jobs = 0;
         if (lines.size() < 5 || llvm::StringRef(lines[1]).getAsInteger(10, parts) ||
             !parts || parts > 256 || llvm::StringRef(lines[3]).getAsInteger(10, jobs)) return 2;
-        callbacks.emplace_back([path = lines[0], parts, input = lines[2]](llvm::PassBuilder &builder) {
+        // The compiler's own command ends with the plan. Passes after it, or another form of output, are left to opt.
+        std::string output;
+        bool bitcode = false, last = false;
+        for (size_t index = 4; index < lines.size(); index++) {
+            if (lines[index] == "-o" && index + 1 < lines.size()) output = lines[++index];
+            else if (lines[index] == "-preserve-bc-uselistorder=false") bitcode = true;
+            else if (llvm::StringRef(lines[index]).starts_with("-passes=")) last = llvm::StringRef(lines[index]).ends_with(",abla-release-plan");
+            else if (lines[index] != "--discard-value-names" && lines[index][0] == '-') { bitcode = false; break; }
+        }
+        if (!bitcode || !last) output.clear();
+        callbacks.emplace_back([path = lines[0], parts, input = lines[2], output](llvm::PassBuilder &builder) {
             builder.registerPipelineParsingCallback(
-                [path, parts, input](llvm::StringRef name, llvm::ModulePassManager &passes,
+                [path, parts, input, output](llvm::StringRef name, llvm::ModulePassManager &passes,
                               llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
                     if (name == "abla-parallel-prepare") {
                         passes.addPass(AblaPreparePass(input, path));
                         return true;
                     }
                     if (name != "abla-release-plan") return false;
-                    passes.addPass(AblaPlanPass(path, parts));
+                    passes.addPass(AblaPlanPass(path, parts, output));
                     return true;
                 });
         });

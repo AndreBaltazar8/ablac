@@ -110,6 +110,27 @@ IR
         -passes=globaldce,abla-release-plan "$out/plan.ll" -o "$out/retry.bc" > "$out/retry.sizes"
     [[ ! -s "$out/retry.sizes" ]] || fail "published hints after a failed plan write"
     cmp "$out/eager.bc" "$out/retry.bc"
+    # opt ends as soon as its output is complete, which then replaces the file opt opened when it started.
+    # With a pass after the plan, or a device as the output, opt writes it itself.
+    printf old > "$out/whole.bc"
+    ln "$out/whole.bc" "$out/whole.old"
+    "${runner[@]}" "$artifact" --llvm-tool opt-plan "$out/whole.plan" 2 "$out/plan.ll" 1 -preserve-bc-uselistorder=false \
+        -passes=globaldce,abla-release-plan "$out/plan.ll" -o "$out/whole.bc" > "$out/whole.sizes"
+    cmp "$out/eager.bc" "$out/whole.bc"
+    cmp "$out/eager.bc.plan" "$out/whole.plan"
+    cmp "$out/eager.sizes" "$out/whole.sizes"
+    [[ ! $out/whole.bc -ef $out/whole.old ]] || fail "opt went on after its output was complete"
+    [[ ! -e $out/whole.bc.new ]] || fail "opt left its temporary output"
+    "${runner[@]}" "$artifact" --llvm-tool opt-plan "$out/after.plan" 2 "$out/plan.ll" 1 -preserve-bc-uselistorder=false \
+        -passes=abla-release-plan,globaldce "$out/plan.ll" -o "$out/after.bc" > /dev/null
+    cmp "$out/eager.bc" "$out/after.bc"
+    for target in /dev/full "$out/missing/whole.bc"; do
+        if "${runner[@]}" "$artifact" --llvm-tool opt-plan "$out/full.plan" 2 "$out/plan.ll" 1 -preserve-bc-uselistorder=false \
+            -passes=globaldce,abla-release-plan "$out/plan.ll" -o "$target" > /dev/null 2> "$out/full.err"; then
+            fail "opt reported success for the output $target"
+        fi
+        [[ -s $out/full.err ]] || fail "opt gave no reason for the output $target"
+    done
     # The parallel cleanup in the static compiler's opt: processes of its own C library, and the same bitcode from any number of them.
     "${runner[@]}" "$artifact" --llvm-tool opt -passes=verify "$out/plan.ll" -o "$out/parts.bc"
     for jobs in 1 8; do

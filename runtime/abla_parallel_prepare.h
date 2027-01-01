@@ -114,12 +114,14 @@ static bool abla_prepare_run(llvm::Module &module, llvm::TargetMachine *machine,
     return true;
 }
 
-// Cleans one part of the module in `input` and writes its functions to `output`.
-static bool abla_prepare_part(const std::string &input, const std::string &output, unsigned part, std::string &error) {
+// Cleans one part of the module in `input` and writes its functions to `output`. `ending`: the process ends next, so what it holds is
+// left for the system to free.
+static bool abla_prepare_part(const std::string &input, const std::string &output, unsigned part, bool ending, std::string &error) {
     using namespace llvm;
     auto buffer = MemoryBuffer::getFile(input);
     if (!buffer) { error = buffer.getError().message(); return false; }
-    LLVMContext context;
+    auto owned = std::make_unique<LLVMContext>();
+    LLVMContext &context = *owned;
     context.setDiscardValueNames(true);
     auto read = getLazyBitcodeModule((*buffer)->getMemBufferRef(), context);
     if (!read) { error = toString(read.takeError()); return false; }
@@ -196,6 +198,10 @@ static bool abla_prepare_part(const std::string &input, const std::string &outpu
     WriteBitcodeToFile(module, stream);
     stream.close();
     if (stream.has_error()) { error = stream.error().message(); stream.clear_error(); return false; }
+    if (ending) {
+        (void)read->release();
+        (void)owned.release();
+    }
     return true;
 }
 
@@ -227,7 +233,7 @@ static void abla_parallel_prepare_start(const std::string &input, const std::str
             // Its file appears under its name only when all of it is there: a part that failed is made by opt.
             const std::string path = abla_prepare_path(scratch, part);
             std::string ignored;
-            if (!abla_prepare_part(input, path + ".new", part, ignored)) _exit(1);
+            if (!abla_prepare_part(input, path + ".new", part, true, ignored)) _exit(1);
             _exit(rename((path + ".new").c_str(), path.c_str()) ? 1 : 0);
         }
         children.push_back(child);
@@ -278,7 +284,7 @@ static bool abla_parallel_prepare(llvm::Module &module, const std::string &input
     Linker linker(module);
     for (unsigned part = 0; part < ablaPrepareParts; part++) {
         const std::string path = abla_prepare_path(scratch, part);
-        if (ok && !sys::fs::exists(path)) ok = abla_prepare_part(input, path, part, error);
+        if (ok && !sys::fs::exists(path)) ok = abla_prepare_part(input, path, part, false, error);
         if (ok) {
             auto buffer = MemoryBuffer::getFile(path);
             if (!buffer) { error = buffer.getError().message(); ok = false; }
