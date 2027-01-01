@@ -1,0 +1,135 @@
+// Texts of 470 to 490 bytes in threads' batches, on both sides of the short header's limit (480 bytes). Three threads hand each other
+// blocks: the next one adopts some as texts and frees the others, collects, and reads its texts of this round and the last two.
+// The blocks of a round have to come from batches, or this tests nothing. Run by tools/test-gc-lookup.sh.
+import "abla/io"
+import "abla/memory"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "@HOST_PLATFORM@"
+
+trusted noescape extern:"c" fun usleep(microseconds: i32): i32
+
+private val THREADS = 3
+private val ROUNDS = 12
+private val SMALLEST = 470
+private val SIZES = 21
+private val EACH = 6
+
+// From 0: the table that waits for each thread. From 8: blocks from batches, and the others.
+private trusted fun shared(index: int): int = nativeStaticAllocate(128) + index * 8
+
+private fun pattern(seed: int, at: int): int = 33 + (seed * 7 + at) % 90
+
+private fun seedOf(maker: int, round: int, place: int): int = maker * 31 + round * 17 + place
+
+private fun sizeOf(place: int): int = SMALLEST + place % SIZES
+
+private trusted fun make(maker: int, round: int): int {
+    val table = nativePointerAddress(ablaUnsafeAllocate(SIZES * EACH * 8))
+    for (place in 0 until SIZES * EACH) {
+        // The text's NUL is a byte of the block too.
+        val size = sizeOf(place) + 1
+        val block = nativePointerAddress(ablaUnsafeAllocate(size))
+        val seed = seedOf(maker, round, place)
+        for (at in 0 until size - 1) ablaRuntimeStoreU8(block + at, pattern(seed, at))
+        ablaRuntimeStoreU8(block + size - 1, 0)
+        ablaRuntimeStoreI64(table + place * 8, block)
+        ablaRuntimeAtomicFetchAddI64(shared(if (__ablaRuntimeHostRunIn(block)) 8 else 9), 1)
+    }
+    table
+}
+
+private trusted fun rawRight(block: int, size: int, seed: int): bool {
+    for (at in 0 until size) if (ablaRuntimeLoadU8(block + at) != pattern(seed, at)) return false
+    ablaRuntimeLoadU8(block + size) == 0
+}
+
+private fun textRight(text: string, size: int, seed: int): bool {
+    if (text.size != size) return false
+    for (at in 0 until size) if (text[at] != pattern(seed, at)) return false
+    true
+}
+
+// Adopts two blocks in three and frees the third.
+private trusted fun take(table: int, maker: int, round: int, var texts: array<string>): int {
+    var bad = 0
+    for (place in 0 until SIZES * EACH) {
+        val block = ablaRuntimeLoadI64(table + place * 8)
+        if ((place / SIZES + round) % 3 != 0) texts.append(adoptNativeString(block, sizeOf(place)))
+        else {
+            if (!rawRight(block, sizeOf(place), seedOf(maker, round, place))) bad += 1
+            ablaUnsafeFree(nativePointerFromAddress(block))
+        }
+    }
+    ablaUnsafeFree(nativePointerFromAddress(table))
+    bad
+}
+
+private fun wrong(texts: array<string>, maker: int, round: int): int {
+    var bad = 0
+    var next = 0
+    for (place in 0 until SIZES * EACH) if ((place / SIZES + round) % 3 != 0) {
+        if (!textRight(texts[next], sizeOf(place), seedOf(maker, round, place))) bad += 1
+        next += 1
+    }
+    if (next == texts.size) bad else bad + 1
+}
+
+private trusted fun work(me: int): int {
+    val from = (me + THREADS - 1) % THREADS
+    val kept: array<array<string>> = []
+    var bad = 0
+    for (round in 0 until ROUNDS) {
+        val table = make(me, round)
+        val box = shared((me + 1) % THREADS)
+        while (ablaRuntimeAtomicLoadI64(box) != 0) usleep(i32(50))
+        ablaRuntimeAtomicStoreI64(box, table)
+        while (ablaRuntimeAtomicLoadI64(shared(me)) == 0) usleep(i32(50))
+        val given = ablaRuntimeAtomicLoadI64(shared(me))
+        ablaRuntimeAtomicStoreI64(shared(me), 0)
+        val texts: array<string> = []
+        bad += take(given, from, round, texts)
+        kept.append(texts)
+        if (round % THREADS == me) memoryCollect()
+        // Blocks made and dropped here go where the collection, or the other thread's frees, left room.
+        for (place in 0 until SIZES) if ("x".repeat(sizeOf(place)).size != sizeOf(place)) bad += 1
+        for (back in 0 until 3) if (round >= back) bad += wrong(kept[round - back], from, round - back)
+        if (round >= 2) kept[round - 2] = []
+    }
+    bad
+}
+
+// What lives once another collection finds nothing more.
+private fun settled(): int {
+    memoryCollect()
+    var bytes = memoryLiveBytes()
+    for (round in 0 until 8) {
+        memoryCollect()
+        val next = memoryLiveBytes()
+        if (next == bytes) return bytes
+        bytes = next
+    }
+    bytes
+}
+
+private fun all(): int {
+    val threads: array<Thread<int>> = []
+    for (me in 0 until THREADS) threads.append(thread { work(me) })
+    var bad = 0
+    for (one in move(threads)) bad += await one
+    bad
+}
+
+trusted fun main: int {
+    var bad = all()
+    val before = settled()
+    for (round in 0 until 3) bad += all()
+    // A header misread by a free leaves bytes behind, or takes too many.
+    val grown = settled() - before
+    val batched = ablaRuntimeAtomicLoadI64(shared(8))
+    val others = ablaRuntimeAtomicLoadI64(shared(9))
+    println("handed bad $bad grown ${if (grown > 20000 || grown < -20000) grown else 0} batches ${if (batched > others) "yes" else "no"}")
+    if (bad == 0 && grown <= 20000 && grown >= -20000) 0 else 1
+}

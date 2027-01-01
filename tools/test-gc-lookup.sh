@@ -162,5 +162,13 @@ if [[ $(uname -sm) == 'Linux x86_64' ]]; then
         crossed=$(ABLA_GC_RUNS=$runs ABLA_COMPACT_HEADERS=0 "$out/crossing" legacy) ||
             fail "crossing 480 bytes, runs $runs, long headers: exit $?, '$crossed'"
     done
+    # Texts on both sides of 480 bytes in threads' batches, adopted or freed by the thread after the one that made them.
+    sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
+        "$project_root/tests/cases/gc-lookup/handed.ab" > "$out/handed.ab"
+    "$compiler" build "$out/handed.ab" -o "$out/handed" --fast --no-cache --stdlib-internals
+    for setting in ABLA_GC_X=0 ABLA_GC_POISON=1 ABLA_GC_STRESS=1; do
+        handed=$(env -u ABLA_GC_RUNS "$setting" "$out/handed") || fail "texts handed between threads, $setting: exit $?, '$handed'"
+        [[ $handed == 'handed bad 0 grown 0 batches yes' ]] || fail "texts handed between threads, $setting: '$handed'"
+    done
 fi
 echo 'gc lookup: from the registry for payload starts, through the directory for interior pointers, under each forced fallback and under stress'
