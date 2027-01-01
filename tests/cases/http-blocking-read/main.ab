@@ -29,6 +29,32 @@ fun readOne(var listener: TcpListener, stream: string): string {
     "${request.method} ${request.path} body '${request.body}'"
 }
 
+var handled = 0
+
+// The status line serveHttpOnce answers `stream` with, and the handlers that ran for it.
+fun served(stream: string, context: bool): string {
+    handled = 0
+    val router = httpRouter()
+    router.notFound({ request: HttpRequest ->
+        handled = handled + 1
+        httpText("nothing here", 404)
+    })
+    val shared = httpContextRouter<array<int>>()
+    shared.notFound({ request: HttpRequest, var context: array<int> ->
+        handled = handled + 1
+        httpText("nothing here", 404)
+    })
+    var listener = tcpListen(0)
+    var client = tcpConnect(ipv4Loopback(listener.localPort()), 2000)
+    client.write(stream)
+    val counts: array<int> = []
+    if (context) serveHttpContextOnce(shared, listener, counts) else serveHttpOnce(router, listener)
+    val reply = client.readCompact(4096)
+    client.close()
+    listener.close()
+    "${reply.slice(0, reply.indexOf("\r\n"))}, handlers $handled"
+}
+
 fun main {
     var listener = tcpListen(0)
     val next = "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -44,6 +70,11 @@ fun main {
     println("a chunked body the stream cuts off: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")}")
     println("a body the stream cuts off before its first byte: ${readOne(listener, "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n")}")
     listener.close()
+    for (context in [false, true]) {
+        println("a line that is not a request: ${served("nonsense\r\n\r\n", context)}")
+        println("two framings: ${served("POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", context)}")
+        println("a request: ${served(next, context)}")
+    }
     val trailers = "X-A: ${"t".repeat(10000)}\r\nX-B: ${"t".repeat(10000)}\r\n"
     val response = httpParseResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n$trailers\r\n")
     println("a client, trailers of 20 KiB: complete ${response.complete} body '${response.response.body}'")
@@ -59,4 +90,10 @@ fun main {
 // a body the stream cuts off: refused
 // a chunked body the stream cuts off: refused
 // a body the stream cuts off before its first byte: refused
+// a line that is not a request: HTTP/1.1 400 Bad Request, handlers 0
+// two framings: HTTP/1.1 400 Bad Request, handlers 0
+// a request: HTTP/1.1 404 Not Found, handlers 1
+// a line that is not a request: HTTP/1.1 400 Bad Request, handlers 0
+// two framings: HTTP/1.1 400 Bad Request, handlers 0
+// a request: HTTP/1.1 404 Not Found, handlers 1
 // a client, trailers of 20 KiB: complete true body 'hello'
