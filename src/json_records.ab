@@ -213,7 +213,7 @@ private class RecordWriter(
     }
 
     fun check(path: string, id: int, want: string): void {
-        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordProblem(state, $path, at$id, \"$want\"))")
+        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordProblem(state, ${recordPlace(path)}, at$id, \"$want\"))")
     }
 
     fun value(type: BootstrapGenericType, input: string, path: string, owner: BootstrapDeclaration,
@@ -233,7 +233,7 @@ private class RecordWriter(
             return ""
         }
         this.lines.append("val at$id = state.offset")
-        if (!counted) this.lines.append("if (!recordCount(state, $depth)) return Err<T>(recordProblem(state, $path, at$id, \"value\"))")
+        if (!counted) this.lines.append("if (!recordCount(state, $depth)) return Err<T>(recordProblem(state, ${recordPlace(path)}, at$id, \"value\"))")
         if (kind == "nullable") {
             this.lines.append("val $v: ${bootstrapGenericSourceType(type)} = if ($input.readNull()) {")
             this.lines.append("null\n} else {")
@@ -271,15 +271,15 @@ private class RecordWriter(
                 }
                 this.lines.append("while (true) {")
             } else this.lines.append("while ($n.next()) {")
-            val sub = this.value(inner, n, "$path + recordIndex($v.size)", owner, field, stack, depth + 1, false, hasRowReader)
+            val sub = this.value(inner, n, recordInside(path, "$v.size"), owner, field, stack, depth + 1, false, hasRowReader)
             this.readerScope = scope
             if (hasRowReader) this.lines.append("$v.append($sub)\nif (!$n.next()) break\n}\n}")
             else this.lines.append("$v.append($sub)\n}")
-            this.check("$path + recordIndex($v.size)", id, "array")
+            this.check(recordInside(path, "$v.size"), id, "array")
         } else if (scalar != "") {
             this.lines.append("val $v = $input.read$scalar()")
             this.check(path, id, if (kind == "i64") "int" else kind)
-            if (kind == "f64") this.lines.append("if ($v - $v != 0.0) return Err<T>(recordRange(state, $path, at$id))")
+            if (kind == "f64") this.lines.append("if ($v - $v != 0.0) return Err<T>(recordRange(state, ${recordPlace(path)}, at$id))")
         } else {
             if (bootstrapIsSecretType(kind)) {
                 this.reject(owner, field, "a secret cannot be read from JSON")
@@ -373,24 +373,22 @@ private class RecordWriter(
                 this.lines.append("if (end >= 0) seen$id = seen$id | (1 << prefix$id)")
             }
             this.lines.append("if (end >= 0) { state.offset = end; $n.first = false; $n.expectingValue = true; prefix$id += 1 } else {")
-            for (i in 0 until row.parameters.size) {
-                val matched = if (skips) "(seen$id & ${1 << i}) != 0" else "prefix$id > $i"
-                this.lines.append("if ($matched) $n.keys.append(\"${row.parameters[i]}\")")
-            }
+            val matched = if (skips) "seen$id" else "(1 << prefix$id) - 1"
+            this.lines.append("recordRestore($n, \"${row.parameters.join(" ")}\", $matched)")
             this.lines.append("prefix$id = -1\n}\n}\nif (prefix$id < 0) key$id = $n.next()")
         } else this.lines.append("while (!$n.done) {\nval pos$id = state.offset\nval key$id = $n.next()")
-        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordKeyError(state, $path, pos$id, key$id))")
+        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordKeyError(state, ${recordPlace(path)}, pos$id, key$id))")
         this.lines.append("if ($n.done) break")
         for (i in 0 until row.parameters.size) {
             val key = row.parameters[i]
             if (ordered) this.lines.append("if (prefix$id == ${i + 1} || key$id == \"$key\") {")
             else this.lines.append("if (key$id == \"$key\") {")
-            val child = this.value(types[i], n, "$path + \".$key\"", row, i, stack, depth + 1)
+            val child = this.value(types[i], n, recordField(path, key), row, i, stack, depth + 1)
             if (this.diagnostics != "") return
             this.lines.append("member${id}_$i = $child\ncontinue\n}")
         }
         this.lines.append("val skip$id = state.offset\nablaJsonSkipAtDepth(state, ${depth + 1})")
-        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordSkipped(state, $path, key$id, skip$id))")
+        this.lines.append("if (state.errorCode.size != 0) return Err<T>(recordSkipped(state, ${recordPlace(path)}, key$id, skip$id))")
         this.lines.append("$n.expectingValue = false\n}")
         for (i in 0 until row.parameters.size) {
             val local = "member${id}_$i"
@@ -399,7 +397,7 @@ private class RecordWriter(
             if (transfer || mutableParent) this.mutableRecords.set(instance, true)
             var argument = local
             if (types[i].head != "nullable" && row.parameterDefaults[i].kind == "missing") {
-                this.lines.append("val present$local = $local ?? return failed<T>(\"json.missing\", recordIssue($path + \".${row.parameters[i]}\", state.offset - 1, \"missing required field\"))")
+                this.lines.append("val present$local = $local ?? return failed<T>(\"json.missing\", recordIssue(${recordPlace(recordField(path, row.parameters[i]))}, state.offset - 1, \"missing required field\"))")
                 argument = "present$local"
             }
             // Only a parent with all val fields can borrow a mutable
@@ -426,6 +424,27 @@ private fun recordPublicField(row: BootstrapDeclaration, i: int): bool {
 
 // Carry index variable names through the schema walk, never in the output
 // loop. More than one dimension needs an expression on the failure edge.
+// The reader's place in its input, such as "$[].lines[].sku v0.size v5.size":
+// the indexes are read only when an error needs them.
+private fun recordField(path: string, key: string): string {
+    val end = path.indexOf(" ")
+    if (end < 0) path + "." + key else path.slice(0, end) + "." + key + path.slice(end, path.size)
+}
+
+private fun recordInside(path: string, index: string): string {
+    val end = path.indexOf(" ")
+    if (end < 0) path + "[] " + index else path.slice(0, end) + "[]" + path.slice(end, path.size) + " " + index
+}
+
+// An expression for a place such as "$.items[].sku": each call fills the
+// next brackets with the index of its loop.
+private fun recordPlace(path: string): string {
+    val parts = path.split(" ")
+    var place = "\"${parts[0]}\""
+    for (i in 1 until parts.size) place = "recordAt($place, ${parts[i]})"
+    place
+}
+
 private fun recordWritePath(label: string, indices: string): string {
     if (indices == "") return "\"$label\", -1"
     val names = indices.trim().split(" ")
@@ -483,7 +502,7 @@ fun bootstrapJsonRecordBody(type: string, declarations: array<BootstrapDeclarati
         writer.lines.append("val state = recordState(source, limits)\nif (state.errorCode.size != 0) return Err<T>(recordProblem(state, recordRoot(), 0, \"value\"))")
         writer.compact(bootstrapGenericParse(type))
         writer.lines.append("val root = JsonArrayReader(state, false, false, true)")
-        val value = writer.value(bootstrapGenericParse(type), "root", "recordRoot()", template, -1, "|", 1)
+        val value = writer.value(bootstrapGenericParse(type), "root", "$", template, -1, "|", 1)
         writer.lines.append("jsonSkipWhitespace(state)\nif (state.offset != source.size) return failed<T>(\"json.syntax\", recordIssue(recordRoot(), state.offset, \"trailing input\"))")
         if (writer.diagnostics != "") return BootstrapJsonBody(template.expression, writer.diagnostics)
         writer.lines.append("return Ok<T>($value)\n}")
