@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A region is left for a while when the body of a `by lazy` value first read in it runs, or when a map from outside it grows
 # (tests/cases/region-suspended). It is still open: a collection, by this thread or another, would free what only the region keeps, so
-# none runs until it ends. Top-level and class lazy values, one inside another, a map, another thread's collections, a handler of an
+# none runs until it ends, or with ABLA_GC_REGIONS=1 (an internal switch) it reads what the region holds. Top-level and class lazy values, one inside another, a map, another thread's collections, a handler of an
 # event HTTP server, a transaction given up in the body; at the memory limit the program panics instead of collecting. Plain, with
 # ABLA_GC_POISON=1 (a collection overwrites what it frees) and with ABLA_GC_STRESS=1 (a collection at every safe point), native
 # release and --fast, and WebAssembly where wasmtime is installed. (tools/test-checked-export.sh has the contained panic.)
@@ -33,10 +33,11 @@ check() {
 for mode in release fast; do
     flags=()
     [[ $mode == fast ]] && flags+=(--fast)
-    for name in main property http abandoned; do
+    for name in main property http abandoned turns; do
         build "$name" "$name-$mode" ${flags[@]+"${flags[@]}"}
         for variant in ABLA_GC_X=0 ABLA_GC_POISON=1 ABLA_GC_STRESS=1; do
             check "$name ($mode)" "$variant" "$out/$name-$mode"
+            check "$name ($mode), open regions collected" "$variant" env ABLA_GC_REGIONS=1 "$out/$name-$mode"
         done
     done
     build limit "limit-$mode" ${flags[@]+"${flags[@]}"}

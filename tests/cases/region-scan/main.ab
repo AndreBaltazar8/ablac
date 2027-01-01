@@ -1,0 +1,129 @@
+// What only an open region holds survives a collection, and what nothing holds goes: run by tools/test-region-scan.sh with the collection
+// of open regions on and off (ABLA_GC_REGIONS). Prints "<case> wrong <count> collected <whether garbage went during the region>".
+import "abla/io"
+import "abla/memory"
+import "abla/process/arguments"
+
+class Row(val name: string, val next: Row?)
+class Holder(var row: Row?, var text: string, val rows: array<Row>, val words: Map<int, string>)
+
+@noinline
+fun made(seed: int): string {
+    var text = "heap-$seed"
+    for (index in 0 until 10) text = "$text-${seed * index}"
+    text
+}
+
+// On the ordinary heap, also when called inside a region: a lazy value is made outside it.
+class Maker(val seed: int) {
+    val row: Row by lazy { Row(made(this.seed), Row(made(this.seed + 1), null)) }
+}
+
+@noinline
+fun right(row: Row?, seed: int): int {
+    if (row == null) return 1
+    val next = row.next
+    if (next == null || row.name != made(seed) || next.name != made(seed + 1)) 1 else 0
+}
+
+// Garbage on the ordinary heap, then collections.
+class Litter(val seed: int) {
+    val count: int by lazy {
+        var sum = 0
+        for (index in 0 until 3000) sum += made(this.seed + index).size
+        memoryCollect()
+        sum
+    }
+}
+
+@noinline
+fun collects(seed: int): bool {
+    val before = memoryHeapStat(14)
+    for (round in 0 until 3) if (Litter(seed + round).count == 0) return false
+    memoryCollect()
+    memoryHeapStat(14) >= before + 4
+}
+
+// Each puts 100 heap rows somewhere in the region, collects, and looks at them again.
+fun fields(): int {
+    val kept: array<Holder> = []
+    for (index in 0 until 100) {
+        val holder = Holder(null, "", [], Map())
+        holder.row = Maker(index).row
+        kept.append(holder)
+    }
+    gone = collects(1)
+    var bad = 0
+    for (index in 0 until 100) bad += right(kept[index].row, index)
+    bad
+}
+
+fun arrays(): int {
+    val holder = Holder(null, "", [], Map())
+    for (index in 0 until 100) holder.rows.append(Maker(index).row)
+    gone = collects(1)
+    var bad = 0
+    for (index in 0 until 100) bad += right(holder.rows[index], index)
+    bad
+}
+
+fun strings(): int {
+    val holder = Holder(null, "", [], Map())
+    for (index in 0 until 100) holder.words.set(index, memoryPromoteString(made(index)))
+    gone = collects(1)
+    var bad = 0
+    for (index in 0 until 100) if (holder.words.get(index) != made(index)) bad += 1
+    bad
+}
+
+fun closures(): int {
+    val kept: array<() -> int> = []
+    for (index in 0 until 100) {
+        val row = Maker(index).row
+        val seed = index
+        kept.append({ right(row, seed) })
+    }
+    gone = collects(1)
+    var bad = 0
+    for (check in kept) bad += check()
+    bad
+}
+
+// The row is held by the region around the one that collects.
+fun outer(): int {
+    val kept: array<Row> = []
+    for (index in 0 until 100) kept.append(Maker(index).row)
+    val inside = region {
+        val more: array<Row> = []
+        for (index in 0 until 100) more.append(Maker(index + 500).row)
+        gone = collects(1)
+        var bad = 0
+        for (index in 0 until 100) bad += right(more[index], index + 500)
+        bad
+    }
+    var bad = inside
+    for (index in 0 until 100) bad += right(kept[index], index)
+    bad
+}
+
+// Several pages, and a block with a page of its own.
+fun large(): int {
+    val kept: array<Row> = []
+    for (index in 0 until 200000) kept.append(Maker(index % 100).row)
+    gone = collects(1)
+    var bad = 0
+    for (index in 0 until 200000) bad += right(kept[index], index % 100)
+    bad
+}
+
+var gone: bool = false
+
+fun main: int {
+    val what = processArgument(0)
+    val bad = region {
+        if (what == "fields") fields() else if (what == "arrays") arrays() else if (what == "strings") strings()
+        else if (what == "closures") closures() else if (what == "outer") outer() else large()
+    }
+    println("$what wrong $bad collected $gone")
+    if (bad == 0) 42 else 1
+}

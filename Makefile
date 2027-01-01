@@ -462,6 +462,7 @@ test-serial: ablac
 	tools/test-rope-region.sh $(COMPILER)
 	tools/test-region-growth.sh $(COMPILER)
 	tools/test-region-suspended.sh $(COMPILER)
+	tools/test-region-scan.sh $(COMPILER)
 	tools/test-rope-checkpoint.sh $(COMPILER)
 	tools/test-region-extension-names.sh $(COMPILER)
 	tools/test-region-interface-implementers.sh $(COMPILER)

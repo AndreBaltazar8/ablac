@@ -1,0 +1,95 @@
+// Regions suspended in turn: a lazy body first read in a region opens a region of its own and reads the next lazy value there, and
+// the steps of generators and tasks that are awaited do the same. Each is resumed before the one suspended earlier, so resuming never
+// stops the program (it does for any but the last one suspended), and each region keeps its texts. Two threads suspend theirs at
+// overlapping times: every thread has its own.
+import "abla/io"
+import "abla/memory"
+import "abla/process/time"
+
+@noinline fun made(seed: int): string = "turn-$seed-${"wxyz".repeat(10 + seed % 5)}"
+
+/** Each one's value is read in a region of the one before. */
+class Link(val depth: int) {
+    val total: int by lazy { descend(depth) }
+}
+
+/** Texts that a region keeps on the ordinary heap: a lazy property's value is made there. */
+class Row(val seed: int) { val text: string by lazy { made(seed) } }
+
+fun lost(rows: array<Row>, first: int): int {
+    var wrong = 0
+    for (index in 0 until rows.size) if (rows[index].text != made(first + index)) wrong += 1
+    wrong
+}
+
+/** 0 when every region down to the last kept its texts. */
+fun descend(depth: int): int {
+    if (depth == 0) { memoryCollect(); return 0 }
+    region {
+        val rows: array<Row> = []
+        for (index in 0 until 20) rows.append(Row(depth * 100 + index))
+        var wrong = lost(rows, depth * 100)
+        val next = Link(depth - 1)
+        wrong += next.total
+        memoryCollect()
+        wrong + lost(rows, depth * 100)
+    }
+}
+
+fun numbers(from: int): Generator<int> = generator {
+    for (index in 0 until 4) {
+        val link = Link(2 + index % 2)
+        yield from + index + link.total
+    }
+}
+
+/** A step of this generator runs steps of two others. */
+fun sums(): Generator<int> = generator {
+    for (left in numbers(0)) {
+        var sum = 0
+        for (right in numbers(10)) { if (right == 12) break; sum += left * right }
+        yield sum
+    }
+}
+
+/** Generators and tasks made and run inside a region. */
+fun steps(): int = region {
+    val rows: array<Row> = []
+    for (index in 0 until 20) rows.append(Row(index))
+    var wrong = lost(rows, 0)
+    var sum = 0
+    for (value in sums()) sum += value
+    if (sum != (0 + 1 + 2 + 3) * 21) wrong += 1000
+    val first = task { Link(3).total }
+    val second = task {
+        val inner = task { Link(2).total }
+        Link(1).total + await inner
+    }
+    wrong += await second
+    wrong += await first
+    wrong + lost(rows, 0)
+}
+
+class Slow(val wait: int) {
+    val done: int by lazy { sleepNanoseconds(wait * 1000000); memoryCollect(); sleepNanoseconds(wait * 1000000); 0 }
+}
+
+fun overlapping(wait: int): int = region {
+    val rows: array<Row> = []
+    for (index in 0 until 20) rows.append(Row(wait * 100 + index))
+    val before = lost(rows, wait * 100)
+    val slow = Slow(wait)
+    before + slow.done + lost(rows, wait * 100)
+}
+
+fun main: int {
+    val deep = descend(6)
+    val stepped = steps()
+    val other = thread { var wrong = 0; for (round in 0 until 6) wrong += overlapping(7); wrong }
+    var mine = 0
+    for (round in 0 until 6) mine += overlapping(4)
+    val theirs = await other
+    if (deep + stepped + mine + theirs != 0) { println("FAIL deep $deep, steps $stepped, threads $mine $theirs"); return 1 }
+    println("region suspended ok")
+    0
+}
