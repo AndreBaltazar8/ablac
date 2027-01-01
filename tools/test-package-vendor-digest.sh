@@ -126,4 +126,10 @@ cmp "$other/other.ab" "$app/vendor/other/other.ab" || fail 'mixed refresh omitte
 offline_vendor "$test_root/empty" || fail 'two-package refresh failed' "$test_root/replay.log"
 [ "$(build mixed)" = 12 ] || fail 'refreshed graph did not build' "$test_root/mixed.log"
 
+# With no dependency left, vendor succeeds and drops the copies of the ones there were.
+printf 'fun main: int = 3\n' > "$app/main.ab"
+"$compiler" package update --project "$app" > "$test_root/update.log" 2>&1 || fail 'update to no packages failed' "$test_root/update.log"
+"$compiler" package vendor --project "$app" > "$test_root/vendor.log" 2>&1 || fail 'vendor with no packages failed' "$test_root/vendor.log"
+[ ! -e "$app/vendor/dep" ] && [ ! -e "$app/vendor/other" ] || fail 'vendor kept a package the project no longer has'
+
 echo "package vendor digest: changed files are refused and offline refresh preserves matching packages in full and mixed graphs"
