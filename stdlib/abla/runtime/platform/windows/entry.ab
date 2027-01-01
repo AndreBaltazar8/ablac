@@ -1259,7 +1259,8 @@ private trusted fun __ablaRuntimeWindowsFileCall(number: int, a0: int, a1: int, 
 // A socket is a descriptor of kind 3 whose handle word is the SOCKET; read, write and close on it are recv, send and closesocket.
 // Numbers that differ between Linux and Windows are translated both ways: the address family (AF_INET6 is 10 and 23), socket levels
 // and options, flags, poll events and errors (WSAEWOULDBLOCK is EAGAIN, and EINPROGRESS for a connect). Winsock is started on the first
-// socket. A poll covers sockets; any other descriptor (a file, standard input) is reported ready.
+// socket. A poll covers sockets and the input of pipes (standard input is often one); any other descriptor (a file, a console) is
+// reported ready.
 
 private trusted fun __ablaRuntimeWindowsWinsockCell(): int = nativeStaticAllocate(8)
 
@@ -1431,13 +1432,49 @@ private @noinline trusted fun __ablaRuntimeWindowsSocketLinger(set: bool, socket
     0
 }
 
-// poll(fds, count, milliseconds): Linux pollfd entries (descriptor, events, revents) as WSAPOLLFD for the sockets among them.
+// What poll(2) answers for the input of `fd` when it is a pipe: 1 (POLLIN) with bytes to read, 16 (POLLHUP) when they are all read and
+// the last writer has closed, 0 to wait; -1 for anything else (a file, a console, the writing end), which a poll calls ready.
+private trusted fun __ablaRuntimeWindowsPipeInput(fd: int): int {
+    val handle = __ablaRuntimeWindowsHandle(fd)
+    if (handle == 0 || handle == -1) return -1
+    val available = __ablaRuntimeWindowsScratch()
+    if (int(PeekNamedPipe(handle, 0, 0, 0, available, 0)) != 0) return if (ablaRuntimeLoadI32(available) != 0) 1 else 0
+    if ((int(GetLastError()) & 4294967295) == 109) 16 else -1
+}
+
+// How long a poll that has waited `waited` milliseconds for a pipe sleeps before it looks again.
+private fun __ablaRuntimeWindowsPipeSlice(waited: int): int = if (waited >= 160) 10 else 1 + waited / 16
+
+// Looks again at the pipes a poll waits for: writes their answers in the entries and returns how many have one.
+private trusted fun __ablaRuntimeWindowsPipesReady(fds: int, count: int): int {
+    var ready = 0
+    var index = 0
+    while (index < count) {
+        val entry = fds + index * 8
+        index = index + 1
+        var fd = ablaRuntimeLoadI32(entry) & 4294967295
+        if (fd >= 2147483648) fd = fd - 4294967296
+        if (fd < 0 || (ablaRuntimeLoadU8(entry + 4) & 1) == 0 || __ablaRuntimeWindowsSocketOf(fd) != 0) continue
+        val input = __ablaRuntimeWindowsPipeInput(fd)
+        if (input <= 0) continue
+        ablaRuntimeStoreU8(entry + 6, input)
+        ready = ready + 1
+    }
+    ready
+}
+
+// poll(fds, count, milliseconds): Linux pollfd entries (descriptor, events, revents) as WSAPOLLFD for the sockets among them. No wait
+// covers a pipe (its handle is not signalled by bytes), so a poll with one in it looks every few milliseconds: after 1 at first, for a
+// quick answer, and up to 10 once it has waited a while.
 private trusted fun __ablaRuntimeWindowsPoll(fds: int, count: int, timeout: int): int {
     if (count < 0 || count > 3000) return -22
     val buffer = __ablaRuntimeWindowsPathBuffer()
     if (buffer == 0) return -12
     var sockets = 0
     var ready = 0
+    // The pipes with no input yet, and how long the poll has waited for them.
+    var pipes = 0
+    var waited = 0
     var index = 0
     while (index < count) {
         val entry = fds + index * 8
@@ -1461,9 +1498,14 @@ private trusted fun __ablaRuntimeWindowsPoll(fds: int, count: int, timeout: int)
             ablaRuntimeStoreU8(entry + 6, 0)
             ablaRuntimeStoreU8(entry + 7, 0)
         } else {
-            // a file or a standard stream: ready for what was asked (input, output); a negative descriptor is ignored, as Linux ignores it (its
+            // a file or a console: ready for what was asked (input, output); a negative descriptor is ignored, as Linux ignores it (its
             // revents is 0 and it is not counted: the callers use -1 for an entry to skip)
-            val answer = if (fd < 0) 0 else events & 5
+            var answer = if (fd < 0) 0 else events & 5
+            if ((answer & 1) != 0) {
+                val input = __ablaRuntimeWindowsPipeInput(fd)
+                if (input >= 0) answer = (answer & 4) | input
+                if (answer == 0) pipes = pipes + 1
+            }
             ablaRuntimeStoreU8(entry + 6, answer)
             ablaRuntimeStoreU8(entry + 7, 0)
             if (answer != 0) ready = ready + 1
@@ -1476,10 +1518,13 @@ private trusted fun __ablaRuntimeWindowsPoll(fds: int, count: int, timeout: int)
         var left = if (ready > 0) 0 else timeout
         var result = 0
         while (true) {
-            val slice = if (left < 0 || left > __ablaRuntimeWindowsWaitSlice) __ablaRuntimeWindowsWaitSlice else left
+            val longest = if (pipes > 0) __ablaRuntimeWindowsPipeSlice(waited) else __ablaRuntimeWindowsWaitSlice
+            val slice = if (left < 0 || left > longest) longest else left
             result = int(WSAPoll(buffer, sockets, slice))
-            if (result != 0 || left == 0) break
+            if (pipes > 0 && ready == 0) ready = __ablaRuntimeWindowsPipesReady(fds, count)
+            if (result != 0 || ready > 0 || left == 0) break
             if (left > 0) left = left - slice
+            waited = waited + slice
             if (__ablaRuntimeWindowsInterrupted()) return -4
         }
         if (result < 0) return __ablaRuntimeWindowsSocketErrno()
@@ -1510,6 +1555,19 @@ private trusted fun __ablaRuntimeWindowsPoll(fds: int, count: int, timeout: int)
         return seen + ready
     }
     if (ready > 0) return ready
+    if (pipes > 0) {
+        var left = timeout
+        while (left != 0) {
+            val longest = __ablaRuntimeWindowsPipeSlice(waited)
+            val slice = if (left < 0 || left > longest) longest else left
+            if (__ablaRuntimeWindowsSleep(slice) != 0) return -4
+            ready = __ablaRuntimeWindowsPipesReady(fds, count)
+            if (ready > 0) return ready
+            if (left > 0) left = left - slice
+            waited = waited + slice
+        }
+        return 0
+    }
     // nothing to wait on but time
     if (timeout > 0) return __ablaRuntimeWindowsSleep(timeout)
     0

@@ -1,0 +1,71 @@
+// poll on the input of a pipe waits for bytes, as on Linux. The translation called every pipe ready, so a program asking whether
+// standard input has something to read was always told yes, and then blocked in the read.
+import "abla/io"
+import "abla/process/exit"
+import "abla/sys/linux"
+import "abla/sys/linux/io"
+import "abla/sys/linux/process"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+
+/** poll(entries, count, milliseconds) for input on `a` and, unless it is -1, on `b`; prints the answer and what each entry says. */
+trusted fun look(label: string, a: int, b: int, milliseconds: int, events: int = 1): int {
+    val entries = nativeByteBuffer(16)
+    entries.storeI64(0, a + events * 4294967296)
+    entries.storeI64(8, if (b < 0) 4294967295 else b + 4294967296)
+    val started = linuxMonotonicMilliseconds()
+    val ready = linuxSyscall3(7, nativePointerAddress(entries.address), 2, milliseconds)
+    println("$label: $ready, ${entries.load(6)} ${entries.load(14)}")
+    entries.close()
+    linuxMonotonicMilliseconds() - started
+}
+
+/** pipe2: the reading end and the writing one. */
+trusted fun pipePair(): array<int> {
+    val pair = nativeByteBuffer(8)
+    if (linuxSyscall2(293, nativePointerAddress(pair.address), 0) != 0) panic("no pipe")
+    val both = pair.loadI64(0)
+    pair.close()
+    [both & 4294967295, both >> 32]
+}
+
+trusted fun main: int {
+    val pipe = pipePair()
+    val input = pipe[0]
+    val output = pipe[1]
+    look("empty", input, -1, 0)
+    val waited = look("empty for 80 ms", input, -1, 80)
+    println("waited ${waited >= 70}")
+    look("the writing end", output, -1, 0, 4)
+    linuxWrite(output, "abc")
+    look("three bytes", input, -1, 0)
+    look("three bytes, no limit", input, -1, -1)
+    println(LinuxFileDescriptor(input).read(2))
+    look("one byte left", input, -1, 0)
+    println(LinuxFileDescriptor(input).read(2))
+    look("read", input, -1, 0)
+    // The bytes come while the poll waits.
+    val writer = thread {
+        linuxSleep(60)
+        linuxWrite(output, "x")
+    }
+    val late = look("bytes that come later", input, -1, 20000)
+    await writer
+    println("in time ${late >= 30 && late < 10000}")
+    LinuxFileDescriptor(input).read(1)
+    // Two pipes: the one with input is told from the other.
+    val other = pipePair()
+    linuxWrite(other[1], "y")
+    look("the second of two", input, other[0], 1000)
+    // Standard input.
+    println("moved ${linuxSyscall2(33, other[0], 0)}")
+    val standard = linuxStandardInput()
+    println("ready ${standard.ready(0)}")
+    linuxWrite(other[1], "es\nno\n")
+    println("${standard.readLine().text} ${standard.ready(0)} ${standard.readLine().text} ${standard.ready(0)} ${standard.ready(30)}")
+    // Every writer gone: the end of the input, which a read then reports.
+    linuxSyscall1(3, output)
+    look("closed", input, -1, 20000)
+    println("end ${LinuxFileDescriptor(input).read(8) == ""}")
+    42
+}
