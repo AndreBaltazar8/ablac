@@ -90,11 +90,12 @@ ABLA_STDLIB="$out/unpinned/stdlib" build stress "$out/stress-unpinned"
 # program notice a block that is not. Without ABLA_GC_REGIONS=1 no collection runs there: that rule goes too, in the collection and at the
 # safe point.
 promoted='s/val promoted = __ablaRuntimePlatformAllocateLayout(size, 10)/val promoted = __ablaRuntimePlatformAllocate(size)/'
-bars='s/!__ablaRuntimeHostRegionScan && __ablaRuntimeHostRegionOpen(cell)/false/; s/^ *if (!__ablaRuntimeHostRegionScan) return 0$//'
-changed region-host runtime/platform/host.ab 2 "$bars"
+bars='s/RegionScans(): bool = __ablaRuntimeHostRegionScan$/RegionScans(): bool = true/; s/^ *if (!__ablaRuntimeHostRegionScan) return false$//'
+changed region-host runtime/platform/region-scan.ab 2 "$bars"
 ABLA_STDLIB="$out/region-host/stdlib" build region "$out/region-collecting"
 held 'promoted text: every byte held' "$out/region-collecting" || fail 'a promoted string lost its bytes to a collection in a region'
-changed region-host-unpinned runtime/platform/host.ab 3 "$bars; $promoted"
+changed region-host-unpinned runtime/platform/host.ab 1 "$promoted"
+cp "$out/region-host/stdlib/abla/runtime/platform/region-scan.ab" "$out/region-host-unpinned/stdlib/abla/runtime/platform/"
 ABLA_STDLIB="$out/region-host-unpinned/stdlib" build region "$out/region-collecting"
 ! held 'promoted text: every byte held' "$out/region-collecting" || fail 'the region program does not notice a promoted block that is not pinned'
 changed region-unpinned runtime/platform/host.ab 1 "$promoted"

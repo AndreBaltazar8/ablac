@@ -4,6 +4,7 @@
 # several pages), and garbage of the ordinary heap goes meanwhile; without the switch nothing is collected then. With a second thread in
 # one long region, the first one's garbage goes too. Plain, with freed memory overwritten (ABLA_GC_POISON=1) and with a collection at every
 # safe point (ABLA_GC_STRESS=1); release and --fast. The same for AArch64 Linux where qemu-aarch64 is installed, release and with the switch on.
+# A program without a region loads region-scan-idle.ab in place of region-scan.ab, and has none of its code.
 # Usage: tools/test-region-scan.sh [<compiler>]
 set -euo pipefail
 export LC_ALL=C
@@ -15,6 +16,23 @@ out=build/region-scan
 rm -rf "$out"
 mkdir -p "$out"
 fail() { echo "region scan: $1" >&2; exit 1; }
+# `region` as a name opens none (bootstrapNativeGraphOpensRegions, src/toolchain.ab); `build` says in the compiler's trace which file it took.
+printf 'import "abla/io"\n// region { in a comment }\nfun main: int { val region = "region {"; println(region); 0 }\n' > "$out/none.ab"
+printf 'fun main: int { var size = 0; region { size = [1, 2].size }; size - 2 }\n' > "$out/one.ab"
+for program in none one; do
+    for mode in release fast; do
+        flags=(--no-cache); [[ $mode == fast ]] && flags+=(--fast)
+        ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" build "$out/$program.ab" -o "$out/$program-$mode" "${flags[@]}" > "$out/$program.trace" 2>&1 ||
+            { tail -20 "$out/$program.trace" >&2; fail "$program did not build ($mode)"; }
+        "$out/$program-$mode" > /dev/null || fail "$program failed ($mode)"
+        idle=no
+        if grep -F frontend.runtime.region-scan-idle "$out/$program.trace" > /dev/null; then idle=yes; fi
+        [[ $idle == $([[ $program == none ]] && echo yes || echo no) ]] || fail "$program ($mode): idle region reading: $idle"
+    done
+    "$compiler" --emit-llvm "$out/$program.ab" > "$out/$program.ll"
+done
+if grep -F '__ablaRuntimeHostMarkRegionPage' "$out/none.ll" > /dev/null; then fail 'a program without regions has the code that reads them'; fi
+grep -F '__ablaRuntimeHostMarkRegionPage' "$out/one.ll" > /dev/null || fail 'a program with a region has no code that reads it'
 for mode in release fast; do
     flags=(); [[ $mode == fast ]] && flags=(--fast)
     for name in main threads storage; do
