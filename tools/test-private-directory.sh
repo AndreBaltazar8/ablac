@@ -27,13 +27,17 @@ env -u TMPDIR TMP=/other TEMP=/other "$out/linux" "$out/links" > "$out/links.out
 grep -qx 'base /tmp' "$out/links.out" || fail "without TMPDIR the base is not /tmp: $(grep base "$out/links.out")"
 ! grep -q 'a taken name was used' "$out/links.out" || fail "a link of the name was used"
 
-# An analysis service with no mktemp on PATH starts, answers and leaves no directory behind.
-mkdir -p "$out/service"
+# An analysis service starts, answers and leaves no directory behind without running mktemp: the one first on PATH says so and fails.
+# (PATH keeps the rest: the compiler may be a script.)
+mkdir -p "$out/service" "$out/bin"
+printf '#!/bin/sh\necho used >> "%s"\nexit 1\n' "$PWD/$out/mktemp.used" > "$out/bin/mktemp"
+chmod +x "$out/bin/mktemp"
 printf '%s\n' '{"schema":1,"id":1,"method":"initialize","params":{"workspaceRoots":[],"clientName":"t","clientVersion":"1","analysisMode":"graph-v2"}}' \
     '{"schema":1,"id":2,"method":"shutdown","params":{}}' |
-    PATH=/nonexistent TMPDIR="$PWD/$out/service" "$compiler" analyze --stdio > "$out/service.out" 2> "$out/service.err" ||
+    PATH="$PWD/$out/bin:$PATH" TMPDIR="$PWD/$out/service" "$compiler" analyze --stdio > "$out/service.out" 2> "$out/service.err" ||
     fail "the analysis service without mktemp: $(cat "$out/service.err")"
 grep -q '"protocolVersion":1' "$out/service.out" || fail "the analysis service did not answer: $(head -c 300 "$out/service.out")"
+[[ ! -e $out/mktemp.used ]] || fail "the analysis service ran mktemp"
 [[ -z $(ls -A "$out/service") ]] || fail "the analysis service left $(ls -A "$out/service")"
 
 command -v lld-link > /dev/null || { echo "private-directory: Linux checked; Wine skipped (no lld-link)"; exit 0; }
