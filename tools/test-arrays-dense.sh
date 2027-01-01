@@ -365,3 +365,51 @@ AB
     done
 )
 echo "dense rows: guarded reads, worker fallback and original failure order"
+
+# The list of rows is checked once before such a loop too. Lists that are boxed, too short, the same as the left one, inside another
+# list or changed by the loop, and random shapes: the same values, or the same panic at the same element.
+(
+    unset ABLA_TEST_FAST_BUILDS
+    lists="$output_directory/row-list"
+    mkdir -p "$lists/stdlib"
+    cp -R "${ABLA_STDLIB:-$project_root/stdlib}/." "$lists/stdlib"
+    mkdir -p "$lists/stdlib/abla/runtime/fixtures/box"
+    cp "$project_root/tests/cases/arrays-dense/row-list/box.ab" "$lists/stdlib/abla/runtime/fixtures/box/entry.ab"
+    cp "$project_root/tests/cases/arrays-dense/row-list/main.ab" "$lists/row-list.ab"
+    ABLA_STDLIB="$lists/stdlib" ABLA_DEBUG=0 ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$lists/row-list.ab" --no-cache -o "$lists/program"
+    if [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]]; then
+        reads=$(grep -c 'list.direct[0-9]* = load i64' "$lists/program.ll" || true)
+        [[ $reads == 3 ]] || { echo "$reads guarded reads of a list of rows, not 3"; exit 1; }
+    fi
+    while read -r mode line expected; do
+        status=0
+        "$lists/program" "$mode" > "$lists/out" 2> "$lists/err" || status=$?
+        if [[ $line == - ]]; then
+            [[ $status == 0 ]] || { echo "$mode exited $status"; cat "$lists/err"; exit 1; }
+            printf 'before\n%s\n' "$expected" | diff -u - "$lists/out"
+        else
+            [[ $status == 101 ]] || { echo "$mode exited $status"; exit 1; }
+            printf 'before\n' | diff -u - "$lists/out"
+            printf 'panic: index %s out of bounds for array of size %s\nat row-list.ab:%s\n' $expected "$line" | diff -u - "$lists/err"
+        fi
+    done <<'MODES'
+random - 0
+none - 0 0
+same - 10
+boxed - 12.5
+boxed-past 15:30 3 3
+past 15:30 2 2
+same-past 15:30 1 1
+uneven 15:30 1 1
+deep - 14
+deep-past 28:30 2 2
+fixed - 11
+fixed-past 80:30 5 2
+swapped - 1
+swapped-past 94:30 1 1
+replaced - 34
+replaced-past 54:30 2 2
+cut 66:30 2 2
+MODES
+)
+echo "lists of rows: checked once, with the same values and panics"

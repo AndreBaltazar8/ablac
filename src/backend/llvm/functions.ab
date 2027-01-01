@@ -446,7 +446,10 @@ class BootstrapLlvmFunctionStorage(
     var gcLazy: bool = false,
     var gcPressure: bool = false,
     var rowValue: int = -1,
-    var rowAddress: i64* = nativeNullPointer()
+    var rowAddress: i64* = nativeNullPointer(),
+    // In the same copy of the loop: the read of a list of rows (-1: none), and where that list's row addresses start.
+    var listValue: int = -1,
+    var listData: i64* = nativeNullPointer()
 )
 
 fun BootstrapLlvmFunctionStorage.block(label: int): i64* {
@@ -3118,10 +3121,12 @@ private @noinline fun bootstrapLlvmDenseArrayCopy(
 // One straight-line loop, two copies. Only the chosen read differs. The
 // checked copy keeps the original trap order even when another read fails first.
 private class BootstrapLlvmRowPlan(val header: int, val back: int, val headSlot: int, val bodySlot: int,
-    val receiver: int, val bound: int, val read: int)
+    val receiver: int, val bound: int, val read: int,
+    // The read `rows[k]` of an array of arrays in the loop (-1: none), and the local, or else the parameter, that holds the array.
+    val listRead: int = -1, val listLocal: int = -1, val listParameter: int = -1)
 
 private fun bootstrapLlvmGuardRow(backend: BootstrapLlvmBackend, fn: i64*, plan: BootstrapLlvmRowPlan,
-    storage: BootstrapLlvmFunctionStorage, fast: i64*, slow: i64*, enabled: string): i64* {
+    var storage: BootstrapLlvmFunctionStorage, fast: i64*, slow: i64*, enabled: string): i64* {
     val b = backend.builder
     val tagBlock = LLVMAppendBasicBlockInContext(backend.context, fn, "row.nonempty")
     val valid = LLVMAppendBasicBlockInContext(backend.context, fn, "row.header")
@@ -3149,7 +3154,33 @@ private fun bootstrapLlvmGuardRow(backend: BootstrapLlvmBackend, fn: i64*, plan:
     val dense = LLVMBuildICmp(b, llvmIntEqual(), kind, LLVMConstInt(backend.i64Type, 1, 0), "row.dense")
     val fits = LLVMBuildICmp(b, llvmIntUnsignedLessOrEqual(), n,
         bootstrapLlvmDenseArrayLength(backend, address), "row.fits")
-    LLVMBuildCondBr(b, LLVMBuildAnd(b, dense, fits, "row.fast"), fast, slow)
+    val ready = LLVMBuildAnd(b, dense, fits, "row.fast")
+    if (plan.listRead < 0) {
+        LLVMBuildCondBr(b, ready, fast, slow)
+        return address
+    }
+    // The list of rows is checked once too: it holds the addresses of n rows or more (kind 6, which has no null).
+    val listBlock = LLVMAppendBasicBlockInContext(backend.context, fn, "list.present")
+    val listValid = LLVMAppendBasicBlockInContext(backend.context, fn, "list.header")
+    LLVMBuildCondBr(b, ready, listBlock, slow)
+    LLVMPositionBuilderAtEnd(b, listBlock)
+    val list = if (plan.listParameter >= 0) storage.parameters[plan.listParameter] else storage.locals[plan.listLocal]
+    val listAddress = bootstrapLlvmDenseArrayAddress(backend, list)
+    val listTag = LLVMBuildLoad2(b, backend.i32Type, list, "list.tag")
+    LLVMBuildCondBr(b, LLVMBuildAnd(b,
+        LLVMBuildICmp(b, llvmIntEqual(), listTag, LLVMConstInt(backend.i32Type, 7, 0), "list.array"),
+        LLVMBuildICmp(b, llvmIntNotEqual(), listAddress, zero, "list.some"), "list.valid"), listValid, slow)
+    LLVMPositionBuilderAtEnd(b, listValid)
+    val listWord = LLVMBuildAdd(b, listAddress, LLVMConstInt(backend.i64Type, 8, 0), "list.capacity")
+    val listBits = LLVMBuildLoad2(b, backend.i64Type,
+        LLVMBuildIntToPtr(b, listWord, backend.pointerType, "list.capacity.ptr"), "list.capacity.bits")
+    val rows = LLVMBuildICmp(b, llvmIntEqual(),
+        LLVMBuildLShr(b, listBits, LLVMConstInt(backend.i64Type, 56, 0), "list.kind"),
+        LLVMConstInt(backend.i64Type, 6, 0), "list.rows")
+    val covers = LLVMBuildICmp(b, llvmIntUnsignedLessOrEqual(), n,
+        bootstrapLlvmDenseArrayLength(backend, listAddress), "list.fits")
+    storage.listData = bootstrapLlvmDenseArraySlot(backend, listAddress, zero)
+    LLVMBuildCondBr(b, LLVMBuildAnd(b, rows, covers, "list.fast"), fast, slow)
     address
 }
 
@@ -3194,6 +3225,9 @@ private fun bootstrapLlvmPlanRow(function: BootstrapIrFunction, storage: Bootstr
         pointerIsNull(storage.nativeLocals[counter])) return null
     var read = -1
     var receiver = -1
+    var listRead = -1
+    var listLocal = -1
+    var listParameter = -1
     var name = ""
     for (i in h - 1 until back + 1) {
         val x = ops[i]
@@ -3212,6 +3246,16 @@ private fun bootstrapLlvmPlanRow(function: BootstrapIrFunction, storage: Bootstr
                 receiver = storage.localIndex.find(name)
                 read = x.result
             }
+        } else if (op == "array.get" && listRead < 0 && i >= h + 8 && ops[i - 1].opcode == "local.load" &&
+            ops[i - 1].result == x.right && ops[i - 1].text == k && ops[i - 2].result == x.left &&
+            (ops[i - 2].opcode == "place.root" || ops[i - 2].opcode == "local.load" || ops[i - 2].opcode == "parameter.load")) {
+            // Nothing in the loop can replace this array or change it: an assignment here is to a number, and there is no call.
+            val list = ops[i - 2].text
+            listParameter = bootstrapLlvmParameterId(function, list)
+            listLocal = if (listParameter >= 0) -1 else storage.localIndex.find(list)
+            if (listParameter >= 0 && !pointerIsNull(storage.parameters[listParameter]) ||
+                listLocal >= 0 && !pointerIsNull(storage.locals[listLocal]) &&
+                bootstrapLlvmRowDominates(function, listLocal, h)) listRead = x.result
         } else if (op == "+" || op == "*" || op == "-" || op == "scalar.cast") {
             if (x.result < 0 || (storage.valueTypes[x.result] != "i64" &&
                 storage.valueTypes[x.result] != "f64")) return null
@@ -3257,7 +3301,7 @@ private fun bootstrapLlvmPlanRow(function: BootstrapIrFunction, storage: Bootstr
         if (storage.labels[i] == ops[h + 5].target) bslot = i
     }
     if (hslot < 0 || bslot < 0) return null
-    BootstrapLlvmRowPlan(h, back, hslot, bslot, receiver, limit, read)
+    BootstrapLlvmRowPlan(h, back, hslot, bslot, receiver, limit, read, listRead, listLocal, listParameter)
 }
 
 // Every path to the loop must cross the declaration before the guard loads it.
@@ -10556,7 +10600,15 @@ fun bootstrapLlvmEmitFunction(
             opcode != "&&" && opcode != "||" &&
             !scalarOperation) {
             matched = true
-            if (locating && (opcode == "string.slice" || opcode == "index.get" || opcode == "string.get" ||
+            if (storage.listValue >= 0 && instruction.result == storage.listValue) {
+                val index = bootstrapLlvmScalarOperand(backend, storage, instruction.right, "i64")
+                val offset = LLVMBuildMul(backend.builder, index, LLVMConstInt(backend.i64Type, 8, 0), "list.offset")
+                val first = LLVMBuildPtrToInt(backend.builder, storage.listData, backend.i64Type, "list.data")
+                val element = LLVMBuildIntToPtr(backend.builder, LLVMBuildAdd(backend.builder, first, offset, "list.slot"),
+                    backend.pointerType, "list.element")
+                bootstrapLlvmStoreTaggedWordValue(backend, storage.values[instruction.result], 7,
+                    LLVMBuildLoad2(backend.builder, backend.i64Type, element, "list.direct"))
+            } else if (locating && (opcode == "string.slice" || opcode == "index.get" || opcode == "string.get" ||
                 opcode == "array.get" || opcode == "array.get.boxed" || opcode == "array.get.object")) {
                 val args = [storage.values[instruction.result]]
                 if (instruction.operands.size > 0) {
@@ -10632,6 +10684,7 @@ fun bootstrapLlvmEmitFunction(
                 val body = LLVMAppendBasicBlockInContext(backend.context, llvmFunction, "row.iteration")
                 storage.rowAddress = bootstrapLlvmGuardRow(backend, llvmFunction, plan, storage, fast, oldHead, enabled)
                 storage.rowValue = plan.read
+                storage.listValue = plan.listRead
                 storage.blocks[plan.headSlot] = fast
                 storage.blocks[plan.bodySlot] = body
                 replay = plan.back
@@ -10652,6 +10705,7 @@ fun bootstrapLlvmEmitFunction(
                 if (instructionIndex == replay && plan != null) {
                     // Restore the original labels and emit the unchanged checked loop.
                     storage.rowValue = -1
+                    storage.listValue = -1
                     storage.blocks[plan.headSlot] = oldHead
                     storage.blocks[plan.bodySlot] = oldBody
                     replay = -1
