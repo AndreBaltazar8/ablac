@@ -54,8 +54,18 @@ class HttpEventServerOptions(
     // request is released when it is complete, when the request is answered before that, or when its stream or connection ends; the request's header bytes count until its stream is
     // removed. Queued bytes leave the queue when they are taken; what is not used of them then is input, which counts until it is used.
     // The end of a connection or stream releases what it holds.
-    val maximumBufferedRequestBytes: int = 268435456
+    val maximumBufferedRequestBytes: int = 268435456,
+    // The body of a buffered request may take HTTP_EVENT_BODY_ALLOWANCE_MILLISECONDS plus a second for each time this many bytes of it have come: an
+    // average, so a fast upload can stall. A connection (over HTTP/2, a stream) that is slower is closed. 0 = no limit. Time in which the server does not read does
+    // not count. It is not for streaming routes, whose handler decides.
+    val minimumBodyBytesPerSecond: int = 500
 )
+
+// What a request body may take beyond what its bytes allow it (HttpEventServerOptions.minimumBodyBytesPerSecond).
+val HTTP_EVENT_BODY_ALLOWANCE_MILLISECONDS = 30000
+
+// A pass that keeps the server from its connections for at least this long is not counted as time a client took for its body.
+val HTTP_EVENT_BUSY_MILLISECONDS = 1000
 
 // The most request-head bytes that a connection holding nothing may read when the server's buffered-request budget is used up.
 val HTTP_EVENT_HEAD_ALLOWANCE = 16384
@@ -92,7 +102,15 @@ class HttpEventDeadlines(
     var checked: int = 0,
     // A connection whose request body was refused for its size (413), by slot: -1 until the answer is out, then the time at which it closes
     // at the latest (see HttpEventServer.linger); 0 for any other.
-    val lingerUntil: array<int> = []
+    val lingerUntil: array<int> = [],
+    // The clock of a request body (see bodyDue), by slot: when it started (0: it does not run), for which request, and how many bytes of it
+    // had come before its last pause.
+    val bodySince: array<int> = [],
+    val bodyStamp: array<int> = [],
+    val bodyBase: array<int> = [],
+    // The time in which the server was too busy to read, which those clocks leave out; and whether any has run since the last look at every slot.
+    var busyTime: int = 0,
+    var bodies: bool = false
 )
 
 // How long a refused upload is still read, and thrown away, for its client to find the answer.
@@ -108,6 +126,9 @@ fun HttpEventDeadlines.deadlineGrow(): void {
     this.headSeen.append(0)
     this.outputStarted.append(0)
     this.lingerUntil.append(0)
+    this.bodySince.append(0)
+    this.bodyStamp.append(0)
+    this.bodyBase.append(0)
     return
 }
 
@@ -118,6 +139,34 @@ fun HttpEventDeadlines.deadlineReset(slot: int): void {
     this.headSeen[slot] = 0
     this.outputStarted[slot] = 0
     this.lingerUntil[slot] = 0
+    this.bodySince[slot] = 0
+    this.bodyStamp[slot] = 0
+    return
+}
+
+// When the body that `slot` is receiving must have come, or have brought more bytes, at a `rate` in bytes per second. `held` is what the connection holds of the
+// request. The clock starts on the first call for a request, after its head is complete and so after the answer before it is out; it starts afresh after bodyPause.
+fun HttpEventDeadlines.bodyDue(slot: int, now: int, requestsServed: int, held: int, rate: int): int {
+    this.bodies = true
+    val another = this.bodyStamp[slot] != requestsServed + 1
+    if (another || this.bodySince[slot] == 0) {
+        this.bodySince[slot] = now - this.busyTime
+        this.bodyStamp[slot] = requestsServed + 1
+        this.bodyBase[slot] = if (another) 0 else held
+    }
+    val came = if (held > this.bodyBase[slot]) held - this.bodyBase[slot] else 0
+    this.bodySince[slot] + this.busyTime + HTTP_EVENT_BODY_ALLOWANCE_MILLISECONDS + came * 1000 / rate
+}
+
+// The server stops reading `slot`: the clock of its body starts afresh when it reads again.
+fun HttpEventDeadlines.bodyPause(slot: int): void {
+    this.bodySince[slot] = 0
+    return
+}
+
+// The server is about to wait for its connections, `milliseconds` after it last came back from that.
+fun HttpEventDeadlines.bodyBusy(milliseconds: int): void {
+    if (milliseconds >= HTTP_EVENT_BUSY_MILLISECONDS) this.busyTime = this.busyTime + milliseconds
     return
 }
 
@@ -1390,6 +1439,7 @@ fun HttpEventServer.readReady(slot: int): void {
         if (budgetRoom <= 0) {
             this.budget.paused[slot] = true
             this.budget.waiting = true
+            this.deadlines.bodyPause(slot)
             reading = false
             continue
         }
@@ -1649,6 +1699,7 @@ private trusted fun HttpEventServer.pollStep(timeoutMilliseconds: int, indefinit
     var handled = 0
     var maximumEvents = this.options.maximumConnections + 1
     if (maximumEvents > 1024) maximumEvents = 1024
+    if (this.deadlines.bodies) this.deadlines.bodyBusy(linuxMonotonicMilliseconds() - this.passMilliseconds)
     // A cached deadline can be early (a busy slot reset its clock), never late.
     // Re-read the clock here: the caller or a handler may have taken time.
     var due = this.deadlines.next
@@ -1741,6 +1792,7 @@ private fun HttpEventServer.notePendingDeadline(slot: int): void {
 private fun HttpEventServer.scanDeadlines(): void {
     var next = HTTP_EVENT_NEVER
     var slot = 0
+    this.deadlines.bodies = false
     while (slot < this.descriptors.size) {
         val at = this.slotDeadlineCheck(slot)
         if (at < next) next = at
@@ -1776,6 +1828,18 @@ private @inline fun HttpEventServer.slotDeadlineCheck(slot: int): int {
     }
     var at = if (receiving || sending) this.deadlines.deadlineNext(slot, this.options, receiving, headKnown, this.requestCounts[slot], sending) else HTTP_EVENT_NEVER
     if (idle > 0 && lastActivity + idle < at) at = lastActivity + idle
+    // (a head behind an answer that waits is not read yet, so its clock has not started)
+    if (receiving && this.options.minimumBodyBytesPerSecond > 0 && !this.budget.paused[slot] &&
+        (headKnown || this.deadlines.headSeen[slot] == this.requestCounts[slot] + 1)) {
+        val due = this.deadlines.bodyDue(slot, now, this.requestCounts[slot], this.slotHeldBytes(slot), this.options.minimumBodyBytesPerSecond)
+        if (now < due) {
+            if (due < at) at = due
+        } else if (httpEventHasInput(this.descriptors[slot])) at = now + 1 // Read it first: this can come before the events of the pass.
+        else {
+            this.closeSlot(slot)
+            return HTTP_EVENT_NEVER
+        }
+    }
     at
 }
 

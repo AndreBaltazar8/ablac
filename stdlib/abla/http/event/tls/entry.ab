@@ -1592,6 +1592,7 @@ fun HttpsEventServer.readSlot(slot: int): void {
         if (room <= 0) {
             this.budget.paused[slot] = true
             this.budget.waiting = true
+            this.deadlines.bodyPause(slot)
             reading = false
             continue
         }
@@ -1723,8 +1724,11 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
         val left = retry - linuxMonotonicMilliseconds()
         if (left < waiting) waiting = if (left > 0) left else 0
     }
+    this.deadlines.bodyBusy(linuxMonotonicMilliseconds() - this.pass)
     val events = this.poller.waitCompact(maximumEvents, waiting)
     this.pass = linuxMonotonicMilliseconds()
+    // (with more connections ready than one look reports, some have bytes that were not read)
+    val rate = if (events.size < maximumEvents * 12) this.options.base.minimumBodyBytesPerSecond else 0
     if (retry > 0 && this.pass >= retry) this.resumeAccept()
     this.passCount = this.passCount + 1
     var index = 0
@@ -1788,7 +1792,7 @@ fun HttpsEventServer.step(timeoutMilliseconds: int = 1000): int {
         }
         this.h1TopUp()
     }
-    this.timers()
+    this.timers(rate)
     this.budgetEnforce()
     handled
 }
@@ -1919,7 +1923,7 @@ private fun HttpsEventServer.h1TopUp(): void {
     return
 }
 
-private fun HttpsEventServer.timers(): void {
+private fun HttpsEventServer.timers(rate: int): void {
     val now = this.pass
     for (slot in 0 until this.descriptors.size) {
         if (this.descriptors[slot] < 0) continue
@@ -1930,6 +1934,8 @@ private fun HttpsEventServer.timers(): void {
         if (this.states[slot] == httpsHandshaking && now - this.started[slot] >= this.options.handshakeTimeoutMilliseconds) {
             this.closeSlot(slot)
         } else if (this.states[slot] == httpsHttp2) {
+            this.h2[slot].minimumBodyRate = rate
+            this.h2[slot].busyTime = this.deadlines.busyTime
             this.h2[slot].tick(now)
             this.flush(slot)
             if (this.http2Ready(slot)) this.answerHttp2(slot)
@@ -1948,6 +1954,10 @@ private fun HttpsEventServer.timers(): void {
             this.inputs[slot].size > 0 || this.tails[slot].size() > 0 || this.chunkStates[slot].head != null,
             this.chunkStates[slot].head != null, this.requestCounts[slot], this.outputs[slot].size > 0
         )) this.closeSlot(slot)
+        // The body of a buffered request that is awaited (a streaming route's head is never marked as seen, nor one behind an answer that waits).
+        if (rate > 0 && this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp1 && !this.budget.paused[slot] &&
+            (this.chunkStates[slot].head != null || (this.deadlines.headSeen[slot] == this.requestCounts[slot] + 1 && this.inputs[slot].size > 0)) &&
+            now >= this.deadlines.bodyDue(slot, now, this.requestCounts[slot], this.slotHeldBytes(slot), rate)) this.closeSlot(slot)
     }
     return
 }

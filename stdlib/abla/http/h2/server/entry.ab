@@ -22,6 +22,8 @@ import "abla/http/h2/hpack"
 val H2_MAX_RESETS_PER_SECOND = 200
 // Request body bytes buffered for streams whose handler has not run: past it no receive credit is returned until handlers take bodies (RFC 9113 section 5.2: flow control is how a receiver bounds its memory).
 val H2_MAX_BUFFERED_BODY_BYTES = 8388608
+// What a request body may take, in milliseconds, beyond what its bytes allow it (HTTP_EVENT_BODY_ALLOWANCE_MILLISECONDS of the event servers).
+private val h2BodyAllowance = 30000
 // Output queued and unread: new streams are refused at twice the output cap and the connection ends at three times it (a client that never reads).
 val H2_REFUSE_OUTPUT_BYTES = 524288
 // The decoded header bytes (names and values, and the request line's) the open streams of one connection hold: a stream whose request would take it past this is refused
@@ -62,7 +64,9 @@ class H2ServerStream(val id: int, var recvWindow: int = 0, var sendWindow: int =
     // A streaming route's exchange (streamRoute): `bodyLimit` bytes of request body (0: no limit), the response body written with writeResponse until endResponse (`bodyFinished`), `blocked` a writeResponse
     // that took less than it was given, `endSent` the response's END_STREAM is out.
     var streaming: bool = false, var bodyLimit: int = 0, var bodyFinished: bool = true, var blocked: bool = false, var endSent: bool = false,
-    var responseTrailers: array<HttpHeader> = [], var requestTrailers: array<HttpHeader> = [])
+    var responseTrailers: array<HttpHeader> = [], var requestTrailers: array<HttpHeader> = [],
+    // When the clock of the request body started (0: it does not run), and the bytes that had come before its last pause.
+    var bodySince: int = 0, var bodyBase: int = 0)
 
 /// Maintains one HTTP/2 server connection and its streams while the caller handles socket I/O.
 class H2Server(
@@ -103,6 +107,10 @@ class H2Server(
     var settingsAckDeadline: int = -2,
     // A response with bytes to send that the peer's flow-control windows hold back for this many ms (counted by tick; 0: never) ends the connection.
     var responseTimeout: int = 0,
+    // The bytes per second that the body of a buffered request must bring on average (see HttpEventServerOptions.minimumBodyBytesPerSecond; 0: no limit), and the
+    // milliseconds in which the caller was too busy to read, which do not count.
+    var minimumBodyRate: int = 0,
+    var busyTime: int = 0,
     var stalledSince: int = 0,
     var sentBytes: int = 0,
     var sentAtStall: int = 0,
@@ -518,7 +526,8 @@ fun H2Server.shutdown(): void {
 /** The connection is over (nothing more to answer): true once a graceful shutdown has no stream left. */
 fun H2Server.finished(): bool = this.closed || (this.draining && this.streams.size == 0)
 
-/** Timeouts: our SETTINGS unacknowledged for 10 s; and, when `responseTimeout` is set, a response held back by the peer's windows for that long. */
+/** Timeouts: our SETTINGS unacknowledged for 10 s; when `responseTimeout` is set, a response held back by the peer's windows for that long; and, when
+ *  `minimumBodyRate` is set, a request body that comes slower (its stream is reset). */
 fun H2Server.tick(now: int): void {
     if (this.closed) return
     if (this.settingsAckDeadline == -2) this.settingsAckDeadline = now + 10000
@@ -534,6 +543,22 @@ fun H2Server.tick(now: int): void {
             this.sentAtStall = this.sentBytes
         } else if (now - this.stalledSince >= this.responseTimeout) this.fail(H2_ENHANCE_YOUR_CALM, "the client did not open its flow-control window")
     }
+    if (this.minimumBodyRate > 0 && !this.closed && this.streams.size > 0) this.slowBodies(now - this.busyTime)
+    return
+}
+
+// Resets the streams whose request body comes too slowly. A client that we give no room to send waits for us: its clock starts afresh with the next credit.
+private fun H2Server.slowBodies(now: int): void {
+    val late: array<int> = []
+    for (stream in this.streams) {
+        if (!stream.sawHeaders || stream.requestDone || stream.streaming || stream.abandoned) continue
+        if (stream.recvWindow <= 0 || this.connectionReceive <= 0) {
+            stream.bodySince = 0
+            stream.bodyBase = stream.received
+        } else if (stream.bodySince == 0) stream.bodySince = now
+        else if (now - stream.bodySince >= h2BodyAllowance + (stream.received - stream.bodyBase) * 1000 / this.minimumBodyRate) late.append(stream.id)
+    }
+    for (id in late) if (!this.closed) this.streamError(id, H2_ENHANCE_YOUR_CALM)
     return
 }
 

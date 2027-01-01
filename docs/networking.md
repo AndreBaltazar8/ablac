@@ -1543,13 +1543,22 @@ after a body of the declared length are the next request, never part of this
 one. A blank line before the request line is not skipped (it is answered `400`). `tests/cases/modules/http-event.ab` runs each of these.
 
 The idle timeout of the event servers (`HttpEventServerOptions.idleTimeoutMilliseconds`, 30 s) restarts on every byte received or written (for bytes that `HttpsEventServer` queued in a pause, see above, when they are taken from the queue), so it does not end a
-peer that trickles bytes (slowloris, a slow POST, a client that reads a large response a few bytes at a time). Three deadlines do:
+peer that trickles bytes (slowloris, a slow POST, a client that reads a large response a few bytes at a time). Three deadlines and a rate do:
 `requestHeadTimeoutMilliseconds` (default 30 s) closes a connection whose request head is still incomplete that long after its first byte (for queued bytes, after they are taken);
 `requestTimeoutMilliseconds` (default 0, off) one whose whole request, body included, is not complete that long after its first byte (for queued bytes, after they are taken);
 `responseTimeoutMilliseconds` (default 0, off) one that has not taken a queued response that long after it was queued. A connection is closed without an answer.
-The last two are off because a large upload or download on a slow link is legitimate; set them for the traffic you serve. Neither server limits connections
-per client address: on an open network run it behind a proxy that does, and that enforces a minimum data rate. `HttpsEventServer` takes the same options
-in its `base` options. For its HTTP/2 connections only `responseTimeoutMilliseconds` applies: a connection whose response the client's flow-control windows hold back for that long (no response byte going out) is closed with GOAWAY (`ENHANCE_YOUR_CALM`); HTTP/2 connections otherwise have their own idle and ping rules.
+The last two are off because a large upload or download on a slow link is legitimate; set them for the traffic you serve.
+
+`minimumBodyBytesPerSecond` (default 500, 0 = off) is the average rate at which a buffered request body must come: it may take 30 s, plus one second for every 500 bytes
+of it received so far. A fast upload can therefore stall for a while, and one of any size finishes at 500 bytes a second. A slower one is closed without an answer; over HTTP/2 only
+its stream is reset (`ENHANCE_YOUR_CALM`). Time in which the server does not read is not counted: while the connection waits for the memory budget below or for the answer to
+the request before, while the server withholds HTTP/2 credit, and while a handler keeps the server busy for a second or more. Streaming routes are exempt: their handler decides.
+The rate ends requests that would otherwise stay open for ever; it does not stop a flood. A silent client still holds a place for 30 s, and one that sends just enough can hold
+it for about 35 minutes at the default body limit of 1 MiB, longer with a larger limit. Neither server limits connections per client address: on an open network run it
+behind a proxy that does.
+
+`HttpsEventServer` takes the same options
+in its `base` options. For its HTTP/2 connections only `minimumBodyBytesPerSecond` and `responseTimeoutMilliseconds` apply. The latter: a connection whose response the client's flow-control windows hold back for that long (no response byte going out) is closed with GOAWAY (`ENHANCE_YOUR_CALM`); HTTP/2 connections otherwise have their own idle and ping rules.
 
 Both event servers let an HTTP/1.1 client end its sending side after its requests and still read. This works over plain TCP (`shutdown(SHUT_WR)`, `nc -N`)
 and over TLS 1.3 (`close_notify`). The server sends finished answers in full, subject to the normal write deadline, then closes.
