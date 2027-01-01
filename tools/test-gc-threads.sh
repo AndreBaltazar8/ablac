@@ -178,6 +178,13 @@ for runs in 1 0; do
         done
     done
 done
+"$compiler" build tests/cases/gc-threads/runs.ab -o "$output_directory/runs-fast" --fast --stdlib-internals --no-cache \
+    2> "$output_directory/runs-fast.log" || { cat "$output_directory/runs-fast.log" >&2; fail "runs did not build with --fast"; }
+for setting in "ABLA_GC_POLL_AUDIT=1" "ABLA_GC_POISON=1" "ABLA_GC_STRESS=1"; do
+    status=0
+    ( export "$setting" ABLA_GC_RUNS=1; limited "$output_directory/runs-fast" 4 4 400 3 ) > "$output_directory/runs.out" 2>&1 < /dev/null || status=$?
+    [[ $status -eq 42 ]] || { cat "$output_directory/runs.out" >&2; fail "runs built with --fast, under $setting: status $status"; }
+done
 if [[ $(uname -s) == Linux ]]; then
     "$compiler" build tests/cases/gc-threads/census-fork.ab -o "$output_directory/census-fork" --fast --no-cache \
         || fail "census-fork did not build"
