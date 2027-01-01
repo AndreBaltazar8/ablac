@@ -5,7 +5,7 @@
 # garbage made between collections. Run release and --fast, at 2, 4 and 8 threads, under ABLA_GC_STRESS=1 (a collection at every
 # safe point, on a small graph), the frozen graph test at 4 threads under stress, and on one CPU shared with busy loops (the
 # threads must not make a collection worse than serial there). ABLA_GC_TRACE=1 shows the work each thread did
-# ("gc: parallel mark, objects by thread: ..."): the run at 4 threads must show every thread working.
+# ("gc: parallel mark, objects by thread: ..."): the runs at 4 threads must show at least three of them working, over all their marks.
 # The sweep (tests/cases/gc-parallel/sweep.ab): see the block in the loop. Mutation checks of the sweep (by hand, 2026-11-19): a header index off by one,
 # a kept object's mark not cleared and a kept entry moved to the wrong slot each end under ABLA_GC_STRESS=1 (the registry check traps, or the
 # program sees damaged strings or crashes).
@@ -34,11 +34,12 @@ for mode in release fast; do
         status=0
         result=$(ABLA_GC_WORKERS=$workers ABLA_GC_TRACE=1 "$root/tools/run-limited.sh" "$out/main.$mode" 2>&1 | tr -d "\\0") || status=$?
         [[ $status -eq 0 && $result == *"$serial"* ]] || fail "$workers threads ($mode) failed ($status): ${result: -300}"
-        threads=$(printf '%s\n' "$result" | grep -a 'gc: parallel mark, objects' | tail -n 1)
-        [[ -n $threads ]] || fail "$workers threads ($mode): no parallel mark ran"
+        marks=$(printf '%s\n' "$result" | grep -a 'gc: parallel mark, objects') || fail "$workers threads ($mode): no parallel mark ran"
         if [[ $workers == 4 ]]; then
-            busy=$(printf '%s\n' "${threads##*thread:}" | awk '{c = 0; for (i = 1; i <= NF; i++) if ($i + 0 > 0) c++; print c}')
-            [[ $busy -ge 3 ]] || fail "4 threads ($mode): only $busy took part: $threads"
+            # Over all marks: on a loaded machine a thread may start after the others have finished a small one.
+            busy=$(printf '%s\n' "$marks" | awk -F'thread:' '{ n = split($2, count, " "); for (i = 1; i <= n; i++) if (count[i] + 0 > 0) worked[i] = 1 }
+                END { c = 0; for (i in worked) c++; print c }')
+            [[ $busy -ge 3 ]] || fail "4 threads ($mode): only $busy took part in any mark: $marks"
         fi
     done
     for workers in 2 4; do
@@ -90,15 +91,23 @@ if command -v taskset > /dev/null; then
         hogs+=($!)
     done
     trap 'kill "${hogs[@]}" 2> /dev/null || true' EXIT
-    for workers in 0 4; do
-        start=$(date +%s)
-        status=0
-        result=$(ABLA_GC_WORKERS=$workers taskset -c "$cpu" "$root/tools/run-limited.sh" "$out/main.release" 200000 2>&1) || status=$?
-        [[ $status -eq 0 && $result == "gc parallel ok:"* ]] || fail "one busy CPU, $workers threads failed ($status): ${result: -300}"
-        seconds[workers]=$(( $(date +%s) - start ))
+    # Serial plus a third and a second: the extra threads share the one CPU and only add their start-up and their waiting. Load from elsewhere
+    # can fall on one of the two runs, so the two take turns, at most three times, and the shortest of each count. CPU time would not do: a
+    # thread that sleeps too long uses none.
+    shortest=([0]=0 [4]=0)
+    for round in 1 2 3; do
+        for workers in 0 4; do
+            start=$(date +%s%N)
+            status=0
+            result=$(ABLA_GC_WORKERS=$workers taskset -c "$cpu" "$root/tools/run-limited.sh" "$out/main.release" 200000 2>&1) || status=$?
+            [[ $status -eq 0 && $result == "gc parallel ok:"* ]] || fail "one busy CPU, $workers threads failed ($status): ${result: -300}"
+            took=$(( ($(date +%s%N) - start) / 1000000 ))
+            [[ ${shortest[workers]} -ne 0 && ${shortest[workers]} -le $took ]] || shortest[workers]=$took
+        done
+        within=$(( shortest[4] * 3 <= shortest[0] * 4 + 3000 ))
+        [[ $within -eq 0 ]] || break
     done
-    # Serial plus a third: the extra threads share the one CPU and only add their start-up and their waiting.
-    (( ${seconds[4]} * 3 <= ${seconds[0]} * 4 + 6 )) || fail "one busy CPU: 4 threads took ${seconds[4]} s, serial ${seconds[0]} s"
-    echo "gc parallel (one busy CPU): serial ${seconds[0]} s, 4 threads ${seconds[4]} s"
+    [[ $within -eq 1 ]] || fail "one busy CPU: 4 threads took ${shortest[4]} ms, serial ${shortest[0]} ms, the shortest of $round runs each"
+    echo "gc parallel (one busy CPU): serial ${shortest[0]} ms, 4 threads ${shortest[4]} ms, after $round round(s)"
 fi
 echo 'gc parallel: the parallel mark passes (threads, stress, the frozen graph, one busy CPU)'

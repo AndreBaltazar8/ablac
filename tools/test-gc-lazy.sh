@@ -6,6 +6,8 @@
 # every freed block poisoned (a survivor the sweep freed would read the poison). The WebAssembly collector's lazy sweep
 # agrees with an instance that never collects.
 set -euo pipefail
+# Programs built without --fast must be release builds: a --fast one has no background collector, which the lazy sweep needs.
+unset ABLA_TEST_FAST_BUILDS
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

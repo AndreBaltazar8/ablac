@@ -3,6 +3,8 @@
 //   wait  the runtime's own sleep
 //   call  a C call
 // Collections run during both: the worker stays close to the memory limit, never over it.
+// The second argument is how long the thread waits, in milliseconds (2000). Exits 43 when all is right except that the worker took longer than
+// that, or a pause took 500 ms: the machine was too busy to say, or the worker did wait. Another run with a longer wait tells which.
 import "abla/io"
 import "abla/memory"
 import "abla/process/arguments"
@@ -18,12 +20,12 @@ private trusted fun word(index: int): int = ablaRuntimeAtomicLoadI64(wordsAddres
 private trusted fun set(index: int, value: int) = ablaRuntimeAtomicStoreI64(wordsAddress() + index * 8, value)
 
 // Word 0: 1 once the sleeper has its grant, 2 once it is back. Word 1: the credit it held. Word 2: the worker is done.
-private trusted fun sleeper(call: bool): int {
+private trusted fun sleeper(call: bool, wait: int): int {
     val texts: array<string> = []
     for (index in 0 until 40) texts.append("word-$index")
     set(1, __ablaRuntimeHostCacheCreditPayload)
     set(0, 1)
-    if (call) usleep(i32(2000000)) else sleep(2000)
+    if (call) usleep(i32(wait * 1000)) else sleep(wait)
     set(0, 2)
     var total = 0
     for (text in texts) total += text.size
@@ -35,10 +37,10 @@ private trusted fun worker(): int {
     val kept: array<string> = []
     for (index in 0 until 60000) kept.append("kept-$index")
     var total = 0
-    // Less work on a slow or busy machine, so that the other thread's two seconds are not over first.
+    // Less work on a slow or busy machine, so that the other thread's wait is not over first, but always five collections.
     val started = monotonicMilliseconds()
     for (round in 0 until 20000) {
-        if (round >= 1000 && monotonicMilliseconds() - started > 1000) break
+        if (round >= 1000 && memoryHeapStat(14) >= 5 && monotonicMilliseconds() - started > 1000) break
         val texts: array<string> = []
         for (index in 0 until 64) texts.append("n$index-$round")
         total += texts[round & 63].size
@@ -46,14 +48,15 @@ private trusted fun worker(): int {
     // The sleeper must still be in its call: nothing here waited for it.
     val asleep = word(0) == 1
     set(2, 1)
-    if (asleep && total > 0 && kept[59999] == "kept-59999") 1 else 0
+    if (total == 0 || kept[59999] != "kept-59999") 0 else if (asleep) 1 else 2
 }
 
 trusted fun main: int {
     val call = processArgument(0) == "call"
+    val wait = if (processArgumentCount() > 1) processArgument(1).parseInt() ?? 0 else 2000
     val limit = 12582912
     memorySetLimit(limit)
-    val first = thread { sleeper(call) }
+    val first = thread { sleeper(call, wait) }
     val second = thread { worker() }
     val worked = await second
     val total = await first
@@ -62,5 +65,6 @@ trusted fun main: int {
     val longest = memoryHeapStat(139) / 1000000
     println("worked $worked total $total exact $exact collections ${memoryHeapStat(14)} abandoned ${memoryHeapStat(8)} longest $longest ms credit ${word(1)}")
     // Text of 6 bytes for word-0 to word-9, 7 for the rest.
-    if (worked == 1 && total == 270 && exact && memoryHeapStat(14) >= 5 && memoryHeapStat(8) == 0 && longest < 500) 42 else 1
+    if (worked == 0 || total != 270 || !exact || memoryHeapStat(14) < 5 || memoryHeapStat(8) != 0) return 1
+    if (worked == 1 && longest < 500) 42 else 43
 }

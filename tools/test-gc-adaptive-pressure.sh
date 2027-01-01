@@ -67,9 +67,13 @@ for mode in release fast; do
             { cat "$output_directory/native-grant-$mode.log" >&2; exit 1; }
         for wait in wait call; do
             for audit in 0 1; do
-                status=0
-                output=$(limited env -u ABLA_GC_STRESS -u ABLA_GC_GROWTH ABLA_GC_POLL_AUDIT=$audit \
-                    "$output_directory/native-grant-$mode" "$wait" 2>&1) || status=$?
+                # 43: too slow to say whether the worker waited for the other thread, so that one waits longer.
+                for milliseconds in 2000 20000; do
+                    status=0
+                    output=$(limited env -u ABLA_GC_STRESS -u ABLA_GC_GROWTH ABLA_GC_POLL_AUDIT=$audit \
+                        "$output_directory/native-grant-$mode" "$wait" "$milliseconds" 2>&1) || status=$?
+                    [[ $status -eq 43 ]] || break
+                done
                 [[ $status -eq 42 ]] ||
                     { echo "gc adaptive pressure (native-grant $wait, $mode, audit $audit): exited $status: $output" >&2; exit 1; }
             done

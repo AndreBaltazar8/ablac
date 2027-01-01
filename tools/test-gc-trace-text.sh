@@ -5,6 +5,8 @@
 # print each kind of line (live, phases, the adaptive sweep; a --fast build's foreground collector prints the live
 # lines), in release and --fast builds; and every trace call in host.ab passes the lengths of its literal pieces.
 set -euo pipefail
+# Its release program must be a release build: a --fast one has no background collector, so no phases, adaptive or lazy lines.
+unset ABLA_TEST_FAST_BUILDS
 compiler=${1:-build/ablac}
 [[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
