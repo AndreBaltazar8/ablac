@@ -812,11 +812,12 @@ changed signature of a function taken as a value, a layout, a new global; or new
 the run: one line, `ablac run --watch: restarting the program:
 <code>: <function>: <why>`, then ablac replaces itself (the same process) with a fresh run of the same arguments
 and environment, so the program starts again on the saved sources and its state is lost (its descriptors close: the
-standard library opens them close-on-exec). The restarted run takes its reason out of the environment before the
+standard library opens them close-on-exec). Windows cannot replace a process: there ablac starts the run as a child
+process and starts it again. The restarted run takes its reason out of the environment before the
 program sees it (`ABLAC_WATCH_RESTARTED`); if its first reload is refused for that same reason, it says so and keeps
 running its code rather than restarting again. A reload the program asked for itself (`liveReload`) never restarts.
 The program's `main` runs on a thread of its own, and the compiler's thread waits for the files to change (`abla/fs/watch`: inotify on Linux, kqueue on macOS,
-through system calls, no libc). It lets a burst of writes settle (an editor saves in several steps: a quiet 120 ms,
+through system calls, no libc; Windows compares the files four times a second). It lets a burst of writes settle (an editor saves in several steps: a quiet 120 ms,
 at most about 3 s) and reloads only when a file's contents changed. Only the files the module graph read are
 watched, not the standard library, the cache or output directories, and the list follows each reload (an added
 import is watched from then on). `--watch` implies `--live`; it does not go with `--built`, `--release` or
@@ -832,7 +833,7 @@ Saving a [fixture](stdlib/testing.md#reading-a-fixture) read at runtime does
 not trigger a run. After changing one, run `ablac test tests` from the project
 root to check the new data.
 
-The wait is `run --watch`'s (inotify or kqueue, a burst of writes settles, only a change of contents runs
+The wait is `run --watch`'s (inotify, kqueue or a timer, a burst of writes settles, only a change of contents runs
 the tests). It runs until stopped. `tools/test-test-watch.sh` breaks and fixes a module a test imports, and saves one it
 does not.
 

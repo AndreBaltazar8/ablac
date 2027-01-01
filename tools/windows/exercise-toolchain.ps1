@@ -188,6 +188,39 @@ fun main { println("${inner([1, 2, 3], 7)}") }
     Set-Content -Path crash.log -Encoding ascii -Value $crash
     $said = Run $ablac @('symbolize', 'crash.exe', 'crash.log') "$label symbolize crash.exe"
     if (-not $said.Contains('First application frame: crash.inner at') -or -not $said.Contains('crash.ab:2:')) { Fail "$label symbolize printed '$said'" }
+    # A running program takes a save, and one it cannot take (a result type of a function used as a value) starts it again.
+    $watched = @'
+import "abla/fs"
+import "abla/process/arguments"
+import "abla/sys/linux/process"
+fun value(): int = 1
+fun main: int {
+    val reading = value
+    val first = reading()
+    val _written = path(processArgument(0)).writeText("started $first")
+    while (value() == first) linuxSleep(1)
+    if (value() == 9) 42 else 1
+}
+'@
+    Set-Content -Path watched.ab -Encoding ascii -Value $watched
+    Write-Host "step: $label run --watch watched.ab"
+    $running = Start-Process -FilePath $ablac -ArgumentList 'run', '--watch', 'watched.ab', '--', 'started.txt' -PassThru -NoNewWindow -RedirectStandardError watched.err
+    $null = $running.Handle
+    function Await-Start([string]$text) {
+        for ($i = 0; $i -lt 600; $i++) {
+            if ((Get-Content -Raw -ErrorAction SilentlyContinue started.txt) -eq $text) { return }
+            if ($running.HasExited) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $running.HasExited) { Stop-Process -Id $running.Id }
+        Fail "$label run --watch never wrote '$text': $(Get-Content -Raw watched.err)"
+    }
+    Await-Start 'started 1'
+    Set-Content -Path watched.ab -Encoding ascii -Value $watched.Replace('value(): int = 1', 'value(): i32 = 3')
+    Await-Start 'started 3'
+    Set-Content -Path watched.ab -Encoding ascii -Value $watched.Replace('value(): int = 1', 'value(): i32 = 9')
+    if (-not $running.WaitForExit(60000)) { Stop-Process -Id $running.Id; Fail "$label run --watch did not take the save: $(Get-Content -Raw watched.err)" }
+    if ($running.ExitCode -ne 42) { Fail "$label run --watch ended with $($running.ExitCode): $(Get-Content -Raw watched.err)" }
     Set-Content -Path helper.ab -Encoding ascii -Value 'fun answer(): int = 41 + 1'
     Set-Content -Path project.ab -Encoding ascii -Value @'
 import "abla/io"

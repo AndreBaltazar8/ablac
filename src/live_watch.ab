@@ -1,6 +1,6 @@
 // `ablac run --watch` (docs/design/live-jit.md): a live run whose program is reloaded when one of its own source files
 // changes. The program's `main` runs on a thread of its own (llvmOrcCallMainWatched); this thread waits for file events
-// (abla/fs/watch: inotify on Linux, kqueue on macOS, no libc), lets a burst of writes settle (an editor saves in several
+// (abla/fs/watch: inotify on Linux, kqueue on macOS, no libc; on Windows it compares the files on a timer), lets a burst of writes settle (an editor saves in several
 // steps), checks that a file's contents changed, and calls the reload `liveReload()` calls (one at a time: a reload the
 // program asks for meanwhile is refused as busy). A refusal or a program that does not compile leaves the running code
 // as it was; the outcome is printed on standard error. Only the program's own files are watched (not the standard
@@ -10,6 +10,8 @@ import "abla/fs/watch"
 import "abla/text"
 import "abla/unsafe/memory"
 import "abla/unsafe/memory/raw"
+import "abla/process/exit"
+import "abla/sys/linux"
 import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 import "backend/llvm/live.ab"
@@ -69,6 +71,13 @@ trusted fun bootstrapLiveWatchStep(): void {
     }
     if (!bootstrapLiveWatchContents.changed()) return
     bootstrapLiveWatchContents.refresh()
+    // Without events (Windows), a burst has settled when the contents stay the same that long.
+    var settling = if (bootstrapLiveWatchEvents.active()) 0 else bootstrapLiveWatchSettleRounds
+    while (settling > 0) {
+        val _slept = bootstrapLiveWatchEvents.wait(bootstrapLiveWatchQuietMilliseconds)
+        settling = if (bootstrapLiveWatchContents.changed()) settling - 1 else 0
+        if (settling > 0) bootstrapLiveWatchContents.refresh()
+    }
     val capacity = 65536
     val buffer = nativeByteBuffer(capacity)
     buffer.storeI64(0, 0)
@@ -103,7 +112,8 @@ trusted fun bootstrapLiveWatchStep(): void {
 
 // The watch of a run that starts: a restarted run first takes its reason out of the environment.
 fun bootstrapLiveWatchStart(): void {
-    bootstrapLiveRestartReason = bootstrapLiveTakeRestartReason()
+    bootstrapLiveRestartReason = bootstrapLiveTakeEnvironment(bootstrapLiveRestartVariable)
+    bootstrapLiveRestartFile = bootstrapLiveTakeEnvironment(bootstrapLiveRestartFileVariable)
     bootstrapLiveWatchReloads = 0
     bootstrapLiveWatchOpen()
     return
@@ -117,14 +127,47 @@ fun bootstrapLiveWatchStart(): void {
 // refused for that same reason, it says so and keeps running its code rather than restarting again.
 val bootstrapLiveRestartVariable = "ABLAC_WATCH_RESTARTED"
 var bootstrapLiveRestartReason = ""
+// Windows cannot replace a process: there `ablac run --watch` starts the run as a child (bootstrapLiveWatchSupervise) and names
+// the file, through this variable, in which a run that ends to be restarted leaves its reason.
+val bootstrapLiveRestartFileVariable = "ABLAC_WATCH_RESTART_FILE"
+var bootstrapLiveRestartFile = ""
 var bootstrapLiveWatchReloads = 0
 
-// Takes ABLAC_WATCH_RESTARTED out of this process's environment (the entries after it move down one), returning its
-// value, or "" without one.
-trusted fun bootstrapLiveTakeRestartReason(): string {
+// Whether this process is to start the watched run as a child rather than be it.
+fun bootstrapLiveWatchSupervises(): bool =
+    linuxHostIsWindows() && !linuxEnvironment(bootstrapLiveRestartFileVariable).found
+
+// The Windows parent of a watched run: starts it with this process's arguments, and again each time it asks to be; the
+// exit status of the last one.
+fun bootstrapLiveWatchSupervise(): int {
+    val file = currentDirectory().child("build/.abla-run/${linuxProcessId()}.restart")
+    file.remove()
+    var restarted = false
+    var reason = ""
+    while (true) {
+        val run = linuxCommand("/proc/self/exe")
+        var index = 0
+        while (index < linuxArgumentCount()) {
+            run.argument(linuxArgument(index))
+            index = index + 1
+        }
+        run.environment(bootstrapLiveRestartFileVariable, file.text)
+        if (restarted) run.environment(bootstrapLiveRestartVariable, reason)
+        val status = run.run()
+        if (!file.exists()) return status
+        reason = file.readText()
+        file.remove()
+        restarted = true
+    }
+    0
+}
+
+// Takes `name` out of this process's environment (the entries after it move down one), returning its value, or ""
+// without one.
+trusted fun bootstrapLiveTakeEnvironment(name: string): string {
     val environment = nativePointerAddress(linuxEnvironmentPointer())
     if (environment == 0) return ""
-    val prefix = "$bootstrapLiveRestartVariable="
+    val prefix = "$name="
     var reason = ""
     var found = false
     var slot = 0
@@ -160,9 +203,15 @@ trusted fun bootstrapLiveRestart(reason: string): void {
     }
     linuxPrintStandardError("ablac run --watch: restarting the program: $reason\n")
     bootstrapLiveWatchEvents.close()
-    val environment = linuxEnvironmentEntries()
-    environment.append("$bootstrapLiveRestartVariable=$reason")
-    linuxReexecuteWithEnvironment(environment)
+    if (bootstrapLiveRestartFile != "") {
+        val file = Path(bootstrapLiveRestartFile)
+        file.parent().createDirectories()
+        if (file.writeText(reason)) exit(0)
+    } else {
+        val environment = linuxEnvironmentEntries()
+        environment.append("$bootstrapLiveRestartVariable=$reason")
+        linuxReexecuteWithEnvironment(environment)
+    }
     linuxPrintStandardError("ablac run --watch: could not restart; the program keeps running its code\n")
     bootstrapLiveWatchOpen()
     return
