@@ -12729,8 +12729,58 @@ class BootstrapAnalyzer(
     val varFlows: array<BootstrapVarFlow> = [],
     var nullableArgument: BootstrapExpression? = null,
     // Only the retained template has const parameters. Its emitted copies contain literals.
-    var currentConstTemplate: BootstrapDeclaration? = null
+    var currentConstTemplate: BootstrapDeclaration? = null,
+    // ABLA_CHECK_BODY_STATE=1: bodyState before the first body, which every body has to leave as it was.
+    var bodyStateBefore: string = ""
 ) {
+    /** What the check of a body changes and puts back (its depths, what it is inside of, the scratch of a `region`): "name=value" each.
+     *  State that is neither here, reset by startBody or the body loops, nor a result or a cache would let one body's check change another's. */
+    fun bodyState(): string {
+        val rows: array<string> = []
+        rows.append("generatorDepth=${this.generatorDepth} yieldedType=${this.yieldedType} compileLocalBarrier=${this.compileLocalBarrier}")
+        rows.append("atomicDepth=${this.atomicDepth} stmLambdaDepth=${this.stmLambdaDepth} stmBodyPending=${this.stmBodyPending}")
+        rows.append("stmScopeFloor=${this.stmScopeFloor} stmLambdaBegin=${this.stmLambdaBegin}")
+        rows.append("mutexCallbackPending=${this.mutexCallbackPending} mutexCallback=${this.mutexCallback != null} mutexResultNames=${this.mutexResultNames.size}")
+        rows.append("enclosingLoops=${this.enclosingLoops.size} tailLocals=${this.tailLocalNames.size}/${this.tailLocalTypes.size}")
+        rows.append("transferLocals=${this.transferLocalNames.size}/${this.transferLocalStart} nullableArgument=${this.nullableArgument != null}")
+        rows.append("pendingLocation=${this.pendingLocation} quietDepth=${this.inferredResults.quietDepth}")
+        rows.append("threadBody=${this.initEdges.threadBody} inStaticTable=${this.initEdges.inStaticTable}")
+        rows.append("regionTaints=${bootstrapRegionTaints.size} regionShallowed=${bootstrapRegionShallowed.size} regionRebound=${bootstrapRegionRebound.size}")
+        rows.append("regionDerived=${bootstrapRegionDerived.size} regionDeferred=${bootstrapRegionDeferred.size} regionOutermostScope=${bootstrapRegionOutermostScope}")
+        rows.append("regionLambdas=${bootstrapRegionLambdas.size}/${bootstrapRegionLambdaBodies.size}/${bootstrapRegionLambdaShapes.size}")
+        rows.append("regionLambdaPending=${bootstrapRegionLambdaPending.size}/${bootstrapRegionLambdaPendingValues.size} regionMaskName=${bootstrapRegionMaskName}")
+        rows.append("liftDiscardedAction=${bootstrapLiftDiscardedAction} floatDemandActive=${bootstrapFloatDemandActive}")
+        rows.join(" ")
+    }
+
+    /** Stops the compiler when the bodies checked so far left something behind (ABLA_CHECK_BODY_STATE=1). An analysis with errors is not
+     *  judged: a check that fails may stop part way. */
+    fun checkBodyState(): void {
+        if (this.bodyStateBefore == "" || this.errors != 0 || this.extensionErrors != 0) return
+        val now = this.bodyState()
+        if (now != this.bodyStateBefore) {
+            panic("a body checked before ${this.currentSourceIdentity}:${this.overloadBodyBegin} left state behind (ABLA_CHECK_BODY_STATE)\nbefore: ${this.bodyStateBefore}\nafter: $now")
+        }
+    }
+
+    /** Before each body of the two loops: what an earlier body may have left that its own expressions, or its own errors, set. */
+    fun startBody(): void {
+        if (this.bodyStateBefore != "") this.checkBodyState()
+        this.genericExpected = ""
+        this.genericExpectedBegin = -1
+        this.genericExpectedEnd = -1
+        this.genericFallbackBegin = -1
+        this.genericFallbackEnd = -1
+        this.lastIfThenNever = false
+        this.lastIfElseNever = false
+        this.stmLambdaFloor = -1
+        this.resultRecord = ""
+        this.resultCall = null
+        this.resultTarget = -1
+        this.nextSentence = null
+        bootstrapPendingTypedHelp = ""
+    }
+
     /** functionDeclarations.find, remembering the last name: a call asks for its function's parameter count, then each
      *  parameter's type, then its library, of the same name (hashing it each time was 4% of the analysis of a JSON build). */
     fun functionIndexOf(name: string): int {
@@ -21622,8 +21672,11 @@ class BootstrapAnalyzer(
     fun checkFunctionBodies(parsed: BootstrapParseResult, extensionClashes: array<BootstrapExtensionClash>, selectedExtensions: string): bool {
         var extensionSource = selectedExtensions
         var index = 0
+        val checking = bootstrapCheckBodyState()
+        if (checking > 0) this.bodyStateBefore = if (checking == 2) "planted" else this.bodyState()
         while (index < parsed.declarations.size) {
             if ((index & 63) == 0 && bootstrapAnalysisBudgetExpired()) return true
+            this.startBody()
             val declaration = parsed.declarations[index]
             this.currentSourceIdentity = declaration.sourceIdentity
             bootstrapFloatDemandSource = this.currentSourceIdentity
@@ -22023,6 +22076,7 @@ class BootstrapAnalyzer(
             }
             var methodIndex = 0
             while (methodIndex < owner.methods.size) {
+                this.startBody()
                 val method = owner.methods[methodIndex]
                 this.currentSourceIdentity = method.sourceIdentity
                 bootstrapFloatDemandSource = this.currentSourceIdentity
@@ -22222,6 +22276,7 @@ class BootstrapAnalyzer(
             }
             index = index + 1
         }
+        this.checkBodyState()
         false
     }
 
@@ -31305,3 +31360,15 @@ private @noinline fun bootstrapCheckFunctionBodies(var analyzer: BootstrapAnalyz
 
 private @noinline fun bootstrapCheckMethodBodies(var analyzer: BootstrapAnalyzer, parsed: BootstrapParseResult): bool =
     analyzer.checkMethodBodies(parsed)
+
+var bootstrapCheckBodyStateSetting: int = -1
+
+/** ABLA_CHECK_BODY_STATE: 1 tests that every checked body leaves the analyzer's state as it found it (BootstrapAnalyzer.startBody), 2 (the
+ *  test's own test) compares with a state no body has, and the run must stop. 0 without it. */
+fun bootstrapCheckBodyState(): int {
+    if (bootstrapCheckBodyStateSetting < 0) {
+        val configured = linuxEnvironment("ABLA_CHECK_BODY_STATE")
+        bootstrapCheckBodyStateSetting = if (configured.found && configured.value == "1") 1 else if (configured.found && configured.value == "2") 2 else 0
+    }
+    bootstrapCheckBodyStateSetting
+}
