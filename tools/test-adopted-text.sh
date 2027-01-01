@@ -2,8 +2,8 @@
 # A raw block that becomes a string (adoptNativeString) is garbage a collection must get to (tests/cases/adopted-text). A loop that makes nothing
 # else had no safe point and kept every string: each library call that returns one runs in such a loop here, in 100 MB of address space, where the
 # strings are 290 MB and more. Then the safe point itself, at the adoption's entry: with a collection at every one, four threads' blocks and
-# strings promoted out of regions (also on Wasm) keep their bytes, and do not once the pin, or the rule that no collection runs in a region, is
-# taken out of a copy of the library.
+# strings promoted out of regions (also on Wasm) keep their bytes, and do not once the pin is taken out of a copy of the library (on Wasm, the
+# rule that no collection runs in a region). On the host the pin alone keeps promoted strings, without that rule.
 # (repeats.ab, export.ab, live.ab: the other ways an adoption repeats.)
 # Usage: tools/test-adopted-text.sh [compiler]
 set -euo pipefail
@@ -83,10 +83,17 @@ changed() { # name file lines sed-expression
 changed unpinned unsafe/memory/entry.ab 1 's/__ablaRuntimeAllocateLayout(size, 10)/__ablaRuntimeAllocateLayout(size, 1)/'
 ABLA_STDLIB="$out/unpinned/stdlib" build stress "$out/stress-unpinned"
 ! held 'adopted text: every byte held' "$out/stress-unpinned" || fail 'the stress program does not notice blocks that are not pinned'
-# The runtime asks at the safe point and again in the collection (the host has two collectors).
+# A promoted string's block is pinned until it is adopted: it stays whole even where a collection runs in a region, and only then does the
+# program notice a block that is not. (The runtime asks at the safe point and again in the collection; the host has two collectors.)
 changed region-host runtime/platform/host.ab 3 's/__ablaRuntimeHostRegionOpen(__ablaRuntimeHostRootFrameAddress())/false/'
 ABLA_STDLIB="$out/region-host/stdlib" build region "$out/region-collecting"
-! held 'promoted text: every byte held' "$out/region-collecting" || fail 'the region program does not notice a collection in a region'
+held 'promoted text: every byte held' "$out/region-collecting" || fail 'a promoted string lost its bytes to a collection in a region'
+sed -i 's/val promoted = __ablaRuntimePlatformAllocateLayout(size, 10)/val promoted = __ablaRuntimePlatformAllocate(size)/' \
+    "$out/region-host/stdlib/abla/runtime/platform/host.ab"
+[[ $(diff stdlib/abla/runtime/platform/host.ab "$out/region-host/stdlib/abla/runtime/platform/host.ab" | grep -c '^<') -eq 4 ]] ||
+    fail 'host.ab no longer pins a promoted block'
+ABLA_STDLIB="$out/region-host/stdlib" build region "$out/region-collecting"
+! held 'promoted text: every byte held' "$out/region-collecting" || fail 'the region program does not notice a promoted block that is not pinned'
 changed region-wasm runtime/platform/wasm.ab 2 's/__ablaRuntimeWasmRegion != 0 || __ablaRuntimeWasmRegionsSuspended != 0/false/'
 ABLA_STDLIB="$out/region-wasm/stdlib" build region "$out/region-collecting.wasm" --target wasm32-wasi
 [[ $(timeout 120 wasmtime "$out/region-collecting.wasm" 2>&1) != 'promoted text: every byte held' ]] || fail 'the region program does not notice a collection in a region on Wasm'
