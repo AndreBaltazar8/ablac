@@ -676,8 +676,8 @@ fun bootstrapOrcTest(argumentCount: int): int {
             val seconds = bootstrapArgument(option)
             timeout = seconds.parseDigits() ?? 0
             if (timeout <= 0) return bootstrapTestUsage("--timeout needs a positive whole number of seconds")
-            if (!ablaHostIsMacOS() && !bootstrapHostTargetName().endsWith("-linux"))
-                return bootstrapTestUsage("--timeout requires Linux or macOS")
+            if (!ablaHostIsMacOS() && !linuxHostIsWindows() && !bootstrapHostTargetName().endsWith("-linux"))
+                return bootstrapTestUsage("--timeout requires Linux, macOS or Windows")
             forwarded.append(seconds)
         }
         else if (bootstrapStrictImportsOption(value)) {
@@ -875,6 +875,12 @@ private fun testRun(output: string, source: string, index: int, verbose: bool, t
 private fun testRunOnce(output: string, source: string, index: int, verbose: bool, timeout: int): bool {
     if (verbose) linuxPrintStandardOutput("RUN $source\n")
     if (timeout == 0) return bootstrapOrcTestReport(source, true, testExecute(output, source, index, 0, null))
+    if (linuxHostIsWindows()) {
+        val status = testExecuteOwned(output, index, timeout)
+        if (status != -2) return bootstrapOrcTestReport(source, true, status)
+        linuxPrintStandardOutput("FAIL $source (timeout after ${timeout}s)\n")
+        return false
+    }
     val supervisor = linuxCommand("/proc/self/exe")
     supervisor.argument("--test-supervisor")
     supervisor.argument("${linuxProcessId()}")
@@ -902,6 +908,27 @@ private trusted fun testWaitForSupervisor(supervisor: LinuxCommand): int {
         val state = linuxWaitProcess(child.process, true)
         if (state.output != "pending") return state.status
         linuxSleep(50)
+    }
+    127
+}
+
+// A timed test on Windows: its exit status, or -2 when the time ran out. It needs no supervisor: the test and all it
+// started end with this process, or when the test is collected.
+private trusted fun testExecuteOwned(output: string, index: int, timeout: int): int {
+    val command = linuxCommand(output)
+    if (index >= 0) command.argument("$index")
+    val started = linuxMonotonicMilliseconds()
+    val child = command.startOwned()
+    if (child.process <= 0) return 127
+    while (true) {
+        val state = linuxWaitProcess(child.process, true)
+        if (state.output != "pending") return state.status
+        if ((linuxMonotonicMilliseconds() - started) / 1000 >= timeout) {
+            linuxSyscall2(62, child.process, 9)
+            linuxWaitProcess(child.process)
+            return -2
+        }
+        linuxSleep(10)
     }
     127
 }

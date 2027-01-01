@@ -180,6 +180,12 @@ fun main { println("${down(1)}") }
     $said = Run $ablac @('run', '--built', 'hello.ab') "$label run --built hello.ab"
     Remove-Item Env:NoDefaultCurrentDirectoryInExePath
     if (-not $said.Contains('hello from abla on windows')) { Fail "$label run --built printed '$said'" }
+    # A test that never ends is stopped with what it started, and the next one runs.
+    Set-Content -Path loop.test.ab -Encoding ascii -Value 'fun main { while (true) {} }'
+    Set-Content -Path pass.test.ab -Encoding ascii -Value 'fun main: int = 0'
+    Write-Host "step: $label test --timeout"
+    $said = & $ablac test --timeout 2 loop.test.ab pass.test.ab 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 1 -or -not $said.Contains('FAIL loop.test.ab (timeout after 2s)') -or -not $said.Contains('PASS pass.test.ab')) { Fail "$label test --timeout ended with $LASTEXITCODE and printed '$said'" }
     # The stack of a crash, named with what the package brings: no LLVM tool is on PATH here.
     Set-Content -Path crash.ab -Encoding ascii -Value @'
 import "abla/io"

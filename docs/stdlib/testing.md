@@ -119,7 +119,7 @@ nor the label (`adult`) is a filter. Pass several paths to run a subset.
 |---|---|
 | A failed check | Read the expected and actual values. Check the order in `expectEqual(actual, expected)`. |
 | A panic with an executable path | On Linux or macOS, rerun the file with `--fast`. Look for `-->` below the stack for the first project line the runner could resolve. |
-| No progress | Run `ablac test -v --timeout 10 tests` on Linux or macOS. The last `RUN` names the active file. |
+| No progress | Run `ablac test -v --timeout 10 tests`. The last `RUN` names the active file. |
 
 For a wrong value, [debug the test](../debugging.md) as an ordinary
 program. For example, run
@@ -175,10 +175,9 @@ builds every file on its own; `-v` prints how many programs the files make
 It prints `RUN <file>` immediately before each program starts, so you can
 see which test is still running.
 
-On Linux and macOS, `ablac test -v --timeout 30 tests` gives each test file 30 seconds
+`ablac test -v --timeout 30 tests` gives each test file 30 seconds
 to run, excluding the build. Choose a positive whole number of seconds.
-There is no deadline by default. Other hosts reject the option before
-building (exit 2).
+There is no deadline by default.
 
 On expiry the runner sends TERM to the test's process group, then KILL
 after one second. It prints `FAIL tests/slow.test.ab (timeout after 30s)`,
@@ -190,6 +189,10 @@ terminal's foreground group stays with the runner. Interrupting the runner
 or hanging up also stops the test group. A descendant that leaves the group
 (for example with `setsid`) is outside this guarantee. The runner does not
 wait for such a descendant to close its inherited stderr pipe.
+
+On Windows there is no TERM: on expiry the test and everything it started
+end at once. They also end when the runner does, and whatever a timed test
+left running ends when the test does.
 
 ## Reading a fixture
 

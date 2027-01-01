@@ -17,8 +17,8 @@ usage() {
 }
 host=$(uname)
 if [[ $host != Linux && $host != Darwin ]]; then
-    usage 1
-    grep -F 'requires Linux or macOS' out
+    usage 0
+    grep -F 'positive whole number' out
     exit 0
 fi
 if [[ $host == Darwin ]]; then
