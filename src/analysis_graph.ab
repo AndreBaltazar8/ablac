@@ -1485,7 +1485,6 @@ fun bootstrapAnalysisCheckEnabled(): bool {
     configured.found && (configured.value == "1" || configured.value == "2")
 }
 
-/** Each document's text digest and what the answer says besides the documents, by uri (and "" for the rest). */
 /** What a document's occurrences are, as a fingerprint (two 64-bit hashes of the spans, ids and types the set holds, with their number):
  *  the answer's own text of them is not made for a document no answer carries. */
 fun bootstrapAnalysisGraphSetHash(set: BootstrapAnalysisOccurrenceSet): string {
@@ -1638,7 +1637,17 @@ fun BootstrapAnalysisGraphQueryIndex.withDocumentation(symbol: Json): Json {
     bootstrapAnalysisSymbolWithDocumentation(symbol, source.getString("text"))
 }
 
-fun bootstrapAnalysisCheckDigests(snapshot: Json): Map<string, string> {
+/** What the reply shows of a set beside its document's text (each span, id and type as written there), as a fingerprint. */
+fun bootstrapAnalysisCheckSetHash(set: BootstrapAnalysisOccurrenceSet): string {
+    val shown: array<string> = []
+    for (type in set.types) shown.append(bootstrapAnalysisShownOccurrenceType(type))
+    bootstrapAnalysisGraphSetHash(BootstrapAnalysisOccurrenceSet(set.begins, set.ends, set.ids, shown))
+}
+
+/** Each document's digest, and under "" the rest of the answer's. The digest of a document takes its symbols with their documentation's span,
+ *  and its occurrences from their set: with the text beside them that is all the reply shows, and the reply's own form of them (7 MB for two
+ *  lines and the runtime) is not made. */
+fun BootstrapAnalysisService.graphCheckDigests(snapshot: Json): Map<string, string> {
     val digests: Map<string, string> = Map()
     val rest: array<string> = []
     for (index in 0 until snapshot.keys.size) {
@@ -1648,8 +1657,14 @@ fun bootstrapAnalysisCheckDigests(snapshot: Json): Map<string, string> {
     var restText = ""
     for (line in rest) restText = "$restText$line\n"
     digests.set("", bootstrapAnalysisGraphHash(restText))
+    val index = this.graphQueryIndex
     for (document in snapshot.get("documents").values) {
-        digests.set(document.getString("uri"), bootstrapAnalysisGraphHash(jsonStringify(document)))
+        val uri = document.getString("uri")
+        val set = if (index == null) null else index.occurrences.get(bootstrapAnalysisGraphPath(uri))
+        // A document with a set holds null for its occurrences until a reply carries it.
+        if (set != null && document.get("occurrences").isNull()) {
+            digests.set(uri, "${bootstrapAnalysisGraphHash(jsonStringify(document))}|${bootstrapAnalysisCheckSetHash(set)}")
+        } else digests.set(uri, bootstrapAnalysisGraphHash(jsonStringify(this.graphMaterializeDocument(document))))
     }
     digests
 }
@@ -1660,7 +1675,7 @@ fun BootstrapAnalysisService.graphSnapshot(): Json {
     val result = this.graphSnapshotRun()
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     if (previousRevision == this.graphIndexRevision || this.graphQueryIndex == null) return result
-    val incremental = bootstrapAnalysisCheckDigests(this.graphMaterialize(result))
+    val incremental = this.graphCheckDigests(result)
     // ABLA_ANALYSIS_CHECK=2 (the check's own test): the incremental answer's first document is taken to differ, and the run must say so.
     val selfTest = linuxEnvironment("ABLA_ANALYSIS_CHECK")
     if (selfTest.value == "2" && result.get("documents").values.size > 0) {
@@ -1681,7 +1696,7 @@ fun BootstrapAnalysisService.graphSnapshot(): Json {
     this.graphIndexRevision = -1
     val cold = this.graphSnapshotRun(false)
     if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
-    val reference = bootstrapAnalysisCheckDigests(this.graphMaterialize(cold))
+    val reference = this.graphCheckDigests(cold)
     this.graphParsed = keptParsed
     bootstrapAnalysisGraphModules = keptModules
     bootstrapAnalysisGraphActiveEntry = keptEntry
