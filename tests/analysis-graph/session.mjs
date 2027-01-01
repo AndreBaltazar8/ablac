@@ -4742,6 +4742,111 @@ async function collectsAhead() {
     for (const other of [on, roomy, tight]) other.replies.forEach((reply, index) => sameReply(reply, off.replies[index]));
 }
 
+// With `interruptAnalysis` an edit that comes in while an analyze runs stops it: the reply is `stale_revision`, in its place, and nothing of the
+// stopped analysis shows in a later answer, wherever it stopped.
+async function interrupted(mode) {
+    const name = `interrupted-${mode}`;
+    fs.rmSync(path.join(root, name), { recursive: true, force: true });
+    const main = (value, head = '', more = '') => `import "dep.ab"\n${head}fun <T> twice(x: T): array<T> = [x, x]\nfun main: int {\n    val n = answer(${value}) + twice(${value}).size${more}\n    for (b in [Box(n), Box(2)]) if (b.area() > ${value}) return b.area()\n    n\n}\n`;
+    // The standard library's compile-time code ($sql, $json) runs in the analysis, and keeps its state in files of the service's private
+    // directory; the project's own never runs.
+    const compileTime = (value) => main(value, `import "abla/sql"\nimport "abla/json"\nimport "abla/compiler"\n#compilerGrant("filesystem.write")\nval wrote = #compilerWriteFile("${path.join(root, name, 'written')}", "bad")\n` +
+        `fun query(id: int): int { val q = \$sql("SELECT \${id + ${value}}::integer"); q.parameters.size }\nfun body(id: int): string = jsonStringify(\$json { "id": id, "value": ${value} })\n`, ' + query(1) + body(2).size');
+    const dep = (value) => `class Box(val w: int) {\n    fun area(): int = this.w * ${value}\n}\nfun answer(n: int): int {\n    var s = ${value}\n    for (i in 0 until n) s += i\n    s\n}\n`;
+    const p = fixture(name, { 'main.ab': main(0), 'dep.ab': dep(0) },
+        'name = "interrupted"\nentry = "main.ab"\ncompileCapabilities = ["filesystem.write"]\n');
+    const files = { 'main.ab': main, 'dep.ab': dep };
+    const writes = (label) => {
+        const directory = path.join(p, `writes-${label}`);
+        fs.mkdirSync(directory);
+        return { ABLA_CACHE_DIR: directory, XDG_CACHE_HOME: directory, TMPDIR: directory };
+    };
+    // What a service has written, without the process numbers and random parts of its names, and the sizes.
+    const written = (label) => fs.readdirSync(path.join(p, `writes-${label}`), { recursive: true, withFileTypes: true })
+        .map((entry) => entry.name.replace(/\d+(\.[0-9a-f]+)?$/, '') + (entry.isFile() ? ` ${fs.statSync(path.join(entry.parentPath, entry.name)).size}` : '')).sort();
+    const raw = async (label, params, env = {}) => {
+        const s = await start(p, { mode, log: `${label}.stderr`, initialize: false, env: { ...process.env, ABLA_ANALYSIS_INCREMENTAL_TRACE: '1', ...env } });
+        const init = await s.rpc('initialize', { workspaceRoots: [p], analysisMode: mode, unusedImports: true, ...params });
+        assert.ok(init.result.capabilities.includes('analysis-interrupt-v1'));
+        // Requests written together, and their replies, which must come in the same order.
+        s.together = async (...requests) => {
+            const first = s.id + 1;
+            s.process.stdin.write(requests.map(([method, body]) => JSON.stringify({ schema: 1, id: ++s.id, method, params: body }) + '\n').join(''));
+            const replies = [];
+            for (let i = 0; i < requests.length; i++) {
+                const reply = JSON.parse((await s.lines.next()).value);
+                assert.equal(reply.id, first + i, 'a reply out of its place');
+                replies.push(reply);
+            }
+            return replies;
+        };
+        let version = 0;
+        s.edit = (file, value) => [version++ === 0 ? 'document/open' : 'document/change', { uri: uri(path.join(p, file)), version, text: files[file](value) }];
+        return s;
+    };
+    const plain = (reply) => JSON.parse(JSON.stringify(reply, (key, value) => key === 'revision' || key === 'version' ? undefined : value));
+    const stale = (reply) => reply.error?.code === 'stale_revision';
+    // Stopped at each place in turn (every point, and a sample of the bodies), then asked again: what a service that is never stopped says.
+    const a = await raw('stepped', { interruptAnalysis: true }, { ABLA_ANALYSIS_STOP_STEP: '3000', ...writes('stepped') });
+    // The service answers in a process of its own, a child of the one started here (ABLA_ANALYSIS_SCRATCH): that one starts nothing.
+    const childrenOf = (pid) => fs.readdirSync(`/proc/${pid}/task`)
+        .flatMap((task) => fs.readFileSync(`/proc/${pid}/task/${task}/children`, 'utf8').split(' ').filter((child) => child !== ''));
+    const b = await raw('whole', {}, writes('whole'));
+    let stops = 0;
+    for (let value = 1; ; value++) {
+        assert.ok(value < 400, 'the places do not end');
+        // ($sql makes an analysis slow: for the first places only, those behind the reading of the project, where it runs.)
+        const edits = [['dep.ab', dep(value)], ['main.ab', value <= 6 ? compileTime(value) : main(value)]]
+            .map(([file, text]) => ['document/' + (value === 1 ? 'open' : 'change'), { uri: uri(path.join(p, file)), version: value, text }]);
+        const first = (await a.together(...edits, ['analyze', {}])).at(-1);
+        const whole = (await b.together(...edits, ['analyze', {}])).at(-1);
+        if (value === 1) noErrors(whole.result);
+        if (process.platform === 'linux') {
+            const services = childrenOf(a.process.pid);
+            assert.equal(services.length, 1);
+            assert.deepEqual(childrenOf(services[0]), [], 'a process runs after a stop');
+        }
+        if (stale(first)) {
+            stops++;
+            const [second] = await a.together(['analyze', {}]);
+            sameReply(plain(second.result), plain(whole.result), `stopped ${stops} times`);
+            assert.deepEqual(written('stepped'), written('whole'), 'a stopped analysis left other files');
+            if (value === 1) assert.ok(written('whole').some((entry) => / \d+$/.test(entry)), 'the compile-time code kept no state');
+        } else {
+            sameReply(plain(first.result), plain(whole.result));
+            break;
+        }
+    }
+    await a.close();
+    await b.close();
+    for (const label of ['stepped', 'whole']) assert.deepEqual(written(label), [], `files stay after the service: ${label}`);
+    assert.ok(!fs.existsSync(path.join(p, 'written')), "the project's own compile-time code ran");
+    const places = new Set([...fs.readFileSync(a.log, 'utf8').matchAll(/^abla-analysis-stop at ([a-z ]+) \d+ ms/gm)].map((match) => match[1]));
+    for (const place of ['loaded', 'module', 'replayed', 'requests', 'arguments', 'signature', 'declaration', 'body', 'method body', 'prepared', 'typed', 'aliases', 'declarations', 'names', 'conversion', 'document', 'built']) {
+        assert.ok(places.has(place), `never stopped at '${place}': ${[...places]}`);
+    }
+    // An edit behind the analyze: it stops. Any other request first, or half an edit: it does not. A client that did not ask for it: never.
+    const s = await raw('real', { interruptAnalysis: true });
+    let replies = await s.together(s.edit('main.ab', 1), ['analyze', {}], s.edit('main.ab', 2), ['analyze', {}]);
+    assert.ok(stale(replies[1]), JSON.stringify(replies[1]).slice(0, 200));
+    assert.equal(replies[2].error, undefined);
+    assert.ok(replies[3].result.documents.some((document) => document.text === main(2)));
+    replies = await s.together(s.edit('main.ab', 3), ['analyze', {}], ['cancelled/unknown', {}], s.edit('main.ab', 4));
+    assert.ok(replies[1].result.documents.some((document) => document.text === main(3)));
+    const late = JSON.stringify({ schema: 1, id: s.id + 2, method: 'document/change', params: s.edit('main.ab', 5)[1] }) + '\n';
+    s.process.stdin.write(JSON.stringify({ schema: 1, id: s.id + 1, method: 'analyze', params: {} }) + '\n' + late.slice(0, 90));
+    assert.ok(JSON.parse((await s.lines.next()).value).result.documents.some((document) => document.text === main(4)));
+    s.process.stdin.write(late.slice(90));
+    s.id += 2;
+    assert.equal(JSON.parse((await s.lines.next()).value).result, null);
+    await s.close();
+    const off = await raw('off', {});
+    replies = await off.together(off.edit('main.ab', 1), ['analyze', {}], off.edit('main.ab', 2), ['analyze', {}]);
+    assert.ok(replies[1].result.documents.some((document) => document.text === main(1)));
+    assert.ok(replies[3].result.documents.some((document) => document.text === main(2)));
+    await off.close();
+}
+
 // A module's file replaced by one of the same size and modification time (as an archive with fixed times can) is read again:
 // by a new file renamed over it, then by a rewrite in place whose modification time is put back, which only the change time shows.
 async function replacedFiles() {
@@ -4882,7 +4987,7 @@ fun main: int = supported(Map<string, int>(), "")
     }
 };
 
-const tests = { map_entries_suggestion: () => mapEntriesSuggestion('graph-v1'), map_entries_suggestion_v2: () => mapEntriesSuggestion('graph-v2'), outside_navigation: () => outsideNavigationCoverage('graph-v1'), outside_navigation_v2: () => outsideNavigationCoverage('graph-v2'), qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, replaced_files: replacedFiles, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, collects_ahead: collectsAhead, quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, disk_stale: diskStale, inferred_replay: inferredReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), outside_queries: () => outsideQueries('graph-v1'), outside_queries_v2: () => outsideQueries('graph-v2'), members: () => membersQuery('graph-v1'), members_v2: () => membersQuery('graph-v2'), resource_fields: () => resourceFields('graph-v1'), resource_fields_v2: () => resourceFields('graph-v2'), generic_bodies: () => genericBodies('graph-v1'), generic_bodies_v2: () => genericBodies('graph-v2'), template_names: () => templateNames('graph-v1'), template_names_v2: () => templateNames('graph-v2'), outside_rewritten: () => outsideRewrittenTypes('graph-v1'), outside_rewritten_v2: () => outsideRewrittenTypes('graph-v2'), inferred_details: () => inferredDetails('graph-v1'), inferred_details_v2: () => inferredDetails('graph-v2'), delegated_fields: () => delegatedFields('graph-v1'), delegated_fields_v2: () => delegatedFields('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, trusted_hover: trustedHover, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2'), pending_replay: pendingReplay, own_members: () => ownMembers('graph-v1'), own_members_v2: () => ownMembers('graph-v2'), importable: () => importableNames('graph-v1'), importable_v2: () => importableNames('graph-v2') };
+const tests = { map_entries_suggestion: () => mapEntriesSuggestion('graph-v1'), map_entries_suggestion_v2: () => mapEntriesSuggestion('graph-v2'), outside_navigation: () => outsideNavigationCoverage('graph-v1'), outside_navigation_v2: () => outsideNavigationCoverage('graph-v2'), qualified_receivers: () => qualifiedReceivers('graph-v1'), qualified_receivers_v2: () => qualifiedReceivers('graph-v2'), unchanged_inputs: unchangedInputs, replaced_files: replacedFiles, debug_heap: debugHeap, allocation_trace: allocationTrace, idle_release: idleRelease, collects_ahead: collectsAhead, interrupted: () => interrupted('graph-v1'), interrupted_v2: () => interrupted('graph-v2'), quick_fixes: quickFixes, completion_support: () => completionSupport('graph-v1'), completion_support_v2: () => completionSupport('graph-v2'), outside_types: () => outsideTypes('graph-v1'), outside_types_v2: () => outsideTypes('graph-v2'), outside_diagnostics: () => outsideDiagnostics('graph-v1'), outside_diagnostics_v2: () => outsideDiagnostics('graph-v2'), held_parses: () => heldParses('graph-v1'), held_parses_v2: () => heldParses('graph-v2'), outside_import_fix: () => outsideImportFix('graph-v1'), outside_import_fix_v2: () => outsideImportFix('graph-v2'), outside_hierarchy: () => outsideHierarchy('graph-v1'), outside_hierarchy_v2: () => outsideHierarchy('graph-v2'), outside_edits: () => outsideEdits('graph-v1'), outside_edits_v2: () => outsideEdits('graph-v2'), compound_assignment: () => compoundAssignmentFix('graph-v1'), compound_assignment_v2: () => compoundAssignmentFix('graph-v2'), redundant_return: () => redundantReturnFix('graph-v1'), redundant_return_v2: () => redundantReturnFix('graph-v2'), index_loop: () => indexLoopFix('graph-v1'), index_loop_v2: () => indexLoopFix('graph-v2'), logical_assignment: () => logicalAssignmentFix('graph-v1'), logical_assignment_v2: () => logicalAssignmentFix('graph-v2'), idiom_mapped_visibility: idiomMappedVisibility, idiom_hints: () => idiomHints('graph-v1'), idiom_hints_v2: () => idiomHints('graph-v2'), body_replay: incrementalBodyReplay, disk_stale: diskStale, inferred_replay: inferredReplay, hint_replay: incrementalHintReplay, unused_import_replay: incrementalUnusedImportReplay, regex_definitions: typedRegexDefinitions, validate_occurrences: validateOccurrences, sql: sqlSubparsers, subparsers, documentation: () => documentation('graph-v1'), documentation_v2: () => documentation('graph-v2'), field_assign: () => fieldAssign('graph-v1'), field_assign_v2: () => fieldAssign('graph-v2'), destructured_names: () => destructuredNames('graph-v1'), destructured_names_v2: () => destructuredNames('graph-v2'), outside_queries: () => outsideQueries('graph-v1'), outside_queries_v2: () => outsideQueries('graph-v2'), members: () => membersQuery('graph-v1'), members_v2: () => membersQuery('graph-v2'), resource_fields: () => resourceFields('graph-v1'), resource_fields_v2: () => resourceFields('graph-v2'), generic_bodies: () => genericBodies('graph-v1'), generic_bodies_v2: () => genericBodies('graph-v2'), template_names: () => templateNames('graph-v1'), template_names_v2: () => templateNames('graph-v2'), outside_rewritten: () => outsideRewrittenTypes('graph-v1'), outside_rewritten_v2: () => outsideRewrittenTypes('graph-v2'), inferred_details: () => inferredDetails('graph-v1'), inferred_details_v2: () => inferredDetails('graph-v2'), delegated_fields: () => delegatedFields('graph-v1'), delegated_fields_v2: () => delegatedFields('graph-v2'), enum_cases: () => enumCases('graph-v1'), enum_cases_v2: () => enumCases('graph-v2'), for_index: () => forIndex('graph-v1'), for_index_v2: () => forIndex('graph-v2'), builtins: () => builtins('graph-v1'), builtins_v2: () => builtins('graph-v2'), local_names: () => localNames('graph-v1'), local_names_v2: () => localNames('graph-v2'), relative_import_fix: () => relativeImportFix('graph-v1'), prelude_calls: () => preludeCalls('graph-v1'), prelude_calls_v2: () => preludeCalls('graph-v2'), relative_import_fix_v2: () => relativeImportFix('graph-v2'), generic_type_names: () => genericTypeNames('graph-v1'), generic_type_names_v2: () => genericTypeNames('graph-v2'), type_names: () => typeNames('graph-v1'), type_names_v2: () => typeNames('graph-v2'), since, edit_sequence: editSequence, edit_sequence_v2: () => editSequence('graph-v2'), stable_ids: stableIds, simple, alias_private: aliasPrivate, generic_fields: genericFields, no_eval: noEval, strict, symlinks, negative_protocol: negativeProtocol, packages, contract_surface: contractSurface, disk_revision: diskRevision, queries, trusted_hover: trustedHover, projections, named_calls: namedCalls, hierarchy: () => hierarchy('graph-v1'), hierarchy_v2: () => hierarchy('graph-v2'), pending_replay: pendingReplay, own_members: () => ownMembers('graph-v1'), own_members_v2: () => ownMembers('graph-v2'), importable: () => importableNames('graph-v1'), importable_v2: () => importableNames('graph-v2') };
 async function checkedScalarBody(calls = false, operators = false, locals = false, returns = false, strings = false, fields = false, extended = false, parens = false, loops = false, imported = false, globals = false, arrays = false, importedCalls = false, constructors = false, records = false) {
     // An imported class: declared in its own module. Imported functions: of two modules of the project and the standard library.
     const head = (imported ? 'import "./point.ab"\n' : '') + (importedCalls ? 'import "./lib.ab"\nimport "./other.ab"\nimport "abla/bits"\nimport "abla/math"\n' : '') + (constructors ? 'import "./box.ab"\n' : '') + (records ? 'fun answer(left: int, right: int, ps: array<Pair>, ts: array<Tagged>): int ' : arrays ? 'fun answer(left: int, right: int, xs: array<int>, names: array<string>): int ' : locals || returns || loops ? 'fun answer(left: int, right: int): int ' : strings ? 'fun answer(left: int, right: int, text: string): int = '

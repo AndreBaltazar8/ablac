@@ -53,6 +53,8 @@ class BootstrapAnalysisService(
     var graphStableIds: bool = false,
     var graphNavigation: BootstrapNavigationRows? = null,
     var queryInputPending: bool = false,
+    // initialize `interruptAnalysis`: an analyze stops when an edit comes in, and its answer is the error `stale_revision`.
+    var interruptible: bool = false,
     // Only the primary, fully typed graph of a client requesting save-time checks.
     var graphOwnershipEnabled: bool = false,
     var graphOwnershipInput: BootstrapAnalysisOwnershipInput? = null,
@@ -2041,6 +2043,7 @@ fun BootstrapAnalysisService.initialize(params: Json): Json {
     }
     this.graphStableIds = params.getString("analysisMode") == "graph-v2"
     this.graphOwnershipEnabled = params.get("ownershipOnSave").asBoolean()
+    this.interruptible = params.get("interruptAnalysis").asBoolean()
     this.graphUnusedImports = params.get("unusedImports").asBoolean()
     if (this.graphUnusedImports) bootstrapUnusedImportsRequested = true
     this.graphUnusedLocals = params.get("unusedLocals").asBoolean()
@@ -2077,6 +2080,7 @@ fun BootstrapAnalysisService.initialize(params: Json): Json {
         capabilities.append(jsonString("analysis-since-v1"))
         capabilities.append(jsonString("analysis-member-edit-v1"))
     }
+    capabilities.append(jsonString("analysis-interrupt-v1"))
     capabilities.append(jsonString("no-eval-ct"))
     capabilities.append(jsonString("pre-ct-types"))
     capabilities.append(jsonString("analysis-queries-v1"))
@@ -2172,7 +2176,9 @@ fun BootstrapAnalysisService.handle(request: Json): string {
         // then (the answer before asked for one: deferred), never in the reply to an edit.
         if (this.graphAnsweredRevision == this.revision) this.graphTypeOutside()
         bootstrapAnalysisSampleAllocation("outside typed")
-        val inner = this.snapshot()
+        val inner = if (bootstrapAnalysisStops == 2) jsonNull() else this.snapshot()
+        if (bootstrapAnalysisStops == 2) return bootstrapAnalysisError(id, "stale_revision",
+            "the analysis was stopped: a newer edit waits")
         bootstrapAnalysisSampleAllocation("snapshot")
         val snapshot = this.graphWithOutsideDocuments(inner, params.has("since"))
         bootstrapAnalysisSampleAllocation("outside documents")
@@ -2377,11 +2383,6 @@ fun bootstrapAnalysisCollectAhead(): void {
     }
 }
 
-/** What one request line may hold. The standard limits (1 MiB for a string) refused a document of more than 1 MiB in a document/open or
- *  document/change, and the editor went on with answers for the text before its edit; a line is read whole before it is parsed, so these
- *  limits only bound what the parse builds from it. */
-fun bootstrapAnalysisRequestLimits(): JsonLimits = JsonLimits(268435456, 64, 1000000, 268435456, 10000, true)
-
 /** Sets what one handler's compile-time evaluation (the standard library's literals) may hold past what the service held when it
  *  began: ABLA_ANALYSIS_EVAL_MEMORY_KB, 1 GiB by default. */
 fun bootstrapAnalysisConfigureEvalMemory(): void {
@@ -2452,7 +2453,17 @@ fun bootstrapAnalysisServiceLoop(): int {
                 val live = memoryLiveBytes()
                 val allocated = memoryHeapStat(142)
                 val collections = memoryHeapStat(14)
+                val began = linuxMonotonicMilliseconds()
+                if (method == "analyze" && service.interruptible) bootstrapAnalysisStopsBegin(standardInput)
                 response = bootstrapAnalysisAnswer(service, parsed.value, method, budget, analyses)
+                if (method == "analyze") {
+                    val stopped = bootstrapAnalysisStops == 2
+                    if (service.interruptible && linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+                        linuxPrintStandardError("abla-analysis-stop ${if (stopped) "at ${bootstrapAnalysisStoppedAt}" else "none"} " +
+                            "${linuxMonotonicMilliseconds() - began} ms, longest gap ${bootstrapAnalysisStopGap} ms before ${bootstrapAnalysisStopGapAt}\n")
+                    }
+                    bootstrapAnalysisStopsEnd()
+                }
                 if (method == "analyze") {
                     needed = if (memoryHeapStat(14) == collections) memoryLiveBytes() - live else memoryHeapStat(142) - allocated
                     analyses = analyses + 1

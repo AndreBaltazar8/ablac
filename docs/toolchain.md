@@ -855,6 +855,13 @@ be inferred from first use. `ablac fix --only W_REDUNDANT_ANNOTATION` enables
 the same fix on the command line. These editor settings require an explicit
 client request. The service does not evaluate compile-time program bodies as the removed legacy analysis path did.
 
+The requests are answered in order, one reply each. A client that sets
+`interruptAnalysis` in initialize (the capability `analysis-interrupt-v1`) may
+send a `document/open`, `document/change` or `document/close` while an `analyze`
+runs: the analysis stops, its reply is the error `stale_revision`, and the client
+asks again after the edit. Any other request waits as before. A client that
+wants an answer while edits keep coming holds them back until it has it.
+
 ## Compiler diagnostics
 
 Every failed compilation renders at least one primary `error[E_*]` diagnostic

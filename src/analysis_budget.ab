@@ -2,6 +2,7 @@ import "abla/sys/linux/io"
 import "abla/sys/linux/process"
 import "abla/sys/linux"
 import "abla/memory"
+import "abla/json"
 
 // The stdio service handles one request at a time. Builds leave this at zero.
 var bootstrapAnalysisDeadline = 0
@@ -10,7 +11,7 @@ var bootstrapAnalysisDeadline = 0
 var bootstrapNavigationInput: LinuxInput? = null
 private @noinline
 fun bootstrapAnalysisDeadlineReached(): bool {
-    if (linuxMonotonicMilliseconds() >= bootstrapAnalysisDeadline) return true
+    if (bootstrapAnalysisStops == 2 || linuxMonotonicMilliseconds() >= bootstrapAnalysisDeadline) return true
     val stream = bootstrapNavigationInput
     stream != null && stream.ready(0)
 }
@@ -18,6 +19,126 @@ fun bootstrapAnalysisDeadlineReached(): bool {
 @inline
 fun bootstrapAnalysisBudgetExpired(): bool =
     bootstrapAnalysisDeadline != 0 && bootstrapAnalysisDeadlineReached()
+
+// A full check whose text is out of date stops at a named point (bootstrapAnalysisStopPoint): 0 no check may stop, 1 the running one
+// may, 2 it was told to. From then on the time limit counts as reached, so every phase leaves the way it leaves for that.
+var bootstrapAnalysisStops = 0
+// Reading the project runs the standard library's compile-time code ($sql, $json), whose results are kept: it always runs to its end. A check may stop from the point after it on.
+private var bootstrapAnalysisStopsHeld = false
+// The service's standard input while a check may stop.
+private var bootstrapAnalysisStopInput: LinuxInput? = null
+private var bootstrapAnalysisStopPolled = 0
+// The first request waiting is complete and is no edit: nothing that comes after it can stop this check.
+private var bootstrapAnalysisStopRefused = false
+// For the tests, ABLA_ANALYSIS_STOP_STEP=n: of the checks that may stop, the 1st, 3rd, 5th, ... do so without an edit, at the 1st, 2nd,
+// 3rd, ... place, and the ones between run to their end. A place is a point after another one, and each n-th repeat of it (a body).
+private var bootstrapAnalysisStopStep = 0
+private var bootstrapAnalysisStopChecks = 0
+private var bootstrapAnalysisStopPasses = 0
+private var bootstrapAnalysisStopLast = ""
+private var bootstrapAnalysisStopRepeats = 0
+// Where the last check stopped, for the trace.
+var bootstrapAnalysisStoppedAt = ""
+// The longest time between two points of this check, and the point that ended it, for the trace.
+var bootstrapAnalysisStopGap = 0
+var bootstrapAnalysisStopGapAt = ""
+
+fun bootstrapAnalysisStopsBegin(input: LinuxInput): void {
+    bootstrapAnalysisStops = 1
+    bootstrapAnalysisStopInput = input
+    bootstrapAnalysisStopPolled = linuxMonotonicMilliseconds()
+    bootstrapAnalysisStopRefused = false
+    bootstrapAnalysisStopStep = linuxEnvironment("ABLA_ANALYSIS_STOP_STEP").value.parseInt() ?? 0
+    bootstrapAnalysisStopChecks += 1
+    bootstrapAnalysisStopPasses = 0
+    bootstrapAnalysisStopLast = ""
+    bootstrapAnalysisStoppedAt = ""
+    bootstrapAnalysisStopGap = 0
+    bootstrapAnalysisStopGapAt = ""
+    return
+}
+
+/** The project is about to be read: no check stops until the point `loaded`. */
+fun bootstrapAnalysisStopsHold(): void {
+    bootstrapAnalysisStopsHeld = true
+    return
+}
+
+fun bootstrapAnalysisStopsEnd(): void {
+    bootstrapAnalysisStops = 0
+    bootstrapAnalysisStopInput = null
+    return
+}
+
+/** Whether the running check is to stop here, as its text is out of date: an edit waits in the input. Only asked where nothing
+ *  half-made is held: between two phases of a check and between two bodies. */
+@inline
+fun bootstrapAnalysisStopPoint(point: string): bool =
+    bootstrapAnalysisStops != 0 && bootstrapAnalysisStopAsked(point)
+
+private @noinline
+fun bootstrapAnalysisStopAsked(point: string): bool {
+    if (bootstrapAnalysisStops == 2) return true
+    if (point == "loaded") bootstrapAnalysisStopsHeld = false
+    if (bootstrapAnalysisStopsHeld) return false
+    val now = linuxMonotonicMilliseconds()
+    // Bodies take microseconds: the input is asked every other millisecond at most.
+    if (bootstrapAnalysisStopStep == 0 && now - bootstrapAnalysisStopPolled < 2) return false
+    if (now - bootstrapAnalysisStopPolled > bootstrapAnalysisStopGap) {
+        bootstrapAnalysisStopGap = now - bootstrapAnalysisStopPolled
+        bootstrapAnalysisStopGapAt = point
+    }
+    bootstrapAnalysisStopPolled = now
+    if (bootstrapAnalysisStopStep > 0) {
+        bootstrapAnalysisStopRepeats = if (point == bootstrapAnalysisStopLast) bootstrapAnalysisStopRepeats + 1 else 0
+        bootstrapAnalysisStopLast = point
+        if (bootstrapAnalysisStopRepeats % bootstrapAnalysisStopStep != 0) return false
+        bootstrapAnalysisStopPasses += 1
+        if (bootstrapAnalysisStopChecks % 2 == 0 || bootstrapAnalysisStopPasses < (bootstrapAnalysisStopChecks + 1) / 2) return false
+    } else {
+        val input = bootstrapAnalysisStopInput
+        if (input == null || !bootstrapAnalysisEditWaits(input)) return false
+    }
+    bootstrapAnalysisStops = 2
+    bootstrapAnalysisStoppedAt = point
+    true
+}
+
+/** Takes what the service's input holds into its pending text, without waiting, until that has a whole line; whether it has one. */
+private trusted fun bootstrapAnalysisTakeWaiting(var input: LinuxInput): bool {
+    if (input.pending.contains("\n")) return true
+    if (input.ended) return false
+    // A reader of its own, with nothing pending: its `ready` asks the system, the service's says yes to half a line.
+    val waiting = linuxStandardInput()
+    val chunks: array<string> = [input.pending]
+    var whole = false
+    while (!whole && waiting.ready(0)) {
+        val chunk = linuxStandardInputDescriptor().read(65536)
+        if (chunk == "") {
+            input.ended = true
+            break
+        }
+        chunks.append(chunk)
+        whole = chunk.contains("\n")
+    }
+    if (chunks.size > 1) input.pending = chunks.join("")
+    whole
+}
+
+/** Whether the first request waiting is an edit. */
+private fun bootstrapAnalysisEditWaits(var input: LinuxInput): bool {
+    if (bootstrapAnalysisStopRefused || !bootstrapAnalysisTakeWaiting(input)) return false
+    val request = jsonParse(input.pending.slice(0, input.pending.indexOf("\n")), bootstrapAnalysisRequestLimits())
+    val method = if (request.succeeded && request.value.isObject()) request.value.getString("method") else ""
+    if (method == "document/open" || method == "document/change" || method == "document/close") return true
+    bootstrapAnalysisStopRefused = true
+    false
+}
+
+/** What one request line may hold. The standard limits (1 MiB for a string) refused a document of more than 1 MiB in a document/open or
+ *  document/change, and the editor went on with answers for the text before its edit; a line is read whole before it is parsed, so these
+ *  limits only bound what the parse builds from it. */
+fun bootstrapAnalysisRequestLimits(): JsonLimits = JsonLimits(268435456, 64, 1000000, 268435456, 10000, true)
 
 // The live bytes at the last allocation sample.
 var bootstrapAnalysisAllocationMark = 0

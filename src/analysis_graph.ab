@@ -307,7 +307,25 @@ fun bootstrapAnalysisGraphIncomplete(revision: int, message: string, mode: strin
         "issues": [{"code": "E_ANALYSIS_SCOPE", "message": message}]
     }
 
+/** What a check that was stopped leaves (bootstrapAnalysisStopPoint): the modules read and parsed, each whole and for its text, and the
+ *  last answer if the check had not let it go yet. Nothing that it typed. */
+fun BootstrapAnalysisService.graphStopped(): Json {
+    if (this.graphEntryOverride == "") this.graphOwnershipInput = null
+    else this.graphClearSideReplay()
+    bootstrapAnalysisReleaseHeld()
+    if (this.graphQueryIndex == null) {
+        // (The replay inputs may be this check's own by now, and they are of use only with their answer.)
+        this.graphIndexRevision = -1
+        this.graphReplayInputs = null
+        this.graphLoadKey = null
+        this.graphReferences = Map()
+        this.graphReferencesRevision = -1
+    }
+    bootstrapAnalysisGraphIncomplete(this.revision, "analysis stopped: a newer edit waits", this.graphModeName())
+}
+
 fun BootstrapAnalysisService.graphBudgetIncomplete(): Json {
+    if (bootstrapAnalysisStops == 2) return this.graphStopped()
     if (this.graphEntryOverride == "") this.graphOwnershipInput = null
     bootstrapAnalysisReleaseHeld()
     if (this.graphEntryOverride != "") this.graphClearSideReplay()
@@ -785,7 +803,7 @@ fun bootstrapAnalysisGraphSemantic(
 ): BootstrapSemanticResult? {
     val resolved: array<BootstrapResolvedName> = []
     for (name in semantic.resolvedNames) {
-        if ((resolved.size & 511) == 0 && bootstrapNavigationInput != null && bootstrapAnalysisBudgetExpired()) return null
+        if ((resolved.size & 511) == 0 && (bootstrapAnalysisStopPoint("conversion") || bootstrapNavigationInput != null && bootstrapAnalysisBudgetExpired())) return null
         val index = bootstrapAnalysisGraphDocumentIndex(documents, name.sourceIdentity, lookup)
         if (index >= 0) {
             val document = documents[index]
@@ -1273,6 +1291,8 @@ fun BootstrapAnalysisService.graphTypeOutside(): void {
     bootstrapModuleIdentityRootOverride = if (mainEntry == "" || mainEntry.startsWith("<")) "" else bootstrapModuleIdentityProjectRoot(mainEntry)
     val answer = this.graphSnapshotSideRun()
     this.graphSwapSide()
+    // A stopped one is asked for again, as if it had not begun.
+    if (bootstrapAnalysisStops == 2) this.graphSideText = ""
     // The side load can advance the workspace revision when it observes changed source. Keep the main
     // answer if it covered all overlay edits and its own disk and configuration inputs still agree.
     val mainIndex = this.graphQueryIndex
@@ -1625,7 +1645,8 @@ fun BootstrapAnalysisService.graphSnapshot(): Json {
     val keptLoadKey = this.graphLoadKey
     val keptGenerations: array<BootstrapAnalysisGraphGeneration> = []
     for (generation in this.graphGenerations) keptGenerations.append(generation)
-    // Nothing of the incremental run is reached from the cold one.
+    // Nothing of the incremental run is reached from the cold one, which takes the place of it until its end: it is not stopped.
+    bootstrapAnalysisStopsEnd()
     bootstrapAnalysisGraphActiveEntry = ""
     this.graphQueryIndex = null
     this.graphIndexRevision = -1
@@ -2475,6 +2496,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     bootstrapStatementWarnings = []
     defer { bootstrapStatementWarnings = null }
     bootstrapUnusedImportEntry = entry
+    bootstrapAnalysisStopsHold()
     val project = bootstrapFrontendLoadHostProject(entry, bootstrapAnalysisGraphModules)
     bootstrapAnalysisGraphModules.captureSyntaxInputs = false
     if (bootstrapAnalysisGraphModules.refusedSourcePath != "") return bootstrapAnalysisGraphIncomplete(
@@ -2491,7 +2513,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     val loadKey = BootstrapAnalysisLoadKey(entry, project.loadedPaths, bootstrapModuleCopyStrings(project.written.compileInputPaths),
         bootstrapModuleCopyStrings(project.written.compileInputContents), statPaths, bootstrapAnalysisStatKeys(statPaths))
     bootstrapAnalysisSampleAllocation("inputs observed")
-    if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+    if (bootstrapAnalysisStopPoint("loaded") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     // The slot of `cached` is only set when this returns: on the way to a new generation nothing here holds the old one.
     if (this.graphIndexRevision == this.revision) {
         val cached = this.graphQueryIndex
@@ -2509,7 +2531,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     // Only an analysis that follows another holds anything yet: the first has nothing to re-mark, and keeps the compiler's step.
     val holdsProject = this.graphParsed.size > 0
     for (module in project.modules) {
-        if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+        if (bootstrapAnalysisStopPoint("module") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
         if (module.source != "" || bootstrapAnalysisGraphModules.sourceExists(module.path)) {
             var uri = bootstrapAnalysisGraphUri(module.path)
             var version = 0
@@ -2641,6 +2663,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
             }
         }
     }
+    if (bootstrapAnalysisStopPoint("replayed") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     if (retainClean) {
         val active = this.graphQueryIndex
         val inputs = this.graphReplayInputs
@@ -2673,11 +2696,11 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         }
         typedWritten = bootstrapSubparserApplyRecorded(project.written, entry, recordFile, heldPaths, heldTexts)
     } else bootstrapSubparserAppliedReset()
-    if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+    if (bootstrapAnalysisStopPoint("requests") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     val display = BootstrapSentenceSink()
     val analyzed = bootstrapAnalysisTypeProject(typedWritten, begins, ends, kinds, sources, display)
     val typedDeclarations = analyzed.declarations
-    if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+    if (bootstrapAnalysisStopPoint("typed") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     if (retainClean && analyzed.clean) this.graphClearSideReplay()
     if (replay) {
         // Replay inputs cannot prove a recorded expansion. Retained side answers also lack the original compile inputs.
@@ -2691,7 +2714,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
     bootstrapAnalysisSampleMemory("typed")
     val aliases: Map<string, string> = Map()
     for (document in documents) bootstrapAnalysisGraphLocalAliases(document, aliases)
-    if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+    if (bootstrapAnalysisStopPoint("aliases") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     val lookup = BootstrapAnalysisGraphLookup()
     val generatedFields: Map<string, Json> = Map()
     val values: array<Json> = []
@@ -2710,14 +2733,14 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         for (declaration in builtinDeclarations) {
             bootstrapAnalysisGraphDeclarationAliases(declaration, documents, aliases, lookup)
         }
-        if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+        if (bootstrapAnalysisStopPoint("declarations") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
         val names = bootstrapAnalysisGraphNames(documents, nameDocuments)
         // Save the lowering inputs before conversion releases the typed program.
         if (this.graphOwnershipEnabled && this.graphEntryOverride == "" && analyzed.clean &&
             bootstrapSubparserAppliedSources.size == 0) {
             this.graphOwnershipInput = bootstrapAnalysisOwnershipInput(this.revision)
         }
-        if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+        if (bootstrapAnalysisStopPoint("names") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
         val converted = bootstrapAnalysisConvertTyped(documents, names, lookup, aliases, builtinIds) ?? return this.graphBudgetIncomplete()
         semanticDiagnostics = converted
         // Only after a front end without errors: one that stopped early never recorded every use (orc_main.ab does the same).
@@ -2769,7 +2792,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         val mappedProvider = bootstrapAnalysisMappedProvider(project.written.declarations, "${stdlib}abla/array/entry.ab")
         val sizeHints = bootstrapAnalysisSizeHints(project.written.declarations, stdlib)
         for (document in documents) {
-            if (bootstrapAnalysisBudgetExpired()) {
+            if (bootstrapAnalysisStopPoint("document") || bootstrapAnalysisBudgetExpired()) {
                 bootstrapAnalysisReleaseConverted()
                 return this.graphBudgetIncomplete()
             }
@@ -2814,7 +2837,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         hierarchy = BootstrapAnalysisGraphHierarchy(supertypesOf, subtypesOf, extensionsOf)
     } else {
         for (document in documents) {
-            if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+            if (bootstrapAnalysisStopPoint("document") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
             val diagnostics = bootstrapAnalysisGraphDiagnostics(document, project, "")
             // (Not for an outside file typed on its own, graphTypeOutside: only its diagnostics are read.)
             if (this.graphEntryOverride == "" && importSource == null && bootstrapAnalysisGraphHasNotImported(diagnostics)) importSource = bootstrapAnalysisGraphImportSource()
@@ -2835,7 +2858,7 @@ fun BootstrapAnalysisService.graphSnapshotRun(reuseTyping: bool = true): Json {
         this.graphProjectIssues(entry, project.written.diagnostics)
     )
     bootstrapAnalysisSampleMemory("answer built")
-    if (bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
+    if (bootstrapAnalysisStopPoint("built") || bootstrapAnalysisBudgetExpired()) return this.graphBudgetIncomplete()
     this.graphQueryIndex = bootstrapAnalysisGraphQueryIndex(result, this.revision, sets, generatedFields, hierarchy, importSource)
     this.graphIndexRevision = this.revision
     this.graphLoadKey = loadKey
