@@ -4977,14 +4977,55 @@ trusted fun __ablaRuntimeHostCollectionPagesGrow(table: int, capacity: int): int
     grown
 }
 
+// Where the environment's first ABLA_ variable is, or its end when it has none, as a count of entries plus one; 0 until something
+// asks. Threads that ask at once find the same. C code may change the array before a later lookup (unsetenv moves the entries after
+// the one it takes out), so the vector, its first entry and the two around that place are kept to be compared.
+var __ablaRuntimeHostSettingsPlace: int = 0
+var __ablaRuntimeHostSettingsVector: int = 0
+var __ablaRuntimeHostSettingsFirst: int = 0
+var __ablaRuntimeHostSettingsBefore: int = 0
+var __ablaRuntimeHostSettingsEntry: int = 0
+
+@inline
+trusted fun __ablaRuntimeHostSettingName(name: int): bool =
+    ablaRuntimeLoadU8(name) == 65 && ablaRuntimeLoadU8(name + 1) == 66 && ablaRuntimeLoadU8(name + 2) == 76 &&
+        ablaRuntimeLoadU8(name + 3) == 65 && ablaRuntimeLoadU8(name + 4) == 95
+
+// The address of the first ABLA_ entry of the environment vector, or of the null that ends it.
+private trusted fun __ablaRuntimeHostSettingsStart(vector: int): int {
+    val place = __ablaRuntimeHostSettingsPlace
+    val first = ablaRuntimeLoadI64(vector)
+    if (place != 0 && __ablaRuntimeHostSettingsVector == vector && __ablaRuntimeHostSettingsFirst == first) {
+        val known = vector + (place - 1) * 8
+        if (ablaRuntimeLoadI64(known) == __ablaRuntimeHostSettingsEntry &&
+            (place == 1 || ablaRuntimeLoadI64(known - 8) == __ablaRuntimeHostSettingsBefore)) return known
+    }
+    var cursor = vector
+    var entry = first
+    var before = 0
+    while (entry != 0 && !__ablaRuntimeHostSettingName(entry)) {
+        cursor = cursor + 8
+        before = entry
+        entry = ablaRuntimeLoadI64(cursor)
+    }
+    __ablaRuntimeHostSettingsVector = vector
+    __ablaRuntimeHostSettingsFirst = first
+    __ablaRuntimeHostSettingsBefore = before
+    __ablaRuntimeHostSettingsEntry = entry
+    __ablaRuntimeHostSettingsPlace = (cursor - vector) / 8 + 1
+    cursor
+}
+
 // The value of the environment variable `name` (a NUL-terminated string), or null: the first
 // "name=value" entry of the environment vector. The variables read here are looked up at
-// start, before any program code could change the environment.
+// start, before any program code could change the environment. The runtime asks for about ten, all named ABLA_ something, and most
+// environments have none: the first lookup finds where they start, and the others begin there.
 @noinline
 trusted fun __ablaRuntimeHostGetenv(name: i64*): i64* {
     val wanted = ablaRuntimePointerAddress(name)
     var cursor = ablaRuntimePointerAddress(ablaLinuxEnvironmentPointer())
     if (cursor == 0) return ablaRuntimePointerFromAddress(0)
+    if (__ablaRuntimeHostSettingName(wanted)) cursor = __ablaRuntimeHostSettingsStart(cursor)
     var entry = ablaRuntimeLoadI64(cursor)
     while (entry != 0) {
         var at = 0

@@ -30,6 +30,24 @@ fi
 stressed=$(ABLA_GC_STRESS=1 ABLA_GC_GROWTH=2097152 "$out/exact")
 [[ $stressed == "$result"$'\n'"lazy false directory true" ]] || fail "under ABLA_GC_STRESS=1: '$stressed'"
 
+# A setting is found wherever it stands among the others, and a name that only starts like one is not it.
+forced=$(env -i ABLA_=1 ABLA=2 ABLA_GC_LOOKU=nomaps OTHER=3 ABLA_GC_LOOKUP=directory ABLA_GC_LOOKUP_=nomaps "$out/exact")
+[[ $forced == "$result"$'\n'"lazy false directory true" ]] || fail "ABLA_GC_LOOKUP among others: '$forced'"
+forced=$(env -i ABLA=2 ABLA_GC_LOOKUP_=directory OTHER=3 "$out/exact")
+[[ $forced == "$default" ]] || fail "a name that only starts like ABLA_GC_LOOKUP: '$forced'"
+
+# C code may change the environment before a late lookup (unsetenv closes the gap in the array): the answers stay those of a look
+# through all of it.
+sed "s|@HOST_PLATFORM@|$project_root/stdlib/abla/runtime/platform/host.ab|" \
+    "$project_root/tests/cases/gc-lookup/settings.ab" > "$out/settings.ab"
+"$compiler" build "$out/settings.ab" -o "$out/settings" --fast --no-cache --stdlib-internals
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+    settings=$(env -i OTHER_1=1 X=2 Y=3 ABLA_TEST_A=a Z=4 ABLA_TEST_B=b LAST=5 "$out/settings") ||
+        fail "settings in a changing environment: exit $?, '$settings'"
+    [[ $settings == 'settings of 7 variables wrong 0' ]] || fail "settings in a changing environment: '$settings'"
+    settings=$(env -i "$out/settings") || fail "settings in an empty environment: exit $?, '$settings'"
+fi
+
 # A kept slice points into its parent's block: the directory is needed, the result the same.
 interior=$("$out/interior")
 expected_interior='total 3948890 kept 66000 first 0-with-some-longer-text-to-slice- last 1999-with-some-longer-text-to-sli'

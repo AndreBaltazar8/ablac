@@ -1,0 +1,70 @@
+// The runtime remembers where the environment's ABLA_ variables start. C code may take variables out, put others in their place or
+// empty the environment between two lookups: each answer must be what a look through the whole array gives. Run by
+// tools/test-gc-lookup.sh, which sets ABLA_TEST_A, ABLA_TEST_B and others around them.
+import "abla/io"
+import "abla/runtime/scalar"
+import "abla/runtime/self"
+import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
+import "@HOST_PLATFORM@"
+
+private trusted noescape extern:"intrinsic" fun ablaLinuxEnvironmentPointer(): i64*
+
+private trusted fun starts(entry: int, name: int, size: int): bool {
+    for (at in 0 until size) if (ablaRuntimeLoadU8(entry + at) != ablaRuntimeLoadU8(name + at)) return false
+    ablaRuntimeLoadU8(entry + size) == 61
+}
+
+// The lookup's answer against a look through the array.
+private trusted fun agrees(vector: int, name: string): bool {
+    val wanted = nativeCStringAddress(name)
+    var expected = 0
+    var cursor = vector
+    while (ablaRuntimeLoadI64(cursor) != 0 && expected == 0) {
+        val entry = ablaRuntimeLoadI64(cursor)
+        if (starts(entry, wanted, name.size)) expected = entry + name.size + 1
+        cursor += 8
+    }
+    ablaRuntimePointerAddress(__ablaRuntimeHostGetenv(ablaRuntimePointerFromAddress(wanted))) == expected
+}
+
+private trusted fun allAgree(vector: int): bool =
+    agrees(vector, "ABLA_TEST_A") && agrees(vector, "ABLA_TEST_B") && agrees(vector, "ABLA_TEST_NONE") && agrees(vector, "OTHER_1")
+
+trusted fun main: int {
+    val vector = ablaRuntimePointerAddress(ablaLinuxEnvironmentPointer())
+    if (vector == 0) return 2
+    var size = 0
+    while (ablaRuntimeLoadI64(vector + size * 8) != 0) size += 1
+    val saved = nativePointerAddress(ablaUnsafeAllocate((size + 1) * 8))
+    ablaUnsafeCopyMemory(saved, vector, (size + 1) * 8)
+    var wrong = if (allAgree(vector)) 0 else 1
+    var x = 17
+    for (round in 0 until 3000) {
+        ablaUnsafeCopyMemory(vector, saved, (size + 1) * 8)
+        if (!allAgree(vector)) wrong += 1
+        var left = size
+        while (left > 0) {
+            x = x * 48271 % 2147483647
+            val at = x / 8 % left
+            if (x % 8 == 0) {
+                // environ[0] = NULL
+                ablaRuntimeStoreI64(vector, 0)
+                left = 0
+            } else if (x % 8 == 1) {
+                // Two entries change places.
+                val other = ablaRuntimeLoadI64(vector)
+                ablaRuntimeStoreI64(vector, ablaRuntimeLoadI64(vector + at * 8))
+                ablaRuntimeStoreI64(vector + at * 8, other)
+            } else {
+                // unsetenv: the entries after it move down, the null with them.
+                for (index in at until left) ablaRuntimeStoreI64(vector + index * 8, ablaRuntimeLoadI64(vector + index * 8 + 8))
+                left -= 1
+            }
+            if (!allAgree(vector)) wrong += 1
+        }
+    }
+    ablaUnsafeCopyMemory(vector, saved, (size + 1) * 8)
+    println("settings of $size variables wrong $wrong")
+    if (wrong == 0) 0 else 1
+}
