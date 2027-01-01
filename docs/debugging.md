@@ -268,7 +268,8 @@ as Abla wrote them (tools/test-debug-variables.sh):
 | `array<Item>`, `array<Item?>` | the same; each element of `data` is a pointer to an instance: `print *items.data[0]`, `print items.data[0].cents` |
 | any other value (a nullable string, a `Map`, ...) | the universal value `{tag, flags, word0, word1}` (`tag` 1 is null), its type named as Abla writes it (`string?`, `Map`) |
 
-A variable that a lambda captured shows its current value, in the lambda and in the
+A local shows from its declaration to the end of its block, so one that hides another shows alone, and the hidden one
+shows again after the block. A variable that a lambda captured shows its current value, in the lambda and in the
 function that declared it.
 
 An array keeps its elements in one of two forms, which `kind` tells: 0 for universal values, 1 for numbers, 2 for bools, 6 for
@@ -313,6 +314,10 @@ a shared buffer. Check the preview before sharing a debugger transcript.
 
 If a parameter shows `<optimized out>` even on the first body line,
 try a breakpoint at the function entry or in the body where you use it.
+
+`step` also enters the runtime's functions, such as the one that joins a string's parts. To pass over them in gdb, type
+`skip -gfi 'abla/runtime/*/*'` once, or put that line in `~/.gdbinit`. gdb says `.debug_names not created by gdb;
+ignoring` when it starts: it builds its own index instead, and nothing is missing.
 
 On a one-line loop, GDB can spend a long time in `next` before the
 source line changes. To skip the loop, disable the breakpoint on it

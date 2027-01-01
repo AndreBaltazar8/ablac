@@ -5890,7 +5890,9 @@ class BootstrapLowerer(
     // Shared only by the lowerers of this program. Absent for calls with the ordinary symbol key.
     val nativeKeys: Map<string, string> = Map(),
     // The managed aliases by source range (isManagedAlias, managedAliasSource), shared with the lowerers this one makes.
-    val managedAliasIndex: BootstrapIrManagedAliasIndex = bootstrapIrManagedAliasIndex()
+    val managedAliasIndex: BootstrapIrManagedAliasIndex = bootstrapIrManagedAliasIndex(),
+    // Where the block being lowered ends in its source, or -1.
+    var blockEnd: int = -1
 ) {
     /** The entry of `blockSelections` that holds which statements of `block` its tail's type depends on (the locals
      *  the tail reads, and those their initializers read, transitively: bootstrapBlockTypeSelection), made once per
@@ -11801,6 +11803,8 @@ fun bootstrapLowerBlock(
 ): int {
     var result = initial
     val previousScope = lowerer.enterLocalScope()
+    val previousEnd = lowerer.blockEnd
+    lowerer.blockEnd = expression.end
     // A local of this block that is its value (`{ val t = make(); t }`, also
     // as a branch of a last `if` or `when`) moves out of it, so the block's
     // end does not drop it as well: the value's new owner does.
@@ -11865,11 +11869,16 @@ fun bootstrapLowerBlock(
                 lowerer.collectCapturedNames(expression, captured)
                 capturesCollected = true
             }
+            // Moving the local to a cell belongs to its declaration's line, not to the block's first.
+            val blockPosition = bootstrapIrSourcePosition
+            if (bootstrapIrSourceFile >= 0 && lowered.begin >= 0 && lowered.end > lowered.begin)
+                bootstrapIrSourcePosition = bootstrapIrSourcePositionOf(bootstrapIrSourceFile, lowered.begin)
             if (lowerer.nameIsBound(captured, lowered.text) &&
                 !lowerer.lowerNameIsDelegated(lowered.text) &&
                 !lowerer.lowerTypeIsAffine(bootstrapDelegatedStorageOrSelf(
                     lowerer.lowerLocalType(lowered.text)
                 ))) lowerer.captureCell(lowered.text)
+            bootstrapIrSourcePosition = blockPosition
         }
         statement = statement + 1
     }
@@ -11884,6 +11893,7 @@ fun bootstrapLowerBlock(
     }
     lowerer.emitScopeDrops(lowerer.currentScope)
     lowerer.leaveLocalScope(previousScope)
+    lowerer.blockEnd = previousEnd
     lowerer.implicitResults.truncate(handedOn)
     result
 }
@@ -12018,7 +12028,10 @@ fun bootstrapLowerLocal(
             (declaredType != bootstrapBorrowElementType(localType) &&
              declaredType != localType)) localType = declaredType
     }
-    val storage = "local_${lowerer.nextValue}_${expression.text}"
+    // With how far the end of its block is from here, for the debugger: a distance stays the same when code above changes.
+    val span = if (bootstrapIrDebugTypes) lowerer.blockEnd - expression.begin else 0
+    val storage = if (span > 0) "local_${lowerer.nextValue}e${span}_${expression.text}"
+        else "local_${lowerer.nextValue}_${expression.text}"
     lowerer.locals.append(expression.text)
     lowerer.localTypes.append(localType)
     lowerer.localStorage.append(storage)
@@ -15136,7 +15149,7 @@ fun bootstrapIrFunctionContainsDelegateReplacement(
     found
 }
 
-// A place as the source wrote it: IR locals are named `local_<n>_<name>`.
+// A place as the source wrote it: IR locals are named `local_<n>_<name>` or `local_<n>e<span>_<name>`.
 fun bootstrapIrSourcePlace(place: string): string {
     var result = ""
     var index = 0
@@ -15147,6 +15160,10 @@ fun bootstrapIrSourcePlace(place: string): string {
             var digit = index + 6
             while (digit < place.size && place[digit] >= 48 && place[digit] <= 57) {
                 digit = digit + 1
+            }
+            if (digit > index + 6 && digit < place.size && place[digit] == 101) {
+                digit = digit + 1
+                while (digit < place.size && place[digit] >= 48 && place[digit] <= 57) digit = digit + 1
             }
             if (digit > index + 6 && digit < place.size && place[digit] == 95) {
                 skip = digit + 1 - index
