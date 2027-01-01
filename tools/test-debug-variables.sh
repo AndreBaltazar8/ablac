@@ -141,6 +141,7 @@ if [[ $debugger == gdb ]]; then
     say shadowed value; commands+=(-ex 'echo outer:\n' -ex 'info locals')
     at late
     say declared late
+    commands+=(-ex 'tbreak values.twice' -ex continue -ex finish)
     limited gdb -q -batch -nx "${commands[@]}" "$out/values" > "$out/values.session" 2>&1 || true
     sed -E 's/0x[0-9a-f]+ </</; s/\((void \*|[A-Za-z]+_ref)\) //' "$out/values.session" | sed -nE \
         '/^(home|street|work|scores|chain|held|shape|side|found|missing|color|wire|field|ratio|nickname|null|score|ages|rui|visits|total|theme|title|type|calls|label|after|shadowing|shadowed|declared|value) /p; /^(inner|outer):/p; s/^Value returned is \$1 = /finish /p' > "$out/values.seen"
@@ -178,13 +179,14 @@ shadowed 3
 outer:
 value = 3
 declared 10
+finish 42
 EXPECTED
     # `next` goes down the statements: none of them has the line of the function's first.
     limited gdb -q -batch -nx -ex 'break values.captured' -ex run -ex next -ex next -ex next "$out/values" > "$out/steps.session" 2>&1 || true
     sed -nE 's/^([0-9]+)[[:space:]].*/\1/p' "$out/steps.session" > "$out/steps.seen"
     [[ $(wc -l < "$out/steps.seen") -ge 4 ]] && sort -n -u -c "$out/steps.seen" ||
         { echo 'debug variables (gdb): next went back to an earlier line' >&2; cat "$out/steps.session" >&2; exit 1; }
-    echo "debug variables (gdb): fields, interfaces, enums, nullables, maps, captured variables and scopes read as written"
+    echo "debug variables (gdb): fields, interfaces, enums, nullables, maps, captured variables, scopes and finish's value read as written"
 fi
 
 # Stop at one non-inlined call per iteration and inspect the caller. The

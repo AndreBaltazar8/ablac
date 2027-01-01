@@ -1153,6 +1153,14 @@ private trusted fun bootstrapLlvmDebugDescribeGlobal(debug: BootstrapLlvmDebug, 
         name.size, "", 0, file, i32(line), type, i32(1), expression, nativeNullPointer(), i32(0)))
 }
 
+private trusted fun bootstrapLlvmDebugSignature(debug: BootstrapLlvmDebug, result: i64*): i64* {
+    val types = llvmPointerVector(1)
+    types.set(0, result)
+    val made = LLVMDIBuilderCreateSubroutineType(debug.builder, debug.unitFile, types.pointer(), i32(1), i32(0))
+    types.drop()
+    made
+}
+
 // Gives a lowered function's LLVM body its subprogram. Called before its
 // body is emitted, outside the per-function memory checkpoint.
 fun bootstrapLlvmDebugDeclareFunction(
@@ -1173,13 +1181,18 @@ fun bootstrapLlvmDebugDeclareFunction(
         debug.files[file] else debug.unitFile
     val name = bootstrapLlvmDebugFunctionName(function, file)
     val line = debug.functionLines[functionId]
+    // A debugger's `finish` prints the value of a number's result. (Another result is written where the caller says, and
+    // a bool's register has more bits than the bool.)
+    val result = if (debug.variables) bootstrapLlvmScalarType(function.resultType) else ""
+    val resultType = if (result == "" || result == "bool") nativeNullPointer() else bootstrapLlvmDebugScalarType(debug, result)
+    val signature = if (pointerIsNull(resultType)) debug.subroutineType else bootstrapLlvmDebugSignature(debug, resultType)
     // Native direct bodies get readable symbols in DebugFinish. LLVM can
     // index the old hash even when an inlined DIE has only the source name.
     // Wasm uses the linkage name to build its name section.
     val linkage = if (bootstrapTextContains(backend.targetTriple, "wasm")) linkageName else ""
     val subprogram = LLVMDIBuilderCreateFunction(
         debug.builder, scopeFile, name, name.size, linkage,
-        linkage.size, scopeFile, i32(line), debug.subroutineType, 1, 1, i32(line),
+        linkage.size, scopeFile, i32(line), signature, 1, 1, i32(line),
         if (file >= 0) 0 else 64,
         if (bootstrapLlvmDebugOptimized) 1 else 0
     )
