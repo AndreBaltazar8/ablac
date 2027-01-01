@@ -876,6 +876,7 @@ test-serial: ablac
 	tools/test-foreign-threads.sh $(COMPILER)
 	tools/test-valgrind.sh $(COMPILER)
 	tools/test-gc-threads.sh $(COMPILER)
+	tools/test-gc-runs.sh $(COMPILER)
 	tools/test-gc-adaptive-pressure.sh $(COMPILER)
 	tools/test-native-array-cache.sh $(COMPILER)
 	tools/test-x64-library.sh $(COMPILER)
