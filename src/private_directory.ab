@@ -1,0 +1,55 @@
+// Private temporary directories, made by the compiler itself: Windows has no `mktemp`, and neither does every Linux image.
+import "abla/fs/secure"
+import "abla/sys/linux"
+import "abla/sys/linux/fs"
+import "abla/sys/linux/process"
+import "abla/sys/linux/random"
+
+/** Where temporary files go: TMPDIR, as `mktemp` reads it; on Windows then TEMP or TMP; else /tmp ("" on Windows, which has none). */
+fun bootstrapTemporaryBase(): string {
+    val windows = linuxHostIsWindows()
+    for (name in if (windows) ["TMPDIR", "TEMP", "TMP"] else ["TMPDIR"]) {
+        val value = linuxEnvironment(name)
+        if (value.found && value.value != "") return value.value
+    }
+    if (windows) "" else "/tmp"
+}
+
+/** A new directory in `base` that only this user can enter, its name `prefix` and 16 random bytes in hex; its path, or "" when it can't
+ *  be made. `base` is the user's choice and may be a link (macOS's /tmp is): it is followed. */
+fun bootstrapPrivateDirectory(base: string, prefix: string): string {
+    val random = secureRandomBytes(64)
+    if (!random.succeeded) return ""
+    val digits = "0123456789abcdef"
+    val names: array<string> = []
+    for (start in [0, 16, 32, 48]) {
+        var name = prefix
+        for (byte in random.bytes.slice(start, start + 16)) {
+            name = "$name${digits.slice(byte >> 4, (byte >> 4) + 1)}${digits.slice(byte & 15, (byte & 15) + 1)}"
+        }
+        names.append(name)
+    }
+    bootstrapPrivateDirectoryNamed(base, names)
+}
+
+/** The first of `names` not in `base` yet, made there as a directory (mkdirat, mode 0700): a name already there, a link included, is
+ *  passed over, never used. Its path, or "" when none can be made. */
+fun bootstrapPrivateDirectoryNamed(base: string, names: array<string>): string {
+    val parent = bootstrapOpenTemporaryBase(base)
+    if (parent.descriptor < 0) return ""
+    for (name in names) {
+        val status = parent.createDirectoryStatus(name, 0o700)
+        if (status == 0) return Path(base).child(name).text
+        // EEXIST: the next name. Anything else would fail again.
+        if (status != -17) return ""
+    }
+    ""
+}
+
+/** `base` opened as a directory, following a link to it (secureDirectory would not). */
+private trusted fun bootstrapOpenTemporaryBase(base: string): SecureDirectory {
+    if (base == "") return closedSecureDirectory()
+    for (byte in base) if (byte == 0) return closedSecureDirectory()
+    // O_RDONLY | O_DIRECTORY | O_CLOEXEC.
+    SecureDirectory(linuxOpen(base, 65536 | 524288).descriptor)
+}
