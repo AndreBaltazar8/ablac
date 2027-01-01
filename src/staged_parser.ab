@@ -1960,30 +1960,84 @@ fun bootstrapSubparserTextEnd(tokens: array<BootstrapToken>, position: int, sour
     if (index < tokens.size) tokens[index].begin() else source.size
 }
 
+// Whether the `>` (or `>>`, `>>>`) at token `at` closes the type of a cast or type test (`v as? Box<int>`) instead of comparing.
+fun bootstrapClosesCastType(source: string, tokens: array<BootstrapToken>, at: int): bool {
+    var index = at
+    var angles = 0
+    while (index > 0) {
+        val kind = tokens[index].kind()
+        if (kind == BOOTSTRAP_TOKEN_NEWLINE || kind == BOOTSTRAP_TOKEN_EQUAL) return false
+        if (kind == BOOTSTRAP_TOKEN_GREATER) angles = angles + 1
+        else if (kind == BOOTSTRAP_TOKEN_SHIFT_RIGHT) angles = angles + 2
+        else if (kind == BOOTSTRAP_TOKEN_SHIFT_UNSIGNED) angles = angles + 3
+        else if (kind == BOOTSTRAP_TOKEN_LESS) {
+            angles = angles - 1
+            if (angles <= 0) {
+                // Back over the type's name, which may be qualified.
+                index = index - 2
+                while (index > 1 && tokens[index].kind() == BOOTSTRAP_TOKEN_DOT) index = index - 2
+                if (index > 0 && tokens[index].kind() == BOOTSTRAP_TOKEN_QUESTION) index = index - 1
+                if (index < 0) return false
+                val word = bootstrapTokenText(source, tokens[index])
+                return word == "as" || word == "is"
+            }
+        }
+        index = index - 1
+    }
+    false
+}
+
+// Whether the expression before the line break at token `at` goes on after it, by the parser's rules: after `=`, `else`,
+// `await`, `task`, `thread`, the parentheses of an `if` or `when` (`header`) or a binary operator, and before `else`, `.`, `?.`, `??` or a
+// sign with a space after it.
+fun bootstrapExpressionGoesOn(source: string, tokens: array<BootstrapToken>, at: int, next: int, header: bool): bool {
+    val last = tokens[at - 1].kind()
+    if (header || last == BOOTSTRAP_TOKEN_EQUAL || last == BOOTSTRAP_TOKEN_ELSE || last == BOOTSTRAP_TOKEN_WHEN ||
+        last == BOOTSTRAP_TOKEN_AWAIT || last == BOOTSTRAP_TOKEN_TASK || last == BOOTSTRAP_TOKEN_THREAD) return true
+    // `??` is two tokens; a nullable type ends with one.
+    if (last == BOOTSTRAP_TOKEN_QUESTION && tokens[at - 2].kind() == BOOTSTRAP_TOKEN_QUESTION) return true
+    if (bootstrapInfixPrecedence(last) > 0) {
+        val angle = last == BOOTSTRAP_TOKEN_GREATER || last == BOOTSTRAP_TOKEN_SHIFT_RIGHT || last == BOOTSTRAP_TOKEN_SHIFT_UNSIGNED
+        if (!angle || !bootstrapClosesCastType(source, tokens, at - 1)) return true
+    }
+    if (next >= tokens.size) return false
+    val first = tokens[next].kind()
+    if (first == BOOTSTRAP_TOKEN_PLUS || first == BOOTSTRAP_TOKEN_MINUS)
+        return next + 1 < tokens.size && tokens[next + 1].begin() > tokens[next].end()
+    first == BOOTSTRAP_TOKEN_DOT || first == BOOTSTRAP_TOKEN_QUESTION || first == BOOTSTRAP_TOKEN_ELSE
+}
+
 // Where the binding named at token `at` starts to hold: after its initializer, or
 // after the header of a `for`. What they read of that name is the outer one's.
-fun bootstrapBindingStart(tokens: array<BootstrapToken>, at: int, forVariable: bool): int {
+fun bootstrapBindingStart(source: string, tokens: array<BootstrapToken>, at: int, forVariable: bool): int {
     var index = at + 1
     var depth = 0
     var begun = forVariable
+    // Whether the parentheses open at depth 1 belong to an `if` or `when`, and the token after the last such ones.
+    var condition = false
+    var afterCondition = -1
     while (index < tokens.size) {
         val kind = tokens[index].kind()
         if (kind == BOOTSTRAP_TOKEN_END) return index
-        if (kind == BOOTSTRAP_TOKEN_LPAREN || kind == BOOTSTRAP_TOKEN_LBRACKET || kind == BOOTSTRAP_TOKEN_LBRACE) depth = depth + 1
-        else if (kind == BOOTSTRAP_TOKEN_RPAREN || kind == BOOTSTRAP_TOKEN_RBRACKET || kind == BOOTSTRAP_TOKEN_RBRACE) {
+        if (kind == BOOTSTRAP_TOKEN_LPAREN || kind == BOOTSTRAP_TOKEN_LBRACKET || kind == BOOTSTRAP_TOKEN_LBRACE) {
+            if (depth == 0) condition = tokens[index - 1].kind() == BOOTSTRAP_TOKEN_IF || tokens[index - 1].kind() == BOOTSTRAP_TOKEN_WHEN
+            depth = depth + 1
+        } else if (kind == BOOTSTRAP_TOKEN_RPAREN || kind == BOOTSTRAP_TOKEN_RBRACKET || kind == BOOTSTRAP_TOKEN_RBRACE) {
             if (depth == 0) return index
             depth = depth - 1
-        } else if (depth == 0 && kind == BOOTSTRAP_TOKEN_SEMICOLON) return index
-        else if (depth == 0 && kind == BOOTSTRAP_TOKEN_EQUAL) begun = true
+            if (depth == 0 && condition) afterCondition = index + 1
+        } else if (depth == 0 && kind == BOOTSTRAP_TOKEN_SEMICOLON) {
+            // Only `else` goes on after a `;`.
+            var next = index
+            while (next < tokens.size && (tokens[next].kind() == BOOTSTRAP_TOKEN_SEMICOLON || tokens[next].kind() == BOOTSTRAP_TOKEN_NEWLINE)) next = next + 1
+            if (next >= tokens.size || tokens[next].kind() != BOOTSTRAP_TOKEN_ELSE) return index
+            index = next - 1
+        } else if (depth == 0 && kind == BOOTSTRAP_TOKEN_EQUAL) begun = true
         else if (depth == 0 && kind == BOOTSTRAP_TOKEN_NEWLINE && !forVariable) {
             if (!begun) return index
             var next = index
             while (next < tokens.size && tokens[next].kind() == BOOTSTRAP_TOKEN_NEWLINE) next = next + 1
-            // The value may start on the next line, and a line that starts with `.`, `?.`, `??` or `else` goes on with it.
-            val goesOn = next < tokens.size && (tokens[index - 1].kind() == BOOTSTRAP_TOKEN_EQUAL ||
-                tokens[next].kind() == BOOTSTRAP_TOKEN_DOT || tokens[next].kind() == BOOTSTRAP_TOKEN_QUESTION ||
-                tokens[next].kind() == BOOTSTRAP_TOKEN_ELSE)
-            if (!goesOn) return index
+            if (!bootstrapExpressionGoesOn(source, tokens, index, next, afterCondition == index)) return index
             index = next - 1
         }
         index = index + 1
@@ -2047,13 +2101,13 @@ fun bootstrapNameBoundAt(
                 bootstrapTokenText(source, tokens[index - 1]) == "own"
             val forVariable = previous == BOOTSTRAP_TOKEN_LPAREN && next == BOOTSTRAP_TOKEN_IN
             if (previous == BOOTSTRAP_TOKEN_VAL || previous == BOOTSTRAP_TOKEN_VAR || previousOwn) {
-                if (index == use || (index < use && bootstrapBindingStart(tokens, index, false) <= use)) {
+                if (index == use || (index < use && bootstrapBindingStart(source, tokens, index, false) <= use)) {
                     ends.append(depth)
                     headers.append(-1)
                     entered.append(true)
                 }
             } else if (forVariable) {
-                if (index == use || (index < use && bootstrapBindingStart(tokens, index, true) <= use)) {
+                if (index == use || (index < use && bootstrapBindingStart(source, tokens, index, true) <= use)) {
                     ends.append(depth + 1)
                     headers.append(parens - 1)
                     entered.append(false)

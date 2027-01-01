@@ -24,13 +24,16 @@ random_hex() { head -c "$1" /dev/urandom | od -An -vtx1 | tr -d ' \n'; }
 
 # The programs are built as one (all.ab), with the crypto library once. $out/NAME starts the one of that name.
 # heap-residue looks for the limbs of X25519's own work area, which takes --stdlib-internals: it is built alone, so the others
-# still compile without that flag.
+# still compile without that flag. What wipe-views checks depends on the optimizer: alone it gets the code a small program gets.
 "$compiler" build "$cases/all.ab" -o "$out/all" --no-cache > "$out/all.build.log" 2>&1 &
 all_build=$!
 "$compiler" build "$cases/heap-residue.ab" -o "$out/heap-residue" --no-cache --stdlib-internals > "$out/heap-residue.build.log" 2>&1 &
 residue_build=$!
+"$compiler" build "$cases/wipe-views.ab" -o "$out/wipe-views" --no-cache > "$out/wipe-views.build.log" 2>&1 &
+wipe_build=$!
 wait "$all_build" || { cat "$out/all.build.log"; exit 2; }
 wait "$residue_build" || { cat "$out/heap-residue.build.log"; exit 2; }
+wait "$wipe_build" || { cat "$out/wipe-views.build.log"; exit 2; }
 . "$project_root/tools/lib/case-launchers.sh"
 case_launchers CRYPTO_PURE_CASE "$cases/all.ab" "$out/all" "$out" || exit 2
 tool=$out/tool
