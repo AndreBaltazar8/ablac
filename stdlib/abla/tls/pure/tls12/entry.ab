@@ -14,6 +14,7 @@ import "abla/crypto/result"
 import "abla/text"
 import "abla/tls/pure/handshake"
 import "abla/tls/pure/record"
+import "abla/unsafe/memory"
 
 /// Identifies the TLS 1.2 ECDHE-ECDSA suite with AES-128-GCM and SHA-256.
 val TLS12_ECDHE_ECDSA_AES_128_GCM_SHA256 = 49195
@@ -176,14 +177,15 @@ private fun tls12Header(type: int, length: int): string {
 }
 
 /** The ChaCha20-Poly1305 nonce: the 12-byte IV xor the sequence number (big-endian, in the last eight bytes). */
-private fun tls12ChaChaNonce(iv: string, sequence: int): string {
-    val bytes = byteBuffer()
+private trusted fun tls12ChaChaNonce(iv: string, sequence: int): string {
+    // In a buffer of its own: the nonce is the IV itself in the first record, and is wiped like it.
+    val bytes = nativeByteBuffer(iv.size + 1)
     for (i in 0 until iv.size) {
         // Byte i - 4 of the big-endian sequence number from the fifth byte on.
         val sequenceByte = if (i < 4) 0 else (sequence >>> (56 - (i - 4) * 8)) & 255
-        bytes.appendByteValue(iv[i] ^ sequenceByte)
+        bytes.store(i, iv[i] ^ sequenceByte)
     }
-    bytes.toText()
+    bytes.adoptString(iv.size)
 }
 
 // The kept key is read through a parameter (as the TLS 1.3 record layer does); without one, the key is expanded for this record.
@@ -210,13 +212,17 @@ fun tls12Protect(var protection: Tls12Protection, type: int, content: string): C
     val aad = tls12Aad(protection.sequence, type, content.size)
     var body = ""
     if (protection.aead == TLS_AEAD_CHACHA20_POLY1305) {
-        val sealed = chaCha20Poly1305Seal(protection.key, tls12ChaChaNonce(protection.iv, protection.sequence), content, aad)
+        val nonce = tls12ChaChaNonce(protection.iv, protection.sequence)
+        val sealed = chaCha20Poly1305Seal(protection.key, nonce, content, aad)
+        tls12WipeOwned(nonce)
         if (!sealed.ok) return sealed
         body = sealed.bytes
     } else {
         val explicit = tls12Sequence(protection.sequence)
         if (protection.gcm == null) protection.gcm = aesGcmKeyOwner(protection.key)
-        val sealed = tls12GcmSeal(protection.gcm, protection.key, protection.iv + explicit, content, aad)
+        val nonce = cryptoOwnedJoin([protection.iv, explicit], protection.iv.size + explicit.size)
+        val sealed = tls12GcmSeal(protection.gcm, protection.key, nonce, content, aad)
+        tls12WipeOwned(nonce)
         if (!sealed.ok) return sealed
         body = explicit + sealed.bytes
     }
@@ -235,15 +241,18 @@ fun tls12Open(var protection: Tls12Protection, record: string): TlsOpenedRecord 
     var plain = ""
     if (protection.aead == TLS_AEAD_CHACHA20_POLY1305) {
         if (header.length < 16) return TlsOpenedRecord(false, 0, "", "tls: a protected record shorter than its tag")
-        val opened = chaCha20Poly1305Open(protection.key, tls12ChaChaNonce(protection.iv, protection.sequence),
-            record.slice(5, record.size), tls12Aad(protection.sequence, header.type, header.length - 16))
+        val nonce = tls12ChaChaNonce(protection.iv, protection.sequence)
+        val opened = chaCha20Poly1305Open(protection.key, nonce, record.slice(5, record.size), tls12Aad(protection.sequence, header.type, header.length - 16))
+        tls12WipeOwned(nonce)
         if (!opened.ok) return TlsOpenedRecord(false, 0, "", "tls: bad record MAC")
         plain = opened.bytes
     } else {
         if (header.length < 8 + 16) return TlsOpenedRecord(false, 0, "", "tls: a protected record shorter than its nonce and tag")
         if (protection.gcm == null) protection.gcm = aesGcmKeyOwner(protection.key)
-        val opened = tls12GcmOpen(protection.gcm, protection.key, protection.iv + record.slice(5, 13), record.slice(13, record.size),
+        val nonce = cryptoOwnedJoin([protection.iv, record.slice(5, 13)], protection.iv.size + 8)
+        val opened = tls12GcmOpen(protection.gcm, protection.key, nonce, record.slice(13, record.size),
             tls12Aad(protection.sequence, header.type, header.length - 8 - 16))
+        tls12WipeOwned(nonce)
         if (!opened.ok) return TlsOpenedRecord(false, 0, "", "tls: bad record MAC")
         plain = opened.bytes
     }

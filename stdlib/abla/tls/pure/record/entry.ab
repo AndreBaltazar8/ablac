@@ -160,8 +160,10 @@ fun tlsProtectRecord(var protection: TlsRecordProtection, contentType: int, cont
     // The content, its type byte, and the padding zeros (none unless asked for).
     val inner = if (padding == 0) content + byteEncode(contentType & 255) else content + byteEncode(contentType & 255) + tlsZeros(padding)
     val header = tlsHeaderBytes(TLS_APPLICATION_DATA, 771, inner.size + 16)
-    val sealed = tlsSeal(protection, tlsRecordNonce(protection.iv, protection.sequence),
-        inner, header)
+    // The nonce is the IV itself in the first record: it is wiped like the IV.
+    val nonce = tlsRecordNonce(protection.iv, protection.sequence)
+    val sealed = tlsSeal(protection, nonce, inner, header)
+    tlsRecordWipeOwned(nonce)
     if (!sealed.ok) return sealed
     protection.sequence = protection.sequence + 1
     CryptoResult(header + sealed.bytes, true, "")
@@ -181,8 +183,9 @@ fun tlsOpenRecord(var protection: TlsRecordProtection, record: string): TlsOpene
     if (header.length != record.size - 5) return tlsOpenFailed("tls: the record length does not match")
     if (header.length < 17) return tlsOpenFailed("tls: a protected record shorter than its tag and type")
     if (protection.sequence >= TLS_MAX_SEQUENCE) return tlsOpenFailed("tls: the record sequence number is exhausted")
-    val opened = tlsOpen(protection, tlsRecordNonce(protection.iv, protection.sequence),
-        record.slice(5, record.size), record.slice(0, 5))
+    val nonce = tlsRecordNonce(protection.iv, protection.sequence)
+    val opened = tlsOpen(protection, nonce, record.slice(5, record.size), record.slice(0, 5))
+    tlsRecordWipeOwned(nonce)
     if (!opened.ok) return tlsOpenFailed("tls: bad record MAC")
     protection.sequence = protection.sequence + 1
     // RFC 8446 section 5.4: the inner plaintext (content, type and padding) is at most 2^14 + 1 bytes.
@@ -193,3 +196,6 @@ fun tlsOpenRecord(var protection: TlsRecordProtection, record: string): TlsOpene
     if (end - 1 > TLS_MAX_PLAINTEXT) return tlsOpenFailed("tls: record overflow")
     TlsOpenedRecord(true, opened.bytes[end - 1], opened.bytes.slice(0, end - 1), "")
 }
+
+/** Wipes `secret`, a string this module made (cryptoWipeString, which only trusted code may call). */
+private trusted fun tlsRecordWipeOwned(secret: string): void = cryptoWipeString(secret)

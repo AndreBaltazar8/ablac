@@ -110,11 +110,18 @@ class TlsClientConfig(
      *  configuration made by hand with its own `verifier` has none, and then offers and checks nothing, as with 0 (tlsClientConfigWithRevocation sets both). */
     val revocation: int = 1,
     /** Called, when `revocation` is above 0, with the chain and the stapled response of each of its certificates ("" for none) once the chain and signature have verified; an answer that is not accepted ends the handshake. */
-    val stapleVerifier: ((array<string>, array<string>) -> TlsVerdict)? = null
+    val stapleVerifier: ((array<string>, array<string>) -> TlsVerdict)? = null,
+    /** The source of private keys and key exchange secrets, when its strings are made for this library alone (tlsPureOwnedRandom): they are then wiped where they are.
+     *  null: what `random` returns is copied, the copy wiped, and the string itself left to whoever made it. */
+    val ownedRandom: TlsOwnedRandom? = null
 )
 
 /** Whether this configuration offers status_request and has the staples judged: revocation above 0 and a staple verifier to judge them. */
 fun TlsClientConfig.checksStaples(): bool = this.revocation > 0 && this.stapleVerifier != null
+
+/** A random source each of whose strings is a buffer of its own that nobody else holds, so the one who asked may wipe it: tlsPureOwnedRandom makes one. */
+@__abla_trusted_only("error: get one from tlsPureOwnedRandom(); a hand-made one would have a key exchange wipe strings of your choosing")
+class TlsOwnedRandom(val bytes: (int) -> string)
 
 /** An ephemeral key pair offered in the key_share extension. */
 class TlsKeyPair(val group: int, val publicKey: string, val privateKey: string)
@@ -271,10 +278,11 @@ fun tlsGroupIsClassic(group: int): bool =
 /** A key pair for `group` from the bytes of `random` (32 for X25519 and P-256, 48 for P-384, 64 and 32 for the hybrid's seeds and
  *  its X25519 key): null for another group. The private key is a copy of the random source's bytes in a buffer of its own
  *  (tlsOwnedCopy), which the machine that uses the pair clears when it is done (tlsWipe); what `random` returned stays the
- *  caller's (it may hold it, or return a string it shares), and nothing here clears it. */
-fun tlsGenerateKeyPair(group: int, random: (int) -> string): TlsKeyPair? {
+ *  caller's (it may hold it, or return a string it shares), and nothing here clears it. With `owned`, the bytes come from there, and the
+ *  private key is that string itself. */
+fun tlsGenerateKeyPair(group: int, random: (int) -> string, owned: TlsOwnedRandom? = null): TlsKeyPair? {
     if (group == TLS_GROUP_X25519) {
-        val privateKey = tlsOwnedCopy(random(32))
+        val privateKey = tlsClientSecretRandom(32, random, owned)
         val publicKey = x25519PublicKey(privateKey)
         if (!publicKey.ok) {
             tlsClientWipeOwned(privateKey)
@@ -286,7 +294,7 @@ fun tlsGenerateKeyPair(group: int, random: (int) -> string): TlsKeyPair? {
         // A random 32-byte string is a valid scalar but for one value in 2^32: ask again.
         var attempt = 0
         while (attempt < 4) {
-            val privateKey = tlsOwnedCopy(random(32))
+            val privateKey = tlsClientSecretRandom(32, random, owned)
             val publicKey = p256PublicKey(privateKey)
             if (publicKey.ok) return TlsKeyPair(group, publicKey.bytes, privateKey)
             tlsClientWipeOwned(privateKey)
@@ -297,7 +305,7 @@ fun tlsGenerateKeyPair(group: int, random: (int) -> string): TlsKeyPair? {
         // A random 48-byte string is a valid scalar but for one value in 2^190 or so (or a wrong length from a failing source).
         var attempt = 0
         while (attempt < 4) {
-            val privateKey = tlsOwnedCopy(random(48))
+            val privateKey = tlsClientSecretRandom(48, random, owned)
             val publicKey = p384PublicKey(privateKey)
             if (publicKey.ok) return TlsKeyPair(group, publicKey.bytes, privateKey)
             tlsClientWipeOwned(privateKey)
@@ -305,15 +313,15 @@ fun tlsGenerateKeyPair(group: int, random: (int) -> string): TlsKeyPair? {
         }
     }
     if (group == TLS_GROUP_X25519_MLKEM768) {
-        val seeds = tlsOwnedCopy(random(64))
-        val scalar = tlsOwnedCopy(random(32))
+        val seeds = tlsClientSecretRandom(64, random, owned)
+        val scalar = tlsClientSecretRandom(32, random, owned)
         var pair: TlsKeyPair? = null
         if (seeds.size == 64 && scalar.size == 32) {
             val decapsulationKey = mlkem768KeyGenFromSeeds(seeds.slice(0, 32), seeds.slice(32, 64))
             val x25519Key = x25519PublicKey(scalar)
             if (decapsulationKey.ok && x25519Key.ok) {
-                pair = TlsKeyPair(group, tlsOwnedCopy(mlkem768EncapsulationKey(decapsulationKey.bytes) + x25519Key.bytes),
-                    tlsOwnedCopy(decapsulationKey.bytes + scalar))
+                pair = TlsKeyPair(group, tlsOwnedJoin([mlkem768EncapsulationKey(decapsulationKey.bytes), x25519Key.bytes]),
+                    tlsOwnedJoin([decapsulationKey.bytes, scalar]))
             }
             tlsClientWipeOwned(decapsulationKey.bytes)
         }
@@ -337,7 +345,7 @@ fun tlsAgree(pair: TlsKeyPair, peerShare: string): CryptoResult {
         val kem = mlkem768Decapsulate(pair.privateKey.slice(0, 2400), peerShare.slice(0, 1088))
         val dh = x25519(pair.privateKey.slice(2400, 2432), peerShare.slice(1088, 1120))
         var result = cryptoFailed("tls: the hybrid key exchange failed")
-        if (kem.ok && dh.ok) result = CryptoResult(tlsOwnedCopy(kem.bytes + dh.bytes), true, "")
+        if (kem.ok && dh.ok) result = CryptoResult(tlsOwnedJoin([kem.bytes, dh.bytes]), true, "")
         tlsClientWipeOwned(kem.bytes)
         tlsClientWipeOwned(dh.bytes)
         return result
@@ -352,9 +360,9 @@ private fun tlsServerExchangeFailed(alert: int, error: string): TlsServerExchang
 
 /** The server's half of the key exchange for `group` against the client's share. A DH group makes its ephemeral key and agrees;
  *  the hybrid encapsulates to the client's ML-KEM key (which must pass FIPS 203 section 7.2) and makes an X25519 key. */
-fun tlsServerExchange(group: int, clientShare: string, random: (int) -> string): TlsServerExchange {
+fun tlsServerExchange(group: int, clientShare: string, random: (int) -> string, owned: TlsOwnedRandom? = null): TlsServerExchange {
     if (group != TLS_GROUP_X25519_MLKEM768) {
-        val pair = tlsGenerateKeyPair(group, random)
+        val pair = tlsGenerateKeyPair(group, random, owned)
         if (pair == null) return tlsServerExchangeFailed(TLS_ALERT_INTERNAL_ERROR, "tls: the server could not make a key share")
         val shared = tlsAgree(pair, clientShare)
         tlsClientWipeOwned(pair.privateKey)
@@ -368,8 +376,8 @@ fun tlsServerExchange(group: int, clientShare: string, random: (int) -> string):
     if (!mlkem768CheckEncapsulationKey(encapsulationKey)) {
         return tlsServerExchangeFailed(TLS_ALERT_ILLEGAL_PARAMETER, "tls: the ML-KEM encapsulation key is not valid")
     }
-    val message = tlsOwnedCopy(random(32))
-    val pair = tlsGenerateKeyPair(TLS_GROUP_X25519, random)
+    val message = tlsClientSecretRandom(32, random, owned)
+    val pair = tlsGenerateKeyPair(TLS_GROUP_X25519, random, owned)
     if (message.size != 32 || pair == null) {
         tlsClientWipeOwned(message)
         return tlsServerExchangeFailed(TLS_ALERT_INTERNAL_ERROR, "tls: the server could not make a key share")
@@ -385,7 +393,7 @@ fun tlsServerExchange(group: int, clientShare: string, random: (int) -> string):
         tlsClientWipeOwned(encapsulation.sharedSecret)
         return tlsServerExchangeFailed(TLS_ALERT_ILLEGAL_PARAMETER, "tls: the client's X25519 share is not valid")
     }
-    val secret = tlsOwnedCopy(encapsulation.sharedSecret + dh.bytes)
+    val secret = tlsOwnedJoin([encapsulation.sharedSecret, dh.bytes])
     tlsClientWipeOwned(encapsulation.sharedSecret)
     tlsClientWipeOwned(dh.bytes)
     TlsServerExchange(true, 0, "", encapsulation.ciphertext + pair.publicKey, secret)
@@ -399,7 +407,7 @@ class TlsClientShares(val ok: bool, val groups: array<int>, val pairs: array<Tls
  *  either answers with no extra round trip, and anything else costs a HelloRetryRequest; a group that cannot be offered here is
  *  skipped for the shares. A client without TLS 1.3 (`tls13` false) lists the classical groups only (the hybrid is a TLS 1.3 group)
  *  and has a share for the first of them. `ok` is false if a key pair cannot be made. */
-fun tlsClientShares(requested: array<int>, tls13: bool, random: (int) -> string): TlsClientShares {
+fun tlsClientShares(requested: array<int>, tls13: bool, random: (int) -> string, owned: TlsOwnedRandom? = null): TlsClientShares {
     val groups: array<int> = []
     for (group in requested) {
         if (tls13 || tlsGroupIsClassic(group)) groups.append(group)
@@ -419,7 +427,7 @@ fun tlsClientShares(requested: array<int>, tls13: bool, random: (int) -> string)
     val pairs: array<TlsKeyPair> = []
     val shares: array<TlsKeyShare> = []
     for (group in shareGroups) {
-        val pair = tlsGenerateKeyPair(group, random)
+        val pair = tlsGenerateKeyPair(group, random, owned)
         if (pair == null) return TlsClientShares(false, groups, [], [])
         pairs.append(pair)
         shares.append(TlsKeyShare(pair.group, pair.publicKey))
@@ -431,13 +439,13 @@ private fun tlsEmptyProtection(): TlsRecordProtection = tlsRecordProtection(TLS_
 
 /** The usual configuration: AES-GCM suites, the signature schemes the stack can verify, no ALPN. */
 fun tlsClientConfig(host: string, verifier: (array<string>, string, int, string, string) -> TlsVerdict,
-    random: (int) -> string): TlsClientConfig =
+    random: (int) -> string, ownedRandom: TlsOwnedRandom? = null): TlsClientConfig =
     TlsClientConfig(host, [TLS_SUITE_AES_128_GCM_SHA256, TLS_SUITE_AES_256_GCM_SHA384,
         TLS_SUITE_CHACHA20_POLY1305_SHA256],
         [TLS_SIG_ECDSA_SECP256R1_SHA256, TLS_SIG_RSA_PSS_RSAE_SHA256, TLS_SIG_RSA_PSS_RSAE_SHA384,
          TLS_SIG_RSA_PSS_RSAE_SHA512, TLS_SIG_ED25519, TLS_SIG_ECDSA_SECP384R1_SHA384, TLS_SIG_RSA_PKCS1_SHA256,
          TLS_SIG_RSA_PKCS1_SHA384, TLS_SIG_RSA_PKCS1_SHA512],
-        [], verifier, random, tlsPatchClientHello)
+        [], verifier, random, tlsPatchClientHello, ownedRandom = ownedRandom)
 
 /** Starts a client from a ClientHello message that is already built (its 4-byte header included), with
  *  the random, session id and key pairs it was built from. The RFC 8448 traces use this; `tlsClientNew`
@@ -488,7 +496,7 @@ fun tlsClientNew(config: TlsClientConfig): TlsClient {
     if (helloRandom.size != 32 || sessionId.size != 32) {
         return tlsClientFailedAtStart(config, "tls: the random source failed")
     }
-    val offer = tlsClientShares(if (config.groups.size > 0) config.groups else tlsDefaultGroups(), config.suites.size > 0, config.random)
+    val offer = tlsClientShares(if (config.groups.size > 0) config.groups else tlsDefaultGroups(), config.suites.size > 0, config.random, config.ownedRandom)
     if (!offer.ok) return tlsClientFailedAtStart(config, "tls: the client could not make a key share")
     val built = tlsClientBuildHello(config, helloRandom, sessionId, offer)
     val client = tlsClientStart(config, built.message, helloRandom, sessionId, offer.pairs, 769)
@@ -775,7 +783,7 @@ private fun TlsClient.handleRetryRequest(message: string, hello: TlsServerHello)
         return
     }
     // With a cookie alone every share already sent stands, and the key_share extension stays as it was (RFC 8446 section 4.1.2).
-    val generated = if (cookieOnly) null else tlsGenerateKeyPair(hello.shareGroup, this.config.random)
+    val generated = if (cookieOnly) null else tlsGenerateKeyPair(hello.shareGroup, this.config.random, this.config.ownedRandom)
     if (!cookieOnly && generated == null) {
         this.fail(TLS_ALERT_HANDSHAKE_FAILURE, "tls: the server asks for a group this client does not support")
         return
@@ -1512,7 +1520,7 @@ private fun TlsClient.handleHelloDone12(message: string, body: string): void {
     }
     this.transcript.add(message)
     val suite = tls12Suite(this.v12Suite)
-    val pair = tlsGenerateKeyPair(this.v12Group, this.config.random)
+    val pair = tlsGenerateKeyPair(this.v12Group, this.config.random, this.config.ownedRandom)
     if (suite == null || pair == null) {
         this.fail(TLS_ALERT_INTERNAL_ERROR, "tls: the client could not make a key share")
         return
@@ -1749,13 +1757,13 @@ fun TlsClient.channelBinding(kind: string): string =
  *  `tlsX509Verifier(store, now)`): a ticket resumes without a Certificate, so a ticket must never cross to a configuration that verifies differently. "" keeps and offers none. */
 fun tlsClientConfigWithSessions(config: TlsClientConfig, sessions: TlsSessionCache?, scope: string): TlsClientConfig =
     TlsClientConfig(config.host, config.suites, config.signatureAlgorithms, config.alpn, config.verifier, config.random, config.secondHello,
-        config.suites12, config.fallback, config.groups, sessions, scope, config.revocation, config.stapleVerifier)
+        config.suites12, config.fallback, config.groups, sessions, scope, config.revocation, config.stapleVerifier, config.ownedRandom)
 
 /** `config` offering the application protocols `alpn` (in the client's order, for example ["h2", "http/1.1"]); the server's choice is `TlsClient.alpn()`
  *  once connected ("" when it chose none). Names are checked when the client starts. */
 fun tlsClientConfigWithAlpn(config: TlsClientConfig, alpn: array<string>): TlsClientConfig =
     TlsClientConfig(config.host, config.suites, config.signatureAlgorithms, alpn, config.verifier, config.random, config.secondHello,
-        config.suites12, config.fallback, config.groups, config.sessions, config.sessionScope, config.revocation, config.stapleVerifier)
+        config.suites12, config.fallback, config.groups, config.sessions, config.sessionScope, config.revocation, config.stapleVerifier, config.ownedRandom)
 
 /** A ClientHello and the ticket it offers (null when it offers none). */
 class TlsBuiltHello(val message: string, val ticket: TlsStoredTicket?)
@@ -1798,7 +1806,14 @@ fun tlsClientBuildHello(config: TlsClientConfig, helloRandom: string, sessionId:
 fun tlsClientConfigWithRevocation(config: TlsClientConfig, policy: int, stapleVerifier: (array<string>, array<string>) -> TlsVerdict,
     verifier: ((array<string>, string, int, string, string) -> TlsVerdict)? = null): TlsClientConfig =
     TlsClientConfig(config.host, config.suites, config.signatureAlgorithms, config.alpn, verifier ?? config.verifier, config.random, config.secondHello,
-        config.suites12, config.fallback, config.groups, config.sessions, config.sessionScope, policy, stapleVerifier)
+        config.suites12, config.fallback, config.groups, config.sessions, config.sessionScope, policy, stapleVerifier, config.ownedRandom)
 
 /** Wipes `secret`, a string this module made (tlsWipe, which only trusted code may call). */
 private trusted fun tlsClientWipeOwned(secret: string): void = tlsWipe(secret)
+
+/** `count` random bytes for a secret, a string this module may wipe: the owned source's as it is, or a copy of what `random` gave. */
+private trusted fun tlsClientSecretRandom(count: int, random: (int) -> string, owned: TlsOwnedRandom?): string {
+    if (owned == null) return tlsOwnedCopy(random(count))
+    val source = owned.bytes
+    source(count)
+}

@@ -73,7 +73,10 @@ class TlsServerConfig(
     val identityNames: array<string> = [],
     /** More certificates, each for names of its own: with any, the server picks one per ClientHello by the client's server_name (SNI) and
      *  signature_algorithms (see `tlsServerConfigWithIdentities`). [] is a server with the one `identity`, exactly as before. */
-    val identities: array<TlsServerIdentity> = []
+    val identities: array<TlsServerIdentity> = [],
+    /** The source of private keys and key exchange secrets, when its strings are made for this library alone (tlsPureOwnedRandom): they are then wiped where they are.
+     *  null: what `random` returns is copied, the copy wiped, and the string itself left to whoever made it. */
+    val ownedRandom: TlsOwnedRandom? = null
 )
 
 /** One of a server's certificates: the identity (chain and signer) and the names it serves, each an exact host name or a wildcard `*.example.com` (one label, as
@@ -179,7 +182,7 @@ fun tlsServerNew(config: TlsServerConfig): TlsServer {
  *  with no_application_protocol, one that offers none is still accepted (see docs/tls.md). The chosen one is `TlsServer.alpn()`. */
 fun tlsServerConfigWithAlpn(config: TlsServerConfig, alpn: array<string>): TlsServerConfig =
     TlsServerConfig(config.identity, config.suites, config.groups, alpn, config.random, config.requestClientCertificate, config.requireClientCertificate,
-        config.clientVerifier, config.suites12, config.tickets, config.identityNames, config.identities)
+        config.clientVerifier, config.suites12, config.tickets, config.identityNames, config.identities, config.ownedRandom)
 
 /** `config` with more certificates (`identities`, each for its names) next to its own `identity` (for the names in `identityNames`, which tlsServerConfig leaves
  *  empty: any). One ClientHello gets one certificate: among the ones whose names match the client's server_name (exact, case-insensitive, or a wildcard
@@ -189,7 +192,7 @@ fun tlsServerConfigWithAlpn(config: TlsServerConfig, alpn: array<string>): TlsSe
  *  a single certificate's does (handshake_failure). No certificate is chosen differently for a resumed session: a ticket is bound to its server name. */
 fun tlsServerConfigWithIdentities(config: TlsServerConfig, identityNames: array<string>, identities: array<TlsServerIdentity>): TlsServerConfig =
     TlsServerConfig(config.identity, config.suites, config.groups, config.alpn, config.random, config.requestClientCertificate, config.requireClientCertificate,
-        config.clientVerifier, config.suites12, config.tickets, identityNames, identities)
+        config.clientVerifier, config.suites12, config.tickets, identityNames, identities, config.ownedRandom)
 
 private fun tlsServerLowerName(name: string): string {
     val end = if (name.size > 0 && name[name.size - 1] == 46) name.size - 1 else name.size
@@ -269,17 +272,17 @@ fun TlsServer.identity(): TlsIdentity = this.chosenIdentity ?? this.config.ident
 
 /** The usual configuration: the given identity, AES-GCM and ChaCha20 suites, X25519MLKEM768, X25519, P-256 then P-384, no ALPN, no client
  *  certificate. */
-fun tlsServerConfig(identity: TlsIdentity, random: (int) -> string): TlsServerConfig =
+fun tlsServerConfig(identity: TlsIdentity, random: (int) -> string, ownedRandom: TlsOwnedRandom? = null): TlsServerConfig =
     TlsServerConfig(identity, [TLS_SUITE_AES_128_GCM_SHA256, TLS_SUITE_AES_256_GCM_SHA384,
         TLS_SUITE_CHACHA20_POLY1305_SHA256], tlsDefaultGroups(), [], random, false, false,
-        tlsServerRefuseClients)
+        tlsServerRefuseClients, ownedRandom = ownedRandom)
 
 /** As tlsServerConfig, and asks the client for a certificate that `verifier` (chain, signature scheme, signed content,
  *  signature: "" to accept, else the reason) accepts; `required` refuses a client that sends none. */
 fun tlsServerConfigWithClientCertificates(identity: TlsIdentity, random: (int) -> string, required: bool,
-    verifier: (array<string>, int, string, string) -> TlsVerdict): TlsServerConfig =
+    verifier: (array<string>, int, string, string) -> TlsVerdict, ownedRandom: TlsOwnedRandom? = null): TlsServerConfig =
     TlsServerConfig(identity, [TLS_SUITE_AES_128_GCM_SHA256, TLS_SUITE_AES_256_GCM_SHA384,
-        TLS_SUITE_CHACHA20_POLY1305_SHA256], tlsDefaultGroups(), [], random, true, required, verifier)
+        TLS_SUITE_CHACHA20_POLY1305_SHA256], tlsDefaultGroups(), [], random, true, required, verifier, ownedRandom = ownedRandom)
 
 /** The client verifier of a server that asks for no certificate: it trusts none. */
 fun tlsServerRefuseClients(chain: array<string>, scheme: int, content: string, signature: string): TlsVerdict =
@@ -628,7 +631,7 @@ private fun TlsServer.handleClientHello(message: string, body: string): void {
         }
     }
     val selected = chosen ?? return
-    val exchange = tlsServerExchange(selected.group, selected.publicKey, this.config.random)
+    val exchange = tlsServerExchange(selected.group, selected.publicKey, this.config.random, this.config.ownedRandom)
     if (!exchange.ok) {
         tlsServerWipeOwned(pskSecret)
         this.fail(exchange.alert, exchange.error)
@@ -1167,7 +1170,7 @@ private fun TlsServer.startV12(message: string, hello: TlsClientHello): void {
             return
         }
     }
-    val pair = tlsGenerateKeyPair(group, this.config.random)
+    val pair = tlsGenerateKeyPair(group, this.config.random, this.config.ownedRandom)
     if (pair == null) {
         this.fail(TLS_ALERT_INTERNAL_ERROR, "tls: the server could not make a key share")
         return
