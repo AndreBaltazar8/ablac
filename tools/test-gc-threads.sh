@@ -10,6 +10,7 @@
 # CPU, where a thread is most often interrupted between an object's allocation and its first store. `census-fork` does it in
 # forked children (Linux).
 # `fair`: threads that collect in a loop leave others time to work and to freeze values.
+# `given-up`: an explicit collection does not wait out the pause after a stop that was given up when no other thread runs.
 # `manual-bare` is a manual program with threads and no growth call.
 # `region-pages` (--stdlib-internals; release and --fast) has threads place blocks in their regions without the heap lock: nested and
 # large regions, all of a memory limit used while others hold room, frees by another thread, regions left by a panic, a suspend or their thread's
@@ -64,6 +65,13 @@ for growth in "" 1048576; do
         [[ $status -eq 1 ]] || break
     done
     [[ $status -eq 42 ]] || { cat "$output_directory/regions.out" >&2; fail "regions with growth '${growth:-default}': status $status"; }
+done
+# `given-up`: with open regions left alone a thread in one is late for certain, so the stop is given up.
+"$compiler" build tests/cases/gc-threads/given-up.ab -o "$output_directory/given-up" --fast --no-cache || fail "given-up did not build"
+for mode in "ABLA_GC_GROWTH=1048576" "ABLA_GC_STRESS=1"; do
+    status=0
+    ( export "$mode" ABLA_GC_REGIONS=0; limited "$output_directory/given-up" ) > "$output_directory/given-up.out" 2>&1 < /dev/null || status=$?
+    [[ $status -eq 42 ]] || { cat "$output_directory/given-up.out" >&2; fail "given-up under $mode: status $status"; }
 done
 "$compiler" build tests/cases/gc-threads/fair.ab -o "$output_directory/fair" --stdlib-internals --no-cache \
     2> "$output_directory/fair.log" || { cat "$output_directory/fair.log" >&2; fail "fair did not build"; }

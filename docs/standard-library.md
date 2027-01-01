@@ -395,6 +395,10 @@ A collection stops the other threads. After one that stopped a running thread, `
 until the threads have run for as long as they were stopped, at least 0.2 ms and at most 100 ms. So a thread that collects in a loop
 slows the others down but doesn't keep them from running. Collections that the program doesn't ask for start at once.
 
+A thread that doesn't reach a safe point, or stays in a region, is given up on after a short wait: nothing is collected, and no collection
+starts for up to 200 ms. `memoryCollect()` then returns 0. Once no other thread runs, because the late one has ended or waits in the
+system, `memoryCollect()` collects at once.
+
 While other threads run, a `region { }` reserves up to 64 KB of the limit at a
 time for the blocks it places next. With at most 16 threads running, a thread
 that ends a small region keeps its memory, one megabyte with up to 192 KB of the

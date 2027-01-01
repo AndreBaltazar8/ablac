@@ -1,0 +1,95 @@
+// After a stop that was given up the runtime starts no other for up to 200 ms. An explicit memoryCollect() runs all the same once the thread
+// that was late has ended, or blocks in the system, and does not while one still runs: it would wait for that one again each time. Regions must
+// not be collected while they are open (ABLA_GC_REGIONS=0): a thread in one is late for certain.
+import "abla/io"
+import "abla/memory"
+import "abla/process/time"
+import "abla/runtime/memory"
+import "abla/runtime/scalar"
+import "abla/unsafe/memory/raw"
+
+// 0: a thread that spins. 1: it may sleep, 2: it may end, or 3: it may end after its sleep. 4: it is about to sleep.
+private trusted fun word(index: int): int = nativeStaticAllocate(64) + index * 8
+
+// Runs in a region, where a thread does not park, until `index` is set.
+private @noinline trusted fun spin(index: int): void {
+    val seen = region {
+        var looks = 0
+        while (ablaRuntimeAtomicLoadI64(word(index)) == 0) looks += 1
+        looks
+    }
+    if (seen < 0) println("never")
+}
+
+private trusted fun late(sleeps: bool): int {
+    ablaRuntimeAtomicStoreI64(word(0), 1)
+    spin(if (sleeps) 1 else 2)
+    ablaRuntimeAtomicStoreI64(word(4), 1)
+    while (sleeps && ablaRuntimeAtomicLoadI64(word(3)) == 0) sleep(20)
+    1
+}
+
+private trusted fun reset(): void {
+    for (index in 0 until 5) ablaRuntimeAtomicStoreI64(word(index), 0)
+}
+
+// Whether memoryCollect() collected.
+private fun collects(): bool {
+    val before = memoryHeapStat(14)
+    memoryCollect()
+    memoryHeapStat(14) > before
+}
+
+// Collects until stops have been given up seven times, and says when. The pause after one is 4 ms and doubles each time, up to 200.
+private trusted fun giveUp(): int {
+    while (ablaRuntimeAtomicLoadI64(word(0)) == 0) sleep(1)
+    val before = memoryHeapStat(8)
+    while (memoryHeapStat(8) < before + 7) memoryCollect()
+    monotonicMilliseconds()
+}
+
+// One round: 0 right, 1 wrong, 2 when the machine was too slow for it to say anything.
+private trusted fun round(sleeps: bool): int {
+    reset()
+    val sleepsLater = sleeps
+    val other = thread { late(sleepsLater) }
+    val at = giveUp()
+    val given = memoryHeapStat(8)
+    // It still spins: nothing is tried.
+    val during = collects() || memoryHeapStat(8) != given
+    val early = monotonicMilliseconds() - at < 150
+    ablaRuntimeAtomicStoreI64(word(if (sleeps) 1 else 2), 1)
+    var total = 0
+    var after = false
+    var soon = false
+    if (sleeps) {
+        // It may still be on its way out of the region, or awake between two sleeps.
+        while (ablaRuntimeAtomicLoadI64(word(4)) == 0) sleep(1)
+        val since = monotonicMilliseconds() - at
+        while (!after && monotonicMilliseconds() - at < 150) {
+            after = collects()
+            if (!after) sleep(1)
+        }
+        soon = since < 75
+        ablaRuntimeAtomicStoreI64(word(3), 1)
+        total = await other
+    } else {
+        total = await other
+        after = collects()
+        soon = monotonicMilliseconds() - at < 150
+    }
+    if (total != 1 || early && during || soon && !after) 1 else if (early && soon) 0 else 2
+}
+
+fun main: int {
+    // Something for a collection to look at.
+    val kept = ["one", "two".repeat(3)]
+    var right = 0
+    for (sleeps in [false, true]) {
+        var result = 2
+        for (attempt in 0 until 20) if (result == 2) result = round(sleeps)
+        println("${if (sleeps) "asleep" else "ended"} $result")
+        if (result == 0) right += 1
+    }
+    if (right == 2 && kept[1].size == 9) 42 else 1
+}
