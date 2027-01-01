@@ -22,8 +22,9 @@ rm -rf "$work"
 mkdir -p "$work"
 ln -s "$project_root/tests" "$work/tests"
 
+# Only this directory: other tests write shared libraries into build/ at the same time.
+adapters() { find "$work" \( -name '*.so' -o -name '*.dylib' \); }
 for program in bootstrap/block modules/filesystem modules/host-runtime; do
-    before=$(find build "$work/build" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' \) 2>/dev/null | sort || true)
     set +e
     (cd "$work" && ABLA_MAX_MEMORY_MB=768 ABLA_MAX_SECONDS=60 \
         "$project_root/tools/run-limited.sh" "$compiler" run --jit \
@@ -34,8 +35,8 @@ for program in bootstrap/block modules/filesystem modules/host-runtime; do
         printf 'run --jit %s: exit %s\n' "$program" "$status" >&2
         exit 1
     }
-    after=$(find build "$work/build" -maxdepth 1 \( -name '*.so' -o -name '*.dylib' \) 2>/dev/null | sort || true)
-    [[ $after == "$before" ]] || exit 1
+    built=$(adapters)
+    [[ -z $built ]] || { printf 'run --jit %s built %s\n' "$program" "$built" >&2; exit 1; }
 done
 printf '%s\n' \
     'JIT host resolution: pure, portable-raw and host-capability programs ran in process, no adapter built'
