@@ -12,7 +12,9 @@
 set -euo pipefail
 
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || exit 0
-compiler=$(realpath "${1:-build/ablac}")
+# Not resolved: build/ablac is a link to the launcher, which looks for the compiler beside the link.
+compiler=${1:-build/ablac}
+[[ $compiler == /* || $compiler != */* ]] || compiler="$PWD/$compiler"
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 mkdir -p build
