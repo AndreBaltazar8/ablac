@@ -2369,7 +2369,7 @@ fun bootstrapAnalysisSideBudget(): int {
 }
 
 /** How long the service waits without a request before it gives its free memory back: ABLA_ANALYSIS_IDLE_RELEASE_MS, 2000 by
- *  default, 0 never. */
+ *  default, 0 never (nor does it then collect ahead of the next analysis). */
 fun bootstrapAnalysisIdleMilliseconds(): int {
     val configured = linuxEnvironment("ABLA_ANALYSIS_IDLE_RELEASE_MS")
     if (!configured.found || configured.value == "") return 2000
@@ -2385,6 +2385,25 @@ trusted fun bootstrapAnalysisReleaseIdle(): void {
     memoryReleaseFree()
     if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
         linuxPrintStandardError("abla-analysis-idle released ${memoryLiveBytes()} ${linuxMonotonicMilliseconds() - started}\n")
+    }
+}
+
+/** How long the service waits for a request after an analysis before it collects ahead of the next one. */
+val BOOTSTRAP_ANALYSIS_AHEAD_MILLISECONDS = 20
+
+/** Whether to collect now, with the reply written, so that the next analysis doesn't have to: it is likely to add the `needed`
+ *  bytes the last one did, and they don't fit in what is left of the step. Collecting after every analysis made the small ones
+ *  slower (an analysis just after a collection takes longer). One that allocates more than two steps collects on its way in any
+ *  case, and a collection here only kept the next request waiting. */
+fun bootstrapAnalysisCollectsAhead(needed: int): bool =
+    needed <= 2 * bootstrapAnalysisStep && memoryLiveBytes() + needed > memoryHeapStat(13) + bootstrapAnalysisStep
+
+/** Collects between two requests. With ABLA_ANALYSIS_INCREMENTAL_TRACE=1 it prints `abla-analysis-idle collected <live bytes> <ms>`. */
+fun bootstrapAnalysisCollectAhead(): void {
+    val started = linuxMonotonicMilliseconds()
+    memoryCollect()
+    if (linuxEnvironment("ABLA_ANALYSIS_INCREMENTAL_TRACE").value == "1") {
+        linuxPrintStandardError("abla-analysis-idle collected ${memoryLiveBytes()} ${linuxMonotonicMilliseconds() - started}\n")
     }
 }
 
@@ -2450,6 +2469,8 @@ fun bootstrapAnalysisServiceLoop(): int {
             val parsed = jsonParse(input.text, bootstrapAnalysisRequestLimits())
             bootstrapAnalysisSampleAllocation("request parsed")
             var response = ""
+            // What an analysis left on the heap (all it allocated, when it collected on its way), 0 for any other request.
+            var needed = 0
             if (!parsed.succeeded || !parsed.value.isObject()) {
                 response = bootstrapAnalysisError(
                     0, "parse_error", if (parsed.succeeded) "invalid JSON request: the request is not an object"
@@ -2458,8 +2479,12 @@ fun bootstrapAnalysisServiceLoop(): int {
             } else {
                 val method = parsed.value.getString("method")
                 service.queryInputPending = standardInput.pending.size > 0
+                val live = memoryLiveBytes()
+                val allocated = memoryHeapStat(142)
+                val collections = memoryHeapStat(14)
                 response = bootstrapAnalysisAnswer(service, parsed.value, method, budget, analyses)
                 if (method == "analyze") {
+                    needed = if (memoryHeapStat(14) == collections) memoryLiveBytes() - live else memoryHeapStat(142) - allocated
                     analyses = analyses + 1
                     releaseDue = true
                 }
@@ -2468,6 +2493,9 @@ fun bootstrapAnalysisServiceLoop(): int {
             // building another copy of the response.
             if (response != "" && linuxWriteStandardOutputAll(response)) linuxPrintStandardOutput("\n")
             bootstrapAnalysisSampleAllocation("written")
+            // Not while the editor is sending more: a request that arrives during the collection waits for its end.
+            if (needed > 0 && idle > 0 && bootstrapAnalysisCollectsAhead(needed) &&
+                !standardInput.ready(BOOTSTRAP_ANALYSIS_AHEAD_MILLISECONDS)) bootstrapAnalysisCollectAhead()
         }
     }
     0
