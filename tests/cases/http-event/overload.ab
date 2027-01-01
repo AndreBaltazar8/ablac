@@ -1,12 +1,14 @@
 // The event servers wait, rather than spin, while they cannot accept a client: at the connection limit until a connection closes, and out of
 // descriptors until one is free again (the WebSocket server, which turns clients away at its limit, only the second). The waiting client is then served. And clients that send requests without taking the answers: what the
-// server holds for each stays within a read, other clients are answered, and every answer arrives once the client reads. One program, servers and clients
+// server holds for each stays within a read, other clients are answered, and every answer arrives once the client reads. Over HTTP/2 the
+// handler runs for no more requests while the connection's answers wait, and never for one reset meanwhile. One program, servers and clients
 // in one thread. Prints "http-event overload ok".
 import "abla/io"
 import "abla/text"
 import "abla/http"
 import "abla/http/event"
 import "abla/http/event/tls"
+import "abla/http/h2"
 import "abla/net"
 import "abla/sys/linux"
 import "abla/sys/linux/process"
@@ -18,7 +20,12 @@ import "abla/websocket/server"
 val big = "0123456789abcdef".repeat(65536)
 val GET = "GET / HTTP/1.1\r\nHost: local\r\n\r\n"
 
-fun answer(request: HttpRequest): HttpResponse = httpText(if (request.path == "/big") big else "hello")
+var answered = 0
+
+fun answer(request: HttpRequest): HttpResponse {
+    answered += 1
+    httpText(if (request.path == "/big") big else "hello")
+}
 
 var failures = 0
 
@@ -208,10 +215,80 @@ fun unread(kind: int): void {
     return
 }
 
+// Sixty streams on one connection, each asking for 1 MiB, the last ten reset before the client reads anything.
+fun streams(): void {
+    val server = servers(1, 100)
+    val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    client.setNonblocking()
+    val h2 = h2ClientNew()
+    val ids: array<int> = []
+    for (i in 0 until 60) ids.append(h2.request("GET", "http", "local", "/big", [], ""))
+    answered = 0
+    client.write(h2.takeOutput())
+    for (i in 0 until 20) server.step(5)
+    for (i in 50 until 60) h2.cancel(ids[i])
+    client.write(h2.takeOutput())
+    for (i in 0 until 20) server.step(5)
+    expect(answered >= 1 && answered <= 12, "http/2: the handler ran for $answered of 60 requests while no answer was read")
+    val good = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    expect(ask(server, good) == "hello", "http/2: another client got no answer")
+    var whole = 0
+    var bytes = 0
+    val start = linuxMonotonicMilliseconds()
+    while (whole < 50 && linuxMonotonicMilliseconds() - start < 30000) {
+        server.step(0)
+        val part = client.readCompact(1048576)
+        if (part.size > 0) h2.feed(part, linuxMonotonicMilliseconds())
+        for (event in h2.takeEvents()) {
+            if (event.kind == H2_EVENT_DATA) bytes += event.data.size
+            if (event.kind == H2_EVENT_END) whole += 1
+        }
+        val out = h2.takeOutput()
+        if (out.size > 0) client.write(out)
+    }
+    expect(whole == 50 && bytes == 50 * big.size, "http/2: $whole of 50 answers arrived, $bytes bytes")
+    // (one of them answered the other client)
+    expect(answered == 51, "http/2: the handler ran $answered times for 50 requests and one other")
+    return
+}
+
+// A client that holds unread answers, then opens streams and resets each at once: none may reach the handler or stay, and too many in a second end the connection.
+fun cancelled(): void {
+    val server = servers(1, 100)
+    val client = tcpConnectIpv4("127.0.0.1", server.port(), 2000)
+    client.setNonblocking()
+    val h2 = h2ClientNew()
+    answered = 0
+    for (i in 0 until 4) h2.request("GET", "http", "local", "/big", [], "")
+    client.write(h2.takeOutput())
+    for (i in 0 until 20) server.step(5)
+    val before = answered
+    expect(before >= 1 && before < 4, "cancelled: the handler ran for $before of 4 requests while no answer was read")
+    val waiting = server.https.h2[0].requests.size
+    val held = server.https.heldRequestBytes()
+    for (i in 0 until 150) h2.cancel(h2.request("GET", "http", "local", "/big", [], ""))
+    client.write(h2.takeOutput())
+    for (i in 0 until 20) server.step(5)
+    expect(server.https.activeConnections() == 1, "cancelled: 150 reset streams ended the connection")
+    expect(answered == before, "cancelled: the handler ran for ${answered - before} reset requests")
+    expect(server.https.h2[0].requests.size == waiting, "cancelled: ${server.https.h2[0].requests.size} requests wait, not $waiting")
+    expect(server.https.heldRequestBytes() == held, "cancelled: ${server.https.heldRequestBytes()} request bytes are held, not $held")
+    for (i in 0 until 400) h2.cancel(h2.request("GET", "http", "local", "/big", [], ""))
+    client.write(h2.takeOutput())
+    val start = linuxMonotonicMilliseconds()
+    while (server.https.activeConnections() > 0 && linuxMonotonicMilliseconds() - start < 5000) server.step(5)
+    expect(server.https.activeConnections() == 0, "cancelled: the connection is open after 550 reset streams")
+    expect(answered == before, "cancelled: the handler ran for ${answered - before} reset requests in the end")
+    expect(server.https.heldRequestBytes() == 0, "cancelled: a closed connection holds ${server.https.heldRequestBytes()} bytes")
+    return
+}
+
 fun main: int {
     for (kind in 0 until 3) full(kind)
     for (kind in 0 until 4) exhausted(kind)
     for (kind in 0 until 2) unread(kind)
+    streams()
+    cancelled()
     if (failures > 0) return 1
     println("http-event overload ok")
     0

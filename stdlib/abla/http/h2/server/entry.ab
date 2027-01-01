@@ -120,7 +120,9 @@ class H2Server(
     // receive credit is returned until it is lifted (`budgetRelease`), so a client cannot send more body to a server that has no room.
     var budgetFull: bool = false,
     // Whether this connection has had a response refused (httpResponseFieldsError) and logged: one line per connection.
-    var refusalLogged: bool = false)
+    var refusalLogged: bool = false,
+    // The bytes of buffered answers (`respond`) that the client's windows and the output queue hold back.
+    var responseBytes: int = 0)
 
 /** Whether response or trailer `fields` can be sent as they are (httpResponseFieldsError), with one line on standard error for the connection's first refusal
  *  (`instead` says what went out in its place). */
@@ -233,11 +235,42 @@ fun H2Server.wantsWrite(): bool = this.outputBytes > 0
 
 /// Drains and returns the queue of complete requests for non-streaming routes.
 fun H2Server.takeRequests(): array<H2ServerRequest> {
-    this.credit()
     val taken: array<H2ServerRequest> = []
-    for (r in this.requests) taken.append(r)
+    for (r in this.requests) {
+        this.releaseBody(r.stream)
+        taken.append(r)
+    }
     this.requests = []
+    this.credit()
     taken
+}
+
+/// Low-level: whether a complete request waits and the answers not sent yet are under `maximumHeldBytes`, so that takeRequest would return one.
+/// Ask again after output was sent (takeOutput) and after `tick`: room opens there, without new input. False once the connection failed: no answer can be sent.
+fun H2Server.requestReady(maximumHeldBytes: int): bool = !this.closed && this.requests.size > 0 && this.responseBytes < maximumHeldBytes
+
+/// Low-level: takes the oldest complete request, or returns null when none waits or the answers not sent yet hold `maximumHeldBytes`: a client
+/// that does not take its answers then has its next requests wait, where each could hold another whole answer. Call it until it returns null.
+///
+/// Every request taken must be answered (`respond`, or `abortStream`). One that is not taken needs nothing: it stays here, its body counted in
+/// `heldBytes`, until a later call takes it or its stream or connection ends. Use either this or takeRequests, which takes all of them without a limit.
+fun H2Server.takeRequest(maximumHeldBytes: int): H2ServerRequest? {
+    if (!this.requestReady(maximumHeldBytes)) {
+        this.credit()
+        return null
+    }
+    val request = this.requests.takeAt(0)
+    this.releaseBody(request.stream)
+    request
+}
+
+// A request's body counts as buffered until the request is taken.
+private fun H2Server.releaseBody(stream: int): void {
+    val at = this.indexOf(stream)
+    if (at < 0) return
+    this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
+    this.streams[at].buffered = 0
+    return
 }
 
 // ---- streaming routes ----
@@ -457,6 +490,7 @@ private fun H2Server.fail(code: int, reason: string): void {
     for (i in 0 until this.streams.size) this.resetEvent(i, code, reason)
     this.streams = []
     this.bufferedBytes = 0
+    this.responseBytes = 0
     return
 }
 
@@ -555,6 +589,7 @@ fun H2Server.respond(stream: int, status: int, headers: array<HttpHeader>, body:
     } else {
         this.streams[at].responseBody = body
         this.streams[at].responsePosition = 0
+        this.responseBytes = this.responseBytes + body.size
         this.pump()
     }
     true
@@ -614,6 +649,7 @@ private fun H2Server.pump(): void {
             val last = this.streams[i].bodyFinished && from + take >= this.streams[i].responseBody.size && this.streams[i].responseTrailers.size == 0
             this.queueFrame(0, if (last) 1 else 0, id, this.streams[i].responseBody.slice(from, from + take))
             this.streams[i].responsePosition = from + take
+            if (!this.streams[i].streaming) this.responseBytes = this.responseBytes - take
             this.sentBytes = this.sentBytes + take
             this.streams[i].sendWindow = this.streams[i].sendWindow - take
             this.connectionSend = this.connectionSend - take
@@ -1055,8 +1091,6 @@ private fun H2Server.requestEnded(id: int): void {
     // few allocations a request.
     val headers = this.streams[at].headers
     this.streams[at].chunks = []
-    this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
-    this.streams[at].buffered = 0
     val peer = this.peer
     this.requests.append(H2ServerRequest(id, HttpRequest(method, path, query, headers, body, [], [], peer)))
     return
@@ -1151,6 +1185,14 @@ fun H2Server.budgetRelease(): void {
 /** Removes the stream at `at`, with the request body bytes it held. */
 private fun H2Server.dropAt(at: int): void {
     this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
+    if (!this.streams[at].streaming) this.responseBytes = this.responseBytes - (this.streams[at].responseBody.size - this.streams[at].responsePosition)
+    // A request still waiting to be taken goes with its stream.
+    val id = this.streams[at].id
+    var index = 0
+    while (index < this.requests.size) {
+        if (this.requests[index].stream == id) this.requests.takeAt(index)
+        else index = index + 1
+    }
     this.streams.takeAt(at)
     return
 }

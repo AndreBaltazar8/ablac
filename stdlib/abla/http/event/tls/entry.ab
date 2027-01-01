@@ -379,6 +379,7 @@ fun HttpsEventServer.streamStep(id: int, step: HttpStreamStep): bool {
     this.applyStep(id, step)
     this.streamRound(slot)
     this.flush(slot)
+    if (this.http2Ready(slot)) this.answerHttp2(slot)
     true
 }
 
@@ -1166,6 +1167,7 @@ private fun HttpsEventServer.budgetEnforce(): void {
             if (this.h2[slot].budgetFull && !full) {
                 this.h2[slot].budgetRelease()
                 this.flush(slot)
+                if (this.http2Ready(slot)) this.answerHttp2(slot)
             } else this.h2[slot].budgetFull = full
         } else if (this.budget.paused[slot] && !full) {
             this.budget.paused[slot] = false
@@ -1383,7 +1385,30 @@ private fun HttpsEventServer.serveHttp2(slot: int, data: string): void {
     this.h2[slot].feed(data, this.pass)
     // The request bytes this connection holds now, so the other connections of the pass see the room (counted afresh at the end of the pass).
     this.budget.held = this.budget.held + this.h2[slot].heldBytes() - heldBefore
-    for (r in this.h2[slot].takeRequests()) {
+    this.answerHttp2(slot)
+    return
+}
+
+// Whether requests of an HTTP/2 connection wait (see answerHttp2) and there is room for their answers now.
+private fun HttpsEventServer.http2Ready(slot: int): bool =
+    this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp2 && this.h2[slot].requestReady(this.options.base.maximumPendingBytes)
+
+// Runs the handler for the complete requests of an HTTP/2 connection, while the answers it has not taken are under maximumPendingBytes; the other requests
+// wait until enough of them is sent (writeSlot, timers).
+private fun HttpsEventServer.answerHttp2(slot: int): void {
+    var answering = true
+    while (answering) {
+        this.answerWaiting(slot)
+        this.streamRound(slot)
+        this.flush(slot)
+        answering = this.http2Ready(slot)
+    }
+    return
+}
+
+private fun HttpsEventServer.answerWaiting(slot: int): void {
+    while (true) {
+        val r = this.h2[slot].takeRequest(this.options.base.maximumPendingBytes) ?? return
         val response = this.answer(r.request)
         // A response the HTTP/1.1 server would send as an upgrade cannot exist here.
         if (response.status == 101 || response.status < 200 || response.status > 599) {
@@ -1395,9 +1420,6 @@ private fun HttpsEventServer.serveHttp2(slot: int, data: string): void {
             this.h2[slot].respond(r.stream, encoded.status, encoded.headers, encoded.body)
         }
     }
-    this.streamRound(slot)
-    this.flush(slot)
-    return
 }
 
 // Assemble a complete HTTP/1 input once. The temporary list borrows the
@@ -1557,6 +1579,7 @@ fun HttpsEventServer.writeSlot(slot: int): void {
         if (this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp2) {
             this.streamRound(slot)
             this.flush(slot)
+            if (this.http2Ready(slot)) this.answerHttp2(slot)
         }
         // An answer that was waiting for the socket lets the next request in the input run.
         if (this.descriptors[slot] >= 0 && this.states[slot] == httpsHttp1 && this.outputs[slot].size == 0) this.serveHttp1(slot)
@@ -1858,6 +1881,7 @@ private fun HttpsEventServer.timers(): void {
         } else if (this.states[slot] == httpsHttp2) {
             this.h2[slot].tick(now)
             this.flush(slot)
+            if (this.http2Ready(slot)) this.answerHttp2(slot)
             if (this.descriptors[slot] >= 0 && this.options.base.idleTimeoutMilliseconds > 0 && now - this.lastActivity[slot] >= this.options.base.idleTimeoutMilliseconds) {
                 // Idle: GOAWAY(NO_ERROR), then close with whatever is queued written.
                 this.h2[slot].shutdown()
