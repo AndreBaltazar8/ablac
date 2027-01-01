@@ -175,6 +175,19 @@ fun main { println("${down(1)}") }
         $said = & $ablac run $case[0] 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -or -not $said.Contains($case[1])) { Fail "$label run $($case[0]) ended with $LASTEXITCODE and printed '$said'" }
     }
+    # The stack of a crash, named with what the package brings: no LLVM tool is on PATH here.
+    Set-Content -Path crash.ab -Encoding ascii -Value @'
+import "abla/io"
+@noinline fun inner(values: array<int>, at: int): int = values[at] + 1
+fun main { println("${inner([1, 2, 3], 7)}") }
+'@
+    Run $ablac @('build', 'crash.ab', '--fast', '-o', 'crash.exe') "$label build crash.ab" | Out-Null
+    Write-Host "step: $label run crash.exe"
+    $crash = & (Join-Path $work 'crash.exe') 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 101) { Fail "$label crash.exe ended with $LASTEXITCODE and printed '$crash'" }
+    Set-Content -Path crash.log -Encoding ascii -Value $crash
+    $said = Run $ablac @('symbolize', 'crash.exe', 'crash.log') "$label symbolize crash.exe"
+    if (-not $said.Contains('First application frame: crash.inner at') -or -not $said.Contains('crash.ab:2:')) { Fail "$label symbolize printed '$said'" }
     Set-Content -Path helper.ab -Encoding ascii -Value 'fun answer(): int = 41 + 1'
     Set-Content -Path project.ab -Encoding ascii -Value @'
 import "abla/io"

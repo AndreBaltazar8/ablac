@@ -12,6 +12,8 @@
 // A static compiler built without this object (no ABLA_STATIC_LLD_LIB) gets a stub of the same name that returns -1 (src/toolchain.ab).
 #include "lld/Common/Driver.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/DebugInfo/Symbolize/DIPrinter.h"
+#include "llvm/DebugInfo/Symbolize/Symbolize.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/LLVMContext.h"
@@ -265,8 +267,8 @@ extern "C" int abla_emit_object(const char *bitcode, const char *object, int ver
 // library driver, so this is its compileModule for the options the compiler passes (-filetype, -O, -mtriple, -relocation-model, --function-sections and the other code
 // generation flags LLVM registers itself, --disable-verify, --discard-value-names, the input and -o): the same target machine, the same pipeline.
 //
-//   int abla_tool_main(const char *tool, const char *arguments)     tool "opt", "llc", "llvm-extract" or "llvm-ar"; the arguments one a line; the tool's exit code
-//   int abla_shim_version()                                        7 here; the stub the build without the shim has returns 0
+//   int abla_tool_main(const char *tool, const char *arguments)     tool "opt", "llc", "llvm-extract", "llvm-ar" or "llvm-symbolizer"; the arguments one a line; the tool's exit code
+//   int abla_shim_version()                                        8 here; the stub the build without the shim has returns 0
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/ADT/SetVector.h"
@@ -307,7 +309,7 @@ extern "C" int abla_shim_version() {
     }();
     (void)registered;
 #endif
-    return 7;
+    return 8;
 }
 
 #include "abla_print_functions.h"
@@ -619,8 +621,37 @@ static int abla_llvm_mc(const std::vector<std::string> &arguments) {
     return failed ? 1 : 0;
 }
 
+// llvm-symbolizer --obj=PROGRAM --inlining --pretty-print ADDRESS...: the frames at each address as the tool prints them (its printer), a block each.
+static int abla_llvm_symbolizer(const std::vector<std::string> &lines) {
+    std::string program;
+    llvm::symbolize::LLVMSymbolizer symbolizer;
+    llvm::symbolize::PrinterConfig config{/*PrintAddress=*/false, /*PrintFunctions=*/true, /*Pretty=*/true, /*Verbose=*/false, /*SourceContextLines=*/0};
+    llvm::symbolize::LLVMPrinter printer(llvm::outs(), [](const llvm::ErrorInfoBase &error, llvm::StringRef) {
+        llvm::errs() << "llvm-symbolizer: " << error.message() << "\n";
+    }, config);
+    for (const std::string &line : lines) {
+        const llvm::StringRef argument(line);
+        uint64_t address = 0;
+        if (argument.starts_with("--obj=")) program = argument.substr(6).str();
+        else if (!argument.getAsInteger(0, address)) {
+            const llvm::symbolize::Request request{program, address, llvm::StringRef()};
+            llvm::Expected<llvm::DIInliningInfo> found =
+                symbolizer.symbolizeInlinedCode(program, {address, llvm::object::SectionedAddress::UndefSection});
+            if (found) printer.print(request, *found);
+            else {
+                bool unreadable = false;
+                llvm::handleAllErrors(found.takeError(), [&](const llvm::ErrorInfoBase &error) { unreadable = printer.printError(request, error); });
+                if (unreadable) printer.print(request, llvm::DIInliningInfo());
+            }
+        } else if (line != "--inlining" && line != "--pretty-print") return 2;
+    }
+    llvm::outs().flush();
+    return 0;
+}
+
 extern "C" int abla_tool_main(const char *tool, const char *arguments) {
     std::vector<std::string> lines = abla_lines(arguments);
+    if (std::string(tool) == "llvm-symbolizer") return abla_llvm_symbolizer(lines);
     if (std::string(tool) == "llc") return abla_llc(lines);
     if (std::string(tool) == "llvm-extract") return abla_llvm_extract(lines);
     if (std::string(tool) == "llvm-ar") return abla_llvm_ar(lines);

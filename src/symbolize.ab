@@ -6,7 +6,7 @@ import "sema.ab"
 // `ablac symbolize [--raw] <program> [<crash text>]`: the stack a program with debug information printed when it crashed
 // (a panic or a fatal signal: docs/debugging.md), with each frame's function and file:line:column, the functions
 // inlined into it included. It reads the text (a file, or standard input) for its return addresses (lines that are
-// a 0x... address first) and the program's load address (`load address 0x...`), and asks llvm-symbolizer, the toolchain's,
+// a 0x... address first) and the program's load address (`load address 0x...`), and asks llvm-symbolizer, its own or the toolchain's,
 // about the program at each address less the load address (a Windows program's at its preferred base); on macOS, atos,
 // which takes the load address itself. A --backtrace program's line tables are in the <program>.debug its build wrote.
 // The program must be the one that printed the stack, built with debug information (`--fast`, or `-g`).
@@ -115,8 +115,21 @@ fun bootstrapSymbolizeStandardInput(): string {
     text
 }
 
+/** Whether this compiler carries the symbolizer (the static one: src/static_lld.ab). */
+var bootstrapInProcessSymbolizerInstalled: bool = false
+
+// The compiler's own symbolizer (a child of itself, `--llvm-tool llvm-symbolizer`, src/orc_main.ab), else the one on the PATH, which
+// ABLA_CODEGEN_INPROCESS=0 asks for.
+private fun bootstrapSymbolizerCommand(): LinuxCommand {
+    if (!bootstrapInProcessSymbolizerInstalled || linuxEnvironment("ABLA_CODEGEN_INPROCESS").value == "0") return linuxCommand("llvm-symbolizer")
+    val own = linuxCommand("/proc/self/exe")
+    own.argument("--llvm-tool")
+    own.argument("llvm-symbolizer")
+    own
+}
+
 fun bootstrapSymbolizeFrames(program: string, stack: BootstrapCrashStack, macho: bool): LinuxProcessResult {
-    val command = if (macho) linuxCommand("atos") else linuxCommand("llvm-symbolizer")
+    val command = if (macho) linuxCommand("atos") else bootstrapSymbolizerCommand()
     if (macho) {
         command.argument("-o")
         command.argument(bootstrapSymbolizeMacDwarf(program))

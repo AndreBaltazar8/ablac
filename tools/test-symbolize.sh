@@ -179,7 +179,7 @@ __abla_unit.app.dispatch at ./app.ab:0:0
 END
 # Use a non-Mach-O input even on a Mac.
 replay() {
-    PATH="$out/bin:$PATH" "$compiler" symbolize "$@" "$FRAMES" "$out/addresses" >"$out/out" 2>"$out/err"
+    PATH="$out/bin:$PATH" ABLA_CODEGEN_INPROCESS=0 "$compiler" symbolize "$@" "$FRAMES" "$out/addresses" >"$out/out" 2>"$out/err"
 }
 replay
 [[ ! -s $out/err ]]
