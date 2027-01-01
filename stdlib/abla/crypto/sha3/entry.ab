@@ -37,7 +37,8 @@ private val SHA3_CONTEXT_SIZE = 240
 class Keccak(val context: int, val rate: int, val suffix: int, var position: int, var squeezing: bool, var closed: bool = false)
 
 private trusted fun sha3Wipe(address: int, size: int): void {
-    for (i in 0 until size) ablaUnsafeVolatileStoreU8(address + i, 0)
+    // The context is 8-byte aligned and a multiple of 8 long.
+    for (i in 0 until size >> 3) ablaUnsafeVolatileStoreU64(address + i * 8, 0)
 }
 
 private trusted fun keccakNew(rate: int, suffix: int): Keccak {
@@ -71,12 +72,11 @@ trusted fun Keccak.absorb(data: string): void = this.absorbAt(ablaUnsafeStringAd
 /// Returns the next requested bytes of sponge output, finalizing the input on the first call; "" for a closed sponge or a count outside 0 to 2^30.
 trusted fun Keccak.squeeze(count: int): string {
     if (this.closed || count < 0 || count > 1073741824) return ""
-    val bytes: array<int> = []
-    val buffer = cryptoAllocate(count + 1)
-    this.squeezeTo(buffer, count)
-    for (i in 0 until count) bytes.append(ablaUnsafeLoadU8(nativePointerFromAddress(buffer + i)))
-    ablaUnsafeFree(nativePointerFromAddress(buffer))
-    cryptoByteString(bytes)
+    // Straight into the string's own buffer: another one on the way would be a copy of a secret that nothing wipes.
+    val buffer = nativeByteBuffer(count + 1)
+    this.squeezeTo(ablaUnsafePointerAddress(buffer.pointerAt(0)), count)
+    ablaUnsafeStoreU8(buffer.pointerAt(count), 0)
+    buffer.adoptString(count)
 }
 
 private fun sha3Digest(rate: int, size: int, input: string): string {
