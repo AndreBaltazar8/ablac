@@ -15,14 +15,15 @@ out=build/http2
 rm -rf "$out"
 mkdir -p "$out/docroot"
 
+. "$root/tools/lib/case-launchers.sh"
+"$compiler" build tests/cases/http2/all.ab -o "$out/all" --no-cache > "$out/all.build.log" 2>&1 || { cat "$out/all.build.log" >&2; exit 1; }
+case_launchers HTTP2_CASE tests/cases/http2/all.ab "$root/$out/all" "$out"
 for name in hpack client stream server mock; do
-    "$compiler" build "tests/cases/http2/$name.ab" -o "$out/$name" --no-cache > "$out/$name.build.log" 2>&1 || { cat "$out/$name.build.log" >&2; exit 1; }
     result=$("$root/tools/run-limited.sh" "$out/$name") || { echo "http2 $name: $result" >&2; exit 1; }
     [[ $result == "http2 $name ok" ]] || { echo "http2 $name: $result" >&2; exit 1; }
     echo "http2 $name ok"
 done
 
-"$compiler" build tests/cases/http2/hpack-corpus.ab -o "$out/hpack-corpus" --no-cache > "$out/hpack-corpus.build.log" 2>&1 || { cat "$out/hpack-corpus.build.log" >&2; exit 1; }
 result=$("$root/tools/run-limited.sh" "$out/hpack-corpus" "$root/tests/vectors/hpack/stories.txt") || { echo "http2 hpack-corpus: $result" >&2; exit 1; }
 echo "$result"
 
@@ -54,7 +55,6 @@ for attempt in $(seq 20); do
 done
 [[ -n $nghttpd_port ]] || { echo "http2: nghttpd did not start: $(head -3 "$out/nghttpd.log")" >&2; exit 1; }
 
-"$compiler" build tests/cases/http2/net.ab -o "$out/net" --no-cache > "$out/net.build.log" 2>&1 || { cat "$out/net.build.log" >&2; exit 1; }
 result=$("$root/tools/run-limited.sh" "$out/net" "$nghttpd_port" "$out/p256.pem" h2 3145728) || { echo "http2 net h2: $result" >&2; tail -5 "$out/nghttpd.log" >&2; exit 1; }
 [[ $result == 'http2 net h2 ok' ]] || { echo "http2 net h2: $result" >&2; exit 1; }
 echo "http2 net h2 ok (nghttpd)"

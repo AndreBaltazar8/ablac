@@ -22,26 +22,17 @@ unhex() { printf "$(tr -d '[:space:]' < "$1" | sed 's/\(..\)/\\x\1/g')" > "$2"; 
 hex() { od -An -vtx1 "$1" | tr -d ' \n'; }
 random_hex() { head -c "$1" /dev/urandom | od -An -vtx1 | tr -d ' \n'; }
 
-# (Several at once, each writing only its own files: one per CPU this process may use, at most 8. All sixteen at once held 6 GB.)
-workers=${CRYPTO_BUILD_JOBS:-}
-if [[ -z $workers ]]; then
-    workers=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null || echo 4)
-    ((workers <= 8)) || workers=8
-fi
-pids=()
-programs=(vectors edge tool kat-native wycheproof-tls wycheproof-more wycheproof-hashes aead-random rng-safety heap-residue signatures sha3 mlkem p12 p384 wipe-views)
-for program in "${programs[@]}"; do
-    while (($(jobs -pr | wc -l) >= workers)); do sleep 0.1; done
-    flags=(--no-cache)
-    # heap-residue looks for the limbs of X25519's own work area.
-    [[ $program == heap-residue ]] && flags+=(--stdlib-internals)
-    "$compiler" build "$cases/$program.ab" -o "$out/$program" "${flags[@]}" \
-        > "$out/$program.build.log" 2>&1 &
-    pids+=("$!")
-done
-for index in "${!programs[@]}"; do
-    wait "${pids[$index]}" || { cat "$out/${programs[$index]}.build.log"; exit 2; }
-done
+# The programs are built as one (all.ab), with the crypto library once. $out/NAME starts the one of that name.
+# heap-residue looks for the limbs of X25519's own work area, which takes --stdlib-internals: it is built alone, so the others
+# still compile without that flag.
+"$compiler" build "$cases/all.ab" -o "$out/all" --no-cache > "$out/all.build.log" 2>&1 &
+all_build=$!
+"$compiler" build "$cases/heap-residue.ab" -o "$out/heap-residue" --no-cache --stdlib-internals > "$out/heap-residue.build.log" 2>&1 &
+residue_build=$!
+wait "$all_build" || { cat "$out/all.build.log"; exit 2; }
+wait "$residue_build" || { cat "$out/heap-residue.build.log"; exit 2; }
+. "$project_root/tools/lib/case-launchers.sh"
+case_launchers CRYPTO_PURE_CASE "$cases/all.ab" "$out/all" "$out" || exit 2
 tool=$out/tool
 
 # --- Vectors, on both paths, and on a CPU with neither instruction ------------------------
@@ -50,7 +41,7 @@ if "$out/vectors" tests/vectors/crypto > "$out/vectors.log" 2>&1; then
 else
     fail vectors; tail -20 "$out/vectors.log"
 fi
-if qemu-x86_64 -cpu qemu64 "$out/vectors" tests/vectors/crypto > "$out/vectors-qemu.log" 2>&1; then
+if CRYPTO_PURE_CASE=vectors qemu-x86_64 -cpu qemu64 "$out/all" tests/vectors/crypto > "$out/vectors-qemu.log" 2>&1; then
     grep -q '^hardware' "$out/vectors-qemu.log" && fail "qemu64 took hardware rounds"
     echo "ok   vectors under qemu64, no AES or CLMUL: $(grep -v failures "$out/vectors-qemu.log" | head -1)"
 else
@@ -324,7 +315,7 @@ else
 fi
 
 # --- What links what --------------------------------------------------------------------------
-if readelf -d "$tool" 2>/dev/null | grep -E 'libcrypto|libssl' >/dev/null; then fail "abla/crypto/rsa links OpenSSL"; else echo "ok   no OpenSSL linked"; fi
+if readelf -d "$out/all" 2>/dev/null | grep -E 'libcrypto|libssl' >/dev/null; then fail "abla/crypto/rsa links OpenSSL"; else echo "ok   no OpenSSL linked"; fi
 key_text=$(sed -n 2p "$keys/k1024.pem")
 if grep -l -F "$key_text" "$out"/*.log > /dev/null 2>&1; then fail "a log holds key material"; fi
 

@@ -11,12 +11,15 @@ cd "$root"
 out=build/tls-pure
 rm -rf "$out"
 mkdir -p "$out/broken"
+. "$root/tools/lib/case-launchers.sh"
 for mode in release fast; do
     flags=(--no-cache)
     [[ $mode == fast ]] && flags+=(--fast)
+    mkdir -p "$out/$mode"
+    "$compiler" build tests/cases/tls-pure/all-unit.ab -o "$out/all.$mode" "${flags[@]}"
+    case_launchers TLS_PURE_CASE tests/cases/tls-pure/all-unit.ab "$root/$out/all.$mode" "$out/$mode"
     for program in keysched client codec retry auth hello; do
-        "$compiler" build "tests/cases/tls-pure/$program.ab" -o "$out/$program.$mode" "${flags[@]}"
-        result=$("$root/tools/run-limited.sh" "$out/$program.$mode" tests/vectors/tls) || { echo "tls-pure $program ($mode): $result" >&2; exit 1; }
+        result=$("$root/tools/run-limited.sh" "$out/$mode/$program" tests/vectors/tls) || { echo "tls-pure $program ($mode): $result" >&2; exit 1; }
         [[ $result == "tls-pure $program ok" ]] || { echo "tls-pure $program ($mode): $result" >&2; exit 1; }
     done
 done
@@ -24,7 +27,7 @@ done
 sed 's/^\({server}  derive write traffic keys for handshake data|key expanded|\)3f/\100/' \
     tests/vectors/tls/rfc8448-section3.txt > "$out/broken/rfc8448-section3.txt"
 cmp -s "$out/broken/rfc8448-section3.txt" tests/vectors/tls/rfc8448-section3.txt && { echo "tls-pure: the control did not change the vectors" >&2; exit 1; }
-if "$root/tools/run-limited.sh" "$out/keysched.release" "$out/broken" > "$out/broken.log" 2>&1; then
+if "$root/tools/run-limited.sh" "$out/release/keysched" "$out/broken" > "$out/broken.log" 2>&1; then
     echo "tls-pure: the control (a wrong vector) passed" >&2
     exit 1
 fi

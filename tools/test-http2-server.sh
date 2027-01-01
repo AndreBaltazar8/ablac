@@ -20,10 +20,9 @@ done
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$out/p256.key" 2> /dev/null
 openssl req -x509 -new -key "$out/p256.key" -out "$out/p256.pem" -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' -days 2 2> /dev/null
 
-for program in server:tools/h2spec/server.ab attack:tests/cases/http2/attack.ab net:tests/cases/http2/net.ab upload:tests/cases/http2/upload.ab; do
-    name=${program%%:*}
-    "$compiler" build "${program#*:}" -o "$out/$name" --no-cache > "$out/$name.build.log" 2>&1 || { cat "$out/$name.build.log" >&2; exit 1; }
-done
+. "$root/tools/lib/case-launchers.sh"
+"$compiler" build tests/cases/http2/all-server.ab -o "$out/all" --no-cache > "$out/all.build.log" 2>&1 || { cat "$out/all.build.log" >&2; exit 1; }
+case_launchers HTTP2_CASE tests/cases/http2/all-server.ab "$root/$out/all" "$out"
 
 pids=()
 trap 'for p in "${pids[@]}"; do kill "$p" 2> /dev/null || true; done' EXIT

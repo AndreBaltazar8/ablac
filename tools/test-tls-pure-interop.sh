@@ -26,25 +26,22 @@ for kind in ed25519 p256 p384 rsa; do
     openssl req -x509 -new -key "$out/$kind.key" -out "$out/$kind.pem" -subj /CN=localhost \
         -addext 'subjectAltName=DNS:localhost' -days 2 2> /dev/null
 done
-# The programs, built up front, four at once: they read nothing at compile time, and built one before each use they
-# were most of this test's wall time (11 release builds of about 10 s, 2026-11-15).
-programs=(feed interop dropnotify binding-interop api identity mtls tls12prf server sni wipe serve unix bulk)
+# The programs, built up front as two (all.ab, all-open.ab), each with the TLS library once. $out/NAME starts the one of that name.
 # server.ab and wipe.ab drive the machines from outside (a KeyUpdate flood, a sequence number near its limit) and check what
 # their key material holds, which is private to abla/tls/pure/client and server (decision #165): they build against a copy of
 # the library whose machines' private extension fields are open (tools/lib/tls-open-stdlib.sh).
 . "$root/tools/lib/tls-open-stdlib.sh"
 tls_open_stdlib "$root" "$out"
-pids=()
-for program in "${programs[@]}"; do
-    while (( $(jobs -rp | wc -l) >= 4 )); do sleep 0.2; done
-    library=()
-    [[ $program == server || $program == wipe ]] && library=(env "ABLA_STDLIB=$root/$out/stdlib-open")
-    "${library[@]}" "$compiler" build "tests/cases/tls-pure/$program.ab" -o "$out/$program" --no-cache > "$out/$program.build.log" 2>&1 &
-    pids+=("$!")
+"$compiler" build tests/cases/tls-pure/all.ab -o "$out/all" --no-cache > "$out/all.build.log" 2>&1 &
+pids=("$!")
+ABLA_STDLIB=$root/$out/stdlib-open "$compiler" build tests/cases/tls-pure/all-open.ab -o "$out/all-open" --no-cache > "$out/all-open.build.log" 2>&1 &
+pids+=("$!")
+groups_built=(all all-open)
+for index in 0 1; do
+    wait "${pids[$index]}" || { cat "$out/${groups_built[$index]}.build.log" >&2; echo "tls-pure interop: ${groups_built[$index]} did not build" >&2; exit 1; }
 done
-for index in "${!programs[@]}"; do
-    wait "${pids[$index]}" || { cat "$out/${programs[$index]}.build.log" >&2; echo "tls-pure interop: ${programs[$index]} did not build" >&2; exit 1; }
-done
+. "$root/tools/lib/case-launchers.sh"
+for group in all all-open; do case_launchers TLS_PURE_CASE "tests/cases/tls-pure/$group.ab" "$root/$out/$group" "$out"; done
 server_pid=
 trap '[[ -z $server_pid ]] || kill "$server_pid" 2> /dev/null || true' EXIT
 # Starts s_server for the key kind with the given options on a free port (in $port), in $server_directory
