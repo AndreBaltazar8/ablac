@@ -846,23 +846,18 @@ absent 'supply a value of type'
 sed 's/Ticket("Late")/Ticket("Late", owner = "Sam")/' main.ab >fixed.ab
 "$compiler" --emit-llvm fixed.ab >/dev/null
 
-# A field in the class body, `when` without a value, and names and operators of other languages.
+# A field in the class body, and names and operators of other languages.
 echo 'class Counter(val name: string) {
     var hits = 0
     val seen: Map<string, int> = Map()
     private var on = true
-}
-fun size(n: int): string = when {
-    n > 5 -> "big"
-    else -> { "small" }
 }
 fun main { missing() }' >main.ab
 reject --emit-llvm main.ab
 expect '`var hits: int = 0`'
 expect '`val seen: Map<string, int> = Map()`'
 expect '`var on: bool = true`'
-expect '`when` needs a value to match'
-expect '4 parser'
+expect '3 parser'
 cat >main.ab <<'AB'
 fun digits(text: string): string {
     var out = ""

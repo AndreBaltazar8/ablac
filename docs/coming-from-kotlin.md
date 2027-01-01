@@ -125,7 +125,6 @@ fun main {
 | `name?.let { … }` | For a stable local, use `if (name != null) { … }` and refer to `name` inside. |
 | `x ?: fallback`, `x!!` | Use `x ?? fallback` or check for `null` before using the value. |
 | A property in the class body, `var hits = 0` | Declare it in the constructor with a default: `class Counter(val name: string, var hits: int = 0)`. |
-| `when { a > b -> … }` | `when` matches a value. Between conditions, write `if (a > b) … else if (a == b) … else …`. It gives a value too. |
 | `n.toString()`, `n.toDouble()` | `"$n"` and `f64(n)` |
 | `mutableSetOf<String>()`, `ArrayDeque<Int>()` | `set<string>()` from [`abla/collections/set`](stdlib/arrays.md#hash-sets) and `deque<int>()` from `abla/collections` |
 | `in 200..299` in a `when` | Use `if (status >= 200 && status <= 299)`. |

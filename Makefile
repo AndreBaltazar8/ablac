@@ -1024,6 +1024,7 @@ test-serial: ablac
 	tools/test-ownership-audit.sh $(COMPILER)
 	tools/test-wasm-alloc-limit.sh $(COMPILER)
 	tools/test-when-subject-owner.sh $(COMPILER)
+	tools/test-when-conditions.sh $(COMPILER)
 	tools/test-elvis-container-loop.sh $(COMPILER)
 	tools/test-elvis-field-owner.sh $(COMPILER)
 	tools/test-elvis-borrow-argument.sh $(COMPILER)

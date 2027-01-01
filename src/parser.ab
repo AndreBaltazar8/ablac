@@ -1394,6 +1394,8 @@ fun bootstrapPlainStringByteSpans(source: string, origin: BootstrapExpression): 
 // its stack at about 1800 nested blocks, 2000 nested lambdas, 3000 nested calls or arrays and 4000 to 8000 nested parentheses, interpolations or `!` (measured on a --fast build,
 // the largest frames); the limit is under all of them with room, and no program nests anything near it (test-nested-block-types builds 800 blocks).
 var bootstrapParserNesting = 0
+// The text of an "if" node written as an arm of `when { … }` (parseConditionWhen).
+val BOOTSTRAP_CONDITION_WHEN = "when"
 // The limit is a variable because the stack the parser runs on differs: the browser compiler (src/browser_main.ab, a wasm module with a 1 MiB stack) traps at about 160 nested
 // blocks or 180 nested parentheses and lowers it; a native compiler asks for 128 MiB, and lowers it when it is left with less (bootstrapParserFitStack).
 var bootstrapParserNestingLimit = 2400
@@ -3682,19 +3684,7 @@ class BootstrapParser(
     fun parseWhen(): BootstrapExpression {
         val start = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_WHEN)
-        if (this.at(BOOTSTRAP_TOKEN_LBRACE)) {
-            // Kotlin's `when { a > b -> … }`. One error for the whole block: reading its conditions as matches gives one for each arm.
-            this.failAt("EXPRESSION", "`when` needs a value to match, as in `when (value) { … }`.", start.begin(), start.end(),
-                "To choose between conditions, write `if (a) … else if (b) … else …`. It gives a value too.")
-            var depth = 0
-            while (!this.at(BOOTSTRAP_TOKEN_END)) {
-                if (this.at(BOOTSTRAP_TOKEN_LBRACE)) depth += 1
-                if (this.at(BOOTSTRAP_TOKEN_RBRACE)) depth -= 1
-                this.position += 1
-                if (depth == 0) break
-            }
-            return BootstrapExpression("invalid", "", start.begin(), this.tokens[this.position - 1].end(), [])
-        }
+        if (this.at(BOOTSTRAP_TOKEN_LBRACE)) return this.parseConditionWhen(start)
         this.expect(BOOTSTRAP_TOKEN_LPAREN)
         this.skipSeparators()
         val subject = this.parseExpression()
@@ -3736,6 +3726,97 @@ class BootstrapParser(
         val end = this.tokens[this.position]
         this.expect(BOOTSTRAP_TOKEN_RBRACE)
         BootstrapExpression("when", "", start.begin(), end.end(), children)
+    }
+
+    /** `when { a > b -> x  c -> y  else -> z }`, after its `when`: the "if" nodes of `if (a > b) x else if (c) y else z`, whose text
+     *  is BOOTSTRAP_CONDITION_WHEN so messages name what was written and the editor's rewrites of an `if` leave them alone. */
+    fun parseConditionWhen(start: BootstrapToken): BootstrapExpression {
+        val links: array<BootstrapIfLink> = []
+        this.expect(BOOTSTRAP_TOKEN_LBRACE)
+        var otherwise: BootstrapExpression? = null
+        var misplaced = false
+        // `a > b => x` reads as an assignment, one error for each part of it: say it once and leave the block.
+        var at = this.position
+        var depth = 0
+        while (at + 1 < this.tokens.size && depth >= 0 && this.tokens[at].kind() != BOOTSTRAP_TOKEN_END) {
+            val kind = this.tokens[at].kind()
+            if (kind == BOOTSTRAP_TOKEN_LBRACE || kind == BOOTSTRAP_TOKEN_LPAREN || kind == BOOTSTRAP_TOKEN_LBRACKET) depth += 1
+            if (kind == BOOTSTRAP_TOKEN_RBRACE || kind == BOOTSTRAP_TOKEN_RPAREN || kind == BOOTSTRAP_TOKEN_RBRACKET) depth -= 1
+            if (depth == 0 && kind == BOOTSTRAP_TOKEN_ARROW) break
+            if (depth == 0 && kind == BOOTSTRAP_TOKEN_EQUAL && this.tokens[at + 1].kind() == BOOTSTRAP_TOKEN_GREATER &&
+                this.tokens[at].end() == this.tokens[at + 1].begin()) {
+                this.failAt("EXPECTED_TOKEN", "A `when` arm uses `->`.", this.tokens[at].begin(), this.tokens[at + 1].end(), "Write `->` instead of `=>`.")
+                while (depth >= 0 && !this.at(BOOTSTRAP_TOKEN_END)) {
+                    if (this.at(BOOTSTRAP_TOKEN_LBRACE)) depth += 1
+                    if (this.at(BOOTSTRAP_TOKEN_RBRACE)) depth -= 1
+                    this.position += 1
+                }
+                return BootstrapExpression("invalid", "", start.begin(), this.tokens[this.position - 1].end(), [])
+            }
+            at += 1
+        }
+        // An arm is a link of an else-if chain: the passes after the parser walk it as deep.
+        val operators = bootstrapParserOperators
+        val chain = bootstrapParserChain
+        this.skipSeparators()
+        while (!this.at(BOOTSTRAP_TOKEN_RBRACE) && !this.at(BOOTSTRAP_TOKEN_END)) {
+            if (bootstrapParserChain >= bootstrapParserChainLimit) {
+                this.fail("NESTING", bootstrapParserChainMessage(), "split the `when` into functions")
+                this.position = this.tokens.size - 1
+                break
+            }
+            bootstrapParserOperators = 0
+            val first = this.tokens[this.position]
+            if (otherwise != null && !misplaced) {
+                misplaced = true
+                this.failAt("WHEN_ELSE", "No arm after `else` can run.", first.begin(), first.end(), "Move `else` to the end of the `when`.")
+            }
+            val last = this.consume(BOOTSTRAP_TOKEN_ELSE)
+            var condition = if (last) BootstrapExpression("missing", "", first.begin(), first.end(), []) else this.parseConditionWhenTest()
+            if (!last && this.at(BOOTSTRAP_TOKEN_COMMA)) {
+                val comma = this.tokens[this.position]
+                if (condition.kind != "invalid") this.failAt("WHEN_COMMA", "A `when` without a value takes one condition for each arm.",
+                    comma.begin(), comma.end(), "Join the conditions with `||`. Commas are for the values of `when (value) { … }`.")
+                while (this.consume(BOOTSTRAP_TOKEN_COMMA)) {
+                    this.skipSeparators()
+                    this.parseWhenMatch()
+                }
+                condition = BootstrapExpression("invalid", "", condition.begin, condition.end, [])
+            }
+            this.skipSeparators()
+            this.expect(BOOTSTRAP_TOKEN_ARROW)
+            this.skipSeparators()
+            val body = this.parseControlBody()
+            if (last) otherwise = body
+            else links.append(BootstrapIfLink(first.begin(), condition, body, 0))
+            bootstrapParserChain = bootstrapParserChain + 1
+            this.skipSeparators()
+        }
+        bootstrapParserChain = chain
+        bootstrapParserOperators = operators
+        val close = this.tokens[this.position]
+        this.expect(BOOTSTRAP_TOKEN_RBRACE)
+        if (links.size == 0) {
+            this.failAt("WHEN_ARMS", "This `when` has no condition to test.", start.begin(), start.end(),
+                "Write an arm for each condition, as in `when { a > b -> x  else -> y }`, or the value to match, as in `when (value) { … }`.")
+            return BootstrapExpression("invalid", "", start.begin(), close.end(), [])
+        }
+        var result = otherwise ?? BootstrapExpression("missing", "", close.begin(), close.begin(), [])
+        while (links.size > 0) {
+            val link = links.takeAt(links.size - 1)
+            result = BootstrapExpression("if", BOOTSTRAP_CONDITION_WHEN, if (links.size == 0) start.begin() else link.begin, close.end(),
+                [link.condition, link.thenBranch, result])
+        }
+        result
+    }
+
+    // One condition of `when { … }`. `is Type` has no value to test there: one error, and the arm is read to its end.
+    fun parseConditionWhenTest(): BootstrapExpression {
+        if (!this.atContextualKeyword("is", BOOTSTRAP_TOKEN_IDENTIFIER)) return this.parseExpression()
+        val test = this.parseWhenMatch()
+        this.failAt("WHEN_SUBJECT", "This `is` has no value to test.", test.begin, test.end,
+            "Write the value first, as in `shape is ${test.text} -> …`, or match it: `when (shape) { is ${test.text} -> … }`.")
+        BootstrapExpression("invalid", "", test.begin, test.end, [])
     }
 
     /** A `when` arm's match: a value, or `is Type` (the subject is an

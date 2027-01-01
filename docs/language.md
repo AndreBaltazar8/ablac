@@ -2871,6 +2871,37 @@ fun main {
   or of a class conforming to the interface `A`.
 - An `if` without `else` is a statement.
 
+Without a value, `when` takes the first arm whose condition is true. It means
+the same as a chain of `if … else if`:
+
+```abla
+import "abla/io"
+
+fun size(n: int): string = when {
+    n > 100 -> "big"
+    n > 10 || n < 0 -> "odd"
+    else -> "small"
+}
+
+fun main {
+    println("${size(500)} ${size(-1)} ${size(3)}")
+    val n = 7
+    when {
+        n > 5 -> println("more than five")
+    }
+}
+// output:
+// big odd small
+// more than five
+```
+
+- Each arm has one `bool` condition (`if.condition`): join several with `||`
+  (`E_PARSE_WHEN_COMMA`). Conditions after the first true one aren't evaluated.
+- A type test names its value: `shape is Circle -> shape.radius`
+  (`E_PARSE_WHEN_SUBJECT`). The arm sees `shape` as a `Circle`, as in an `if`.
+- `else` comes last (`E_PARSE_WHEN_ELSE`). Without it, the `when` is a statement,
+  like an `if` without `else`.
+
 Loops are statements. `for (x in source)` iterates over an array, the bytes
 of a string, a generator, or a range: `a..b` includes `b`, and `a until b`
 stops before it. A range is an ordinary `array<int>`. The loop variable is a
