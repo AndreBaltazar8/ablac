@@ -1,0 +1,83 @@
+// What the event servers hold of an unfinished chunked body: each piece was a slice that kept the whole read it came in, so chunks of 256 bytes with long
+// extensions held sixty times the body, and heldRequestBytes counted the body alone. What is live stays within twice what is counted, and within twice the
+// body when its pieces are small. The body then arrives as it was sent. One program, server and client in one thread. Prints "http-event chunk-held ok".
+import "abla/http"
+import "abla/http/event"
+import "abla/http/event/tls"
+import "abla/io"
+import "abla/memory"
+import "abla/net"
+import "abla/text"
+
+var failures = 0
+var seen = ""
+
+fun answer(request: HttpRequest): HttpResponse {
+    seen = request.body
+    httpText("ok")
+}
+
+fun hex(value: int): string {
+    var out = ""
+    var rest = value
+    while (rest > 0) {
+        out = "0123456789abcdef".slice(rest % 16, rest % 16 + 1) + out
+        rest = rest / 16
+    }
+    out
+}
+
+// `writes` writes, each of `each` chunks of `size` bytes with an extension of `extension`; at most `most` times the body is live.
+fun run(secure: bool, size: int, extension: int, each: int, writes: int, most: int): void {
+    val what = "${if (secure) "https" else "plain"}, $each chunks of $size with $extension of extension a write"
+    val router = httpRouter()
+    router.post("/", answer)
+    val plain = httpEventServer(router, ipv4Loopback(0), httpEventServerOptions())
+    val https = httpsEventServer(router, ipv4Loopback(0), null)
+    var client = tcpConnectIpv4("127.0.0.1", if (secure) https.listener.localPort() else plain.listener.localPort(), 2000)
+    client.setNonblocking()
+    client.write("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n")
+    for (k in 0 until 5) if (secure) https.step(1) else plain.step(1)
+    val piece = "0123456789abcdef".repeat(size / 16 + 1).slice(0, size)
+    val some = (hex(size) + (if (extension > 0) ";a=" + "b".repeat(extension) else "") + "\r\n" + piece + "\r\n").repeat(each)
+    memoryCollect()
+    val before = memoryLiveBytes()
+    for (n in 0 until writes) {
+        client.write(some)
+        if (secure) https.step(1) else plain.step(1)
+    }
+    for (k in 0 until 5) if (secure) https.step(1) else plain.step(1)
+    memoryCollect()
+    val live = memoryLiveBytes() - before
+    val held = if (secure) https.heldRequestBytes() else plain.heldRequestBytes()
+    val body = size * each * writes
+    if (live > held * 2 + 65536) {
+        failures = failures + 1
+        println("$what: $live bytes are live, $held are counted")
+    }
+    if (live > body * most + 65536) {
+        failures = failures + 1
+        println("$what: $live bytes are live for $body of body")
+    }
+    seen = ""
+    client.write("0\r\n\r\n")
+    for (k in 0 until 20) if (secure) https.step(1) else plain.step(1)
+    val after = if (secure) https.heldRequestBytes() else plain.heldRequestBytes()
+    if (seen != piece.repeat(each * writes) || after != 0) {
+        failures = failures + 1
+        println("$what: the handler got ${seen.size} bytes of $body, $after are held after it")
+    }
+    client.close()
+    return
+}
+
+fun main: int {
+    for (secure in [false, true]) {
+        run(secure, 256, 15000, 1, 1000, 2)
+        run(secure, 1, 0, 5000, 20, 2)
+        run(secure, 4096, 12000, 1, 200, 5)
+        run(secure, 16000, 0, 1, 40, 2)
+    }
+    if (failures == 0) println("http-event chunk-held ok")
+    if (failures == 0) 0 else 1
+}

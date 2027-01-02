@@ -14,6 +14,7 @@ import "abla/unsafe/memory"
 import "abla/bytes"
 import "abla/unsafe/memory/raw"
 import "./dispatch.ab"
+import "../piece.ab"
 import "../../sys/linux/net/shutdown.ab" as signalState
 
 // Calls on descriptors this module's values own: only trusted code passes a descriptor number to abla/sys (#1310).
@@ -534,7 +535,7 @@ fun HttpEventServer.closeSlot(slot: int): void {
 // Closed slots do not count toward the budget.
 fun HttpEventServer.slotHeldBytes(slot: int): int =
     if (slot >= 0 && slot < this.descriptors.size && this.descriptors[slot] >= 0)
-        this.inputs[slot].size + this.tails[slot].size() + this.chunkStates[slot].body.size()
+        this.inputs[slot].size + this.tails[slot].size() + this.chunkStates[slot].held
     else 0
 
 // The request bytes held by all open connections, counted afresh: what `maximumBufferedRequestBytes` limits. Zero when nothing is buffered, whatever came and went.
@@ -999,7 +1000,9 @@ private trusted fun httpEventFlatResponse(
 class HttpEventChunkState(
     var head: HttpRequest?,
     var http10: bool,
-    var body: ByteBuffer
+    var body: ByteBuffer,
+    // The memory that `body` is counted as: the bytes copied, and the inputs kept whole for a piece of them.
+    var held: int = 0
 )
 
 // Creates the state of a connection that is not assembling a chunked request.
@@ -1010,6 +1013,13 @@ fun HttpEventChunkState.reset(): void {
     this.head = null
     this.http10 = false
     this.body = byteBuffer()
+    this.held = 0
+    return
+}
+
+// Adds `piece`, decoded from `input`, to the body.
+private fun HttpEventChunkState.hold(piece: string, input: string): void {
+    this.held = this.held + (if (httpAppendPiece(this.body, piece, input.size)) input.size else piece.size)
     return
 }
 
@@ -1023,11 +1033,10 @@ fun HttpEventChunkState.assemble(input: string, maximumHeader: int, maximumBody:
         val frame = httpEventFrame(input, maximumHeader, maximumBody, peer)
         val partialHead = frame.head
         if (frame.length != 0 || partialHead == null) return frame
-        val body = byteBuffer()
-        body.appendText(frame.partial)
+        this.reset()
+        this.hold(frame.partial, input)
         this.head = partialHead
         this.http10 = frame.http10
-        this.body = body
         return HttpEventFrame(0, null, frame.http10, if (frame.need > 0) frame.need - frame.trim else 0, null, "", frame.trim)
     }
     val http10 = this.http10
@@ -1038,7 +1047,7 @@ fun HttpEventChunkState.assemble(input: string, maximumHeader: int, maximumBody:
         return HttpEventFrame(-1, null, http10)
     }
     if (decoded.complete) {
-        this.body.appendText(decoded.body)
+        this.hold(decoded.body, input)
         val request = HttpRequest(
             head.method, head.path, head.query, head.headers, this.body.toText(),
             head.parameterNames, head.parameterValues, peer
@@ -1046,7 +1055,7 @@ fun HttpEventChunkState.assemble(input: string, maximumHeader: int, maximumBody:
         this.reset()
         return HttpEventFrame(decoded.consumed, request, http10)
     }
-    this.body.appendText(decoded.body)
+    this.hold(decoded.body, input)
     return HttpEventFrame(0, null, http10, if (decoded.need > 0) decoded.need - decoded.resume else 0, null, "", decoded.resume)
 }
 
