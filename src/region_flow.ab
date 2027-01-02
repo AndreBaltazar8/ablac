@@ -1,0 +1,1129 @@
+// What may be reachable from outside a `region { }` once its body has run.
+//
+// One rule for every call, whatever it calls (a function, a method, an extension, an operator, a getter, an interface's method, a generic copy):
+// its callee's own facts say what each argument and the receiver may hold afterwards and what the result may be or hold, and they are applied to
+// what the call is given. A call that can't be resolved to one body is the union of those it may run; of a body nothing is known of (a function
+// value), every argument may hold every other. What a name is made from goes with it, so an alias is judged as what it is an alias of.
+//
+// The checker judges a region as it infers it, with types, and gives the better errors. This runs on the regions it accepts, and only refuses more.
+//
+// A value is described by two sets of places: what it may be, and what it may lead to. A place is something outer (a global, a name declared
+// outside the region), memory the body made itself, the receiver or a parameter, or something that one of those two leads to; a set is the bits
+// of an int.
+import "sema.ab"
+import "parser.ab"
+import "generic_source.ab"
+
+private val FLOW_OUTER = 1
+private val FLOW_FRESH = 2
+private val FLOW_THIS = 4
+private val FLOW_PARAMETER_BASE = 3
+private val FLOW_LAST_PARAMETER = 27
+/** From the bit of the receiver or of a parameter to that of what it leads to. */
+private val FLOW_INNER = 31
+private val FLOW_EXACT = ((1 << FLOW_INNER) - 1) - FLOW_OUTER - FLOW_FRESH
+
+private fun flowParameterBit(parameter: int): int =
+    1 << (FLOW_PARAMETER_BASE + (if (parameter >
+        FLOW_LAST_PARAMETER) FLOW_LAST_PARAMETER else parameter))
+
+/** What a place in `bits` leads to. */
+private fun flowInner(bits: int): int = (bits & (FLOW_EXACT ^ -1)) | ((bits & FLOW_EXACT) <<
+    FLOW_INNER)
+
+/** What an expression gives: the places it may be, those it may lead to, and the locals whose objects are in it. */
+private class RegionFlowValue(val is: int, val has: int, val locals: array<int>)
+
+private val FLOW_NOTHING: RegionFlowValue = RegionFlowValue(0, 0, [])
+private val FLOW_ANYTHING: RegionFlowValue = RegionFlowValue(FLOW_OUTER | FLOW_FRESH, 0, [])
+
+private fun flowIsLambda(kind: string): bool = kind == "lambda" || kind == "lambda.move" || kind ==
+    "lambda.generator"
+
+/** What is known of a body: for each place (its bit's number), what may be stored in it; and what its result may be and lead to. */
+class BootstrapRegionFlowFacts(
+    val name: string,
+    val owner: string,
+    val declaration: BootstrapDeclaration,
+    val holds: array<int>,
+    /** The bodies that read these facts: places in `facts`. */
+    val readers: array<int>,
+    var resultIs: int = 0,
+    var resultHas: int = 0
+)
+
+/** The facts of a program's bodies, found as regions ask for them. */
+class BootstrapRegionFlow(
+    val summary: BootstrapRegionCallSummary,
+    /** The program's own functions, and its methods and extensions, by bare name: places in `facts`. */
+    val functions: Map<string, array<int>>,
+    val members: Map<string, array<int>>,
+    val facts: array<BootstrapRegionFlowFacts>,
+    /** The bodies to walk (again), the last first, and whether each is among them; and whether a body was ever asked for. */
+    val pending: array<int>,
+    val isPending: array<bool>,
+    val isWanted: array<bool>,
+    val globals: Map<string, string>,
+    /** The fields a delegate gives, `Class.field`: the delegate's class. */
+    val delegatedFields: Map<string, string>,
+    val delegatedNames: Map<string, bool>,
+    val libraryResults: Map<string, string>,
+    val names: BootstrapDeclarationNameIndex,
+    val implementing: Map<string, bool>,
+    /** The program's own classes: the library gives them no members but those of any type. */
+    val ownTypes: Map<string, bool>,
+    var changed: bool = false
+)
+
+var bootstrapRegionFlowKnown: BootstrapRegionFlow? = null
+
+private fun flowBase(type: string): string {
+    var plain = bootstrapRegionPlainType(type)
+    if (plain.startsWith("nullable:")) plain = bootstrapRegionPlainType(plain.slice(9, plain.size))
+    val angle = plain.indexOf("<")
+    if (angle > 0 && !bootstrapIsArrayType(plain) && !bootstrapIsMapType(plain)) plain =
+        plain.slice(0, angle)
+    if (plain == "unknown" || plain == "inferred") "" else plain
+}
+
+private fun flowBareName(text: string): string {
+    val angle = text.indexOf("<")
+    if (angle > 0) text.slice(0, angle) else text
+}
+
+private fun flowSlots(): array<int> = filledArray(FLOW_INNER * 2, 0)
+
+private fun flowIsLibrary(declaration: BootstrapDeclaration): bool =
+    bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(declaration.sourceIdentity))
+
+private fun BootstrapRegionFlow.add(name: string, owner: string, declaration: BootstrapDeclaration,
+    member: bool): void {
+    val index = if (member) this.members else this.functions
+    val bare = flowBareName(declaration.name)
+    val places = index.get(bare) ?? []
+    places.append(this.facts.size)
+    index.set(bare, places)
+    this.facts.append(BootstrapRegionFlowFacts(name, owner, declaration, flowSlots(), []))
+    this.isPending.append(false)
+    this.isWanted.append(false)
+    return
+}
+
+/** Overloads that give different types: not known. */
+private fun BootstrapRegionFlow.libraryResult(key: string, type: string): void {
+    val before = this.libraryResults.get(key) ?? type
+    this.libraryResults.set(key, if (before == type) type else "")
+    return
+}
+
+private fun BootstrapRegionFlow.walkLater(place: int): void {
+    if (this.isPending[place]) return
+    this.isPending[place] = true
+    this.pending.append(place)
+    return
+}
+
+private fun flowBuild(summary: BootstrapRegionCallSummary): BootstrapRegionFlow {
+    val flow = BootstrapRegionFlow(summary, Map(), Map(), [], [], [], [],
+        bootstrapRegionModuleValues(summary.declarations), Map(), Map(), Map(),
+        bootstrapDeclarationNameIndex(summary.declarations), Map(), Map())
+    for (declaration in summary.declarations) {
+        val callable = declaration.kind == "fun" || declaration.kind == "compile.fun"
+        if (flowIsLibrary(declaration)) {
+            if (callable) flow
+                .libraryResult("${flowBase(declaration.extensionOwner)}.${flowBareName(declaration.name)}",
+                    declaration.resultType)
+            for (method in declaration.methods) flow
+                .libraryResult("${flowBase(declaration.name)}.${method.name}", method.resultType)
+            continue
+        }
+        if (callable) {
+            if (declaration.extensionOwner == "") flow.add(declaration.name, "", declaration, false)
+            else flow.add("${flowBase(declaration.extensionOwner)}.${declaration.name}",
+                flowBase(declaration.extensionOwner), declaration, true)
+        }
+        for (method in declaration.methods) {
+            if (method.expression.kind !=
+                "missing") flow.add("${flowBase(declaration.name)}.${method.name}",
+                    flowBase(declaration.name), method, true)
+        }
+        if (declaration.kind == "class" || declaration.kind == "resource.class") {
+            flow.ownTypes.set(flowBase(declaration.name), true)
+            for (field in 0 until declaration.parameterDefaults.size) {
+                val given = declaration.parameterDefaults[field]
+                if (given.kind != "delegate.initializer" || given.children.size == 0 || field >=
+                    declaration.parameters.size) continue
+                flow.delegatedFields
+                    .set("${flowBase(declaration.name)}.${declaration.parameters[field]}",
+                        flowBase(bootstrapRegionDelegateClass(summary.declarations,
+                            given.children[0])))
+                flow.delegatedNames.set(declaration.parameters[field], true)
+            }
+        }
+    }
+    flow
+}
+
+/** The walk of one body. */
+private class RegionFlowWalk(
+    val flow: BootstrapRegionFlow,
+    /** What the body stores: that of the function, or of the region. */
+    val facts: BootstrapRegionFlowFacts,
+    val owner: string,
+    /** The body's place in `flow.facts`, -1 for a region's. */
+    val body: int,
+    /** A region's own body: a name it doesn't declare is outside it. */
+    val region: bool,
+    /** The types of the names outside the region, as the checker knows them. */
+    val outside: Map<string, string>,
+    /** The locals in scope, by name (-1: none any more), and what to put back when a scope ends. */
+    val names: Map<string, int>,
+    val shadowed: array<string>,
+    val shadowedBefore: array<int>,
+    /** Every declaration of the body, by its place and name: two of one name are two locals. */
+    val entries: Map<string, int>,
+    val mixed: array<bool>,
+    val parent: array<int>,
+    val is: array<int>,
+    val has: array<int>,
+    val types: array<string>,
+    val lambdas: array<BootstrapExpression?>,
+    /** The locals used other than by calling them: what calls their lambda isn't known. */
+    val passed: array<bool>,
+    /** The class of a delegated local's delegate, "" for any other local. */
+    val delegates: array<string>,
+    var lambdaResult: RegionFlowValue? = null,
+    var moved: bool = false,
+    /** The first call (or store) that put the region's memory outside. */
+    var culprit: string = "",
+    /** Where the call or store being applied is written. */
+    var at: int = 0
+) {
+    fun root(local: int): int {
+        var at = local
+        while (this.parent[at] != at) at = this.parent[at]
+        at
+    }
+
+    fun isOf(value: RegionFlowValue): int {
+        var bits = value.is
+        for (local in value.locals) bits = bits | this.is[local]
+        bits
+    }
+
+    fun reachOf(value: RegionFlowValue): int {
+        var bits = value.is | value.has
+        for (local in value.locals) bits = bits | this.is[local] | this.has[this.root(local)]
+        bits
+    }
+
+    fun localNamed(name: string): int? {
+        val local = this.names.get(name) ?? return null
+        if (local < 0) null else local
+    }
+
+    /** The local that the declaration of `name` at `at` makes. */
+    fun entry(at: int, name: string, type: string): int {
+        val key = "$at $name"
+        val known = this.entries.get(key)
+        if (known != null) {
+            if (type != "" && this.types[known] != type && !this.mixed[known]) {
+                // (Two types for one declaration, as in two copies of one body: not known.)
+                this.mixed[known] = this.types[known] != ""
+                this.types[known] = if (this.mixed[known]) "" else type
+                this.moved = true
+            }
+            return known
+        }
+        val local = this.parent.size
+        this.entries.set(key, local)
+        this.mixed.append(false)
+        this.parent.append(local)
+        this.is.append(0)
+        this.has.append(0)
+        this.types.append(type)
+        this.lambdas.append(null)
+        this.passed.append(false)
+        this.delegates.append("")
+        local
+    }
+
+    /** Makes the local and lets `name` mean it until the scope ends. */
+    fun declare(at: int, name: string, type: string): int {
+        val local = this.entry(at, name, type)
+        this.shadowed.append(name)
+        this.shadowedBefore.append(this.names.get(name) ?? -1)
+        this.names.set(name, local)
+        local
+    }
+
+    /** Ends the scopes opened since `mark` names were declared. */
+    fun leave(mark: int): void {
+        while (this.shadowed.size > mark) {
+            val last = this.shadowed.size - 1
+            this.names.set(this.shadowed[last], this.shadowedBefore[last])
+            this.shadowed.removeAt(last)
+            this.shadowedBefore.removeAt(last)
+        }
+        return
+    }
+
+    fun grow(local: int, is: int, has: int): void {
+        val at = this.root(local)
+        if ((this.is[local] | is) != this.is[local] || (this.has[at] | has) != this.has[at]) {
+            this.is[local] = this.is[local] | is
+            this.has[at] = this.has[at] | has
+            this.moved = true
+        }
+        return
+    }
+
+    /** Two locals that may lead to one object of the body's own: what it leads to is shared. */
+    fun join(left: int, right: int): void {
+        val a = this.root(left)
+        val b = this.root(right)
+        if (a == b) return
+        this.parent[b] = a
+        this.has[a] = this.has[a] | this.has[b]
+        this.moved = true
+        return
+    }
+
+    fun assign(local: int, value: RegionFlowValue): void {
+        this.grow(local, value.is, value.has)
+        for (other in value.locals) {
+            this.grow(local, this.is[other], this.has[this.root(other)])
+            if ((this.is[other] & FLOW_FRESH) != 0) this.join(local, other)
+        }
+        return
+    }
+
+    /** What is made of `parts`: new memory that leads to them. */
+    fun made(parts: array<RegionFlowValue>): RegionFlowValue {
+        var has = 0
+        val locals: array<int> = []
+        for (part in parts) {
+            has = has | part.is | part.has
+            for (local in part.locals) {
+                has = has | this.is[local] | this.has[this.root(local)]
+                if ((this.is[local] & FLOW_FRESH) != 0) locals.append(local)
+            }
+        }
+        RegionFlowValue(FLOW_FRESH, has, locals)
+    }
+
+    fun either(left: RegionFlowValue, right: RegionFlowValue): RegionFlowValue {
+        if (left.is == 0 && left.has == 0 && left.locals.size == 0) return right
+        if (right.is == 0 && right.has == 0 && right.locals.size == 0) return left
+        val locals: array<int> = []
+        for (local in left.locals) locals.append(local)
+        for (local in right.locals) locals.append(local)
+        RegionFlowValue(left.is | right.is, left.has | right.has, locals)
+    }
+
+    /** What a field or an element of `value` may be. */
+    fun inside(value: RegionFlowValue): RegionFlowValue {
+        var is = value.is
+        var has = value.has
+        val locals: array<int> = []
+        for (local in value.locals) {
+            is = is | this.is[local]
+            has = has | this.has[this.root(local)]
+            if ((this.is[local] & FLOW_FRESH) != 0) locals.append(local)
+        }
+        RegionFlowValue(has | flowInner(is | has), has, locals)
+    }
+
+    /** The places `bits` may hold `stored`. */
+    fun note(bits: int, stored: int, at: string): void {
+        for (slot in 0 until this.facts.holds.size) {
+            if ((bits & (1 << slot)) == 0 || slot == 1) continue
+            val before = this.facts.holds[slot]
+            if ((before | stored) != before) {
+                this.facts.holds[slot] = before | stored
+                this.flow.changed = true
+                this.moved = true
+            }
+            if (this.region && slot == 0 && (stored & FLOW_FRESH) != 0 && this.culprit == "") {
+                // (A call that leaves out arguments is also a call of `name@count`.)
+                val entry = at.indexOf("@")
+                this.culprit = "${if (entry >= 0) at.slice(0, entry) else at}@${this.at}"
+            }
+        }
+        return
+    }
+
+    /** `value` is stored in the object `target`. */
+    fun store(target: RegionFlowValue, value: RegionFlowValue, at: string): void {
+        val stored = this.reachOf(value)
+        if (stored == 0) return
+        this.note(this.isOf(target), stored, at)
+        for (local in target.locals) {
+            this.grow(local, 0, stored)
+            for (other in value.locals) if ((this.is[other] & FLOW_FRESH) != 0) this.join(local,
+                other)
+        }
+        return
+    }
+
+    /** The place of the bit `bit` and what the body stores in it. */
+    fun place(bit: int): RegionFlowValue {
+        var slot = 0
+        while ((1 << slot) != bit) slot += 1
+        RegionFlowValue(bit, this.facts.holds[slot] | this.facts.holds[slot + FLOW_INNER], [])
+    }
+
+    /** What `value` is when it is a text: nothing can be stored in one, so an outer one is nothing that matters here. */
+    fun text(value: RegionFlowValue): RegionFlowValue =
+        RegionFlowValue(this.reachOf(value) & (FLOW_OUTER ^ -1), 0, [])
+
+    /** Whether a value of `type` is a number or a truth value: nothing of it is memory. */
+    fun isScalar(type: string): bool = type != "" && bootstrapRegionResultIsIndependent(type)
+
+    fun fieldType(owner: string, field: string): string {
+        if (owner == "") return ""
+        if (field == "size" && (bootstrapIsArrayType(owner) || bootstrapIsMapType(owner) || owner ==
+            "string")) return "i64"
+        flowBase(this.flow.summary.fieldTypes.get("$owner.$field") ?? "")
+    }
+
+    fun resultTypeOf(places: array<int>): string {
+        var type = ""
+        for (place in places) {
+            val found = flowBase(this.flow.facts[place].declaration.resultType)
+            if (found == "" || (type != "" && found != type)) return ""
+            type = found
+        }
+        type
+    }
+
+    /** The one type of all arms but `null`, "" when they differ or one isn't known. */
+    fun armsType(parts: array<BootstrapExpression>, first: int, step: int): string {
+        var type = ""
+        var index = first
+        while (index < parts.size) {
+            val part = parts[index]
+            index += step
+            if (part.kind == "null" || (part.kind == "block" && part.children.size == 1 &&
+                part.children[0].kind == "null")) continue
+            val arm = this.typeOf(part)
+            if (arm == "" || (type != "" && arm != type)) return ""
+            type = arm
+        }
+        type
+    }
+
+    /** The type of `value` as far as names tell it, "" when they don't. */
+    fun typeOf(value: BootstrapExpression): string {
+        val kind = value.kind
+        if (kind == "integer") return "i64"
+        if (kind == "float") return "f64"
+        if (kind == "true" || kind == "false" || kind == "is") return "bool"
+        if (kind == "string" || kind == "string.template") return "string"
+        if (kind == "==" || kind == "!=" || kind == "<" || kind == ">" || kind == "<=" || kind ==
+            ">=" || kind == "&&" || kind == "||" || kind == "unary!") return "bool"
+        if (kind == "identifier") {
+            val local = this.localNamed(value.text)
+            if (local != null) return this.types[local]
+            val parameter = this.parameterNamed(value.text)
+            if (parameter >= 0) return if (parameter <
+                this.facts.declaration.parameterTypes.size) flowBase(this.facts.declaration
+                        .parameterTypes[parameter]) else ""
+            if (value.text == "this") return this.owner
+            val field = this.fieldType(this.owner, value.text)
+            if (field != "") return field
+            return flowBase(this.outside.get(value.text) ?? this.flow.globals.get(value.text) ?? "")
+        }
+        if (kind == "member" && value.children.size >
+            0) return this.fieldType(this.typeOf(value.children[0]), value.text)
+        if (kind == "index" && value.children.size > 0) {
+            val base = this.typeOf(value.children[0])
+            if (bootstrapIsArrayType(base)) return flowBase(bootstrapArrayElementType(base))
+            if (bootstrapIsMapType(base)) return flowBase(bootstrapMapValueType(base))
+            if (base == "string") return "u8"
+            return ""
+        }
+        if (kind == "call") {
+            val name = flowBareName(value.text)
+            if (this.localNamed(name) != null) return ""
+            if (name == "move" && value.children.size == 1) return this.typeOf(value.children[0])
+            if (this.isClass(name)) return if (name ==
+                "Map") bootstrapNormalizeType(value.text) else name
+            if (this.isScalar(name)) return name
+            val places = this.flow.functions.get(name)
+            if (places != null) return this.resultTypeOf(places)
+            return flowBase(this.flow.libraryResults.get(".$name") ?? "")
+        }
+        if (kind == "member.call" && value.children.size > 0) {
+            val receiver = this.typeOf(value.children[0])
+            if (receiver == "") return ""
+            if (bootstrapIsMapType(receiver) && (value.text == "get" || value.text ==
+                "take")) return flowBase(bootstrapMapValueType(receiver))
+            if (bootstrapIsArrayType(receiver) && value.text ==
+                "takeAt") return flowBase(bootstrapArrayElementType(receiver))
+            val places = this.calledMembers(value.text, receiver)
+            if (places.size > 0) return this.resultTypeOf(places)
+            return flowBase(this.flow.libraryResults.get("$receiver.${value.text}") ?? "")
+        }
+        if ((kind == "+" || kind == "-" || kind == "*" || kind == "/" || kind == "%") &&
+            value.children.size == 2) {
+            val left = this.typeOf(value.children[0])
+            if (this.isScalar(left) && this.isScalar(this.typeOf(value.children[1])) || left ==
+                "string") return left
+        }
+        if (kind == "unary-" && value.children.size == 1) return this.typeOf(value.children[0])
+        if (kind == "if" && value.children.size > 2) return this.armsType(value.children, 1, 1)
+        if (kind == "when") return this.armsType(value.children, 2, 2)
+        if (kind == "block" && value.children.size > 0) {
+            // (Its last expression may name locals of the block: those of `a ?? b` too.)
+            val mark = this.shadowed.size
+            for (child in value.children) if (child.kind == "local.val" || child.kind ==
+                "local.var") this.declare(child.begin, child.text, "")
+            val type = this.typeOf(value.children[value.children.size - 1])
+            this.leave(mark)
+            return type
+        }
+        ""
+    }
+
+    fun isClass(name: string): bool {
+        val entry = this.flow.summary.topLevelNames.find(name)
+        if (entry < 0) return bootstrapRegionIsBuiltinMaker(name)
+        val kind =
+            this.flow.summary.declarations[this.flow.summary.topLevelNames.firsts[entry]].kind
+        kind == "class" || kind == "resource.class"
+    }
+
+    fun parameterNamed(name: string): int {
+        if (this.region) return -1
+        bootstrapRegionParameterIndex(this.facts.declaration.parameters, name)
+    }
+
+    /** The kind of the declaration a type's name is, "" when it is none (a built-in type, a type parameter). */
+    fun declaredKind(type: string): string {
+        val entry = this.flow.summary.topLevelNames.find(type)
+        if (entry <
+            0) "" else this.flow.summary.declarations[this.flow.summary.topLevelNames.firsts[entry]]
+            .kind
+    }
+
+    fun implements(type: string, name: string): bool {
+        val key = "$type $name"
+        val known = this.flow.implementing.get(key)
+        if (known != null) return known
+        var found = false
+        for (conformed in bootstrapClassInterfacesOf(this.flow.summary.declarations,
+            this.flow.names, type)) if (conformed == name) found = true
+        this.flow.implementing.set(key, found)
+        found
+    }
+
+    /** Whether a receiver of `type` may run a member declared for `owner`: unless the two are known to have nothing in common. */
+    fun mayRun(owner: string, type: string): bool {
+        if (type == "" || owner == "" || owner == type) return true
+        val builtin = bootstrapIsArrayType(type) || bootstrapIsMapType(type)
+        if (bootstrapIsArrayType(owner) || bootstrapIsMapType(owner)) return builtin ||
+            this.declaredKind(type) == ""
+        if (!this.isClass(owner)) return true
+        if (builtin || this.isScalar(type) || type == "string" || this.isClass(type)) return false
+        if (this.declaredKind(type) == "interface") this.implements(owner, type) else true
+    }
+
+    /** The bodies a call of the member `name` on a `receiver` of that type ("" when not known) may run: of an interface, its default
+     *  one and its implementers'. */
+    fun calledMembers(name: string, receiver: string): array<int> {
+        val found: array<int> = []
+        val places = this.flow.members.get(name) ?? return found
+        if (receiver != "" && this.isClass(receiver)) {
+            for (place in places) if (this.flow.facts[place].owner == receiver) found.append(place)
+            if (found.size > 0) return found
+        }
+        for (place in places) if (this.mayRun(this.flow.facts[place].owner,
+            receiver)) found.append(place)
+        found
+    }
+
+    fun want(place: int): void {
+        if (this.body >= 0 &&
+            !this.flow.facts[place].readers.contains(this.body)) this.flow.facts[place].readers
+            .append(this.body)
+        if (this.flow.isWanted[place]) return
+        this.flow.isWanted[place] = true
+        this.flow.walkLater(place)
+        return
+    }
+
+    /** What the places `bits` of a callee are at a call. */
+    fun given(bits: int, receiver: RegionFlowValue,
+        arguments: array<RegionFlowValue>): RegionFlowValue {
+        var value = RegionFlowValue(bits & (FLOW_OUTER | FLOW_FRESH), 0, [])
+        if ((bits & FLOW_THIS) != 0) value = this.either(value, receiver)
+        if ((bits & flowInner(FLOW_THIS)) != 0) value = this.either(value, this.inside(receiver))
+        for (argument in 0 until arguments.size) {
+            val bit = flowParameterBit(argument)
+            if ((bits & bit) != 0) value = this.either(value, arguments[argument])
+            if ((bits & flowInner(bit)) != 0) value = this.either(value,
+                this.inside(arguments[argument]))
+        }
+        value
+    }
+
+    /** Applies the facts of the body `place` to a call, and gives its result. */
+    fun apply(place: int, receiver: RegionFlowValue, arguments: array<RegionFlowValue>,
+        at: string): RegionFlowValue {
+        this.want(place)
+        for (slot in 0 until this.flow.facts[place].holds.size) {
+            val held = this.flow.facts[place].holds[slot]
+            if (held != 0) this.store(this.given(1 << slot, receiver, arguments), this.given(held,
+                receiver, arguments), at)
+        }
+        if (this.isScalar(flowBase(this.flow.facts[place].declaration
+            .resultType))) return FLOW_NOTHING
+        val result = this.given(this.flow.facts[place].resultIs, receiver, arguments)
+        val leads = this.given(this.flow.facts[place].resultHas, receiver, arguments)
+        RegionFlowValue(result.is, result.has | leads.is | leads.has, this.either(result,
+            leads).locals)
+    }
+
+    /** What the parameters of a lambda given to a call may be. */
+    fun bindLambda(lambda: BootstrapExpression, value: RegionFlowValue): void {
+        for (index in 0 until lambda.children.size) {
+            val parameter = lambda.children[index]
+            if (parameter.kind != "lambda.parameter") continue
+            val type = if (parameter.children.size > 0) flowBase(parameter.children[0].text) else ""
+            if (!this.isScalar(type)) this.assign(this.entry(parameter.begin, parameter.text, type),
+                value)
+        }
+        return
+    }
+
+    fun lambdaOf(argument: BootstrapExpression): BootstrapExpression? {
+        val value = bootstrapRegionArgumentValue(argument)
+        if (flowIsLambda(value.kind)) return value
+        if (value.kind == "identifier") {
+            val local = this.localNamed(value.text)
+            if (local != null) return this.lambdas[local]
+        }
+        null
+    }
+
+    fun call(written: BootstrapExpression, kind: string): RegionFlowValue {
+        val member = kind == "member.call"
+        val first = if (member || kind == "call.value") 1 else 0
+        val receiver = if (first == 1 && written.children.size >
+            0) this.value(written.children[0]) else FLOW_NOTHING
+        val arguments: array<RegionFlowValue> = []
+        for (index in first until written.children.size) arguments.append(this.argument(written
+            .children[index]))
+        val name = flowBareName(written.text)
+        this.at = written.begin
+        var everything = receiver
+        for (argument in arguments) everything = this.either(everything, argument)
+        if (kind == "call" && name == "move" && arguments.size == 1) return arguments[0]
+        var known = false
+        var result = FLOW_NOTHING
+        if (member) {
+            val type = this.typeOf(written.children[0])
+            for (place in this.calledMembers(name, type)) {
+                result = this.either(result, this.apply(place, receiver, arguments, name))
+                known = true
+            }
+            if (!known && this.flow.summary.fieldTypes.has("$type.$name")) {
+                // (A function value kept in a field.)
+                result = this.functionValue(written, name, arguments, everything)
+                known = true
+            }
+            // (A built-in type's member, or the library's: the receiver of an unknown type may have one too.)
+            val kindOfType = this.declaredKind(type)
+            val declared = kindOfType == "class" || kindOfType == "resource.class" || kindOfType ==
+                "interface"
+            val own = declared && (known || this.flow.ownTypes.has(type))
+            if (!own) {
+                this.libraryMember(name, type, receiver, arguments, known)
+                if (!this.isScalar(this.typeOf(written))) {
+                    var given = this.either(this.inside(receiver), RegionFlowValue(FLOW_FRESH, 0,
+                        []))
+                    // (A built-in map or array gives back what it holds.)
+                    if (bootstrapBuiltinMemberKey(type,
+                        name) == "") for (argument in arguments) given = this.either(given,
+                            this.inside(argument))
+                    result = this.either(result, given)
+                }
+            }
+        } else if (kind == "call.value" || this.localNamed(name) != null ||
+            this.parameterNamed(name) >= 0) {
+            result = this.functionValue(written, name, arguments, everything)
+        } else if (this.isClass(name)) {
+            result = this.made(arguments)
+        } else {
+            for (place in this.flow.functions.get(name) ?? []) {
+                if (arguments.size > this.flow.facts[place].declaration.parameters.size) continue
+                result = this.either(result, this.apply(place, FLOW_NOTHING, arguments, name))
+                known = true
+            }
+            if (!known) {
+                if (!this.isScalar(this.typeOf(written)) && !this.isScalar(name)) result =
+                    RegionFlowValue(FLOW_FRESH, this.reachOf(everything), everything.locals)
+                for (index in 0 until arguments.size) {
+                    if (!bootstrapRegionParameterIsRetaining(this.flow.summary, name,
+                        index)) continue
+                    for (other in 0 until arguments.size) if (other !=
+                        index) this.store(arguments[index], arguments[other], name)
+                }
+            }
+        }
+        // A lambda given to the call is called with what the call reaches; the program's own function may give it a global.
+        val reached = if (known) this.either(everything, RegionFlowValue(FLOW_OUTER | FLOW_FRESH, 0,
+            [])) else this.inside(everything)
+        for (index in first until written.children.size) {
+            val lambda = this.lambdaOf(written.children[index])
+            if (lambda != null) this.bindLambda(lambda, reached)
+        }
+        result
+    }
+
+    /** A call of a function value: of a lambda of this body, what its body gives; of any other, every argument may hold every other. */
+    fun functionValue(written: BootstrapExpression, name: string, arguments: array<RegionFlowValue>,
+        everything: RegionFlowValue): RegionFlowValue {
+        val local = if (written.kind == "call") this.localNamed(name) else null
+        if (local != null) {
+            val lambda = this.lambdas[local]
+            if (lambda != null) {
+                var parameter = 0
+                for (child in lambda.children) {
+                    if (child.kind != "lambda.parameter" || parameter >= arguments.size) continue
+                    val type = if (child.children.size > 0) flowBase(child.children[0].text) else ""
+                    if (!this.isScalar(type)) this.assign(this.entry(child.begin, child.text, type),
+                        arguments[parameter])
+                    parameter += 1
+                }
+                return this.either(RegionFlowValue(0, 0, [local]),
+                    RegionFlowValue(this.is[local] | this.has[this.root(local)], 0, []))
+            }
+        }
+        // (A parameter's is judged where the function is given one; any other, from a field, an array or a result, may be one that stores
+        // what it is given in a global.)
+        val parameter = written.kind == "call" && local == null && this.parameterNamed(name) >= 0
+        for (index in 0 until arguments.size) {
+            for (other in 0 until arguments.size) if (other != index) this.store(arguments[index],
+                arguments[other], name)
+            if (!parameter) this.store(RegionFlowValue(FLOW_OUTER, 0, []), arguments[index], name)
+        }
+        this.either(this.inside(everything), RegionFlowValue(FLOW_OUTER | FLOW_FRESH, 0, []))
+    }
+
+    /** What a member of a built-in type or of the library stores: the library's by the summary the checker uses. */
+    fun libraryMember(name: string, type: string, receiver: RegionFlowValue,
+        arguments: array<RegionFlowValue>, known: bool): void {
+        val summary = this.flow.summary
+        var keeps = false
+        if (!this.isClass(type) && !this.isScalar(type) && type != "string") {
+            keeps = name == "append" || name == "set" || name == "addTo"
+            if (bootstrapIsArrayType(type) &&
+                this.isScalar(flowBase(bootstrapArrayElementType(type)))) return
+        } else if (type == "Cell" || type == "Mutex" || type == "Shared") keeps = name == "set"
+        if (!keeps && !known) keeps = type != "" && (bootstrapRegionReceiverCallIsRetaining(summary,
+            type, name) ||
+            summary.retainingCallees.contains(name) &&
+            summary.retainingReceivers.contains("ext:$type.$name"))
+        if (keeps) for (argument in arguments) this.store(receiver, argument, name)
+        return
+    }
+
+    fun argument(written: BootstrapExpression): RegionFlowValue {
+        val value = bootstrapRegionArgumentValue(written)
+        if (flowIsLambda(value.kind)) this.lambda(value) else this.value(value)
+    }
+
+    /** The result of reading a name that a delegate of the class `type` gives. */
+    fun delegated(type: string, delegate: RegionFlowValue): RegionFlowValue {
+        if (bootstrapDelegateRegionExempt(type,
+            this.flow.summary.declarations)) return this.inside(delegate)
+        var result = this.inside(delegate)
+        for (place in this.calledMembers("getValue", type)) result = this.either(result,
+            this.apply(place, delegate, [], "getValue"))
+        result
+    }
+
+    fun setDelegated(type: string, delegate: RegionFlowValue, value: RegionFlowValue): void {
+        for (place in this.calledMembers("setValue", type)) this.apply(place, delegate, [value],
+            "setValue")
+        return
+    }
+
+    fun named(name: string): RegionFlowValue {
+        val local = this.localNamed(name)
+        if (local != null) {
+            if (!this.passed[local]) {
+                this.passed[local] = true
+                if (this.lambdas[local] != null) this.moved = true
+            }
+            val value = RegionFlowValue(this.is[local], this.has[this.root(local)], [local])
+            return if (this.delegates[local] == "") value else this.delegated(this.delegates[local],
+                value)
+        }
+        val parameter = this.parameterNamed(name)
+        if (parameter >= 0) {
+            val type = if (parameter <
+                this.facts.declaration.parameterTypes.size) this.facts.declaration
+                .parameterTypes[parameter] else ""
+            return if (this.isScalar(flowBase(type))) FLOW_NOTHING else this
+                .place(flowParameterBit(parameter))
+        }
+        if (!this.region) {
+            if (name == "this") return this.place(FLOW_THIS)
+            if (this.owner != "" &&
+                this.flow.summary.fieldTypes.has("${this.owner}.$name")) return this.field(this
+                        .place(FLOW_THIS), this.owner, name)
+        }
+        val type = this.outside.get(name) ?? this.flow.globals.get(name) ?? ""
+        if (type.startsWith("delegate:")) return this.delegated(flowBase(type.slice(9, type.size)),
+            RegionFlowValue(FLOW_OUTER, 0, []))
+        if (this.isScalar(flowBase(type))) return FLOW_NOTHING
+        RegionFlowValue(FLOW_OUTER, 0, [])
+    }
+
+    fun field(base: RegionFlowValue, type: string, name: string): RegionFlowValue {
+        if (this.isScalar(this.fieldType(type, name))) return FLOW_NOTHING
+        var value = this.inside(base)
+        if (this.flow.delegatedNames.size > 0 && this.flow.delegatedNames.has(name)) {
+            value = this.either(value,
+                this.delegated(this.flow.delegatedFields.get("$type.$name") ?? "", value))
+        }
+        value
+    }
+
+    /** An operator: what the program's own operator functions of its name do with its operands. */
+    fun operated(expression: BootstrapExpression): RegionFlowValue {
+        val operands: array<RegionFlowValue> = []
+        for (child in expression.children) operands.append(this.value(child))
+        this.at = expression.begin
+        val type = this.typeOf(expression)
+        if (this.isScalar(type) || operands.size == 0) return FLOW_NOTHING
+        var result = RegionFlowValue(FLOW_FRESH, 0, [])
+        val name = flowOperatorName(expression.kind)
+        if (name == "") return result
+        val left = this.typeOf(expression.children[0])
+        if (left == "string") return result
+        val rest: array<RegionFlowValue> = []
+        for (index in 1 until operands.size) rest.append(operands[index])
+        for (place in this.calledMembers(name, left)) result = this.either(result, this.apply(place,
+            operands[0], rest, name))
+        result
+    }
+
+    fun block(statements: array<BootstrapExpression>): RegionFlowValue {
+        val mark = this.shadowed.size
+        var last = FLOW_NOTHING
+        for (statement in statements) last = this.value(statement)
+        this.leave(mark)
+        last
+    }
+
+    fun union(parts: array<BootstrapExpression>, first: int): RegionFlowValue {
+        var all = FLOW_NOTHING
+        for (index in first until parts.size) all = this.either(all, this.value(parts[index]))
+        all
+    }
+
+    fun result(value: RegionFlowValue): void {
+        val is = this.isOf(value)
+        val has = this.reachOf(value)
+        if ((this.facts.resultIs | is) != this.facts.resultIs || (this.facts.resultHas | has) !=
+            this.facts.resultHas) {
+            this.facts.resultIs = this.facts.resultIs | is
+            this.facts.resultHas = this.facts.resultHas | has
+            this.flow.changed = true
+            this.moved = true
+        }
+        return
+    }
+
+    fun local(expression: BootstrapExpression): void {
+        if (expression.children.size == 0) return
+        val initializer = expression.children[0]
+        var type = if (expression.children.size > 1) flowBase(expression.children[1].text) else ""
+        if (initializer.kind == "delegate.initializer" && initializer.children.size > 0) {
+            val delegate = this.value(initializer.children[0])
+            val delegated = this.declare(expression.begin, expression.text, "")
+            val made = flowBase(bootstrapRegionDelegateClass(this.flow.summary.declarations,
+                initializer.children[0]))
+            this.delegates[delegated] = if (made == "") "?" else made
+            this.assign(delegated, delegate)
+            return
+        }
+        val called = expression.kind == "local.val" && flowIsLambda(initializer.kind)
+        val value = if (called) this.lambda(initializer) else this.value(initializer)
+        if (type == "") type = this.typeOf(initializer)
+        val local = this.declare(expression.begin, expression.text, type)
+        if (called) {
+            this.lambdas[local] = initializer
+            // (A lambda that is only called here is given what those calls give it.)
+            if (this.passed[local]) this.bindLambda(initializer, FLOW_ANYTHING)
+        }
+        if (!this.isScalar(type)) this.assign(local, value)
+        return
+    }
+
+    fun lambda(expression: BootstrapExpression): RegionFlowValue {
+        val mark = this.shadowed.size
+        for (child in expression.children) {
+            if (child.kind == "lambda.parameter") this.declare(child.begin, child.text,
+                if (child.children.size > 0) flowBase(child.children[0].text) else "")
+        }
+        val outerResult = this.lambdaResult
+        this.lambdaResult = FLOW_NOTHING
+        var value = FLOW_NOTHING
+        for (child in expression.children) if (child.kind != "lambda.parameter") value =
+            this.value(child)
+        this.leave(mark)
+        value = this.either(value, this.lambdaResult ?? FLOW_NOTHING)
+        this.lambdaResult = outerResult
+        RegionFlowValue(FLOW_FRESH, this.reachOf(value), value.locals)
+    }
+
+    fun value(expression: BootstrapExpression): RegionFlowValue {
+        val kind = expression.kind
+        val value = this.valueOf(expression)
+        if ((kind == "identifier" || kind == "member" || kind == "index" || kind == "call" ||
+            kind == "member.call") &&
+            this.typeOf(expression) == "string") this.text(value) else value
+    }
+
+    fun valueOf(expression: BootstrapExpression): RegionFlowValue {
+        val kind = expression.kind
+        val children = expression.children
+        if (kind == "identifier") return this.named(expression.text)
+        if (kind == "integer" || kind == "float" || kind == "string" || kind == "true" || kind ==
+            "false" || kind == "null" || kind == "type" || kind == "missing") return FLOW_NOTHING
+        if (kind == "call" || kind == "member.call" || kind ==
+            "call.value") return this.call(expression, kind)
+        if (kind == "call.top-level") return this.call(BootstrapExpression("call", expression.text,
+            expression.begin, expression.end, children), "call")
+        if (kind == "member" && children.size > 0) return this.field(this.value(children[0]),
+            this.typeOf(children[0]), expression.text)
+        if (kind == "index" && children.size > 1) {
+            val base = this.value(children[0])
+            this.value(children[1])
+            return if (this.isScalar(this.typeOf(expression))) FLOW_NOTHING else this.inside(base)
+        }
+        if (kind == "block") return this.block(children)
+        if (kind == "local.val" || kind == "local.var") {
+            this.local(expression)
+            return FLOW_NOTHING
+        }
+        if (kind == "assign" && children.size > 0) {
+            this.assigned(expression)
+            return FLOW_NOTHING
+        }
+        if ((kind == "member.assign" || kind == "index.assign") && children.size > 1) {
+            this.stored(expression)
+            return FLOW_NOTHING
+        }
+        if (kind == "if" && children.size > 1) {
+            this.value(children[0])
+            return this.union(children, 1)
+        }
+        if (kind == "when") {
+            var all = FLOW_NOTHING
+            for (index in 0 until children.size) {
+                val value = this.value(children[index])
+                if (index >= 2 && index % 2 == 0) all = this.either(all, value)
+            }
+            return all
+        }
+        if (kind == "for" && children.size > 1) {
+            val source = this.value(children[0])
+            val type = this.typeOf(children[0])
+            val element =
+                if (bootstrapIsArrayType(type)) flowBase(bootstrapArrayElementType(type)) else if (children[0]
+                        .kind.startsWith("range")) "i64" else ""
+            val mark = this.shadowed.size
+            val local = this.declare(expression.begin, bootstrapForName(expression), element)
+            if (!this.isScalar(element)) this.assign(local, this.inside(source))
+            for (index in 1 until children.size) this.value(children[index])
+            this.leave(mark)
+            return FLOW_NOTHING
+        }
+        if (kind == "return") {
+            val value = this.union(children, 0)
+            val lambda = this.lambdaResult
+            if (lambda != null) this.lambdaResult = this.either(lambda,
+                value) else this.result(value)
+            return FLOW_NOTHING
+        }
+        if (flowIsLambda(kind)) {
+            // (Kept in a field, an array or a variable: what calls it, and with what, isn't known.)
+            this.bindLambda(expression, FLOW_ANYTHING)
+            return this.lambda(expression)
+        }
+        if (kind == "array") {
+            val parts: array<RegionFlowValue> = []
+            for (child in children) parts.append(this.value(bootstrapRegionArgumentValue(child)))
+            return this.made(parts)
+        }
+        if (kind == "string.template") {
+            this.union(children, 0)
+            return RegionFlowValue(FLOW_FRESH, 0, [])
+        }
+        if (kind == "while" || kind == "do.while" || kind == "defer" || kind == "is" ||
+            kind.startsWith("range")) {
+            this.union(children, 0)
+            return FLOW_NOTHING
+        }
+        if (kind == "task" || kind == "thread" || kind ==
+            "generator") return this.made([this.union(children, 0)])
+        if (kind == "delegate.project" && children.size > 0) {
+            this.at = expression.begin
+            // (`account.^balance` is the delegate itself, whatever the property's type is.)
+            val property = children[0]
+            if (property.kind == "member" && property.children.size >
+                0) return this.inside(this.value(property.children[0]))
+            val local = this.localNamed(property.text) ?? return RegionFlowValue(FLOW_OUTER |
+                (if (this.region) 0 else flowInner(FLOW_THIS)), 0, [])
+            return RegionFlowValue(this.is[local], this.has[this.root(local)], [local])
+        }
+        if (kind == "delegate.assign" && children.size > 1) {
+            val target = this.value(children[0])
+            val value = this.value(children[1])
+            this.setDelegated(this.flow.delegatedFields
+                .get("${this.typeOf(children[0])}.${expression.text}") ?? "", this.inside(target),
+                value)
+            return FLOW_NOTHING
+        }
+        if (kind.size > 0 && (kind[0] < 97 || kind[0] > 122) ||
+            kind.startsWith("unary")) return this.operated(expression)
+        // (`trusted`, `atomic`, `await`, a conversion, a named argument: what its parts give.)
+        this.union(children, 0)
+    }
+
+    fun assigned(expression: BootstrapExpression): void {
+        val children = expression.children
+        val value = this.value(children[children.size - 1])
+        this.at = expression.begin
+        val local = this.localNamed(expression.text)
+        if (local != null) {
+            if (this.delegates[local] != "") this.setDelegated(this.delegates[local],
+                RegionFlowValue(this.is[local], this.has[this.root(local)], [local]), value)
+            else if (!this.isScalar(this.types[local])) this.assign(local, value)
+            return
+        }
+        val type = this.typeOf(BootstrapExpression("identifier", expression.text, 0, 0, []))
+        if (this.isScalar(type) || this.isScalar(this.typeOf(children[children.size - 1]))) return
+        if (!this.region && this.owner != "" &&
+            this.flow.summary.fieldTypes.has("${this.owner}.${expression.text}")) {
+            this.storedField(this.place(FLOW_THIS), this.owner, expression.text, value)
+            return
+        }
+        val parameter = this.parameterNamed(expression.text)
+        if (parameter >= 0) return
+        val outside = this.outside.get(expression.text) ?? this.flow.globals.get(expression.text) ??
+            ""
+        if (outside.startsWith("delegate:")) this.setDelegated(flowBase(outside.slice(9,
+            outside.size)), RegionFlowValue(FLOW_OUTER, 0, []), value)
+        else this.store(RegionFlowValue(FLOW_OUTER, 0, []), value, expression.text)
+        return
+    }
+
+    fun storedField(target: RegionFlowValue, type: string, field: string,
+        value: RegionFlowValue): void {
+        if (this.isScalar(this.fieldType(type, field))) return
+        if (this.flow.delegatedNames.has(field)) this.setDelegated(this.flow.delegatedFields
+            .get("$type.$field") ?? "", this.inside(target), value)
+        this.store(target, value, field)
+        return
+    }
+
+    fun stored(expression: BootstrapExpression): void {
+        val children = expression.children
+        val target = this.value(children[0])
+        val type = this.typeOf(children[0])
+        val last = children[children.size - 1]
+        val value = this.value(last)
+        val scalar = this.isScalar(this.typeOf(last))
+        this.at = expression.begin
+        if (expression.kind == "member.assign") {
+            if (!scalar) this.storedField(target, type, expression.text, value)
+            return
+        }
+        if (children.size > 2) {
+            val key = this.value(children[1])
+            if (!bootstrapIsArrayType(type) &&
+                !this.isScalar(this.typeOf(children[1]))) this.store(target, key, "set")
+        }
+        if (scalar || (bootstrapIsArrayType(type) &&
+            this.isScalar(flowBase(bootstrapArrayElementType(type))))) return
+        this.store(target, value, "set")
+        return
+    }
+
+    /** Walks `body` until nothing more is found. */
+    fun run(body: BootstrapExpression): void {
+        var again = true
+        while (again) {
+            this.moved = false
+            this.leave(0)
+            val value = this.value(body)
+            if (!this.region &&
+                !this.isScalar(flowBase(this.facts.declaration.resultType))) this.result(value)
+            again = this.moved
+        }
+        return
+    }
+}
+
+private fun flowOperatorName(kind: string): string = when (kind) {
+    "+" -> "plus"
+    "-" -> "minus"
+    "*" -> "times"
+    "/" -> "div"
+    "%" -> "rem"
+    "&" -> "and"
+    "|" -> "or"
+    "^" -> "xor"
+    "<<" -> "shl"
+    ">>" -> "shr"
+    "unary-" -> "unaryMinus"
+    "unary~" -> "inv"
+    else -> ""
+}
+
+private fun flowWalk(flow: BootstrapRegionFlow, facts: BootstrapRegionFlowFacts, place: int,
+    outside: Map<string, string>): RegionFlowWalk =
+    RegionFlowWalk(flow, facts, if (place < 0) "" else facts.owner, place, place < 0, outside,
+        Map(), [], [],
+        Map(), [], [], [], [], [], [], [], [])
+
+/** What of `body`, a region's, may be left reachable from outside it: the name of the call or store that puts it there, or "" when nothing is.
+ *  `outside` has the types of the names around the region. */
+fun bootstrapRegionFlowLeak(summary: BootstrapRegionCallSummary, body: BootstrapExpression,
+    outside: Map<string, string>): string {
+    var known = bootstrapRegionFlowKnown
+    if (known == null || known.summary != summary) {
+        known = flowBuild(summary)
+        bootstrapRegionFlowKnown = known
+    }
+    val flow = known ?? return ""
+    val own = BootstrapRegionFlowFacts("", "", BootstrapDeclaration("fun", "", body.begin, body.end,
+        body, [], [], "", [], [], "", [], "", false, false, false,
+        "", 0, 0, [], [], [], [], ""), flowSlots(), [])
+    // A body's facts depend on what it calls, never on the region that asks: once nothing is pending they are final, and a later region
+    // reads them as they are. What is asked for last is walked first, so a callee mostly comes before its callers.
+    var again = true
+    while (again) {
+        val walk = flowWalk(flow, own, -1, outside)
+        walk.run(body)
+        if (walk.culprit != "") return walk.culprit
+        again = flow.pending.size > 0
+        while (flow.pending.size > 0) {
+            val place = flow.pending[flow.pending.size - 1]
+            flow.pending.removeAt(flow.pending.size - 1)
+            flow.isPending[place] = false
+            flow.changed = false
+            val facts = flow.facts[place]
+            flowWalk(flow, facts, place, flow.globals).run(facts.declaration.expression)
+            if (flow.changed) for (reader in facts.readers) flow.walkLater(reader)
+        }
+    }
+    ""
+}

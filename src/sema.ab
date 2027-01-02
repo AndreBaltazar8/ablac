@@ -5,6 +5,7 @@ import "diagnostic_positions.ab"
 import "named_overload.ab"
 import "auto_copy.ab"
 import "default_calls.ab"
+import "region_flow.ab"
 import "named_arguments.ab"
 import "analysis_budget.ab"
 import "call_targets.ab"
@@ -7410,7 +7411,7 @@ fun bootstrapRegionMadeOfLiteralsIn(value: BootstrapExpression, summary: Bootstr
         val name = if (angle > 0) value.text.slice(0, angle) else value.text
         val entry = summary.topLevelNames.find(name)
         if (entry >= 0 && summary.topLevelNames.counts[entry] != 1) return bootstrapRegionMadeOfLiterals(value, summary.declarations, open)
-        var constructor = name == "Map" && value.children.size == 0
+        var constructor = name == "Map" && value.children.size == 0 && bootstrapRegionIsBuiltinMaker(name)
         if (entry >= 0) {
             val declaration = summary.declarations[summary.topLevelNames.firsts[entry]]
             if (declaration.kind == "class" && declaration.extensionOwner == "") {
@@ -7443,7 +7444,7 @@ fun bootstrapRegionMadeOfLiterals(value: BootstrapExpression, declarations: arra
     if (kind == "call") {
         val angle = value.text.indexOf("<")
         val name = if (angle > 0) value.text.slice(0, angle) else value.text
-        var constructor = name == "Map" && value.children.size == 0
+        var constructor = name == "Map" && value.children.size == 0 && bootstrapRegionIsBuiltinMaker(name)
         for (declaration in declarations) {
             if (declaration.kind == "class" && declaration.name == name && declaration.extensionOwner == "") {
                 constructor = true
@@ -9522,12 +9523,11 @@ fun bootstrapRegionValueFresh(var analyzer: BootstrapAnalyzer, expression: Boots
     if (kind == "call") {
         // The filledArray intrinsic always makes its own array. Only the fill is stored,
         // and bootstrapInferCallFilledArray limits it to strings and identity-free scalars.
-        if (expression.text == "filledArray" && expression.children.size == 2) return true
+        if (expression.text == "filledArray" && expression.children.size == 2 && !bootstrapAffineNamesContain(bootstrapRegionOwnBuiltins, "filledArray")) return true
         if (expression.text == "move" && expression.children.size == 1) {
             return bootstrapRegionValueFresh(analyzer, expression.children[0], fresh, stale, values)
         }
-        if (expression.text == "Shared" || expression.text == "Mutex" || expression.text == "Cell" ||
-            expression.text == "Map" || analyzer.findKind(expression.text) == "class") {
+        if (bootstrapRegionIsBuiltinMaker(expression.text) || analyzer.findKind(expression.text) == "class") {
             return bootstrapRegionArgumentsFresh(analyzer, expression, fresh, stale, values) &&
                 bootstrapRegionDefaultsFresh(analyzer, expression)
         }
@@ -10081,7 +10081,7 @@ fun bootstrapRegionMadeValue(value: BootstrapExpression, declaration: BootstrapD
     if (value.text == "move" && value.children.size == 1) return bootstrapRegionMadeValue(value.children[0], declaration, summary, depth + 1)
     val angle = value.text.indexOf("<")
     val name = if (angle > 0) value.text.slice(0, angle) else value.text
-    var constructor = name == "Map" || name == "Shared" || name == "Mutex" || name == "Cell"
+    var constructor = bootstrapRegionIsBuiltinMaker(name)
     val entry = summary.topLevelNames.find(name)
     if (entry >= 0 && summary.topLevelNames.counts[entry] == 1) {
         val called = summary.declarations[summary.topLevelNames.firsts[entry]]
@@ -10151,11 +10151,18 @@ fun bootstrapRegionLocalKeepsMade(expression: BootstrapExpression, name: string,
     true
 }
 
+/** The built-in makers of objects whose name the program declares itself (`fun Map() = kept`): a call of one is that declaration's. */
+var bootstrapRegionOwnBuiltins: array<string> = []
+
+/** Whether a call of `name` is the built-in that makes a map, a handle or a cell of its own. */
+fun bootstrapRegionIsBuiltinMaker(name: string): bool =
+    (name == "Map" || name == "Shared" || name == "Mutex" || name == "Cell") && !bootstrapAffineNamesContain(bootstrapRegionOwnBuiltins, name)
+
 /** Whether `name` is a class (or `Map`, `Shared`, `Mutex`, `Cell`): a call of it makes an object and changes none of its arguments. */
 fun bootstrapRegionIsConstructor(name: string, summary: BootstrapRegionCallSummary): bool {
     val angle = name.indexOf("<")
     val base = if (angle > 0) name.slice(0, angle) else name
-    if (base == "Map" || base == "Shared" || base == "Mutex" || base == "Cell") return true
+    if (bootstrapRegionIsBuiltinMaker(base)) return true
     val entry = summary.topLevelNames.find(base)
     entry >= 0 && summary.topLevelNames.counts[entry] == 1 && summary.declarations[summary.topLevelNames.firsts[entry]].kind == "class"
 }
@@ -11282,6 +11289,8 @@ fun bootstrapBuildRegionCallSummary(
     bootstrapRegionResultMasks = Map()
     bootstrapRegionMaskDependent = []
     bootstrapRegionUnknownRetains = Map()
+    bootstrapRegionOwnBuiltins = []
+    for (name in ["Map", "Shared", "Mutex", "Cell", "filledArray"]) if (topLevelNames.find(name) >= 0) bootstrapRegionOwnBuiltins.append(name)
     bootstrapRegionLocalsCache = Map()
     bootstrapRegionLocalsDependent = []
     bootstrapRegionMethodOuter = Map()
@@ -15703,8 +15712,7 @@ class BootstrapAnalyzer(
             if (expression.text == "move" && expression.children.size == 1) {
                 return this.regionFreshAs(expression.children[0], deep)
             }
-            if (expression.text == "Shared" || expression.text == "Mutex" || expression.text == "Cell" ||
-                expression.text == "Map" || this.findKind(expression.text) == "class") {
+            if (bootstrapRegionIsBuiltinMaker(expression.text) || this.findKind(expression.text) == "class") {
                 return this.regionArgumentsFreshAs(expression, deep) && bootstrapRegionDefaultsFresh(this, expression)
             }
             if (this.visibleLocalIndex(expression.text) >= 0) {
@@ -15969,10 +15977,8 @@ class BootstrapAnalyzer(
                 val moving = expression.text == "move" &&
                     expression.children.size == 1
                 val promoting = expression.text == "memoryPromoteString"
-                val constructing = expression.text == "Shared" ||
-                    expression.text == "Mutex" ||
-                    expression.text == "Cell" || expression.text == "Map" ||
-                    expression.text == "filledArray" ||
+                val constructing = bootstrapRegionIsBuiltinMaker(expression.text) ||
+                    (expression.text == "filledArray" && !bootstrapAffineNamesContain(bootstrapRegionOwnBuiltins, "filledArray")) ||
                     this.findKind(expression.text) == "class"
                 if (moving) {
                     owned = this.regionExpressionIsOwned(
@@ -23351,6 +23357,7 @@ fun bootstrapInferRegion(
     analyzer.regionDepth = analyzer.regionDepth + 1
     analyzer.regionScope = analyzer.currentScope
     val deferredBefore = bootstrapRegionDeferred.size
+    val errorsBefore = analyzer.errors
     analyzer.dropSetAtEnd(expression.children[0])
     result = analyzer.infer(expression.children[0])
     // A store or retention allowed on a local that a later store tainted (a loop runs it after): X8, flow-insensitively.
@@ -23381,7 +23388,23 @@ fun bootstrapInferRegion(
         !analyzer.regionExpressionIsPromotion(expression.children[0])) {
         analyzer.fail("region.result:$result")
     }
+    if (analyzer.errors == errorsBefore) bootstrapCheckRegionFlow(analyzer, expression.children[0])
     result
+}
+
+/** What the calls of a region the rules above accept may leave outside it (region_flow.ab). */
+private @noinline fun bootstrapCheckRegionFlow(var analyzer: BootstrapAnalyzer, body: BootstrapExpression): void {
+    if (bootstrapStandardLibraryModuleSource(bootstrapGenericSourceFile(analyzer.currentSourceIdentity))) return
+    val outside: Map<string, string> = Map()
+    for (index in 0 until analyzer.locals.size) {
+        val local = analyzer.locals[index]
+        if (analyzer.scopeIsVisible(local.scope)) {
+            outside.set(local.name, if (bootstrapIsDelegatedType(local.type)) "delegate:${bootstrapDelegatedStorageType(local.type)}" else local.type)
+        }
+    }
+    val leak = bootstrapRegionFlowLeak(analyzer.regionCalls, bootstrapDefaultCallsShown(analyzer.defaultCalls, body), outside)
+    if (leak != "") analyzer.fail("region.call-retention:$leak")
+    return
 }
 
 /** Whether the first `count` elements of the array literal `expression` all are integer literals. */
