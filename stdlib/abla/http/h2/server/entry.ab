@@ -63,6 +63,8 @@ class H2ServerStream(val id: int, var recvWindow: int = 0, var sendWindow: int =
     var buffered: int = 0, var bodyBytes: int = 0, var abandoned: bool = false,
     // The decoded header bytes the stream holds (counted against H2_MAX_HELD_HEADER_BYTES).
     var headerBytes: int = 0,
+    // What the header block they were cut from keeps in memory beyond them (httpOwnPart).
+    var headerKept: int = 0,
     // A streaming route's exchange (streamRoute): `bodyLimit` bytes of request body (0: no limit), the response body written with writeResponse until endResponse (`bodyFinished`), `blocked` a writeResponse
     // that took less than it was given, `endSent` the response's END_STREAM is out.
     var streaming: bool = false, var bodyLimit: int = 0, var bodyFinished: bool = true, var blocked: bool = false, var endSent: bool = false,
@@ -96,6 +98,9 @@ class H2Server(
     var maximumBodyBytes: int = 1048576,
     var blockStream: int = 0,
     var blockFragments: string = "",
+    // The memory the block is counted as: its bytes, or the read of over 4 KB it is at least half of. (A smaller read can hold the blocks of many requests, and
+    // counting it for each would fill the server's budget with memory nobody holds. What goes uncounted is under 4 KB a stream.)
+    var blockKept: int = 0,
     var blockBytes: int = 0,
     var blockCount: int = 0,
     var blockEndStream: bool = false,
@@ -188,7 +193,7 @@ private fun H2Server.framingSendable(response: HttpResponse, head: bool): bool {
 /** The request bytes this connection holds for streams whose handler has not run: the decoded header bytes of the open streams and what the bodies buffered for them keep in memory. */
 fun H2Server.heldBytes(): int {
     var total = this.bufferedBytes
-    for (open in this.streams) total = total + open.headerBytes
+    for (open in this.streams) total = total + open.headerBytes + open.headerKept
     total
 }
 
@@ -944,7 +949,8 @@ private fun H2Server.onHeaders(flags: int, stream: int, payload: string): void {
         this.streams[at].sawHeaders = true
     }
     this.blockStream = stream
-    this.blockFragments = payload.slice(begin, end)
+    this.blockFragments = httpOwnPart(payload.slice(begin, end), this.readSize)
+    this.blockKept = if (this.readSize > 4096 && end - begin >= this.readSize / 2) this.readSize else end - begin
     this.blockBytes = end - begin
     this.blockCount = 0
     this.blockEndStream = (flags & 1) != 0
@@ -957,7 +963,9 @@ private fun H2Server.onContinuation(flags: int, stream: int, payload: string): v
     this.blockCount = this.blockCount + 1
     this.blockBytes = this.blockBytes + payload.size
     if (this.blockCount > H2_MAX_CONTINUATIONS || this.blockBytes > H2_MAX_BLOCK_BYTES) { this.fail(H2_ENHANCE_YOUR_CALM, "a header block over the limit"); return }
-    this.blockFragments = this.blockFragments + payload
+    this.blockFragments = this.blockFragments + httpOwnPart(payload, this.readSize)
+    // (decoding joins the parts)
+    this.blockKept = this.blockBytes
     if ((flags & 4) != 0) this.finishBlock()
     return
 }
@@ -1087,6 +1095,7 @@ private fun H2Server.finishBlock(): void {
     for (open in this.streams) otherStreams = otherStreams + open.headerBytes
     if (otherStreams + heldHeaderBytes > this.maximumHeldHeaderBytes || this.budgetFull) { this.streamError(stream, H2_REFUSED_STREAM); return }
     this.streams[at].headerBytes = heldHeaderBytes
+    this.streams[at].headerKept = if (this.blockKept > heldHeaderBytes) this.blockKept - heldHeaderBytes else 0
     this.streams[at].sawHeaders = true
     this.streams[at].method = method
     this.streams[at].scheme = scheme

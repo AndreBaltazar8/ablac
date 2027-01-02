@@ -13,6 +13,7 @@ import "abla/text"
 import "abla/array"
 import "abla/integer"
 import "abla/http/h2/hpack"
+import "../piece.ab"
 
 /// Identifies an HTTP/2 shutdown without a protocol error.
 val H2_NO_ERROR = 0
@@ -578,8 +579,8 @@ private fun H2Client.frame(kind: int, flags: int, stream: int, payload: string, 
         return
     }
     if (kind == 0) { this.onData(flags, stream, payload, now, readSize); return }
-    if (kind == 1) { this.onHeaders(flags, stream, payload); return }
-    if (kind == 9) { this.onContinuation(flags, stream, payload); return }
+    if (kind == 1) { this.onHeaders(flags, stream, payload, readSize); return }
+    if (kind == 9) { this.onContinuation(flags, stream, payload, readSize); return }
     if (kind == 5) { this.fail(H2_PROTOCOL_ERROR, "PUSH_PROMISE although push is disabled"); return }
     // A window update on a request that is still being sent is not a payload-free frame: a server that reads a large upload sends nothing else, one update per DATA frame it
     // consumed (nghttpd does), and the quiet-frame and per-second limits would end the upload after about 1000 of them (at 16 KiB: 16 MiB). What it lets go out is bounded by what it grants.
@@ -713,7 +714,7 @@ private fun H2Client.onWindowUpdate(stream: int, payload: string): void {
 }
 
 // ---- header blocks ----
-private fun H2Client.onHeaders(flags: int, stream: int, payload: string): void {
+private fun H2Client.onHeaders(flags: int, stream: int, payload: string, readSize: int): void {
     if (stream == 0 || stream % 2 == 0) { this.fail(H2_PROTOCOL_ERROR, "HEADERS on an invalid stream"); return }
     var begin = 0
     var end = payload.size
@@ -731,7 +732,7 @@ private fun H2Client.onHeaders(flags: int, stream: int, payload: string): void {
     }
     this.quiet = 0
     this.blockStream = stream
-    this.blockFragments = payload.slice(begin, end)
+    this.blockFragments = httpOwnPart(payload.slice(begin, end), readSize)
     this.blockBytes = end - begin
     this.blockCount = 0
     this.blockEndStream = (flags & 1) != 0
@@ -739,12 +740,12 @@ private fun H2Client.onHeaders(flags: int, stream: int, payload: string): void {
     return
 }
 
-private fun H2Client.onContinuation(flags: int, stream: int, payload: string): void {
+private fun H2Client.onContinuation(flags: int, stream: int, payload: string, readSize: int): void {
     if (this.blockStream == 0 || stream != this.blockStream) { this.fail(H2_PROTOCOL_ERROR, "CONTINUATION with no header block open"); return }
     this.blockCount = this.blockCount + 1
     this.blockBytes = this.blockBytes + payload.size
     if (this.blockCount > H2_MAX_CONTINUATIONS || this.blockBytes > H2_MAX_BLOCK_BYTES) { this.fail(H2_ENHANCE_YOUR_CALM, "a header block over the limit"); return }
-    this.blockFragments = this.blockFragments + payload
+    this.blockFragments = this.blockFragments + httpOwnPart(payload, readSize)
     if ((flags & 4) != 0) this.finishBlock()
     return
 }

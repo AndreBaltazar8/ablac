@@ -710,6 +710,67 @@ fun uploadsAtOnce(): void {
     return
 }
 
+// Header values sent as they are (no Huffman coding) are slices of their block. An open request, or a response a client has the head of, does not keep the read
+// of 60 KB its block came in, and what it does keep is counted.
+fun heldBlocks(): void {
+    val fill = frame(32, 0, 0, "z".repeat(15000)).repeat(4)
+    val value = cryptoByteString([0, 1, 97, 4]) + "abcd"
+    var s = h2ServerNew()
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    memoryCollect()
+    var before = memoryLiveBytes()
+    for (k in 0 until 50) {
+        s.feed(frame(1, 4, 2 * k + 1, cryptoByteString([131, 135, 132, 65, 1, 120]) + value) + fill, 0)
+        s.takeOutput()
+    }
+    memoryCollect()
+    val live = memoryLiveBytes() - before
+    if (s.streams.size != 50 || live > 300000) fail("held blocks: ${s.streams.size} open requests keep $live bytes")
+    // A large read that is mostly the block is kept, and counted whole, also when the block is nearly all table size updates and decodes to a few bytes.
+    val counted = s.heldBytes()
+    val large = " ".repeat(8000) + cryptoByteString([131, 135, 132, 65, 1, 120]) + value
+    s.feed(frame(1, 4, 101, large), 0)
+    if (s.streams.size != 51 || s.heldBytes() - counted < 8000) fail("held blocks: a block of ${large.size} bytes counts ${s.heldBytes() - counted} (${s.error})")
+    var c = h2ClientNew()
+    c.feed(frame(4, 0, 0, ""), 0)
+    val kept: array<H2Event> = []
+    memoryCollect()
+    before = memoryLiveBytes()
+    for (k in 0 until 50) {
+        val id = c.request("GET", "https", "x", "/", [], "")
+        c.takeOutput()
+        c.feed(frame(1, 4, id, cryptoByteString([136]) + value) + fill, 0)
+        for (event in c.takeEvents()) kept.append(event)
+    }
+    memoryCollect()
+    val mine = memoryLiveBytes() - before
+    if (kept.size < 50 || mine > 300000) fail("held blocks: ${kept.size} response heads keep $mine bytes in a client")
+    return
+}
+
+// 100 requests in one write: what they count is near the bytes that came, not the read once for each, and all of them are answered.
+fun manyInOneRead(): void {
+    var s = h2ServerNew()
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    s.takeOutput()
+    val post = block([hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/"), hf(":authority", "x")])
+    val heads = byteBuffer()
+    val ends = byteBuffer()
+    for (k in 0 until 100) {
+        heads.appendText(frame(1, 4, 2 * k + 1, post))
+        ends.appendText(frame(0, 1, 2 * k + 1, "y"))
+    }
+    if (heads.size() > 4096) fail("many in one read: the heads are ${heads.size()} bytes")
+    s.feed(heads.toText(), 0)
+    if (s.streams.size != 100 || s.heldBytes() > 2 * heads.size()) fail("many in one read: ${s.streams.size} open requests count ${s.heldBytes()} for ${heads.size()} bytes")
+    s.feed(ends.toText(), 0)
+    var answered = 0
+    for (r in s.takeRequests()) if (r.request.body == "y" && s.respond(r.stream, 200, [], "ok")) answered = answered + 1
+    val out = frames(s.takeOutput())
+    if (answered != 100 || count(out, 1) != 100 || count(out, 3) != 0) fail("many in one read: $answered taken, ${count(out, 1)} answered, ${count(out, 3)} reset")
+    return
+}
+
 fun main: int {
     requestRules()
     hpackPins()
@@ -730,6 +791,8 @@ fun main: int {
     for (seed in 1 until 41) heldBodyRandom(seed)
     expect(randomWhole > 20, "random bodies: only $randomWhole were taken whole")
     uploadsAtOnce()
+    heldBlocks()
+    manyInOneRead()
     paddingAlone()
     bodyAfter413()
     deviations()
