@@ -21,7 +21,7 @@ for mode in release fast; do
         exit 1
     }
     [[ $result == 'heap allocator ok' ]] || { echo "heap allocator ($mode): '$result'" >&2; exit 1; }
-    "$compiler" build "$project_root/tests/cases/heap-allocator/helper.ab" -o "$out/helper.$mode" "${flags[@]}"
+    "$compiler" build "$project_root/tests/cases/heap-allocator/helper.ab" -o "$out/helper.$mode" "${flags[@]}" --stdlib-internals
     result=$(${runner[@]+"${runner[@]}"} "$out/helper.$mode") || {
         echo "heap allocator, the collector's helper ($mode): $result" >&2
         exit 1
