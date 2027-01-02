@@ -815,7 +815,8 @@ changed signature of a function taken as a value, a layout, a new global; or new
 the run: one line, `ablac run --watch: restarting the program:
 <code>: <function>: <why>`, then ablac replaces itself (the same process) with a fresh run of the same arguments
 and environment, so the program starts again on the saved sources and its state is lost (its descriptors close: the
-standard library opens them close-on-exec). Windows cannot replace a process: there ablac starts the run as a child
+standard library opens them close-on-exec). So does a save that adds the program's first `thread`, its first `region`
+or background collection: a run loads only the parts of the runtime its program names. Windows cannot replace a process: there ablac starts the run as a child
 process and starts it again. The restarted run takes its reason out of the environment before the
 program sees it (`ABLAC_WATCH_RESTARTED`); if its first reload is refused for that same reason, it says so and keeps
 running its code rather than restarting again. A reload the program asked for itself (`liveReload`) never restarts.

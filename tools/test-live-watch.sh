@@ -8,6 +8,8 @@
 # - moved: renaming label()'s parameter applies (nothing takes it as a value), and a line names its redefined callers.
 # - restart: a save the running code cannot take (tests/cases/live-watch/restart.ab: a result type changes) restarts
 #   the run; the restarted run does not restart again for the same refusal, and the next good save is applied.
+# - runtime: an edit that adds the first thread, region or background collection restarts the run, as its runtime was loaded without
+#   the code for them; one that takes the last away is applied, and the running threads go on with the runtime they have.
 # x86-64 Linux and macOS (an ablac that runs on AArch64 Linux is not built). Usage: tools/test-live-watch.sh [compiler]
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -29,11 +31,12 @@ export ABLA_GC_TRACE=1
 pid=
 trap '[[ -n $pid ]] && kill "$pid" 2> /dev/null || true' EXIT
 
-start() {   # start NAME [FILE]: runs a fresh copy of FILE (program.ab) under --watch and waits until main started
+flags=()
+start() {   # start NAME [FILE [EXPRESSION]]: runs a fresh copy of FILE (program.ab), edited by EXPRESSION, under --watch and waits until main started
     local name=$1
     mkdir -p "$out/$name"
-    cp "$root/tests/cases/live-watch/${2:-program.ab}" "$out/$name/program.ab"
-    "$compiler" run --watch "$out/$name/program.ab" -- "$out/$name/started" \
+    sed "${3:-}" "$root/tests/cases/live-watch/${2:-program.ab}" > "$out/$name/program.ab"
+    "$compiler" run ${flags[@]+"${flags[@]}"} --watch "$out/$name/program.ab" -- "$out/$name/started" \
         > "$out/$name/stdout" 2> "$out/$name/stderr" &
     pid=$!
     for _ in $(seq 600); do
@@ -154,9 +157,37 @@ save 's|^fun value(): int = 1 // value-marker|fun value(): i32 = 2 // value-mark
 finish restart
 grep -q '^ablac run --watch: applied: value' "$out/restart/stderr" ||
     { echo 'live watch (restart): the save after the refusal was not applied' >&2; cat "$out/restart/stderr" >&2; exit 1; }
+
+# runtime: see tests/cases/live-watch/runtime.ab.
+setting='memorySetBackgroundFree(true)'
+region='if (region { work(1000) } != work(1000)) linuxSleep(1)'
+threads='for (index in 0 until 3) workers.append(thread { var wrong = 0; for (round in 0 until 1000000) if (work(500) != 7390) wrong = wrong + 1; wrong })'
+changed='s/^fun turns(): int = 1/fun turns(): int = 2/'
+for mode in release fast; do
+    flags=()
+    [[ $mode == release ]] || flags=(--fast)
+    for part in setting region threads; do
+        name=runtime-$part-$mode
+        rm -f "$out/$name-added/started" "$out/$name-removed/started"
+        start "$name-added" runtime.ab
+        save "s/begin-marker/&\\
+    ${!part}/; $changed" "$out/$name-added/program.ab"
+        finish "$name-added"
+        grep -q '^ablac run --watch: restarting the program: E_LIVE_GLOBAL' "$out/$name-added/stderr" ||
+            { echo "live watch ($name-added): the run did not restart with the runtime the edit needs" >&2; cat "$out/$name-added/stderr" >&2; exit 1; }
+        start "$name-removed" runtime.ab "s/begin-marker/&\\
+    ${!part}/"
+        save "$changed; /var wrong = 0/d; /memorySetBackgroundFree(/d; /region {/d" "$out/$name-removed/program.ab"
+        finish "$name-removed"
+        grep -q '^ablac run --watch: applied: begin turns' "$out/$name-removed/stderr" ||
+            { echo "live watch ($name-removed): the edit was not applied to the running program" >&2; cat "$out/$name-removed/stderr" >&2; exit 1; }
+    done
+done
+# (Not in the runs with threads of their own: those still collect while main has ended and the process is on its way out.)
+rm -f "$out"/runtime-threads-*/stderr
 if grep -l 'stop abandoned' "$out"/*/stderr > /dev/null 2>&1; then
     echo 'live watch: a collection of the compiler gave up waiting for the thread that runs the program' >&2
     grep -h 'stop abandoned' "$out"/*/stderr | head -n 5 >&2
     exit 1
 fi
-echo "live watch: a save is applied while the program runs; a broken one keeps it running; a refused one restarts it, once for the same reason; the compiler collects meanwhile"
+echo "live watch: a save is applied while the program runs; a broken one keeps it running; a refused one restarts it, once for the same reason, or when it needs more of the runtime; the compiler collects meanwhile"
