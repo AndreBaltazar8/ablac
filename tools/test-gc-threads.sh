@@ -99,6 +99,14 @@ for mode in release fast; do
         done
     done
 done
+# One long run of stops, 90,000 and more, with all the threads' states after 120 s: a busy machine with few processors needs minutes for it.
+status=0
+started=$SECONDS
+if command -v timeout > /dev/null; then long=(tools/run-with-thread-state.sh 120,400); else long=(env ABLA_MAX_SECONDS=400 tools/run-limited.sh); fi
+( export ABLA_GC_STRESS=1; "${long[@]}" "$output_directory/region-pages-fast" pace 4 20000 ) > "$output_directory/region-pages.out" 2>&1 < /dev/null || status=$?
+if [[ $status -ne 42 || $((SECONDS - started)) -ge 120 ]]; then cat "$output_directory/region-pages.out"; fi
+echo "region-pages pace 4 with 20,000 rounds: status $status after $((SECONDS - started)) s"
+[[ $status -eq 42 ]] || fail "region-pages pace 4 with 20,000 rounds (fast) under ABLA_GC_STRESS=1: status $status"
 for mode in release fast; do
     "$compiler" build tests/cases/gc-threads/thread-closure.ab -o "$output_directory/thread-closure" $([[ $mode == release ]] || echo --fast) --stdlib-internals --no-cache \
         2> "$output_directory/thread-closure.log" || { cat "$output_directory/thread-closure.log" >&2; fail "thread-closure did not build"; }
