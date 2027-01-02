@@ -2,6 +2,7 @@
 // handlers are nonblocking transformations; slow writes remain queued under a
 // configured backpressure ceiling.
 
+import "abla/bytes"
 import "abla/http"
 import "abla/net"
 import "abla/sys/linux/process"
@@ -63,7 +64,7 @@ resource class WebSocketEventServer(
     val paths: array<string>,
     val routeIndexes: array<int>,
     val fragmentedOpcodes: array<int>,
-    val fragmentedPayloads: array<string>,
+    val fragmentedPayloads: array<ByteBuffer>,
     val closing: array<bool>,
     var draining: bool,
     var drainDeadlineMilliseconds: int,
@@ -190,7 +191,7 @@ trusted fun WebSocketEventServer.allocateSlot(descriptor: int): int {
         this.paths.append("")
         this.routeIndexes.append(-1)
         this.fragmentedOpcodes.append(0)
-        this.fragmentedPayloads.append("")
+        this.fragmentedPayloads.append(byteBuffer())
         this.closing.append(false)
         this.accepted.append(0)
         this.lastReceived.append(0)
@@ -204,7 +205,7 @@ trusted fun WebSocketEventServer.allocateSlot(descriptor: int): int {
         this.paths[slot] = ""
         this.routeIndexes[slot] = -1
         this.fragmentedOpcodes[slot] = 0
-        this.fragmentedPayloads[slot] = ""
+        this.fragmentedPayloads[slot] = byteBuffer()
         this.closing[slot] = false
     }
     val now = linuxMonotonicMilliseconds()
@@ -264,7 +265,7 @@ fun WebSocketEventServer.closeSlot(slot: int): void {
         this.outputOffsets[slot] = 0
         this.upgraded[slot] = false
         this.fragmentedOpcodes[slot] = 0
-        this.fragmentedPayloads[slot] = ""
+        this.fragmentedPayloads[slot] = byteBuffer()
         this.closing[slot] = false
         if (this.acceptRetryAt != 0) this.resumeAccept()
     }
@@ -387,7 +388,7 @@ fun WebSocketEventServer.processFrames(slot: int): void {
                 )
                 else {
                     this.fragmentedOpcodes[slot] = frame.opcode
-                    this.fragmentedPayloads[slot] = frame.payload
+                    this.fragmentedPayloads[slot].appendText(frame.payload)
                 }
             } else if (frame.opcode == 0) {
                 if (this.fragmentedOpcodes[slot] == 0) {
@@ -398,9 +399,8 @@ fun WebSocketEventServer.processFrames(slot: int): void {
                     this.closing[slot] = true
                     processing = false
                 } else {
-                    this.fragmentedPayloads[slot] =
-                        "${this.fragmentedPayloads[slot]}${frame.payload}"
-                    if (this.fragmentedPayloads[slot].size >
+                    this.fragmentedPayloads[slot].appendText(frame.payload)
+                    if (this.fragmentedPayloads[slot].size() >
                         this.options.maximumMessageBytes) {
                         // A fragmented message over the limit: 1009.
                         this.queue(slot, webSocketEncodeFrame(
@@ -410,9 +410,9 @@ fun WebSocketEventServer.processFrames(slot: int): void {
                         processing = false
                     } else if (frame.final) {
                         val opcode = this.fragmentedOpcodes[slot]
-                        val payload = this.fragmentedPayloads[slot]
+                        val payload = this.fragmentedPayloads[slot].toText()
                         this.fragmentedOpcodes[slot] = 0
-                        this.fragmentedPayloads[slot] = ""
+                        this.fragmentedPayloads[slot] = byteBuffer()
                         this.handleMessage(slot, opcode, payload)
                     }
                 }

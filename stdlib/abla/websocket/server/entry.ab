@@ -215,7 +215,7 @@ resource class WebSocketServer(
     val dirty: array<bool>,
     val acceptKeys: array<string>,
     val fragmentOpcodes: array<int>,
-    val fragmentPayloads: array<string>,
+    val fragmentPayloads: array<ByteBuffer>,
     val lastReceived: array<int>,
     val lastPinged: array<int>,
     val deadlines: array<int>,
@@ -522,7 +522,7 @@ trusted fun WebSocketServer.allocateSlot(descriptor: int, now: int): int {
         this.dirty[slot] = false
         this.acceptKeys[slot] = ""
         this.fragmentOpcodes[slot] = 0
-        this.fragmentPayloads[slot] = ""
+        this.fragmentPayloads[slot] = byteBuffer()
         this.lastReceived[slot] = now
         this.lastPinged[slot] = now
         this.deadlines[slot] = 0
@@ -547,7 +547,7 @@ trusted fun WebSocketServer.allocateSlot(descriptor: int, now: int): int {
         this.dirty.append(false)
         this.acceptKeys.append("")
         this.fragmentOpcodes.append(0)
-        this.fragmentPayloads.append("")
+        this.fragmentPayloads.append(byteBuffer())
         this.lastReceived.append(now)
         this.lastPinged.append(now)
         this.deadlines.append(0)
@@ -615,7 +615,7 @@ fun WebSocketServer.release(slot: int, code: int, reason: string): void {
         this.tails[slot] = byteBuffer()
         this.outputs[slot] = ""
         this.outputOffsets[slot] = 0
-        this.fragmentPayloads[slot] = ""
+        this.fragmentPayloads[slot] = byteBuffer()
         this.acceptKeys[slot] = ""
         this.surfaced[slot] = false
         if (this.freeCount < this.freeSlots.size) {
@@ -842,26 +842,25 @@ fun WebSocketServer.processFrames(slot: int, data: string, begin: int): int {
                     } else if (final) this.deliver(slot, opcode, payload)
                     else {
                         this.fragmentOpcodes[slot] = opcode
-                        this.fragmentPayloads[slot] = payload
+                        this.fragmentPayloads[slot].appendText(payload)
                     }
                 } else if (opcode == 0) {
                     if (this.fragmentOpcodes[slot] == 0) {
                         this.startClose(slot, 1002, "unexpected continuation")
                         processing = false
-                    } else if (this.fragmentPayloads[slot].size + payload.size >
+                    } else if (this.fragmentPayloads[slot].size() + payload.size >
                         limit) {
                         this.startClose(slot, 1009, "message too large")
                         processing = false
                     } else {
-                        val joined = webSocketServerJoin(
-                            this.fragmentPayloads[slot], 0, payload
-                        )
+                        this.fragmentPayloads[slot].appendText(payload)
                         if (final) {
                             val fragmentOpcode = this.fragmentOpcodes[slot]
+                            val joined = this.fragmentPayloads[slot].toText()
                             this.fragmentOpcodes[slot] = 0
-                            this.fragmentPayloads[slot] = ""
+                            this.fragmentPayloads[slot] = byteBuffer()
                             this.deliver(slot, fragmentOpcode, joined)
-                        } else this.fragmentPayloads[slot] = joined
+                        }
                     }
                 } else if (opcode == 8 && webSocketServerCloseError(payload) != 0) {
                     // A close frame with one byte, a code that may not be sent (1005, 1006, 1015, an unassigned one) or a reason that is

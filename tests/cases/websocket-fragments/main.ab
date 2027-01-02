@@ -1,0 +1,115 @@
+// A message sent as 300,000 fragments of a byte costs the servers work and memory in proportion to it: abla/websocket/server copied the whole message again
+// for each fragment (4 s for these, now well under 0.1), and abla/websocket/event held about fifty bytes for each. Fragments of other sizes then arrive whole.
+// Prints "websocket fragments ok".
+import "abla/bytes"
+import "abla/io"
+import "abla/memory"
+import "abla/net"
+import "abla/process/metrics"
+import "abla/text"
+import "abla/websocket"
+import "abla/websocket/event"
+import "abla/websocket/server"
+
+val UPGRADE = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+var failures = 0
+var heard = ""
+
+fun fail(what: string): void {
+    failures = failures + 1
+    println("FAIL $what")
+    return
+}
+
+fun masked(payload: string, opcode: int, final: bool): string = webSocketEncodeFrame(payload, opcode, final, "mask")
+
+fun sizes(): array<int> = [1, 300, 4095, 4096, 2, 20000, 0, 5000]
+
+// The fragments of `sizes`, the first with `opcode`, as one text, and the message they make.
+fun mixed(): array<string> {
+    val frames = byteBuffer()
+    var message = ""
+    val all = sizes()
+    for (i in 0 until all.size) {
+        val piece = "0123456789abcdefghijklmnopqrstuvwxyz".repeat(all[i] / 36 + 1).slice(0, all[i])
+        frames.appendText(masked(piece, if (i == 0) 1 else 0, i == all.size - 1))
+        message = message + piece
+    }
+    [frames.toText(), message]
+}
+
+fun serverCase(): void {
+    val server = webSocketServer(ipv4Loopback(0), WebSocketServerOptions(maximumMessageBytes = 1048576))
+    var client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    client.setNonblocking()
+    client.write(UPGRADE)
+    for (k in 0 until 5) server.step(1)
+    client.write(masked("a", 1, false))
+    server.step(1)
+    val some = masked("a", 0, false).repeat(1000)
+    val before = processCpuUserMicroseconds()
+    for (n in 0 until 300) {
+        client.write(some)
+        server.step(1)
+    }
+    val spent = (processCpuUserMicroseconds() - before) / 1000
+    if (spent > 1500) fail("server: 300,000 fragments took $spent ms")
+    val rest = mixed()
+    client.write(masked("", 0, true) + rest[0])
+    var first = 0
+    var second = ""
+    for (k in 0 until 50) {
+        server.step(1)
+        for (event in server.takeEvents()) {
+            if (event.isMessage()) {
+                if (first == 0) first = event.payload.size else second = event.payload
+            }
+        }
+    }
+    if (first != 300001) fail("server: the message of 300,001 bytes came as $first")
+    if (second != rest[1]) fail("server: the mixed message came as ${second.size} bytes, not ${rest[1].size}")
+    client.close()
+    return
+}
+
+fun eventCase(): void {
+    val router = webSocketEventRouter().route("/", { path: string, kind: string, payload: string ->
+        heard = payload
+        webSocketEventReply("text", "ok")
+    })
+    val server = webSocketEventServer(router, ipv4Loopback(0))
+    var client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    client.setNonblocking()
+    client.write(UPGRADE)
+    for (k in 0 until 5) server.step(1)
+    client.write(masked("a", 1, false))
+    server.step(1)
+    memoryCollect()
+    val before = memoryLiveBytes()
+    val some = masked("a", 0, false).repeat(1000)
+    for (n in 0 until 300) {
+        client.write(some)
+        server.step(1)
+    }
+    for (k in 0 until 20) server.step(1)
+    memoryCollect()
+    val live = memoryLiveBytes() - before
+    if (live > 300000 * 2 + 65536) fail("event server: $live bytes are live for a message of 300,001")
+    val rest = mixed()
+    client.write(masked("", 0, true))
+    for (k in 0 until 20) server.step(1)
+    if (heard.size != 300001) fail("event server: the message of 300,001 bytes came as ${heard.size}")
+    client.write(rest[0])
+    for (k in 0 until 50) server.step(1)
+    if (heard != rest[1]) fail("event server: the mixed message came as ${heard.size} bytes, not ${rest[1].size}")
+    client.close()
+    return
+}
+
+fun main: int {
+    serverCase()
+    eventCase()
+    if (failures == 0) println("websocket fragments ok")
+    if (failures == 0) 0 else 1
+}
