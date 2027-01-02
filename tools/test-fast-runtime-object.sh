@@ -177,14 +177,14 @@ cp "$scratch/shipped-object" "$shipped_object"
 
 host=$ABLA_SYSROOT/stdlib/abla/runtime/platform/host.ab
 grep -q '^var __ablaRuntimeHostLimit: int = 4611686018427387903$' "$host"
-sed -e 's/^var __ablaRuntimeHostLimit: int = 4611686018427387903$/var __ablaRuntimeHostLimit: int = 66846720/' \
-    -e 's/^private var __ablaRuntimeHostConfiguredLimit: int = 4611686018427387903$/private var __ablaRuntimeHostConfiguredLimit: int = 66846720/' \
+sed -e 's/^var __ablaRuntimeHostLimit: int = 4611686018427387903$/var __ablaRuntimeHostLimit: int = 66060288/' \
+    -e 's/^private var __ablaRuntimeHostConfiguredLimit: int = 4611686018427387903$/private var __ablaRuntimeHostConfiguredLimit: int = 66060288/' \
     -e 's/^    if (limit == 0) 4611686018427387903 else limit$/    (if (limit == 0) 4611686018427387903 else limit) + __ablaRuntimeHostFixtureReadSlots()/' \
     "$host" > "$host.next"
 cat >> "$host.next" <<'ABLA'
 
 // New collector helpers follow their state into the object.
-val __ablaRuntimeHostFixtureSlots: int = __ablaRuntimeHostGcAdaptiveMinimumSlots
+val __ablaRuntimeHostFixtureSlots: int = __ablaRuntimeHostRegionPageBytes
 private trusted fun __ablaRuntimeHostFixtureReadSlots(): int = __ablaRuntimeHostFixtureSlots
 ABLA
 mv "$host.next" "$host"

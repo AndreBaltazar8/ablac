@@ -50,8 +50,8 @@ check() {
 # 1. background freeing: a program that turns it on, with the library as it is and each of the pair renamed
 background=tests/cases/gc-background-free/background.ab
 check background-control "$root" ok "$background"
-host=abla/runtime/platform/host.ab
-check background-body "$(renamed_root background-body __ablaRuntimeHostBackgroundMemoryCollect __ablaRuntimeHostBackgroundMemoryCollectRenamed $host)" \
+collector=abla/runtime/platform/background.ab
+check background-body "$(renamed_root background-body __ablaRuntimeHostBackgroundMemoryCollect __ablaRuntimeHostBackgroundMemoryCollectRenamed $collector)" \
     missing:__ablaRuntimeHostBackgroundMemoryCollect "$background"
 collect_files=$(grep -rl '__ablaRuntimePlatformMemoryCollect' stdlib | sed 's|^stdlib/||' | tr '\n' ' ')
 # shellcheck disable=SC2086

@@ -61,4 +61,19 @@ ABLA_KEEP_LLVM_TEXT=1 "$compiler" build "$project_root/tests/cases/gc-default/pl
 grep -q "$helper" "$output_directory/plain.ll" ||
     fail "a release-built hosted program that says nothing about the collector has no helper by default"
 
+# Which file a build took (bootstrapNativeGraphFreesInBackground), from the compiler's trace: background-idle.ab only when nothing can free in the
+# background, so never in a release build, nor in a --fast one that names the setting.
+printf 'import "abla/io"\nfun main: int { println("plain"); 0 }\n' > "$output_directory/quiet.ab"
+took() { # source, yes or no, flags...
+    local source=$1 expected=$2 idle=no
+    shift 2
+    ABLA_COMPILER_MEMORY_TRACE=1 "$compiler" build "$source" -o "$output_directory/took" --no-cache "$@" > "$output_directory/took.trace" 2>&1 ||
+        { tail -20 "$output_directory/took.trace" >&2; fail "$source did not build ($*)"; }
+    if grep -F frontend.runtime.background-idle "$output_directory/took.trace" > /dev/null; then idle=yes; fi
+    [[ $idle == "$expected" ]] || fail "$source ($*): background-idle.ab loaded: $idle"
+}
+took "$output_directory/quiet.ab" yes --fast
+took "$output_directory/quiet.ab" no
+took "$project_root/tests/cases/gc-background-free/background.ab" no --fast
+
 echo "gc background free: same output (and under stress), a child process meanwhile, freed memory returned to the allocator; the helper is in a program that asks for background freeing or says nothing, not in one with manual collection"

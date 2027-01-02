@@ -161,6 +161,7 @@ fun bootstrapLoadHostModuleGraph(sourcePath: string, runtimeSource: string = "")
     graph.index.runtimeFrozenIdle = !bootstrapNativeGraphNeedsFrozen(graph)
     graph.index.runtimeThreadBlocksIdle = !bootstrapNativeGraphStartsThreads(graph)
     graph.index.runtimeRegionScanIdle = !bootstrapNativeGraphOpensRegions(graph)
+    graph.index.runtimeBackgroundIdle = !bootstrapNativeGraphFreesInBackground(graph)
     graph.load(standardLibrary.child("abla/runtime/platform/host.ab").text)
     if (ablaHostIsMacOS()) graph.load(standardLibrary.child("abla/runtime/platform/darwin/entry.ab").text)
     // Without it a program's system calls name a C `syscall`, which nothing on Windows defines.
@@ -5526,6 +5527,21 @@ private fun bootstrapNativeGraphOpensRegions(graph: BootstrapModuleGraph): bool 
     false
 }
 
+// Whether the program's collections may free in the background (bootstrapProgramWantsBackgroundFree): only then does host.ab load
+// background.ab, that collection; otherwise background-idle.ab. An optimized build gives it to every program, and any module that
+// names the setting counts, as does one whose provider could write it. The library's own declarations of the setting do not.
+private fun bootstrapNativeGraphFreesInBackground(graph: BootstrapModuleGraph): bool {
+    if (bootstrapLlvmBackgroundFreeDefault) return true
+    for (snapshot in graph.orderedSnapshots) {
+        if (snapshot.mayUseRawProvider) return true
+        if (bootstrapStandardLibraryModuleSource(snapshot.path) &&
+            (snapshot.path.endsWith("abla/memory/entry.ab") || snapshot.path.endsWith("abla/runtime/memory/entry.ab"))) continue
+        // (Also in runtimeMemorySetBackgroundFree.)
+        if (snapshot.source.contains("emorySetBackgroundFree") || snapshot.source.contains("httpEventServerCollector")) return true
+    }
+    false
+}
+
 private fun bootstrapRuntimePlatformPath(file: string): string =
     bootstrapNormalizeModulePath(Path(bootstrapStandardLibraryRoot()).child("abla/runtime/platform/$file").text)
 
@@ -5816,7 +5832,8 @@ private fun bootstrapFastRuntimePrepare(
     val key = bootstrapFastRuntimeDigest(identity)
     val joined = bootstrapFastRuntimeJoined(state.acquire(hostPath).source,
         state.acquire(bootstrapRuntimePlatformPath("thread-blocks.ab")).source,
-        state.acquire(bootstrapRuntimePlatformPath("region-scan.ab")).source)
+        state.acquire(bootstrapRuntimePlatformPath("region-scan.ab")).source,
+        state.acquire(bootstrapRuntimePlatformPath("background-idle.ab")).source)
     val artifact = bootstrapFastRuntimeCached(target, hostPath, joined, emitObject,
         Path("${bootstrapCacheDirectory()}/fast-runtime-v1"), key)
     if (artifact.objectPath != "" && linuxEnvironment("ABLA_SEED_FAST_RUNTIME").value == "1" &&
@@ -6107,6 +6124,8 @@ private fun bootstrapFastRuntimeApply(
     val idleBlocksPath = bootstrapRuntimePlatformPath("thread-blocks-idle.ab")
     val regionsPath = bootstrapRuntimePlatformPath("region-scan.ab")
     val idleRegionsPath = bootstrapRuntimePlatformPath("region-scan-idle.ab")
+    val backgroundPath = bootstrapRuntimePlatformPath("background.ab")
+    val idleBackgroundPath = bootstrapRuntimePlatformPath("background-idle.ab")
     bootstrapLlvmDebugHostPath = hostPath
     bootstrapLlvmDebugHostSource = source
     for (index in 0 until snapshots.size) {
@@ -6116,7 +6135,8 @@ private fun bootstrapFastRuntimeApply(
         else if (original.path == frozenPath) replacement = bootstrapFastRuntimeFrozenBridge()
         // The object holds the threads' blocks and what reads regions; the program's host.ab declares them (bootstrapFastRuntimeJoined).
         else if (original.path == blocksPath || original.path == idleBlocksPath ||
-            original.path == regionsPath || original.path == idleRegionsPath) replacement = "// (in host.ab)\n"
+            original.path == regionsPath || original.path == idleRegionsPath ||
+            original.path == backgroundPath || original.path == idleBackgroundPath) replacement = "// (in host.ab)\n"
         if (replacement == "") continue
         val fingerprints = bootstrapModuleFingerprints(replacement)
         val first = bootstrapModuleFingerprintFirst(fingerprints)
@@ -6373,6 +6393,8 @@ trusted fun bootstrapNativeBuildWithEmitterStateCache(
     if (graph.index.runtimeThreadBlocksIdle) bootstrapLlvmTraceMemory("frontend.runtime.thread-blocks-idle")
     graph.index.runtimeRegionScanIdle = libcPlatform && artifact == "executable" && !bootstrapNativeGraphOpensRegions(graph)
     if (graph.index.runtimeRegionScanIdle) bootstrapLlvmTraceMemory("frontend.runtime.region-scan-idle")
+    graph.index.runtimeBackgroundIdle = libcPlatform && artifact == "executable" && !bootstrapNativeGraphFreesInBackground(graph)
+    if (graph.index.runtimeBackgroundIdle) bootstrapLlvmTraceMemory("frontend.runtime.background-idle")
     bootstrapLlvmTraceMemory(
         "frontend.graph-load.source:${orderedSnapshots.size}"
     )

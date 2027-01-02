@@ -7753,7 +7753,7 @@ async function runtimeForms(mode) {
         const answer = await s.analyze();
         noErrors(answer);
         const loaded = answer.documents.map(document => document.uri.split('/abla/runtime/platform/')[1]).filter(Boolean);
-        for (const name of ['thread-blocks', 'waits', 'region-scan']) {
+        for (const name of ['thread-blocks', 'waits', 'region-scan', 'background']) {
             assert.ok(loaded.includes(name + '-idle.ab') && !loaded.includes(name + '.ab'), loaded.join(' '));
         }
         const full = answer.documents.find(document => document.uri.endsWith('/platform/host.ab')).uri.replace('host.ab', 'waits.ab');

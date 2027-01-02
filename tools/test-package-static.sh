@@ -105,7 +105,7 @@ parts_build reused "${parts_env[@]}" ABLA_CACHE_DIR="$PWD/$out/serial-cache" ABL
 if grep -Fq 'release-parts.' "$out/reused.log"; then fail 'parallel build missed the serial cache member'; fi
 cmp "$out/serial" "$out/reused" || fail 'parallel cache hit changed the executable'
 # The object is tied to the stdlib contents, including edits that preserve file metadata.
-collector_source="$pkg/share/abla/stdlib/abla/runtime/platform/host.ab"
+collector_source="$pkg/share/abla/stdlib/abla/runtime/platform/background.ab"
 cp -p "$collector_source" "$out/host.original.ab"
 sed "s/__ablaRuntimeHostGcWorkersSet(4)/__ablaRuntimeHostGcWorkersSet(3)/" "$out/host.original.ab" > "$collector_source"
 touch -r "$out/host.original.ab" "$collector_source"

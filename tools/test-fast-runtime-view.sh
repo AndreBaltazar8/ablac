@@ -30,7 +30,7 @@ sed -n '/^private val bootstrapFastRuntimeUnneeded/,/^]/p' src/fast_runtime.ab |
 [[ $(wc -l < "$scratch/list") -ge 50 ]] || fail "cannot read the list in src/fast_runtime.ab"
 # The files the runtime is made of: host.ab and those the producer joins to it, with their short forms.
 runtime=("$host")
-for name in thread-blocks region-scan; do
+for name in thread-blocks region-scan background; do
     for file in "stdlib/abla/runtime/platform/$name.ab" "stdlib/abla/runtime/platform/$name-idle.ab"; do [[ ! -f $file ]] || runtime+=("$file"); done
 done
 grep -ohE '\bfun __ablaRuntime[A-Za-z0-9_]+' "${runtime[@]}" | sed 's/^fun __ablaRuntime//' | sort -u > "$scratch/declared"

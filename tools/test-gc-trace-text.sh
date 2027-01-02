@@ -3,7 +3,7 @@
 # pairs, and a length one past its message wrote the string's terminating NUL into the trace (" after, " 9, and the
 # phases and adaptive lines), which made grep treat the trace as binary. tests/cases/gc-trace-text makes the collector
 # print each kind of line (live, phases, the adaptive sweep; a --fast build's foreground collector prints the live
-# lines), in release and --fast builds; and every trace call in host.ab passes the lengths of its literal pieces.
+# lines), in release and --fast builds; and every trace call in host.ab and background.ab passes the lengths of its literal pieces.
 set -euo pipefail
 # Its release program must be a release build: a --fast one has no background collector, so no phases, adaptive or lazy lines.
 unset ABLA_TEST_FAST_BUILDS
@@ -44,10 +44,10 @@ done
 
 # Every trace call, also the ones the program above never reaches (freezes, stops, the parallel mark): the lengths it passes
 # for its literal pieces must be theirs (\n counts one). One too long writes the NUL; one too short cuts the text.
-host=$root/stdlib/abla/runtime/platform/host.ab
-calls=$(grep -c '__ablaRuntimeHostStwTrace("' "$host" || true)
-[[ $calls -gt 10 ]] || { echo "gc trace text: only $calls trace calls found in $host" >&2; exit 1; }
-bad=$(grep -n -o '__ablaRuntimeHostStwTrace("[^"]*", [0-9]*,[^"]*"[^"]*", [0-9]*)' "$host" | awk '
+hosts=("$root"/stdlib/abla/runtime/platform/{host,background}.ab)
+calls=$(cat "${hosts[@]}" | grep -c '__ablaRuntimeHostStwTrace("' || true)
+[[ $calls -gt 10 ]] || { echo "gc trace text: only $calls trace calls found in ${hosts[*]}" >&2; exit 1; }
+bad=$(cat "${hosts[@]}" | grep -n -o '__ablaRuntimeHostStwTrace("[^"]*", [0-9]*,[^"]*"[^"]*", [0-9]*)' | awk '
     function bytes(text) { gsub(/\\n|\\t|\\\\|\\"/, "x", text); return length(text) }
     {
         line = $0
@@ -64,4 +64,4 @@ bad=$(grep -n -o '__ablaRuntimeHostStwTrace("[^"]*", [0-9]*,[^"]*"[^"]*", [0-9]*
             printf "line %s: \"%s\" %s (is %d), \"%s\" %s (is %d)\n", line, message, first, bytes(message), tail, second, bytes(tail)
     }')
 [[ -z $bad ]] || { echo "gc trace text: these lengths do not match their text:" >&2; echo "$bad" >&2; exit 1; }
-echo "gc trace text: the $calls trace calls in host.ab pass their pieces' lengths"
+echo "gc trace text: the $calls trace calls in host.ab and background.ab pass their pieces' lengths"
