@@ -411,7 +411,8 @@ to own it (`append`, a map's `set`).
 
 A value moved into a call that only borrows it, as in `look(move(ticket))`, has
 left its variable and no call owns it, so it is a temporary too and drops at the end
-of the statement. The same goes for a fresh `Ticket?`, which drops if there is one
+of the statement. The same goes for a fresh `Ticket?`, which drops if there is one,
+and for a fresh value given to a `var` parameter, after the call has changed it
 ([moved and nullable](../tests/cases/drop-temporaries/lent.ab),
 [interfaces](../tests/cases/drop-temporaries/interfaces.ab),
 [generics](../tests/cases/drop-temporaries/generics.ab),
