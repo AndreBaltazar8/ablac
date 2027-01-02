@@ -93,7 +93,7 @@ such as `tools/test-quick.txt`, do not count as callers.
 Release's `compiler` job ([release-compiler.yml](../.github/workflows/release-compiler.yml),
 called as `compiler-linux` and as the two-runner `compiler-macos`) builds the Linux x86-64, macOS arm64 and
 macOS Intel compilers, and checks and packages the Mac ones. On Linux it ends once the dynamic and the static compiler exist. Then the
-static suite (four shards, release mode) starts, and beside it the jobs of
+static suite (six shards, release mode) starts, and beside it the jobs of
 [release-linux.yml](../.github/workflows/release-linux.yml): the checks of both compilers, the browser compiler, the static AArch64
 compiler and the two toolchain archives. `wasm-opt`, which the dynamic archive ships, is compiled by a job that starts with the run.
 Publishing needs all of them; current source promotes static x86-64 to the default raw compiler
