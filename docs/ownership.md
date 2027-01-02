@@ -407,8 +407,13 @@ dispatch, an interface's default body or extension function, a generic
 function or a generic class's method (the resource may be `T` itself), and
 named, default-argument, overloaded and indirect calls (a function value or a
 lambda), at compile time too. A built-in container method takes a resource only
-to own it (`append`, a map's `set`)
-([tests](../tests/cases/drop-temporaries/interfaces.ab),
+to own it (`append`, a map's `set`).
+
+A value moved into a call that only borrows it, as in `look(move(ticket))`, has
+left its variable and no call owns it, so it is a temporary too and drops at the end
+of the statement. The same goes for a fresh `Ticket?`, which drops if there is one
+([moved and nullable](../tests/cases/drop-temporaries/lent.ab),
+[interfaces](../tests/cases/drop-temporaries/interfaces.ab),
 [generics](../tests/cases/drop-temporaries/generics.ab),
 [call forms](../tests/cases/drop-temporaries/call-forms.ab)).
 

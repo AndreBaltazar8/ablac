@@ -20,6 +20,8 @@
 #   parameter (a `for` over it ends it: only class instances are held as temporaries);
 # - alias: a view of a temporary's field kept after its statement sees what the drop did (it is accepted);
 # - changed: a new object lent to a call that changes it, its constructor's arguments in order, named or defaulted;
+# - lent: a resource moved into a borrowing parameter, receiver or field read, a fresh nullable one, and an argument of a
+#   called function value drop once; the order under `#` is the same;
 # - refused: a view of a temporary kept after its statement is still refused.
 # - extensions, interfaces, generics, call-forms: the receiver and arguments of an extension function or operator, of
 #   interface dispatch, default bodies and interface extensions, of generic instances, and of named, default,
@@ -72,6 +74,7 @@ runs extensions " |receiver 1 |argument of another type's extension 2 |receiver 
 runs interfaces ' |dispatch receiver 1 |default body receiver 2 |default body through the class 3 |dispatch argument 5 4 |default body argument 7 6 |interface extension receiver 8 |plain interface argument 10 |plain default body argument 11 |plain interface extension argument 12 |interface parameter 13 |end'
 runs generics ' |generic function 1 |generic class method 2 |returns T 3 4 |T is the resource 5 6 |bounded 7 |generic extension 8 |end'
 runs call-forms " |named 1 |default 2 |overloads 3 4 |function value 5 |lambda 6 |when arm 7 |callee's lambda 9 |for over a method's array x10 x11 10 |array append of a field 11 |map key from a method 12 |end"
+runs lent ' |argument 1 |field v2 2 |method 3 |extension 4 |two 6 5 |method argument 7 8 |generic 9 |branch 10 |early 12 |skipped |loop 20 |pass 21 22 |pass |places 30 32 |own 34 |scope 33 31 13 |nullable 40 41 42 |nullable branch 43 |nullable default 44 |nullable condition 45 |then |function value 50 51 |end'
 runs nested-order $'B2HI2HI1|B4HI4HI3|B6HI6HI5|B8HI8HI7|B10HI10HI9Y1|F12HI12HI11|B14HI14HI13|B19HI19,B18HI18HI17,|\nB2HI2HI1|B4HI4HI3|B6HI6HI5|B8HI8HI7|B10HI10HI9Y1|F12HI12HI11|B14HI14HI13|B19HI19,B18HI18HI17,|'
 runs changed ' |default 11 1:1 |named 23 2:3 |some defaults 31 3:1 |nested 141 51 outer 5:1 outer 4:1 |managed 3 8 |var parameter 6 10 |shared field 4 2 |copy 32 20 6:1 7:1 |many 12517500 |end'
 runs affine-projection $'BHI|BHI|BHI|BHI|B|BHI|BHI|HI\nBHI|BHI|BHI|BHI|B|BHI|BHI|HI'
