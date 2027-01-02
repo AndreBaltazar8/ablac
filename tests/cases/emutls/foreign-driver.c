@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -85,6 +86,19 @@ static void *run_job(void *argument) {
     return 0;
 }
 
+// Starts a thread. A refusal is the system's: with the limits it says whether the test has room for its threads at all.
+static int start(pthread_t *handle, void *(*body)(void *), struct job *job, int index, int threads) {
+    int error = pthread_create(handle, 0, body, job);
+    if (error == 0) return 0;
+    struct rlimit space, stack;
+    getrlimit(RLIMIT_AS, &space);
+    getrlimit(RLIMIT_STACK, &stack);
+    printf("pthread_create, thread %d of %d: %s (limits: address space %lld MB, stack %lld KB; -1 for none)\n", index + 1, threads, strerror(error),
+           space.rlim_cur == RLIM_INFINITY ? -1LL : (long long)(space.rlim_cur >> 20), stack.rlim_cur == RLIM_INFINITY ? -1LL : (long long)(stack.rlim_cur >> 10));
+    fflush(stdout);
+    return error;
+}
+
 static int wave(export_function touch, int threads, int64_t first) {
     struct job *jobs = calloc(threads, sizeof *jobs);
     pthread_t *handles = calloc(threads, sizeof *handles);
@@ -92,7 +106,7 @@ static int wave(export_function touch, int threads, int64_t first) {
     for (int index = 0; index < threads; index++) {
         jobs[index].function = touch;
         jobs[index].number = first + index;
-        if (pthread_create(&handles[index], 0, run_job, &jobs[index]) != 0) { printf("pthread_create failed\n"); return 1; }
+        if (start(&handles[index], run_job, &jobs[index], index, threads) != 0) return 1;
     }
     for (int index = 0; index < threads; index++) {
         pthread_join(handles[index], 0);
@@ -126,7 +140,7 @@ static int first_use_round(const char *path, int threads) {
     for (int index = 0; index < threads; index++) {
         jobs[index].function = touch;
         jobs[index].number = 1 + index;
-        if (pthread_create(&handles[index], 0, run_job_after_go, &jobs[index]) != 0) return 4;
+        if (start(&handles[index], run_job_after_go, &jobs[index], index, threads) != 0) return 4;
     }
     usleep(2000);
     go = 1;

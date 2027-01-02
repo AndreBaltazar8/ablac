@@ -86,7 +86,8 @@ else
         library=foreign-$mode.so
         [[ $(uname -s) != Darwin ]] || library=foreign-$mode.dylib
         status=0
-        result=$("$root/tools/run-limited.sh" "$out/foreign-driver" "$PWD/$out/$library" 200 8 "$foreign_allowed" 2>&1) || status=$?
+        # Each thread's stack counts in run-limited.sh's address space: sixteen of 128 MB, a limit often set for the compiler, pass its 2 GB.
+        result=$(ulimit -Ss 8192; "$root/tools/run-limited.sh" "$out/foreign-driver" "$PWD/$out/$library" 200 8 "$foreign_allowed" 2>&1) || status=$?
         if [[ $status -ne 0 ]]; then
             echo "emutls (foreign threads, $mode): exit $status: $result" >&2
             # The driver's trap handler names the faulting address and the calls above it as offsets into their image: the
