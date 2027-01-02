@@ -62,6 +62,63 @@ fun main: int {
 }
 ```
 
+## Install
+
+Download the toolchain for your machine from the [latest release](https://github.com/AndreBaltazar8/ablac/releases/latest),
+check it, unpack it and put its `bin` on `PATH`. To move it later, move the whole folder.
+
+**Linux** (x86-64; it needs no C library or other tools):
+
+```sh
+name=abla-toolchain-x86_64-linux
+url=https://github.com/AndreBaltazar8/ablac/releases/latest/download
+curl -fLO "$url/$name.tar.gz" -fLO "$url/$name.tar.gz.sha256"
+sha256sum -c "$name.tar.gz.sha256"
+mkdir -p ~/.local/share
+tar -xzf "$name.tar.gz" -C ~/.local/share
+export PATH="$HOME/.local/share/$name/bin:$PATH"
+```
+
+**macOS** (it needs the macOS SDK, which Apple's Command Line Tools bring: `xcode-select --install`):
+
+```sh
+name=abla-toolchain-arm64-macos   # on an Intel Mac: abla-toolchain-x86_64-macos
+url=https://github.com/AndreBaltazar8/ablac/releases/latest/download
+curl -fLO "$url/$name.tar.gz" -fLO "$url/$name.tar.gz.sha256"
+shasum -a 256 -c "$name.tar.gz.sha256"
+mkdir -p ~/.local/share
+tar -xzf "$name.tar.gz" -C ~/.local/share
+export PATH="$HOME/.local/share/$name/bin:$PATH"
+```
+
+To keep it on `PATH`, add the last line to your shell's startup file (`~/.bashrc`, `~/.zshrc`) with the folder's name in place of `$name`.
+
+**Windows** (x86-64, in PowerShell; it needs no Visual Studio or SDK):
+
+```powershell
+$name = 'abla-toolchain-x86_64-windows'
+$url = 'https://github.com/AndreBaltazar8/ablac/releases/latest/download'
+curl.exe -fLO "$url/$name.zip" -fLO "$url/$name.zip.sha256"
+(Get-FileHash "$name.zip").Hash -eq (-split (Get-Content "$name.zip.sha256"))[0]   # must say True
+Expand-Archive "$name.zip" "$HOME\abla"
+$bin = "$HOME\abla\$name\bin"
+[Environment]::SetEnvironmentVariable('Path', "$bin;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
+$env:Path = "$bin;$env:Path"
+```
+
+On Windows ARM64 the archive is `ablac-windows-arm64.zip` and its folder `abla-toolchain-aarch64-windows`.
+
+Then, on any of them, make a project and run it:
+
+```sh
+ablac new hello-app
+cd hello-app
+ablac run
+```
+
+It prints `Hello, Abla!`. `ablac run --watch` runs it again in place as you save, for as long as the program is running.
+The [tour](docs/tour/README.md) is the next step. Every release is also signed: [checking a download](docs/security.md#releases).
+
 ## GitHub Actions
 
 Use [`setup-abla`](https://github.com/AndreBaltazar8/setup-abla) to install a
