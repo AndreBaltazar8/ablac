@@ -48,6 +48,35 @@ foreach ($name in 'open', 'group') {
 # A directory listed to its end keeps no handle, and the one above it can be renamed (list-rename.ab).
 $listed = Invoke-TestProgram list-rename.exe
 if ($listed.Out -cne "list-rename: ok`n") { $failures += "list-rename: $($listed.Out) $($listed.Err)" }
+# Calls Windows has nothing for are answers the library goes on with (absent-calls.ab), and the example servers, which make one of them at their
+# start, answer a request and go on serving.
+$absent = Invoke-TestProgram absent-calls.exe
+if ($absent.Out -cne "absent-calls: ok`n") { $failures += "absent-calls: $($absent.Out) $($absent.Err)" }
+foreach ($server in @(@('context-http-server', 'hit', 'hit 1'), @('event-http-server', '', "event-driven Abla HTTP`n"), @('websocket-echo-server', 'echo', 'hey'))) {
+    $name = $server[0]
+    $process = Start-Process -FilePath (Resolve-Path "$name.exe").Path -PassThru -NoNewWindow -RedirectStandardError "$name.err"
+    $null = $process.Handle
+    $answer = $null
+    for ($try = 0; $try -lt 50 -and -not $process.HasExited -and $null -eq $answer; $try++) {
+        try {
+            if ($name -like 'websocket*') {
+                $limit = [Threading.CancellationTokenSource]::new(10000)
+                $socket = [Net.WebSockets.ClientWebSocket]::new()
+                $socket.ConnectAsync("ws://127.0.0.1:8080/$($server[1])", $limit.Token).GetAwaiter().GetResult() | Out-Null
+                $socket.SendAsync([ArraySegment[byte]][Text.Encoding]::UTF8.GetBytes('hey'), 'Text', $true, $limit.Token).GetAwaiter().GetResult() | Out-Null
+                $buffer = [byte[]]::new(64)
+                $got = $socket.ReceiveAsync([ArraySegment[byte]]$buffer, $limit.Token).GetAwaiter().GetResult()
+                $answer = [Text.Encoding]::UTF8.GetString($buffer, 0, $got.Count)
+                $socket.Dispose()
+            }
+            else { $answer = (Invoke-WebRequest "http://127.0.0.1:8080/$($server[1])" -TimeoutSec 10).Content }
+        }
+        catch { $trouble = $_; Start-Sleep -Milliseconds 200 }
+    }
+    if ($process.HasExited) { $failures += "$name ended with $($process.ExitCode): $(Get-Content "$name.err")" }
+    else { $process.Kill(); $process.WaitForExit() }
+    if ($answer -cne $server[2]) { $failures += "$name answered '$answer': $trouble" }
+}
 # removeTree (remove-tree.ab) removes junctions and links themselves, and read-only files as git leaves them; what the links lead to stays.
 $outside = New-Item -ItemType Directory -Path remove-tree-outside -Force
 Set-Content -LiteralPath (Join-Path $outside.FullName kept.txt) -Value kept

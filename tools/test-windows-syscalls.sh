@@ -189,6 +189,47 @@ status=0
 started=$(grep -a 'Ret  KERNEL32.FindFirstFileW' "$out/list-rename.trace" | grep -acv 'retval=ffffffffffffffff' || true)
 ended=$(grep -ac 'Call KERNEL32.FindClose' "$out/list-rename.trace" || true)
 [[ $started -gt 10 && $ended == "$started" ]] || fail "$started directory searches were started and $ended ended"
+# Calls Windows has nothing for are answers the library goes on with, not the end of the program (absent-calls.ab).
+"$compiler" build tests/cases/windows/absent-calls.ab --target x86_64-windows -o "$out/absent-calls.exe" --fast --no-cache > "$out/absent-calls.log" 2>&1 ||
+    { cat "$out/absent-calls.log" >&2; fail "absent-calls.ab did not build for Windows"; }
+status=0
+timeout 60 tools/windows/wine-run.sh "$out/absent-calls.exe" > "$out/absent-calls.out" 2> "$out/absent-calls.err" || status=$?
+[[ $status == 0 && $(tr -d '\r' < "$out/absent-calls.out") == 'absent-calls: ok' ]] ||
+    fail "absent-calls.exe ($status): $(cat "$out/absent-calls.out" "$out/absent-calls.err")"
+# The example servers start, answer a request and go on serving: each on a port of this run's own, as tests run side by side.
+port=$((20000 + $$ % 12000))
+for name in context-http-server event-http-server websocket-echo-server; do
+    sed "s/8080/$port/" "examples/$name.ab" > "$out/$name.ab"
+    "$compiler" build "$out/$name.ab" --target x86_64-windows -o "$out/$name.exe" --fast --no-cache > "$out/$name.log" 2>&1 ||
+        { cat "$out/$name.log" >&2; fail "examples/$name.ab did not build for Windows"; }
+    timeout 60 tools/windows/wine-run.sh "$out/$name.exe" > "$out/$name.out" 2>&1 &
+    server=$!
+    case $name in
+        context*) request=(/hit) wanted='hit1' ;;
+        event*) request=(/) wanted='event-drivenAblaHTTP' ;;
+        # A handshake, then the masked frame of "hey": in the frame that comes back its length and the text stand without a mask.
+        *) request=(/echo) wanted=201003hey ;;
+    esac
+    answer=
+    for _ in {1..150}; do
+        kill -0 "$server" 2> /dev/null || break
+        if { exec 3<> "/dev/tcp/127.0.0.1/$port"; } 2> /dev/null; then
+            if [[ $name == websocket* ]]; then
+                printf 'GET /echo HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n' >&3
+                sleep 1
+                printf '\201\203\001\002\003\004\151\147\172' >&3
+            else printf 'GET %s HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n' "${request[0]}" >&3; fi
+            # (the WebSocket server keeps the connection, so the read ends with the time)
+            answer=$({ timeout 3 cat <&3 || true; } | LC_ALL=C od -An -v -c | tr -d ' \n')
+            exec 3>&-
+            break
+        fi
+        sleep 0.2
+    done
+    kill "$server" 2> /dev/null || fail "$name.exe ended: $(cat "$out/$name.out")"
+    wait "$server" 2> /dev/null || true
+    [[ $answer == *"$wanted"* ]] || fail "$name.exe answered '$answer': $(cat "$out/$name.out")"
+done
 if command -v clang-cl > /dev/null; then
     "$compiler" build tools/windows/implib.ab -o "$out/implib" --fast --no-cache > "$out/implib.log" 2>&1 || { cat "$out/implib.log" >&2; fail "implib.ab did not build"; }
     printf '%s\n' GetStdHandle WriteFile WideCharToMultiByte GetCommandLineW ExitProcess CreateFileW ReadFile > "$out/kernel32.txt"

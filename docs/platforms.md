@@ -370,8 +370,8 @@ compiler runs the COFF linker in process. Development
 compilers built without lld invoke the external `lld-link`. Of the
 standard library's test programs (`tests/abla-tests.json`), those in
 `programs.txt` run on Windows; the rest of the survey is blocked by:
-signals (`signal-watch.ab` needs `signalfd`: the runtime answers `rt_sigprocmask`
-with an empty mask, and Windows has no POSIX signals to watch);
+signals (`signal-watch.ab` needs `signalfd`: Windows has no POSIX signals to watch, so
+`watchSignals` gives a watch whose `started` is false, and a server has no graceful shutdown: Ctrl+C ends it at once);
 tests that fork, as they are (`dns-async.ab`, `http-async.ab`, `websocket-server.ab` and `websocket-server-protocol.ab` have thread-based
 copies in `tests/cases/windows`); tests that run POSIX tools
 (`printf`, `sh` in `process-capture.ab`, `host-process-configured.ab`,
