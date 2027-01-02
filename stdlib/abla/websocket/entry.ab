@@ -8,6 +8,7 @@ import "abla/http"
 import "abla/net"
 import "abla/sys/linux/process"
 import "./need.ab"
+import "../http/piece.ab"
 
 // The peer of a connection a WebSocket server accepted (only trusted code passes a descriptor number on, #1310).
 private trusted fun webSocketStreamWithPeer(request: HttpRequest, connection: TcpConnection): HttpRequest =
@@ -520,6 +521,12 @@ fun WebSocketConnection.readFrame(
     )
 }
 
+// A payload that came unmasked is a slice of a read and is copied, so many small fragments do not keep a read each; one that was masked is a text of its own.
+private fun webSocketAppendPiece(var message: ByteBuffer, frame: WebSocketFrame): void {
+    if (frame.masked) message.appendText(frame.payload) else httpAppendPiece(message, frame.payload, 9223372036854775807)
+    return
+}
+
 // Reads a complete text or binary message, handling fragmentation and control frames. Uses `maximumPayload` to bound frame and message size and `timeoutMilliseconds` for reads. The result distinguishes a message, closure, timeout, and protocol or I/O errors; a protocol error (also text that is not UTF-8, or a message over the limit) has already failed the connection with its close code (1002, 1007 or 1009).
 fun WebSocketConnection.readMessage(
     maximumPayload: int = 1048576,
@@ -571,7 +578,7 @@ fun WebSocketConnection.readMessage(
                     waiting = false
                 } else {
                     this.fragmentedOpcode = frame.opcode
-                    this.fragmentedPayload.appendText(frame.payload)
+                    webSocketAppendPiece(this.fragmentedPayload, frame)
                 }
             } else if (frame.opcode == 0) {
                 if (this.fragmentedOpcode == 0) {
@@ -581,7 +588,7 @@ fun WebSocketConnection.readMessage(
                     )
                     waiting = false
                 } else {
-                    this.fragmentedPayload.appendText(frame.payload)
+                    webSocketAppendPiece(this.fragmentedPayload, frame)
                     if (this.fragmentedPayload.size() > maximumPayload) {
                         result = WebSocketMessage(
                             "", "", false, false, false,

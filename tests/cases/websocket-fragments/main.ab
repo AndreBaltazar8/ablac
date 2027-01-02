@@ -107,9 +107,37 @@ fun eventCase(): void {
     return
 }
 
+// A client gets 60 fragments of 300 bytes, each in a read of its own that pings fill up. The message held is 18 KB, not the 60 reads.
+fun clientCase(): void {
+    val listener = tcpListenAddress(ipv4Loopback(0))
+    var client = webSocketConnection(tcpConnectIpv4("127.0.0.1", listener.localPort(), 2000), false, "mask")
+    var server = listener.accept()
+    val pings = webSocketEncodeFrame("p".repeat(125), 9, true, "").repeat(400)
+    val piece = "abcdefghij".repeat(30)
+    memoryCollect()
+    val before = memoryLiveBytes()
+    for (n in 0 until 60) {
+        server.write(webSocketEncodeFrame(piece, if (n == 0) 1 else 0, false, "") + pings)
+        val read = client.readMessage(1048576, 5)
+        if (read.available || read.error != "") fail("client: a message came early: '${read.error}'")
+        var drained = server.readWithTimeoutResult(65536, 1)
+        while (drained.hasData()) drained = server.readWithTimeoutResult(65536, 1)
+    }
+    memoryCollect()
+    val live = memoryLiveBytes() - before
+    if (live > 300000) fail("client: $live bytes are live for a message of 18,000")
+    server.write(webSocketEncodeFrame("", 0, true, ""))
+    val read = client.readMessage(1048576, 2000)
+    if (!read.available || read.payload != piece.repeat(60)) fail("client: the message came as ${read.payload.size} bytes: '${read.error}'")
+    client.close()
+    server.close()
+    return
+}
+
 fun main: int {
     serverCase()
     eventCase()
+    clientCase()
     if (failures == 0) println("websocket fragments ok")
     if (failures == 0) 0 else 1
 }
