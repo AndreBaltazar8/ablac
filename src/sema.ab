@@ -12606,6 +12606,8 @@ class BootstrapAnalyzer(
     // matches with the offsets.
     val managedAliasFiles: array<string> = [],
     val safeCallPlaces: Map<string, BootstrapExpression> = Map(),
+    /** What the elements of the loops that only borrow them are borrowed from, by the loop variable's identity (loopElementOwner). */
+    val loopElementOwners: Map<string, string> = Map(),
     // By identifier, call or assignment (bootstrapIdentifierKey): those that
     // named a local or field while a top-level declaration has the same name,
     // recorded while the local's scope was live. A check that runs after the
@@ -15529,9 +15531,15 @@ class BootstrapAnalyzer(
         !this.isArrayLoopElement(name)
 
     /** Whether the local `name` is a loop's affine element of an array (borrowed from it). */
-    fun isArrayLoopElement(name: string): bool {
-        val source = this.visibleBorrowSource(name)
-        source.size >= 8 && source.slice(0, 8) == "element:"
+    fun isArrayLoopElement(name: string): bool = this.loopElementOwner(name) != ""
+
+    /** What a loop's affine element `name` is borrowed from, "" for any other local. (Its borrow source can't tell: it names the
+     *  parameter or the global the array is reached through when there is one, for the rules about changing the element.) */
+    fun loopElementOwner(name: string): string {
+        if (this.loopElementOwners.size == 0) return ""
+        val index = this.visibleLocalIndex(name)
+        if (index < 0) return ""
+        this.loopElementOwners.get(this.locals[index].identity) ?? ""
     }
 
     fun isBorrowedParameter(name: string): bool =
@@ -23862,9 +23870,8 @@ fun bootstrapInferCallMove(
                 analyzer.headline("`${moved.text}` is not a local you can move from.")
                 analyzer.fail("move.local")
                 if (analyzer.isArrayLoopElement(moved.text)) {
-                    val source = analyzer.visibleBorrowSource(moved.text)
                     analyzer.diagnostics =
-                        "${analyzer.diagnostics}help: the loop source may be borrowed from `${source.slice(8, source.size)}`; use a fresh container or move the container to give the loop its elements\n"
+                        "${analyzer.diagnostics}help: the loop source may be borrowed from `${analyzer.loopElementOwner(moved.text)}`; use a fresh container or move the container to give the loop its elements\n"
                 }
             }
         } else if (moved.kind == "delegate.project") {
@@ -26964,16 +26971,14 @@ fun bootstrapInferAwait(
             analyzer.hasVisibleLocal(awaited.text) &&
             !analyzer.hasMovableLocal(awaited.text)) {
             if (analyzer.isArrayLoopElement(awaited.text)) {
-                val source = analyzer.visibleBorrowSource(awaited.text)
-                val workers = source.slice(8, source.size)
+                val workers = analyzer.loopElementOwner(awaited.text)
                 if (analyzer.hasMovableLocal(workers))
                     analyzer.headline("`await` consumes `${awaited.text}`, but this loop borrows each element. Join the whole array with `for (${awaited.text} in move($workers)) { await ${awaited.text} }`.")
             }
             analyzer.fail("ownership.await-borrow:${awaited.text}")
             if (analyzer.isArrayLoopElement(awaited.text)) {
-                val source = analyzer.visibleBorrowSource(awaited.text)
                 analyzer.diagnostics =
-                    "${analyzer.diagnostics}help: the loop source may be borrowed from `${source.slice(8, source.size)}`; use a fresh container or move the container to give the loop its elements\n"
+                    "${analyzer.diagnostics}help: the loop source may be borrowed from `${analyzer.loopElementOwner(awaited.text)}`; use a fresh container or move the container to give the loop its elements\n"
             }
         } else if (awaited.kind == "member" || awaited.kind == "index") {
             val root = bootstrapPlaceRootName(awaited)
@@ -30544,17 +30549,16 @@ fun bootstrapInferFor(
     // An affine element of an array in place stays the array's: the loop borrows it, so
     // moving or awaiting it (the array would drop it again) is rejected. Iterating
     // `move(array)` (or a fresh array) owns its elements.
+    val elementOwner = if (bootstrapIsArrayType(sourceType) && analyzer.typeIsAffine(elementType) &&
+        (borrowedArm != "" || bootstrapIsBorrowType(rawSourceType))) (if (borrowedArm != "") borrowedArm else "a source arm") else ""
     val elementSource =
         if (analyzer.managedReferenceIsStatic(expression.children[0])) {
         "managed.static"
     } else if (sharedRoot != "" &&
                    analyzer.typeNeedsManagedAliasTracking(elementType)) {
         "shared:$sharedRoot"
-    } else if (bootstrapIsArrayType(sourceType) &&
-                   analyzer.typeIsAffine(elementType) &&
-                   (borrowedArm != "" || bootstrapIsBorrowType(rawSourceType))) {
-        "element:${if (borrowedArm != "") borrowedArm else "a source arm"}"
-    } else ""
+    } else if (elementOwner != "") "element:$elementOwner"
+    else ""
     val previousScope = analyzer.enterScope()
     val iteratorName = bootstrapForName(expression)
     // The loop variable's declaration has its type too (a row at the keyword, as a local's: see local.val).
@@ -30574,8 +30578,12 @@ fun bootstrapInferFor(
         elementSource,
         "abla:${bootstrapSourceKey(analyzer.currentSourceIdentity)}:${expression.begin}:for:$iteratorName"
     ))
+    // (A generic's other instance may have left its own answer for this loop.)
+    val elementIdentity = analyzer.locals[analyzer.locals.size - 1].identity
+    if (elementOwner != "") analyzer.loopElementOwners.set(elementIdentity, elementOwner)
+    else if (analyzer.loopElementOwners.size > 0) analyzer.loopElementOwners.remove(elementIdentity)
     if (analyzer.stmEnabled) {
-        analyzer.stmNoteHeld(analyzer.locals[analyzer.locals.size - 1].identity, elementType, expression.children[0])
+        analyzer.stmNoteHeld(elementIdentity, elementType, expression.children[0])
     }
     // An element of what the region owns is the region's too, as `val s = items[i]` is: stores of it out are refused.
     if (analyzer.regionDepth > 0 && !bootstrapRegionResultIsIndependent(elementType) &&
