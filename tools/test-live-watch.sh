@@ -8,6 +8,7 @@
 # - moved: renaming label()'s parameter applies (nothing takes it as a value), and a line names its redefined callers.
 # - restart: a save the running code cannot take (tests/cases/live-watch/restart.ab: a result type changes) restarts
 #   the run; the restarted run does not restart again for the same refusal, and the next good save is applied.
+# - threads: threads begin and end while the compiler reloads (tests/cases/live-watch/threads.ab); none loses its thread-locals.
 # - runtime: an edit that adds the first thread, region or background collection restarts the run, as its runtime was loaded without
 #   the code for them; one that takes the last away is applied, and the running threads go on with the runtime they have.
 # x86-64 Linux and macOS (an ablac that runs on AArch64 Linux is not built). Usage: tools/test-live-watch.sh [compiler]
@@ -73,6 +74,7 @@ lines() {   # lines NAME: the reload outcomes so far
 wait_lines() {   # wait_lines NAME COUNT: until COUNT outcomes were printed
     for _ in $(seq 600); do
         [[ $(lines "$1") -ge $2 ]] && return 0
+        kill -0 "$pid" 2> /dev/null || break
         sleep 0.1
     done
     echo "live watch ($1): no reload outcome after a save (expected $2)" >&2
@@ -157,6 +159,15 @@ save 's|^fun value(): int = 1 // value-marker|fun value(): i32 = 2 // value-mark
 finish restart
 grep -q '^ablac run --watch: applied: value' "$out/restart/stderr" ||
     { echo 'live watch (restart): the save after the refusal was not applied' >&2; cat "$out/restart/stderr" >&2; exit 1; }
+
+# threads: the program starts threads one after another while three saves are applied; each has to end as it should.
+rm -f "$out/threads/started"
+start threads threads.ab
+for value in 2 3 4; do
+    save "s|= [0-9]* // turns-marker|= $value // turns-marker|" "$out/threads/program.ab"
+    [[ $value -eq 4 ]] || wait_lines threads $((value - 1))
+done
+finish threads
 
 # runtime: see tests/cases/live-watch/runtime.ab.
 setting='memorySetBackgroundFree(true)'
