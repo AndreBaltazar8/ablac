@@ -991,6 +991,7 @@ test-serial: ablac
 	tools/test-fast-runtime-object.sh $(COMPILER)
 	tools/test-fast-runtime-globals.sh $(COMPILER)
 	tools/test-fast-runtime-view.sh $(COMPILER)
+	tools/test-hello-size.sh $(COMPILER)
 	tools/test-release-runtime.sh $(COMPILER)
 	tools/test-tool-object-cache.sh $(COMPILER)
 	tools/test-native-cstring.sh $(COMPILER)
