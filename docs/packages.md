@@ -682,6 +682,14 @@ prefer a matching vendor tree when the external cache is unavailable.
 `ablac package vendor --offline` can reuse a matching vendored package.
 For each missing package it needs the external cache.
 
+A package with executable files or symbolic links also gets
+`vendor/<package>.abla-modes`, which lists them. Commit it with the
+package: the digest covers modes, and Windows has no executable bit. A list
+that doesn't match the locked tree fails the digest check. On Windows, a copy
+made by ablac 0.2.117 or older, without this file, works in a Git checkout
+that has the modes committed. Otherwise, run `ablac package vendor` again.
+On Windows a symbolic link in a Git package is a file that holds its target.
+
 A single-file build (`ablac build path/to/program.ab`, no `--project`) installs
 the locked packages of the project it is under (the nearest `abla.toml` with an
 `abla.lock` beside it), except one vendored at its locked revision; then it
@@ -716,6 +724,7 @@ step, for example from a source archive in a container image:
 abla.toml         entry lists (or imports) the modules with provider imports
 abla.lock         the locked graph
 vendor/<package>  `ablac package vendor` output
+vendor/<package>.abla-modes  its executable files and links, if it has any
 tools/gen.ab      import github("owner/package") — resolves from vendor/
 ```
 

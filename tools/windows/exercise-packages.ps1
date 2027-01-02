@@ -3,6 +3,7 @@
 #   - `package update` writes the lock, and a build gets the locked package and runs;
 #   - `package install` fills an empty package cache from the lock;
 #   - `package vendor` copies the package into the project, which then builds --offline with another empty cache.
+# The package has an executable file and a symbolic link, as most have a script: both are in its digest, and Windows has neither.
 # The repository has a text file in CRLF and git is told core.autocrlf=true, as Git for Windows installs it: the package's digest covers the
 # files as committed, whatever that setting does to a checkout. The project's path has a space and an accent.
 function Check-Packages([string]$ablac, [string]$git, [string]$directory) {
@@ -28,7 +29,13 @@ function Check-Packages([string]$ablac, [string]$git, [string]$directory) {
         [IO.File]::WriteAllText((Join-Path $repository 'notes.txt'), "one`r`ntwo`r`n")
         [IO.File]::WriteAllText((Join-Path $repository '.gitattributes'), "notes.txt -text`n")
         Run $git @('-C', $repository, 'init', '--quiet', '--initial-branch=main') 'git init' | Out-Null
+        # An executable file and a link, which the digest covers and Windows doesn't have. They are set in the index, as on Linux they come with the files.
+        [IO.File]::WriteAllText((Join-Path $repository 'run.sh'), "#!/bin/sh`n")
+        [IO.File]::WriteAllText((Join-Path $repository 'link.ab'), 'dep.ab')
         Run $git @('-C', $repository, 'add', '-A') 'git add' | Out-Null
+        Run $git @('-C', $repository, 'update-index', '--chmod=+x', 'run.sh') 'git update-index' | Out-Null
+        $blob = (Run $git @('-C', $repository, 'hash-object', 'link.ab') 'git hash-object').Trim()
+        Run $git @('-C', $repository, 'update-index', '--cacheinfo', "120000,$blob,link.ab") 'git update-index' | Out-Null
         Run $git @('-C', $repository, 'commit', '--quiet', '-m', 'first') 'git commit' | Out-Null
 
         $project = Join-Path $directory "my proj$([char]0xe9)t"

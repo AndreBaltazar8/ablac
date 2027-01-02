@@ -116,6 +116,125 @@ if [ "$(id -u)" != 0 ]; then
 fi
 echo "package git source: every git command gets core.longpaths, and a failed step or rename is named"
 
+# Windows has no executable bit, and git there writes a link as a file with its target: a package with either has the locked digest all the
+# same, as the fetched tree's modes are kept beside each copy. A git that sees no modes and makes no links stands for it here.
+mkdir -p "$test_root/plain-bin" "$test_root/tools-dep/tools"
+printf '#!/bin/sh\nexec "%s" -c core.fileMode=false -c core.symlinks=false "$@"\n' "$real_git" > "$test_root/plain-bin/git"
+chmod +x "$test_root/plain-bin/git"
+tools_dep=$test_root/tools-dep
+git -C "$tools_dep" init --quiet --initial-branch=main
+printf 'name = "tooldep"\nversion = "0.1.0"\nentry = "dep.ab"\n' > "$tools_dep/abla.toml"
+echo 'fun depValue(): int = 7' > "$tools_dep/dep.ab"
+printf '#!/bin/sh\n' | tee "$tools_dep/tools/run it.sh" "$tools_dep/tools/olá.sh" > "$tools_dep/tools/not-executable.sh"
+chmod +x "$tools_dep/tools/run it.sh" "$tools_dep/tools/olá.sh"
+ln -s dep.ab "$tools_dep/link.ab"
+git -C "$tools_dep" add -A && git -C "$tools_dep" -c user.name=t -c user.email=t@example.invalid commit --quiet -m c
+host=plain
+on_host() { # cache, arguments: ablac with the git of the host
+    local path=$PATH
+    if [ "$host" = plain ]; then path=$test_root/plain-bin:$PATH; fi
+    PATH=$path ABLA_PACKAGE_CACHE=$test_root/$1 "$compiler" "${@:2}" > "$test_root/modes.log" 2>&1
+}
+new_user() { # directory
+    mkdir -p "$1"
+    printf 'name = "app"\nversion = "0.1.0"\nentry = "main.ab"\n\n[dependencies]\ntooldep = { git = "%s", branch = "main" }\n' "$tools_dep" > "$1/abla.toml"
+    printf 'import gitImportSource("tooldep", "%s", "branch", "main")\nfun main: int = depValue()\n' "$tools_dep" > "$1/main.ab"
+}
+runs() { # cache, directory, what: an offline build from what is there, and its program
+    rm -rf "$2/.abla"
+    (cd "$2" && on_host "$1" build main.ab --offline --no-cache --fast -o app) || fail "$3: no offline build" "$test_root/modes.log"
+    local status=0
+    "$2/app" || status=$?
+    [ "$status" = 7 ] || fail "$3: the program ended with $status"
+}
+refused() { # cache, directory, what
+    rm -rf "$2/.abla"
+    if (cd "$2" && on_host "$1" build main.ab --offline --no-cache --fast -o app); then fail "$3 was accepted"; fi
+    grep -q 'E_PACKAGE_VENDOR_DIGEST_MISMATCH' "$test_root/modes.log" || fail "$3: another refusal" "$test_root/modes.log"
+}
+user=$test_root/modes-user
+new_user "$user"
+on_host modes-1 package update --project "$user" || fail 'update of a package with an executable file failed' "$test_root/modes.log"
+runs modes-1 "$user" 'after update'
+rm -rf "$user/.abla"
+on_host modes-2 package install --project "$user" || fail 'install of a package with an executable file failed' "$test_root/modes.log"
+runs modes-2 "$user" 'after install'
+# What 0.2.117 left in the cache and in .abla/packages has no modes beside it: each command fetches or prepares it again.
+forget() { # directories: what is in them as an older ablac left it, not yet hashed by this one
+    find "$@" -name '*.abla-modes' -exec rm {} +
+    rm -rf "$test_root/modes-2/verified"
+}
+for command in install update vendor; do
+    forget "$test_root/modes-2" "$user"
+    on_host modes-2 package "$command" --project "$user" || fail "$command: a cache entry without modes was not fetched again" "$test_root/modes.log"
+    [ -n "$(find "$test_root/modes-2" -name '*.abla-modes')" ] || fail "$command: the entry fetched again has no modes"
+    rm -rf "$user/vendor"
+done
+forget "$test_root/modes-2" "$user"
+(cd "$user" && on_host modes-2 build main.ab --no-cache --fast -o app) || fail 'a build did not fetch again what has no modes' "$test_root/modes.log"
+forget "$user"
+(cd "$user" && on_host modes-2 build main.ab --offline --no-cache --fast -o app) || fail 'a prepared copy without modes was not prepared again' "$test_root/modes.log"
+on_host modes-2 package vendor --project "$user" || fail 'vendor of a package with an executable file failed' "$test_root/modes.log"
+runs modes-none "$user" 'vendored'
+on_host modes-none package vendor --project "$user" --offline || fail 'a vendored copy could not be vendored again' "$test_root/modes.log"
+runs modes-none "$user" 'vendored twice'
+
+# A project vendored on Linux, committed and checked out there: with the modes, and without them as an older ablac left it.
+host=linux
+moved=$test_root/modes-moved
+new_user "$moved"
+on_host modes-3 package update --project "$moved" && on_host modes-3 package vendor --project "$moved" || fail 'vendor on this host failed' "$test_root/modes.log"
+list=vendor/tooldep.abla-modes
+printf '120000 link.ab\n100755 tools/olá.sh\n100755 tools/run it.sh\n' | LC_ALL=C sort > "$test_root/modes.expected"
+LC_ALL=C sort "$moved/$list" | cmp - "$test_root/modes.expected" || fail 'vendor wrote other modes' "$moved/$list"
+rm -rf "$moved/.abla" "$moved/app"
+git -C "$moved" init --quiet --initial-branch=main
+git -C "$moved" add -A && git -C "$moved" -c user.name=t -c user.email=t@example.invalid commit --quiet -m c
+"$test_root/plain-bin/git" clone --quiet "$moved" "$test_root/modes-clone"
+clone=$test_root/modes-clone
+chmod -x "$clone/vendor/tooldep/tools/"*.sh
+[ ! -L "$clone/vendor/tooldep/link.ab" ] || fail 'the clone has a link'
+host=plain
+runs modes-none "$clone" 'vendored on Linux'
+cp "$clone/$list" "$test_root/list"
+sed 's/$/\r/' "$test_root/list" > "$clone/$list"
+runs modes-none "$clone" 'a list with CRLF'
+# The list vouches for nothing: the digest covers it with the files.
+{ cat "$test_root/list"; echo '100755 dep.ab'; } > "$clone/$list"
+refused modes-none "$clone" 'a list with a file too many'
+grep -v 'run it' "$test_root/list" > "$clone/$list"
+refused modes-none "$clone" 'a list with a file too few'
+head -c 30 "$test_root/list" > "$clone/$list"
+refused modes-none "$clone" 'a truncated list'
+head -c 65536 /dev/urandom > "$clone/$list"
+refused modes-none "$clone" 'a list of random bytes'
+printf '100755 ../../main.ab\n100755 /etc/passwd\n100755 \n120000\n160000 dep.ab\n100755 tools/run it.sh\0x\n' > "$clone/$list"
+refused modes-none "$clone" 'a list of other paths and modes'
+: > "$clone/$list"
+refused modes-none "$clone" 'an empty list'
+rm "$clone/$list"; mkdir "$clone/$list"
+refused modes-none "$clone" 'a directory for a list'
+rmdir "$clone/$list"
+cp "$test_root/list" "$clone/$list"
+cp "$clone/vendor/tooldep/dep.ab" "$test_root/dep.saved"
+echo 'fun depValue(): int = 8' > "$clone/vendor/tooldep/dep.ab"
+refused modes-none "$clone" 'a changed file'
+cp "$test_root/dep.saved" "$clone/vendor/tooldep/dep.ab"
+rm "$clone/$list"
+runs modes-none "$clone" 'vendored by an older ablac, in a repository'
+on_host modes-none package vendor --project "$clone" --offline || fail 'an older vendored copy could not be vendored again' "$test_root/modes.log"
+cmp "$clone/$list" "$test_root/list" || fail 'vendoring again wrote another list'
+rm -rf "$clone/$list" "$clone/.git"
+refused modes-none "$clone" 'a copy nothing tells the modes of'
+# The list goes with the files it is for.
+host=linux
+git -C "$tools_dep" rm --quiet -r tools link.ab && git -C "$tools_dep" -c user.name=t -c user.email=t@example.invalid commit --quiet -m plain
+on_host modes-3 package update --project "$moved" && on_host modes-3 package vendor --project "$moved" || fail 'vendor of the next revision failed' "$test_root/modes.log"
+[ -f "$moved/vendor/tooldep/dep.ab" ] && [ ! -e "$moved/$list" ] || fail 'a list stayed after its files were gone'
+# A package of plain files gets no list, so its vendored copy is what it was.
+[ -z "$(find "$test_root/cache-fake" "$test_root/cache-fake-2" -name '*.abla-modes')" ] || fail 'a package of plain files has a list of modes'
+echo "package git source: executable files and links keep the locked digest where there are no modes or links"
+
 # Two parents requesting the same URL at different tags must explain
 # which requirements to align. Substitute a local repository even if a
 # regression tries to fetch the synthetic URL below.

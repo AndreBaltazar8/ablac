@@ -1317,7 +1317,8 @@ fun bootstrapPackageLimitedFiles(command: LinuxCommand, bytes: int): LinuxComman
 fun bootstrapPackageRunLimitedGit(command: LinuxCommand): LinuxProcessResult =
     bootstrapPackageCaptureGit(bootstrapPackageLimitedFiles(command, bootstrapPackageFetchLimit()), bootstrapPackageGitTimeoutSeconds())
 
-class BootstrapPackageTreeVerdict(val code: string, val reason: string)
+// `modes`: the entries that are not plain files, as bootstrapPackageModesPath's file holds them.
+class BootstrapPackageTreeVerdict(val code: string, val reason: string, val modes: string = "")
 
 val BOOTSTRAP_PACKAGE_TREE_MAX_PATH = 1024
 val BOOTSTRAP_PACKAGE_TREE_MAX_DEPTH = 64
@@ -1346,6 +1347,7 @@ fun bootstrapPackageTreeVerdict(repository: string, revision: string, listingPat
     val records = bootstrapPackageSplitNul(Path(listingPath).readText())
     var files = 0
     var total = 0
+    val modes: array<string> = []
     for (record in records) {
         val tab = record.indexOf("\t")
         if (tab < 0) return BootstrapPackageTreeVerdict("E_PACKAGE_TREE", "has an entry git does not list as mode, type, object, size and path")
@@ -1375,6 +1377,7 @@ fun bootstrapPackageTreeVerdict(repository: string, revision: string, listingPat
         if (path == "abla.toml" && mode == "120000") {
             return BootstrapPackageTreeVerdict("E_PACKAGE_TREE", "has an abla.toml that is a symbolic link; a package's manifest is a file of its own")
         }
+        if (mode != "100644") modes.append("$mode $path\n")
         files = files + 1
         if (files > BOOTSTRAP_PACKAGE_TREE_MAX_FILES) {
             return BootstrapPackageTreeVerdict("E_PACKAGE_SIZE", "has more than ${BOOTSTRAP_PACKAGE_TREE_MAX_FILES} files")
@@ -1389,7 +1392,7 @@ fun bootstrapPackageTreeVerdict(repository: string, revision: string, listingPat
         total = total + size
         if (total > limit) return BootstrapPackageTreeVerdict("E_PACKAGE_SIZE", "holds more than ${limit / 1048576} MiB of files")
     }
-    BootstrapPackageTreeVerdict("", "")
+    BootstrapPackageTreeVerdict("", "", modes.join(""))
 }
 
 fun bootstrapPackageFetch(
@@ -1467,17 +1470,24 @@ fun bootstrapPackageFetch(
         }
         if (fetched.timedOut) diagnostic = bootstrapPackageGitTimeout(dependency, "fetch", seconds)
     }
+    var modes = ""
     if (status == 0) {
         val verdict = bootstrapPackageTreeVerdict("$temporary/source", revision, "$temporary/listing")
         if (verdict.code != "") {
             status = 1
             diagnostic = "error[${verdict.code}]: dependency '${dependency.name}', revision '$revision': its tree ${verdict.reason}\n"
         }
+        modes = verdict.modes
         bootstrapPackageRemoveTree("$temporary/listing")
     }
     if (status == 0) {
         step = "git checkout"
         val checkout = bootstrapPackageGit()
+        // Windows makes links only with a privilege, and a copy can't keep them: there a link is a file that holds its target, as git writes it.
+        if (linuxHostIsWindows()) {
+            checkout.argument("-c")
+            checkout.argument("core.symlinks=false")
+        }
         checkout.argument("-C")
         checkout.argument("$temporary/source")
         checkout.argument("checkout")
@@ -1505,6 +1515,10 @@ fun bootstrapPackageFetch(
     // differ only so collapse to one file, and the digest (the tree's) would then name files the build never reads.
     if (status == 0) {
         val state = bootstrapPackageGit()
+        if (linuxHostIsWindows()) {
+            state.argument("-c")
+            state.argument("core.symlinks=false")
+        }
         state.argument("-C")
         state.argument("$temporary/source")
         state.argument("status")
@@ -1526,6 +1540,7 @@ fun bootstrapPackageFetch(
     if (status == 0) {
         step = "writing its cache records"
         var written = Path("$temporary/source-url").writeText(dependency.source)
+        if (written) written = bootstrapPackageWriteModes("$temporary/source", modes)
         if (written) written = Path("$temporary/provider").writeText("git")
         if (written) written = Path("$temporary/identity").writeText(
             dependency.identity
@@ -2402,6 +2417,85 @@ private fun bootstrapPackageDigestGit(command: LinuxCommand, step: string, direc
     BootstrapPackageCheck(output == expected, "", output != expected)
 }
 
+/** The file beside the package tree `directory` that names its entries which are not plain files, a line each: `100755 <path>` an executable
+ *  file, `120000 <path>` a symbolic link. Windows has no executable bit and may have a link as a file with its target, so the files alone
+ *  don't give the tree's id there. It is beside the tree and not in it, where an older ablac would take it for a changed file. */
+fun bootstrapPackageModesPath(directory: string): string = "$directory.abla-modes"
+
+private fun bootstrapPackageWriteModes(directory: string, modes: string): bool =
+    modes == "" || Path(bootstrapPackageModesPath(directory)).writeText(modes)
+
+// What the entries of `directory` are that are not plain files: from the file beside it; else, for a vendored copy made before there was one,
+// from the index of the repository the project is in, which keeps the modes the copy was committed with. "" when neither says.
+private fun bootstrapPackageReadModes(directory: string, vendored: bool): string {
+    val path = bootstrapPackageModesPath(directory)
+    if (Path(path).exists()) return Path(path).readText().replace("\r\n", "\n")
+    if (!vendored || Path("$directory/.git").exists()) return ""
+    val git = bootstrapPackageGit()
+    git.workingDirectory = directory
+    git.argument("ls-files")
+    git.argument("--stage")
+    git.argument("-z")
+    git.errors("/dev/null")
+    val listed = git.capture()
+    if (listed.status != 0) return ""
+    bootstrapPackageListedModes(listed.output)
+}
+
+// The lines of bootstrapPackageModesPath's file for a listing of `git ls-files --stage -z` ("mode id stage<TAB>path") or `git ls-tree -r -z`.
+private fun bootstrapPackageListedModes(listing: string): string {
+    val lines: array<string> = []
+    for (record in bootstrapPackageSplitNul(listing)) {
+        val tab = record.indexOf("\t")
+        if (tab > 0 && (record.startsWith("100755 ") || record.startsWith("120000 ")))
+            lines.append("${record.slice(0, 6)} ${record.slice(tab + 1, record.size)}\n")
+    }
+    lines.join("")
+}
+
+// The same lines for `tree`, whose objects are in the repository `scratch`.
+private fun bootstrapPackageTreeModes(scratch: string, tree: string): string {
+    val git = bootstrapPackageGit()
+    git.argument("--git-dir=$scratch")
+    git.argument("ls-tree")
+    git.argument("-r")
+    git.argument("-z")
+    git.argument(tree)
+    bootstrapPackageListedModes(git.capture().output)
+}
+
+// Gives the plain files of the index in `scratch` that `modes` names their mode; whether there was one. The list needs no trust: the tree's
+// id covers the modes, so a wrong list gives another id. It works the same on every host: a copy on Linux that lost an executable bit, or has a
+// link as a file with its target, is the locked tree with the list. What a build reads from it is still every byte the id covers.
+private fun bootstrapPackageRestoreModes(directory: string, scratch: string, modes: string): bool {
+    if (modes == "") return false
+    val wanted: Map<string, string> = Map()
+    for (line in modes.split("\n")) if (line.startsWith("100755 ") || line.startsWith("120000 ")) wanted.set(line.slice(7, line.size), line.slice(0, 6))
+    val list = bootstrapPackageGit()
+    list.argument("--git-dir=$scratch")
+    list.argument("ls-files")
+    list.argument("--stage")
+    list.argument("-z")
+    val listed = list.capture()
+    if (listed.status != 0) return false
+    val changes: array<string> = []
+    for (record in bootstrapPackageSplitNul(listed.output)) {
+        val tab = record.indexOf("\t")
+        val mode = if (tab > 0 && record.startsWith("100644 ")) wanted.get(record.slice(tab + 1, record.size)) ?? "" else ""
+        if (mode != "") changes.append("$mode${record.slice(6, record.size)}\0")
+    }
+    if (changes.size == 0) return false
+    val input = "$scratch/abla-modes"
+    if (!Path(input).writeText(changes.join(""))) return false
+    val update = bootstrapPackageGit()
+    update.argument("--git-dir=$scratch")
+    update.argument("update-index")
+    update.argument("-z")
+    update.argument("--index-info")
+    update.input(input)
+    update.run() == 0
+}
+
 // Never trust the index, config or objects in the directory being checked.
 // The caller owns scratch and may read the verified objects before cleanup.
 private fun bootstrapPackageCheckTree(directory: string, excludeMarkers: bool, expected: string, scratch: string): BootstrapPackageCheck {
@@ -2431,6 +2525,13 @@ private fun bootstrapPackageCheckTree(directory: string, excludeMarkers: bool, e
     }
     val added = bootstrapPackageDigestGit(add, "add", directory)
     if (!added.valid) return added
+    val checked = bootstrapPackageCheckIndex(directory, expected, scratch)
+    // Only a copy that doesn't give the id as it is: where files have modes, and for a package of plain files, nothing more is asked.
+    if (!checked.mismatch || !bootstrapPackageRestoreModes(directory, scratch, bootstrapPackageReadModes(directory, excludeMarkers))) return checked
+    bootstrapPackageCheckIndex(directory, expected, scratch)
+}
+
+private fun bootstrapPackageCheckIndex(directory: string, expected: string, scratch: string): BootstrapPackageCheck {
     val write = bootstrapPackageGit()
     write.argument("--git-dir=$scratch")
     write.argument("write-tree")
@@ -2465,7 +2566,8 @@ private fun bootstrapPackageCheckVendor(vendorRoot: string, package: BootstrapLo
 }
 
 fun bootstrapPackageVendorMismatch(package: BootstrapLockedPackage): string =
-    "error[E_PACKAGE_VENDOR_DIGEST_MISMATCH]: the vendored copy of dependency '${package.name}' (vendor/${package.name}) does not match the digest '${package.digest}' in abla.lock: its files differ from the locked revision\nhelp: Move 'vendor/${package.name}' outside vendor/ to save local changes. Restore the entire directory from a copy matching abla.lock, or run 'ablac package vendor --offline' from the project root if all missing packages are cached.\n"
+    "error[E_PACKAGE_VENDOR_DIGEST_MISMATCH]: the vendored copy of dependency '${package.name}' (vendor/${package.name}) does not match the digest '${package.digest}' in abla.lock: its files differ from the locked revision\nhelp: Move 'vendor/${package.name}' outside vendor/ to save local changes. Restore the entire directory from a copy matching abla.lock, or run 'ablac package vendor --offline' from the project root if all missing packages are cached.\n" +
+        (if (linuxHostIsWindows()) "Windows does not show which files are executable: if an ablac older than 0.2.118 made the copy, vendor it again with this one.\n" else "")
 
 // ---- locked dependency data (#1175): compilerReadDependencyFile ---------------------------------------------------
 
@@ -2739,6 +2841,7 @@ fun bootstrapPackageMaterialize(
         if (!bootstrapPackageCopyTree(materializationSource, "$temporary/source")) {
             status = 1
         }
+        if (status == 0 && !bootstrapPackageWriteModes("$temporary/source", bootstrapPackageReadModes(materializationSource, vendorValid))) status = 1
         // What the build reads is what was hashed: the copy, after it was made, not the entry before (a writer of the cache could swap it in between).
         if (status == 0) {
             val copied = bootstrapPackageDirectoryDigest("$temporary/source", vendorValid, package.digest)
@@ -2907,26 +3010,32 @@ fun bootstrapPackageVendorWithDependencies(
             status = 1
             diagnostic = marked.diagnostic
         } else if (marked.valid) {
-            if (!bootstrapPackageCopyTree(existing, target)) status = 1
+            if (!bootstrapPackageCopyTree(existing, target) ||
+                !bootstrapPackageWriteModes(target, bootstrapPackageReadModes(existing, true))) status = 1
         } else {
             val readable = bootstrapPackageReadableCache(package, bootstrapPackageCachePath(package))
-            if (readable.root == "" || !bootstrapPackageCopyTree("${readable.root}/source", target)) {
+            if (readable.root == "" || !bootstrapPackageCopyTree("${readable.root}/source", target) ||
+                !bootstrapPackageWriteModes(target, bootstrapPackageReadModes("${readable.root}/source", false))) {
                 status = 1
                 diagnostic = readable.diagnostic
             }
         }
         if (status == 0) bootstrapPackageRemoveTree("$target/.git")
-        if (status == 0 && marked.valid) {
-            // Validate what will be published, even if the original changed during the copy.
-            val checked = bootstrapPackageCheckVendor(target, package)
-            if (!checked.valid) {
-                status = 1
-                diagnostic = if (checked.diagnostic != "") checked.diagnostic else bootstrapPackageVendorMismatch(package)
-            }
-        } else if (status == 0) {
+        if (status == 0 && !marked.valid) {
             var written = Path("$target/.abla-revision").writeText(package.revision)
             if (written) written = Path("$target/.abla-digest").writeText(package.digest)
             if (!written) status = 1
+        }
+        if (status == 0) {
+            // Validate what will be published, even if the original changed during the copy.
+            val scratch = bootstrapPackageScratchPath("vendor-check")
+            val markers = bootstrapPackageVendorMarkers(target, package)
+            val checked = if (markers.valid) bootstrapPackageCheckTree(target, true, package.digest, scratch) else markers
+            if (!checked.valid) {
+                status = 1
+                diagnostic = if (checked.diagnostic != "") checked.diagnostic else bootstrapPackageVendorMismatch(package)
+            } else if (!bootstrapPackageWriteModes(target, bootstrapPackageTreeModes(scratch, package.digest))) status = 1
+            Path(scratch).removeTree()
         }
         index = index + 1
     }
