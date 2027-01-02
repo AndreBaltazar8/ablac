@@ -29,7 +29,7 @@ mkdir -p "$output_directory"
 
 # A wall-clock limit: GNU timeout where there is one, the repository's limiter elsewhere (the Mac runners have no timeout).
 limited() {
-    if command -v timeout > /dev/null; then timeout 120 "$@"; else ABLA_MAX_SECONDS=120 tools/run-limited.sh "$@"; fi
+    if command -v timeout > /dev/null; then tools/run-with-thread-state.sh 120 "$@"; else ABLA_MAX_SECONDS=120 tools/run-limited.sh "$@"; fi
 }
 
 fail() { echo "gc threads: $*" >&2; exit 1; }
