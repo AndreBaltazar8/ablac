@@ -18,7 +18,7 @@ mkdir -p "$out"
 for group in plain tls; do
     "$compiler" build "tests/cases/http-event/all-$group.ab" -o "$out/all-$group" --no-cache
 done
-for case in "ready:http-event ready ok" "any-timeout:http-event any timeout ok" "handler-router:http-event handler router ok" "replies:http-event replies ok" "short-receive:http-event short receive ok" "partial:http-event partial ok" "pieces:http-event pieces ok" "retained:http-event retained ok" "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "late:http-event late ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "stream-chunked:http-event stream-chunked ok" "chunk-held:http-event chunk-held ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "clock-starts:http-event clock starts ok" "stream-abort:http-event stream-abort ok" "stuck-output:http-event stuck-output ok" "too-large:http-event too large ok" "body-rate:http-event body rate ok" "half-close:http-event half-close ok"; do
+for case in "ready:http-event ready ok" "any-timeout:http-event any timeout ok" "handler-router:http-event handler router ok" "replies:http-event replies ok" "short-receive:http-event short receive ok" "partial:http-event partial ok" "pieces:http-event pieces ok" "retained:http-event retained ok" "drip:http-event drip ok" "drip-https:http-event-tls drip ok" "late:http-event late ok" "deadlines:http-event deadlines ok" "deadlines-https:http-event-tls deadlines ok" "budget:http-event budget ok" "stream-line:http-event stream-line ok" "stream-chunked:http-event stream-chunked ok" "chunk-held:http-event chunk-held ok" "shutdown:http-event shutdown ok" "pass-cost:http-event pass-cost ok" "clock-starts:http-event clock starts ok" "stream-abort:http-event stream-abort ok" "stuck-output:http-event stuck-output ok" "too-large:http-event too large ok" "body-rate:http-event body rate ok" "half-close:http-event half-close ok" "pipeline-depth:http-event pipeline depth ok"; do
     name=${case%%:*} expected=${case#*:}
     program=$out/all-plain
     if grep -q "^import \"./$name.ab\"" tests/cases/http-event/all-tls.ab; then program=$out/all-tls; fi
@@ -42,6 +42,8 @@ for case in "ready:http-event ready ok" "any-timeout:http-event any timeout ok" 
             args=("$count")
         fi
         if [[ $name == retained ]]; then export ABLA_GC_STRESS=1; fi
+        # Many pipelined requests do not take a call each.
+        if [[ $name == pipeline-depth ]]; then ulimit -Ss 256; fi
         HTTP_EVENT_CASE=$name ABLA_MAX_SECONDS=$seconds "$root/tools/run-limited.sh" "$program" "${args[@]}"
     ) || { echo "http-event-drip: $name: $result" >&2; exit 1; }
     [[ $result == "$expected" ]] || { echo "http-event-drip: $name: $result" >&2; exit 1; }

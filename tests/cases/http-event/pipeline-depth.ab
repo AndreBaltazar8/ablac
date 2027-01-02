@@ -1,0 +1,43 @@
+// 900 requests in one write are answered in one pass with a stack of 256 KB (tools/test-http-event-drip.sh sets it): each request used to be answered by a
+// call from the one before it. The answers come back whole and in order. Prints "http-event pipeline depth ok".
+import "abla/http"
+import "abla/http/event"
+import "abla/integer"
+import "abla/io"
+import "abla/net"
+import "abla/text"
+
+private fun answer(request: HttpRequest): HttpResponse = httpText("n${request.parameter("id")}.")
+
+fun main: int {
+    val router = httpRouter()
+    router.get("/:id", answer)
+    val server = httpEventServer(router, ipv4Loopback(0))
+    var client = tcpConnectIpv4("127.0.0.1", server.localPort(), 2000)
+    client.setNonblocking()
+    var all = ""
+    for (i in 0 until 900) all = all + "GET /$i HTTP/1.1\r\nHost: a\r\n\r\n"
+    if (client.write(all) != all.size) {
+        println("http-event pipeline depth: the requests were not written")
+        return 1
+    }
+    var answers = ""
+    var steps = 0
+    while (steps < 2000 && !answers.contains("n899.")) {
+        server.step(1)
+        answers = answers + client.readCompact(65536)
+        steps = steps + 1
+    }
+    client.close()
+    var at = 0
+    for (i in 0 until 900) {
+        val found = answers.slice(at, answers.size).indexOf("n$i.")
+        if (found < 0) {
+            println("http-event pipeline depth: no answer to request $i after byte $at of ${answers.size}")
+            return 1
+        }
+        at = at + found
+    }
+    println("http-event pipeline depth ok")
+    0
+}

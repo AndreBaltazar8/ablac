@@ -1365,6 +1365,7 @@ fun HttpEventServer.processSlot(slot: int): void {
             }
             this.outputOffsets[slot] = 0
             this.closing[slot] = !keepAlive
+            processing = false
             if (this.outputs[slot].size >
                 this.options.maximumPendingBytes) {
                 this.closeSlot(slot)
@@ -1372,10 +1373,10 @@ fun HttpEventServer.processSlot(slot: int): void {
                 // A small response will normally fit in the socket send
                 // buffer immediately. Try it here instead of always paying
                 // for a second epoll wake-up; writeReady retains the exact
-                // same backpressure path when the write is partial.
-                this.writeReady(slot)
+                // same backpressure path when the write is partial. The next pipelined request is the loop's next round, not a
+                // call from here: a client chooses how many there are, and each call took stack.
+                processing = this.writeOutput(slot) && this.hasNextInput(slot)
             }
-            processing = false
         }
     }
     return
@@ -1607,15 +1608,16 @@ fun HttpEventServer.readReady(slot: int): void {
 // Writes pending response bytes for a valid open slot and updates its progress or closes it on failure.
 fun HttpEventServer.writeReady(slot: int): void {
     if (!this.writeOutput(slot)) return
-    // A completed write may release a pipelined request. Only skip
-    // framing when the ordinary reader would see an empty, valid wait
-    // for a new head and would leave needs and the clocks unchanged.
-    if (!this.useNoEscapeHandler && this.inputs[slot].size == 0 &&
-        this.chunkStates[slot].head == null && this.needs[slot] == 0 &&
-        this.tails[slot].size() == 0 && this.options.maximumHeaderBytes >= 0) return
-    this.processSlot(slot)
+    if (this.useNoEscapeHandler || this.hasNextInput(slot)) this.processSlot(slot)
     return
 }
+
+// A completed write may release a pipelined request. False only when
+// the ordinary reader would see an empty, valid wait for a new head
+// and would leave needs and the clocks unchanged.
+private fun HttpEventServer.hasNextInput(slot: int): bool =
+    this.inputs[slot].size != 0 || this.chunkStates[slot].head != null || this.needs[slot] != 0 ||
+        this.tails[slot].size() != 0 || this.options.maximumHeaderBytes < 0
 
 // Writes what the slot holds. True when all of it is out and the connection stays open, so its next request can be read.
 fun HttpEventServer.writeOutput(slot: int): bool {
