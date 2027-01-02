@@ -47,12 +47,15 @@ command=$!
     done
 ) < /dev/null > /dev/null 2>&1 &
 clock=$!
-trap 'look "$@"' USR2
+trap 'looked=1; look "$@"' USR2
 trap 'look "$@"; kill -KILL "$command" 2>/dev/null; kill "$clock" 2>/dev/null; exit 124' USR1
 trap 'kill -TERM "$command" 2>/dev/null' TERM INT HUP
-# A signal that is handled ends the wait: the command's own status follows.
-status=0
-wait "$command" || status=$?
-while kill -0 "$command" 2>/dev/null; do status=0; wait "$command" || status=$?; done
+# A signal that is handled ends the wait with the signal's status, also when the command ends during the look: the next wait has the command's own.
+looked=1
+while [[ $looked == 1 ]]; do
+    looked=0; status=0
+    wait "$command" || status=$?
+    if ((status > 128)) && kill -0 "$command" 2>/dev/null; then looked=1; fi
+done
 kill "$clock" 2>/dev/null
 exit "$status"
