@@ -32,6 +32,7 @@ import "abla/sys/linux"
 import "abla/unsafe/memory"
 import "abla/sys/linux/process"
 import "abla/sys/linux/net/received" as received
+import "../piece.ab"
 
 // Calls on descriptors this module's values own: only trusted code passes a descriptor number to abla/sys (#1310).
 private trusted fun httpAsyncPendingError(descriptor: int): int = linuxSocketPendingError(descriptor)
@@ -204,7 +205,7 @@ resource class HttpAsyncClient(
     val requestStreams: array<int>,
     val requestStatuses: array<int>,
     val requestResponseHeaders: array<array<HttpHeader>>,
-    val requestChunks: array<array<string>>,
+    val requestChunks: array<ByteBuffer>,
     val requestTrailers: array<array<HttpHeader>>,
     val freeRequests: array<int>,
     var freeRequestCount: int,
@@ -496,7 +497,7 @@ fun HttpAsyncClient.complete(
         this.requestBodies[request] = ""
         this.requestHeaderLists[request] = []
         this.requestResponseHeaders[request] = []
-        this.requestChunks[request] = []
+        this.requestChunks[request] = byteBuffer()
         this.requestTrailers[request] = []
         this.requestSlots[request] = -1
         this.requestStreams[request] = -1
@@ -1080,12 +1081,6 @@ fun HttpAsyncClient.socketReady(slot: int, readable: bool, writable: bool, faile
 // ---------------------------------------------------------------------------
 // HTTP/2 connections (abla/http/h2): one H2Client per connection slot, many requests per connection
 
-private fun httpAsyncJoin(chunks: array<string>): string {
-    var buffer = byteBuffer()
-    for (chunk in chunks) buffer.appendText(chunk)
-    buffer.toText()
-}
-
 // What the origin of `key` is believed to speak: HTTP/2 when a live connection of it does, else the memory of its last handshake (until it expires with the
 // DNS cache), else unknown. Without http2 every origin speaks HTTP/1.1; http2PriorKnowledge makes every plain origin HTTP/2.
 fun HttpAsyncClient.originProtocol(key: string, secure: bool): int {
@@ -1161,7 +1156,7 @@ fun HttpAsyncClient.h2Attach(slot: int, request: int): bool {
     this.requestStreams[request] = stream
     this.requestStatuses[request] = -1
     this.requestResponseHeaders[request] = []
-    this.requestChunks[request] = []
+    this.requestChunks[request] = byteBuffer()
     this.requestTrailers[request] = []
     if (this.requestStreaming[request]) {
         // The request body can start: the first WRITABLE (a request with no body has none).
@@ -1210,12 +1205,12 @@ fun HttpAsyncClient.h2Events(slot: int, retryUnanswered: bool): void {
             for (field in event.headers) kept.append(HttpHeader(field.name, field.value))
             this.requestTrailers[request] = kept
         } else if (event.kind == H2_EVENT_DATA) {
-            this.requestChunks[request].append(event.data)
+            httpAppendPiece(this.requestChunks[request], event.data, event.readSize)
         } else if (event.kind == H2_EVENT_END) {
             finished = true
             val headers: array<HttpHeader> = []
             for (header in this.requestResponseHeaders[request]) headers.append(header)
-            val body = httpAsyncJoin(this.requestChunks[request])
+            val body = this.requestChunks[request].toText()
             val status = this.requestStatuses[request]
             this.complete(request, status, headers, body, "", "h2")
         } else if (event.kind == H2_EVENT_RESET) {
@@ -1227,7 +1222,7 @@ fun HttpAsyncClient.h2Events(slot: int, retryUnanswered: bool): void {
                 this.requestSlots[request] = -1
                 this.requestStreams[request] = -1
                 this.requestResponseHeaders[request] = []
-                this.requestChunks[request] = []
+                this.requestChunks[request] = byteBuffer()
                 this.requestTrailers[request] = []
             } else this.complete(request, 0, [], "", event.error)
         }
@@ -1545,7 +1540,7 @@ private fun HttpAsyncClient.openRequest(
         this.requestStreams.append(-1)
         this.requestStatuses.append(-1)
         this.requestResponseHeaders.append([])
-        this.requestChunks.append([])
+        this.requestChunks.append(byteBuffer())
         this.requestTrailers.append([])
         this.requestStreaming.append(false)
         this.requestLengths.append(-1)
@@ -1573,7 +1568,7 @@ private fun HttpAsyncClient.openRequest(
     this.requestStreams[slot] = -1
     this.requestStatuses[slot] = -1
     this.requestResponseHeaders[slot] = []
-    this.requestChunks[slot] = []
+    this.requestChunks[slot] = byteBuffer()
     this.requestTrailers[slot] = []
     this.requestStreaming[slot] = streaming
     this.requestLengths[slot] = length

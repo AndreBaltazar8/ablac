@@ -94,7 +94,9 @@ val H2_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
  *  TRAILERS: `headers` (the trailer fields, before END);
  *  READABLE / WRITABLE (streaming requests only, `requestStream`): bytes wait in the stream's inbox for `takeData` (sent when the inbox was empty); `writeBody` has room again after it took in less than it was given;
  *  GOAWAY: `code` and `stream` (the last stream the peer processed); CLOSED: the connection ended (`error`, `code`). */
-class H2Event(val kind: int, val stream: int, val status: int = 0, val headers: array<HpackField> = [], val data: string = "", val code: int = 0, val error: string = "", val retry: bool = false)
+class H2Event(val kind: int, val stream: int, val status: int = 0, val headers: array<HpackField> = [], val data: string = "", val code: int = 0, val error: string = "", val retry: bool = false,
+    // DATA: the size of the read `data` was cut from, for httpAppendPiece.
+    val readSize: int = 0)
 
 /// Tracks the windows, body buffers and lifecycle of one HTTP/2 stream.
 class H2Stream(val id: int, var state: int = 0, var sendWindow: int = 0, var recvWindow: int = 0, var owed: int = 0, var body: string = "", var bodyPosition: int = 0,
@@ -536,7 +538,7 @@ fun H2Client.feed(data: string, now: int): void {
         val kind = buffer[at + 3]
         val flags = buffer[at + 4]
         val stream = h2Read32(buffer, at + 5) & 2147483647
-        this.frame(kind, flags, stream, buffer.slice(at + 9, at + 9 + length), now)
+        this.frame(kind, flags, stream, buffer.slice(at + 9, at + 9 + length), now, buffer.size)
         at = at + 9 + length
     }
     if (!this.closed) {
@@ -562,7 +564,7 @@ private fun H2Client.control(now: int): bool {
     true
 }
 
-private fun H2Client.frame(kind: int, flags: int, stream: int, payload: string, now: int): void {
+private fun H2Client.frame(kind: int, flags: int, stream: int, payload: string, now: int, readSize: int): void {
     if (!this.peerSeen) {
         // The first frame of the peer must be its SETTINGS (not an acknowledgement).
         if (kind != 4 || (flags & 1) != 0) {
@@ -575,7 +577,7 @@ private fun H2Client.frame(kind: int, flags: int, stream: int, payload: string, 
         this.fail(H2_PROTOCOL_ERROR, "a frame inside a header block")
         return
     }
-    if (kind == 0) { this.onData(flags, stream, payload, now); return }
+    if (kind == 0) { this.onData(flags, stream, payload, now, readSize); return }
     if (kind == 1) { this.onHeaders(flags, stream, payload); return }
     if (kind == 9) { this.onContinuation(flags, stream, payload); return }
     if (kind == 5) { this.fail(H2_PROTOCOL_ERROR, "PUSH_PROMISE although push is disabled"); return }
@@ -880,7 +882,7 @@ private fun H2Client.finishStream(id: int): void {
     return
 }
 
-private fun H2Client.onData(flags: int, stream: int, payload: string, now: int): void {
+private fun H2Client.onData(flags: int, stream: int, payload: string, now: int, readSize: int): void {
     if (stream == 0) { this.fail(H2_PROTOCOL_ERROR, "DATA on stream 0"); return }
     // The whole payload, padding included, counts against flow control.
     this.connectionReceive = this.connectionReceive - payload.size
@@ -933,7 +935,7 @@ private fun H2Client.onData(flags: int, stream: int, payload: string, now: int):
         if ((flags & 1) != 0) this.finishStream(stream)
         return
     }
-    if (size > 0) this.emit(H2Event(H2_EVENT_DATA, stream, data = payload.slice(begin, end)))
+    if (size > 0) this.emit(H2Event(H2_EVENT_DATA, stream, data = payload.slice(begin, end), readSize = readSize))
     this.streams[at].owed = this.streams[at].owed + payload.size
     if ((flags & 1) != 0) this.finishStream(stream)
     return

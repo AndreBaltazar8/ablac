@@ -17,6 +17,7 @@ import "abla/http"
 import "abla/net"
 import "abla/http/h2"
 import "abla/http/h2/hpack"
+import "../../piece.ab"
 
 /// The reset-frame count allowed per rate window before the connection closes.
 val H2_MAX_RESETS_PER_SECOND = 200
@@ -56,9 +57,10 @@ val H2_SERVER_STREAM_BODY_CAP = 262144
 
 /// Tracks one stream's request, response and flow-control state.
 class H2ServerStream(val id: int, var recvWindow: int = 0, var sendWindow: int = 0, var owed: int = 0, var method: string = "", var path: string = "", var query: string = "",
-    var authority: string = "", var scheme: string = "", var headers: array<HttpHeader> = [], var chunks: array<string> = [], var received: int = 0, var contentLength: int = -1,
+    var authority: string = "", var scheme: string = "", var headers: array<HttpHeader> = [], var body: ByteBuffer? = null, var received: int = 0, var contentLength: int = -1,
     var requestDone: bool = false, var sawHeaders: bool = false, var responding: bool = false, var responseBody: string = "", var responsePosition: int = 0, var head: bool = false,
-    var buffered: int = 0, var abandoned: bool = false,
+    // The memory that `body` is counted as: the bytes copied, and the reads kept (`keptRead`: the last one's number).
+    var buffered: int = 0, var keptRead: int = 0, var abandoned: bool = false,
     // The decoded header bytes the stream holds (counted against H2_MAX_HELD_HEADER_BYTES).
     var headerBytes: int = 0,
     // A streaming route's exchange (streamRoute): `bodyLimit` bytes of request body (0: no limit), the response body written with writeResponse until endResponse (`bodyFinished`), `blocked` a writeResponse
@@ -118,6 +120,9 @@ class H2Server(
     var goawaySent: bool = false,
     var now: int = 0,
     var bufferedBytes: int = 0,
+    // The reads taken by `feed`, and the size of the last one.
+    var reads: int = 0,
+    var readSize: int = 0,
     var overflow: bool = false,
     var events: array<H2ServerEvent> = [],
     var streamRoutes: array<string> = [],
@@ -175,7 +180,7 @@ private fun H2Server.framingSendable(response: HttpResponse, head: bool): bool {
     false
 }
 
-/** The request bytes this connection holds for streams whose handler has not run: the decoded header bytes of the open streams and the body bytes buffered for them. */
+/** The request bytes this connection holds for streams whose handler has not run: the decoded header bytes of the open streams and what the bodies buffered for them keep in memory. */
 fun H2Server.heldBytes(): int {
     var total = this.bufferedBytes
     for (open in this.streams) total = total + open.headerBytes
@@ -583,7 +588,7 @@ fun H2Server.respond(stream: int, status: int, headers: array<HttpHeader>, body:
         this.streams[at].abandoned = true
         this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
         this.streams[at].buffered = 0
-        this.streams[at].chunks = []
+        this.streams[at].body = null
     }
     val fields: array<HpackField> = [HpackField(":status", h2StatusText(status), false)]
     var hasLength = false
@@ -702,6 +707,8 @@ fun H2Server.feed(data: string, now: int): void {
     this.now = now
     var buffer = this.input + data
     this.input = ""
+    this.reads = this.reads + 1
+    this.readSize = buffer.size
     var at = 0
     if (!this.prefaceSeen) {
         if (buffer.size < 24) {
@@ -1102,20 +1109,14 @@ private fun H2Server.requestEnded(id: int): void {
         this.events.append(H2ServerEvent(H2_SERVER_EVENT_END, id, trailers = this.streams[at].requestTrailers))
         return
     }
-    var body = ""
-    if (this.streams[at].chunks.size == 1) body = this.streams[at].chunks[0]
-    else if (this.streams[at].chunks.size > 1) {
-        var buffer = byteBuffer()
-        for (c in this.streams[at].chunks) buffer.appendText(c)
-        body = buffer.toText()
-    }
+    val body = this.streams[at].body?.toText() ?? ""
     val method = this.streams[at].method
     val path = this.streams[at].path
     val query = this.streams[at].query
     // The stream's own list (onHeaders made it for this request, and the stream does not read it again): a copy made by appends was a
     // few allocations a request.
     val headers = this.streams[at].headers
-    this.streams[at].chunks = []
+    this.streams[at].body = null
     val peer = this.peer
     this.requests.append(H2ServerRequest(id, HttpRequest(method, path, query, headers, body, [], [], peer)))
     return
@@ -1173,9 +1174,15 @@ private fun H2Server.onData(flags: int, stream: int, payload: string, now: int):
         return
     }
     if (end > begin) {
-        this.streams[at].chunks.append(payload.slice(begin, end))
-        this.streams[at].buffered = this.streams[at].buffered + (end - begin)
-        this.bufferedBytes = this.bufferedBytes + (end - begin)
+        val body = this.streams[at].body ?? byteBuffer()
+        this.streams[at].body = body
+        var held = end - begin
+        if (httpAppendPiece(body, payload.slice(begin, end), this.readSize)) {
+            held = if (this.streams[at].keptRead == this.reads) 0 else this.readSize
+            this.streams[at].keptRead = this.reads
+        }
+        this.streams[at].buffered = this.streams[at].buffered + held
+        this.bufferedBytes = this.bufferedBytes + held
     }
     this.streams[at].owed = this.streams[at].owed + payload.size
     if ((flags & 1) != 0) this.requestEnded(stream)

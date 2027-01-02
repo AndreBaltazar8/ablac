@@ -1,0 +1,64 @@
+// The async HTTP client holds of an unfinished HTTP/2 response about what its body takes: each piece was a slice that kept the whole read it came
+// in, so DATA frames of one byte and 255 of padding held over two hundred times the body. The whole body still arrives as it was sent.
+// One program: a server that writes frames by hand, and the client, in one thread. Prints "http-async h2-held ok".
+import "abla/bytes"
+import "abla/http/async"
+import "abla/http/h2"
+import "abla/io"
+import "abla/memory"
+import "abla/net"
+import "abla/text"
+
+fun main: int {
+    val listener = tcpListenAddress(ipv4Loopback(0))
+    listener.setNonblocking()
+    val client = httpAsyncClient(HttpAsyncOptions(http2PriorKnowledge = true))
+    client.get("http://127.0.0.1:${listener.localPort()}/", [], 60000)
+    var server = listener.accept()
+    for (k in 0 until 200) {
+        if (server.descriptor >= 0) break
+        client.step(1)
+        server = listener.accept()
+    }
+    if (server.descriptor < 0) {
+        println("no connection")
+        return 1
+    }
+    server.setNonblocking()
+    val payload = byteBuffer()
+    payload.appendByteValue(255)
+    payload.appendText("x" + "\0".repeat(255))
+    val small = h2Frame(0, 8, 1, payload.toText()).repeat(64)
+    server.write(h2Frame(4, 0, 0, "") + h2Frame(4, 1, 0, "") + h2Frame(1, 4, 1, byteEncode(136)))
+    client.step(5)
+    memoryCollect()
+    val before = memoryLiveBytes()
+    for (n in 0 until 2048) {
+        server.write(small)
+        client.step(5)
+        server.readCompact(65536)
+    }
+    for (k in 0 until 20) client.step(1)
+    memoryCollect()
+    val live = memoryLiveBytes() - before
+    val last = "0123456789abcdef".repeat(1024)
+    server.write(h2Frame(0, 1, 1, last))
+    var body = ""
+    for (k in 0 until 200) {
+        client.step(5)
+        for (done in client.takeCompletions()) body = done.body
+        if (body != "") break
+    }
+    server.close()
+    listener.close()
+    if (body != "x".repeat(131072) + last) {
+        println("the body is not what was sent: ${body.size} bytes")
+        return 1
+    }
+    if (live > 131072 * 2 + 131072) {
+        println("$live bytes are live for 131072 of body")
+        return 1
+    }
+    println("http-async h2-held ok")
+    0
+}

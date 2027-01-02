@@ -192,6 +192,89 @@ fun largeBody(): void {
     return
 }
 
+// What the server holds of unfinished bodies, whatever the shape of their frames. `reads` reads, each a DATA frame for a stream with `size` body bytes and
+// `padding` of padding, then `filler` frames of a byte and 255 of padding; the next stream after `each` reads. Most of a read is not body, so a slice of it would hold
+// far more than is counted. At most `most` times the body is live, and twice what is counted.
+fun heldBodies(what: string, reads: int, size: int, padding: int, filler: int, each: int, most: int = 2): void {
+    memoryCollect()
+    val before = memoryLiveBytes()
+    var s = h2ServerNew(100, 1048576)
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    s.takeOutput()
+    val post = [hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/"), hf(":authority", "x")]
+    var stream = -1
+    var body = 0
+    for (n in 0 until reads) {
+        if (n % each == 0) {
+            stream = stream + 2
+            s.feed(frame(1, 4, stream, block(post)), 0)
+        }
+        val small = frame(0, 8, stream, cryptoByteString([255, 98]) + "\0".repeat(255)).repeat(filler)
+        val data = if (padding > 0) frame(0, 8, stream, cryptoByteString([padding]) + "a".repeat(size) + "\0".repeat(padding)) else frame(0, 0, stream, "a".repeat(size))
+        s.feed(data + small, 0)
+        s.takeOutput()
+        if (s.closed) break
+        body = body + size + filler
+    }
+    memoryCollect()
+    val live = memoryLiveBytes() - before
+    if (s.closed) fail("held bodies, $what: the connection ended: ${s.error}")
+    if (live > body * most + 131072) fail("held bodies, $what: $live bytes are live for $body of body")
+    if (live > s.heldBytes() * 2 + 131072) fail("held bodies, $what: $live bytes are live, ${s.heldBytes()} are counted")
+    return
+}
+
+// The limit on buffered bodies counts the memory they take: past it no credit is returned, so a client that goes on overruns its windows,
+// which ends its stream and then the connection.
+fun heldBodyLimit(): void {
+    memoryCollect()
+    val before = memoryLiveBytes()
+    var s = h2ServerNew()
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    val post = [hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/"), hf(":authority", "x")]
+    var stream = -1
+    var body = 0
+    var held = 0
+    var live = 0
+    for (n in 0 until 20000) {
+        if (n % 800 == 0) {
+            stream = stream + 2
+            s.feed(frame(1, 4, stream, block(post)), 0)
+        }
+        s.feed(frame(0, 8, stream, cryptoByteString([255]) + "a".repeat(40) + "\0".repeat(255)).repeat(32), 0)
+        s.takeOutput()
+        if (s.closed) break
+        body = body + 1280
+        held = s.heldBytes()
+        if (held >= 8388608 && live == 0) {
+            memoryCollect()
+            live = memoryLiveBytes() - before
+        }
+    }
+    if (!s.closed || body > 8388608 + 1048576) fail("held body limit: $body bytes of body were taken (${s.error})")
+    if (live == 0 || live > 2 * 8388608) fail("held body limit: $live bytes are live at the limit")
+    if (held > 8388608 + 1048576) fail("held body limit: $held bytes counted")
+    return
+}
+
+// A whole body comes out as it went in, whichever pieces were copied and whichever kept.
+fun heldBodyText(): void {
+    var s = h2ServerNew()
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    s.feed(frame(1, 4, 1, block([hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/"), hf(":authority", "x")])), 0)
+    var wanted = ""
+    for (size in [1, 63, 64, 255, 256, 257, 4095, 4096, 4097, 1, 16384, 7, 8192, 8191, 16384, 16384, 3, 5000]) {
+        val piece = "0123456789abcdefghijklmnopqrstuvwxyz".repeat(size / 36 + 1).slice(0, size)
+        wanted = wanted + piece
+        s.feed(frame(0, 0, 1, piece), 0)
+    }
+    s.feed(frame(0, 1, 1, ""), 0)
+    val taken = s.takeRequests()
+    if (taken.size != 1 || taken[0].request.body != wanted) fail("held body text: the body is not what was sent")
+    if (s.bufferedBytes != 0) fail("held body text: ${s.bufferedBytes} bytes counted once the request is taken")
+    return
+}
+
 // DATA frames of padding alone carry nothing: they are limited as empty ones are.
 fun paddingAlone(): void {
     var s = h2ServerNew()
@@ -442,6 +525,120 @@ fun requestRules(): void {
     return
 }
 
+class Draw(var state: int) {
+    // A number from 0 until `limit`.
+    fun next(limit: int): int {
+        this.state = (this.state * 1103515245 + 12345) & 2147483647
+        (this.state >> 8) % limit
+    }
+}
+
+fun streamAt(s: H2Server, id: int): int {
+    for (i in 0 until s.streams.size) if (s.streams[i].id == id) return i
+    -1
+}
+
+// What the connection counts is what its streams count, and a stream that holds a body counts at least its bytes.
+fun heldAddsUp(s: H2Server): bool {
+    var total = 0
+    for (stream in s.streams) {
+        total = total + stream.buffered
+        val body = stream.body
+        if (body != null && !stream.requestDone && stream.buffered < body.size()) return false
+    }
+    total == s.bufferedBytes
+}
+
+// Bodies of random frames in random reads, some padded, some cut anywhere by the end of a read, with sizes around 4096 bytes and an eighth of the read. Streams end,
+// are reset by the client, or are reset by the server for coming too slowly. Each whole body reaches the handler as it was sent, and every stream gives back
+// what it was counted for once.
+fun heldBodyRandom(seed: int): void {
+    val draw = Draw(seed)
+    var s = h2ServerNew()
+    s.minimumBodyRate = 1
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    val source = "0123456789abcdefghijklmnopqrstuvwxyz".repeat(500)
+    val sent: array<ByteBuffer> = []
+    for (k in 0 until 4) {
+        s.feed(frame(1, 4, 2 * k + 1, block([hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/"), hf(":authority", "x")])), 0)
+        sent.append(byteBuffer())
+    }
+    var rest = ""
+    var whole = 0
+    for (round in 0 until 60) {
+        val target = [300, 4096, 20000, 32768, 65536][draw.next(5)]
+        val read = byteBuffer()
+        read.appendText(rest)
+        val room: array<int> = []
+        for (k in 0 until 4) {
+            val at = streamAt(s, 2 * k + 1)
+            room.append(if (at < 0 || s.streams[at].requestDone) 0 else s.streams[at].recvWindow - rest.size)
+        }
+        var all = s.connectionReceive - rest.size
+        while (read.size() < target) {
+            val k = draw.next(4)
+            val near = [4096, target / 8, 300, 1][draw.next(4)]
+            var size = if (draw.next(4) == 0) draw.next(16000) + 1 else near + draw.next(3) - 1
+            val pad = if (draw.next(3) == 0) draw.next(200) else -1
+            if (size < 1) size = 1
+            if (room[k] < size + 300 || all < size + 300) {
+                // (a stream that is over or full: something else fills the read)
+                read.appendText(frame(6, 0, 0, "12345678"))
+                if (draw.next(8) == 0) break
+                continue
+            }
+            val from = draw.next(36)
+            val piece = source.slice(from, from + size)
+            sent[k].appendText(piece)
+            val payload = if (pad < 0) piece else cryptoByteString([pad]) + piece + "\0".repeat(pad)
+            read.appendText(frame(0, if (pad < 0) 0 else 8, 2 * k + 1, payload))
+            room[k] = room[k] - payload.size
+            all = all - payload.size
+        }
+        val text = read.toText()
+        val cut = if (draw.next(2) == 0) text.size else text.size - draw.next(if (text.size < 5000) text.size else 5000)
+        s.feed(text.slice(0, cut), 0)
+        rest = text.slice(cut, text.size)
+        s.takeOutput()
+        if (s.closed) return fail("random bodies $seed: the connection ended: ${s.error}")
+        if (!heldAddsUp(s)) return fail("random bodies $seed: the streams do not add up to ${s.bufferedBytes} after round $round")
+        if (draw.next(12) == 0) {
+            s.feed(rest, 0)
+            rest = ""
+            val k = draw.next(4)
+            val at = streamAt(s, 2 * k + 1)
+            if (at >= 0 && !s.streams[at].requestDone) {
+                val mine = s.streams[at].buffered
+                val before = s.bufferedBytes
+                if (draw.next(3) == 0) {
+                    s.feed(frame(3, 0, 2 * k + 1, be32(8)), 0)
+                    if (s.bufferedBytes != before - mine) return fail("random bodies $seed: a reset gave back ${before - s.bufferedBytes}, not $mine")
+                    s.feed(frame(3, 0, 2 * k + 1, be32(8)), 0)
+                    if (s.bufferedBytes != before - mine) return fail("random bodies $seed: a second reset gave something back")
+                } else {
+                    s.feed(frame(0, 1, 2 * k + 1, ""), 0)
+                    if (s.bufferedBytes != before) return fail("random bodies $seed: a body not taken yet was given back")
+                    val taken = s.takeRequests()
+                    if (taken.size != 1 || taken[0].request.body != sent[k].toText()) return fail("random bodies $seed: a body of ${sent[k].size()} bytes changed")
+                    if (s.bufferedBytes != before - mine) return fail("random bodies $seed: taking a body gave back ${before - s.bufferedBytes}, not $mine")
+                    s.respond(2 * k + 1, 200, [], "ok")
+                    whole = whole + 1
+                }
+                if (!heldAddsUp(s)) return fail("random bodies $seed: the streams do not add up to ${s.bufferedBytes} once one is over")
+            }
+        }
+    }
+    // The bodies left come too slowly: the server resets them.
+    s.feed(rest, 0)
+    s.tick(1)
+    s.tick(1000000000)
+    if (s.bufferedBytes != 0) fail("random bodies $seed: ${s.bufferedBytes} bytes counted once every stream is over")
+    randomWhole = randomWhole + whole
+    return
+}
+
+var randomWhole = 0
+
 fun main: int {
     requestRules()
     hpackPins()
@@ -451,6 +648,16 @@ fun main: int {
     crlfValue()
     bufferedBodies()
     largeBody()
+    heldBodies("bytes in padding", 2048, 1, 255, 63, 1024)
+    heldBodies("a piece in a large read", 1024, 300, 0, 200, 256)
+    heldBodies("a byte a read", 65536, 1, 0, 0, 65536)
+    heldBodies("large pieces and bytes by turns", 200, 8192, 0, 1, 50)
+    heldBodies("frames that fill their read", 200, 16384, 0, 0, 50)
+    heldBodies("the smallest piece kept, in the largest read it is kept from", 200, 4096, 0, 100, 50, 9)
+    heldBodyLimit()
+    heldBodyText()
+    for (seed in 1 until 41) heldBodyRandom(seed)
+    expect(randomWhole > 20, "random bodies: only $randomWhole were taken whole")
     paddingAlone()
     bodyAfter413()
     deviations()
