@@ -21,6 +21,9 @@ private val FLOW_PARAMETER_BASE = 3
 private val FLOW_LAST_PARAMETER = 27
 /** From the bit of the receiver or of a parameter to that of what it leads to. */
 private val FLOW_INNER = 31
+/** A text `memoryPromoteString` copied out: memory of what is around the innermost region at the call, as a body's caller sees it. */
+private val FLOW_PROMOTED = 1 << FLOW_INNER
+private val FLOW_PROMOTED_SLOT = 31
 private val FLOW_EXACT = ((1 << FLOW_INNER) - 1) - FLOW_OUTER - FLOW_FRESH
 
 private fun flowParameterBit(parameter: int): int =
@@ -196,6 +199,8 @@ private class RegionFlowWalk(
     var moved: bool = false,
     /** The first call (or store) that put the region's memory outside. */
     var culprit: string = "",
+    /** How many regions of the body are around the expression being walked. */
+    var regions: int = 0,
     /** Where the call or store being applied is written. */
     var at: int = 0
 ) {
@@ -337,7 +342,7 @@ private class RegionFlowWalk(
     /** The places `bits` may hold `stored`. */
     fun note(bits: int, stored: int, at: string): void {
         for (slot in 0 until this.facts.holds.size) {
-            if ((bits & (1 << slot)) == 0 || slot == 1) continue
+            if ((bits & (1 << slot)) == 0 || slot == 1 || slot == FLOW_PROMOTED_SLOT) continue
             val before = this.facts.holds[slot]
             if ((before | stored) != before) {
                 this.facts.holds[slot] = before | stored
@@ -347,7 +352,8 @@ private class RegionFlowWalk(
             if (this.region && slot == 0 && (stored & FLOW_FRESH) != 0 && this.culprit == "") {
                 // (A call that leaves out arguments is also a call of `name@count`.)
                 val entry = at.indexOf("@")
-                this.culprit = "${if (entry >= 0) at.slice(0, entry) else at}@${this.at}"
+                this.culprit = if (at.startsWith("assignment.")) "region.escape:$at@${this.at}"
+                    else "region.call-retention:${if (entry >= 0) at.slice(0, entry) else at}@${this.at}"
             }
         }
         return
@@ -553,10 +559,17 @@ private class RegionFlowWalk(
         return
     }
 
+    /** What `memoryPromoteString` gives here. In a region of this body it is a copy in the memory around that region, which is still the
+     *  body's own; in the region being judged itself it is a copy outside, which nothing here needs to fear for. */
+    fun promoted(): RegionFlowValue =
+        if (this.regions > 0) RegionFlowValue(FLOW_FRESH, 0,
+            []) else if (this.region) FLOW_NOTHING else RegionFlowValue(FLOW_PROMOTED, 0, [])
+
     /** What the places `bits` of a callee are at a call. */
     fun given(bits: int, receiver: RegionFlowValue,
         arguments: array<RegionFlowValue>): RegionFlowValue {
         var value = RegionFlowValue(bits & (FLOW_OUTER | FLOW_FRESH), 0, [])
+        if ((bits & FLOW_PROMOTED) != 0) value = this.either(value, this.promoted())
         if ((bits & FLOW_THIS) != 0) value = this.either(value, receiver)
         if ((bits & flowInner(FLOW_THIS)) != 0) value = this.either(value, this.inside(receiver))
         for (argument in 0 until arguments.size) {
@@ -661,6 +674,8 @@ private class RegionFlowWalk(
                 result = this.either(result, this.apply(place, FLOW_NOTHING, arguments, name))
                 known = true
             }
+            if (!known && (name == "memoryPromoteString" || name ==
+                "runtimeMemoryPromoteString")) return this.promoted()
             if (!known) {
                 if (!this.isScalar(this.typeOf(written)) && !this.isScalar(name)) result =
                     RegionFlowValue(FLOW_FRESH, this.reachOf(everything), everything.locals)
@@ -973,6 +988,12 @@ private class RegionFlowWalk(
         }
         if (kind == "task" || kind == "thread" || kind ==
             "generator") return this.made([this.union(children, 0)])
+        if (kind == "region") {
+            this.regions += 1
+            val result = this.union(children, 0)
+            this.regions -= 1
+            return result
+        }
         if (kind == "delegate.project" && children.size > 0) {
             this.at = expression.begin
             // (`account.^balance` is the delegate itself, whatever the property's type is.)
@@ -1021,7 +1042,7 @@ private class RegionFlowWalk(
             ""
         if (outside.startsWith("delegate:")) this.setDelegated(flowBase(outside.slice(9,
             outside.size)), RegionFlowValue(FLOW_OUTER, 0, []), value)
-        else this.store(RegionFlowValue(FLOW_OUTER, 0, []), value, expression.text)
+        else this.store(RegionFlowValue(FLOW_OUTER, 0, []), value, "assignment.${expression.text}")
         return
     }
 
@@ -1030,7 +1051,7 @@ private class RegionFlowWalk(
         if (this.isScalar(this.fieldType(type, field))) return
         if (this.flow.delegatedNames.has(field)) this.setDelegated(this.flow.delegatedFields
             .get("$type.$field") ?? "", this.inside(target), value)
-        this.store(target, value, field)
+        this.store(target, value, "assignment.$field")
         return
     }
 
@@ -1049,11 +1070,11 @@ private class RegionFlowWalk(
         if (children.size > 2) {
             val key = this.value(children[1])
             if (!bootstrapIsArrayType(type) &&
-                !this.isScalar(this.typeOf(children[1]))) this.store(target, key, "set")
+                !this.isScalar(this.typeOf(children[1]))) this.store(target, key, "assignment.key")
         }
         if (scalar || (bootstrapIsArrayType(type) &&
             this.isScalar(flowBase(bootstrapArrayElementType(type))))) return
-        this.store(target, value, "set")
+        this.store(target, value, "assignment.element")
         return
     }
 
@@ -1094,7 +1115,7 @@ private fun flowWalk(flow: BootstrapRegionFlow, facts: BootstrapRegionFlowFacts,
         Map(), [], [],
         Map(), [], [], [], [], [], [], [], [])
 
-/** What of `body`, a region's, may be left reachable from outside it: the name of the call or store that puts it there, or "" when nothing is.
+/** What of `body`, a region's, may be left reachable from outside it: the error of the call or store that puts it there, or "" when nothing is.
  *  `outside` has the types of the names around the region. */
 fun bootstrapRegionFlowLeak(summary: BootstrapRegionCallSummary, body: BootstrapExpression,
     outside: Map<string, string>): string {

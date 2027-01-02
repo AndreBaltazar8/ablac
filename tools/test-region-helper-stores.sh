@@ -23,5 +23,5 @@ for source in "$cases"/*.ab; do
     fi
     checked=$((checked + 1))
 done
-[[ $checked -ge 132 ]] || fail "only $checked programs found"
+[[ $checked -ge 147 ]] || fail "only $checked programs found"
 echo "region helper stores: $checked programs checked (refused with their reason, or accepted)"

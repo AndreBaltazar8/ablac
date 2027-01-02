@@ -49,6 +49,25 @@ fun main {
 // error: region.escape:assignment.saved
 ```
 
+To keep a text, copy it out with `memoryPromoteString` and store the copy, or make it the region's result. The copy belongs to
+the memory around the region: in a region inside another it is still freed when the outer one ends, unless it is copied out
+there too.
+
+```abla
+import "abla/io"
+import "abla/memory"
+
+fun main {
+    var kept = ""
+    val size = region {
+        val text = "a" + "b"
+        kept = memoryPromoteString(text)
+        text.size
+    }
+    println("$kept $size")
+}
+```
+
 A map keeps what it is given, so `set` is a store like an append: a key or a value built in the region cannot go into
 a map outside it.
 
