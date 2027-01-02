@@ -3,14 +3,17 @@ import "abla/websocket/server/tls"
 import "abla/websocket/tls"
 import "abla/fs"
 import "abla/io"
+import "abla/memory"
 import "abla/sys/linux"
 import "abla/sys/linux/net"
 import "abla/sys/linux/process"
+import "abla/text"
 
 // The read deadline of the TLS WebSocket client (abla/websocket/tls, tools/test-websocket-tls-client.sh): a server in a forked child accepts
 // every connection and sends what its path says; the client reads with deadlines.
 //   /partial  the first 3 bytes of a text frame, the rest of it 1.2 s later
 //   /drip     a text frame of 8 bytes, one byte every 150 ms (1.2 s in all: a deadline per read never ends it)
+//   /large    900,000 bytes of a text frame of 1,000,000, then 1,000 a byte at a time, then the rest
 //   /silent   nothing
 // A TLS connection is made for each, so a deadline cannot be told apart from a refusal.
 
@@ -33,6 +36,10 @@ fun clientServe(var server: WebSocketServer): void {
                 if (path == "/partial") {
                     server.sendEncoded(event.id, frame.slice(0, 3))
                     plans.append(ClientPlan(event.id, path, frame, 3, now + 1200))
+                } else if (path == "/large") {
+                    val large = webSocketServerEncode("a".repeat(1000000), false)
+                    server.sendEncoded(event.id, large.slice(0, 900000))
+                    plans.append(ClientPlan(event.id, path, large, 900000, now))
                 } else if (path == "/drip") {
                     plans.append(ClientPlan(event.id, path, frame, 0, now + 150))
                 } else plans.append(ClientPlan(event.id, path, frame, 0, now + 1000000))
@@ -44,6 +51,10 @@ fun clientServe(var server: WebSocketServer): void {
                 if (plan.path == "/partial") {
                     server.sendEncoded(plan.id, plan.frame.slice(3, plan.frame.size))
                     plan.sent = plan.frame.size
+                } else if (plan.path == "/large") {
+                    val end = if (plan.sent < 901000) plan.sent + 1 else plan.frame.size
+                    server.sendEncoded(plan.id, plan.frame.slice(plan.sent, end))
+                    plan.sent = end
                 } else {
                     server.sendEncoded(plan.id, plan.frame.slice(plan.sent, plan.sent + 1))
                     plan.sent = plan.sent + 1
@@ -124,6 +135,17 @@ trusted fun main: int {
         val whole = patient.readFrame(1024)
         if (!whole.available || whole.frame.payload != "abcdefgh" || whole.timedOut) result = fail("the default read: available=${whole.available} timedOut=${whole.timedOut}")
         patient.close()
+    }
+    // A large frame whose last part drips in is joined once: a join for each read allocated the whole frame so far again, 1 GB for these.
+    if (result == 0) {
+        val large = clientConnect(port, "/large")
+        if (large.closed) return fail("no connection for the large frame")
+        val before = memoryHeapStat(142)
+        val whole = large.readFrame(1048576, 12000)
+        val spent = memoryHeapStat(142) - before
+        if (!whole.available || whole.frame.payload != "a".repeat(1000000)) result = fail("the large frame: available=${whole.available} ${whole.frame.payload.size} bytes timedOut=${whole.timedOut} ${whole.error}")
+        if (result == 0 && spent > 300000000) result = fail("the large frame: $spent bytes allocated")
+        large.close()
     }
     linuxSyscall2(62, child, 9)
     linuxWaitProcess(child, false)

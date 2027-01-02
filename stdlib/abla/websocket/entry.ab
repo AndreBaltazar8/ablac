@@ -7,6 +7,7 @@ import "abla/crypto"
 import "abla/http"
 import "abla/net"
 import "abla/sys/linux/process"
+import "./need.ab"
 
 // The peer of a connection a WebSocket server accepted (only trusted code passes a descriptor number on, #1310).
 private trusted fun webSocketStreamWithPeer(request: HttpRequest, connection: TcpConnection): HttpRequest =
@@ -63,7 +64,9 @@ resource class WebSocketConnection(
     var frameTimeoutMilliseconds: int = 120000,
     var writeTimeoutMilliseconds: int = 30000,
     // How long a read waits for the next byte when the caller gives no timeout (it restarts on every byte); 0 is no limit.
-    var idleTimeoutMilliseconds: int = 30000
+    var idleTimeoutMilliseconds: int = 30000,
+    // Reads that cannot complete the frame at the start of `buffered`, not joined to it yet (webSocketFrameNeed).
+    var tail: ByteBuffer = byteBuffer()
 )
 
 // Sets the deadlines of the blocking WebSocket server (`serveWebSockets`, `serveWebSocketOnce`), in milliseconds, 0 turning one off. `http` bounds the request that asks for
@@ -462,6 +465,7 @@ fun WebSocketConnection.readFrame(
     var decoded = webSocketDecodeFrame(
         this.buffered, maximumPayload, this.expectMasked, !this.expectMasked
     )
+    var need = if (decoded.complete) 0 else webSocketFrameNeed(this.buffered)
     var timedOut = false
     var peerClosed = this.closed
     var error = decoded.error
@@ -483,12 +487,17 @@ fun WebSocketConnection.readFrame(
         )
         if (incoming.hasData()) {
             if (frameStarted == 0) frameStarted = linuxMonotonicMilliseconds()
-            this.buffered = "${this.buffered}${incoming.bytes}"
-            decoded = webSocketDecodeFrame(
-                this.buffered, maximumPayload, this.expectMasked, !this.expectMasked
-            )
+            if (this.buffered.size + this.tail.size() + incoming.bytes.size < need) this.tail.appendText(incoming.bytes)
+            else {
+                this.buffered = webSocketHeldJoin(this.buffered, this.tail, incoming.bytes)
+                if (this.tail.size() > 0) this.tail = byteBuffer()
+                decoded = webSocketDecodeFrame(
+                    this.buffered, maximumPayload, this.expectMasked, !this.expectMasked
+                )
+                need = if (decoded.complete) 0 else webSocketFrameNeed(this.buffered)
+            }
             // Only the bytes of a frame still being read are bounded (header 14 + payload): the end of a whole frame may arrive with the next ones.
-            if (!decoded.complete && this.buffered.size > maximumPayload + 14) {
+            if (!decoded.complete && this.buffered.size + this.tail.size() > maximumPayload + 14) {
                 error = "buffer exceeds configured limit"
             }
         } else if (incoming.timedOut()) {

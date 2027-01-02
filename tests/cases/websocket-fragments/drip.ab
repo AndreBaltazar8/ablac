@@ -1,0 +1,118 @@
+// A large frame that arrives a byte at a time is joined once, not again for every read: the event server and the blocking connection (here a client) joined
+// the whole frame so far each time. Counted in bytes allocated, which does not depend on the machine: 2,000 such reads with 900 KB of the frame there
+// allocate little more than with 20 KB there (they took about 1.8 GB). The frame still arrives whole, also one byte at a time from its first.
+// Prints "websocket drip ok".
+import "abla/io"
+import "abla/memory"
+import "abla/net"
+import "abla/text"
+import "abla/websocket"
+import "abla/websocket/event"
+
+val UPGRADE = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+var failures = 0
+var heard = ""
+
+fun fail(what: string): void {
+    failures = failures + 1
+    println("FAIL $what")
+    return
+}
+
+fun text(size: int): string = "0123456789abcdefghijklmnopqrstuvwxyz".repeat(size / 36 + 1).slice(0, size)
+
+// Sends a frame of `size` to the event server: `first` bytes in large writes, 2,000 one at a time, the rest in large ones. The bytes allocated by the 2,000.
+fun eventDrip(size: int, first: int): int {
+    val router = webSocketEventRouter().route("/", { path: string, kind: string, payload: string ->
+        heard = payload
+        webSocketEventReply("text", "ok")
+    })
+    val server = webSocketEventServer(router, ipv4Loopback(0))
+    var client = tcpConnectIpv4("127.0.0.1", server.listener.localPort(), 2000)
+    client.setNonblocking()
+    client.write(UPGRADE)
+    for (k in 0 until 5) server.step(1)
+    val payload = text(size)
+    val frame = webSocketEncodeFrame(payload, 1, true, "mask")
+    heard = ""
+    var at = 0
+    while (at < first) {
+        val end = if (at + 20000 < first) at + 20000 else first
+        client.write(frame.slice(at, end))
+        for (k in 0 until 2) server.step(1)
+        at = end
+    }
+    val before = memoryHeapStat(142)
+    while (at < frame.size && at < first + 2000) {
+        client.write(frame.slice(at, at + 1))
+        server.step(1)
+        at = at + 1
+    }
+    val spent = memoryHeapStat(142) - before
+    while (at < frame.size) {
+        val end = if (at + 20000 < frame.size) at + 20000 else frame.size
+        client.write(frame.slice(at, end))
+        for (k in 0 until 2) server.step(1)
+        at = end
+    }
+    // (the last bytes may wait for the acknowledgement of those before them)
+    var steps = 0
+    while (heard == "" && steps < 3000) {
+        server.step(1)
+        steps = steps + 1
+    }
+    if (heard != payload) fail("event server: a message of $size came as ${heard.size}")
+    client.close()
+    spent
+}
+
+// The same to the blocking connection as a client, which takes the frame in reads that time out.
+fun clientDrip(size: int, first: int): int {
+    val listener = tcpListenAddress(ipv4Loopback(0))
+    var client = webSocketConnection(tcpConnectIpv4("127.0.0.1", listener.localPort(), 2000), false, "mask")
+    var server = listener.accept()
+    val payload = text(size)
+    val frame = webSocketEncodeFrame(payload, 1, true, "")
+    var got = ""
+    var at = 0
+    while (at < first) {
+        val end = if (at + 20000 < first) at + 20000 else first
+        server.write(frame.slice(at, end))
+        val read = client.readFrame(1048576, 1)
+        if (read.available) got = read.frame.payload
+        at = end
+    }
+    val before = memoryHeapStat(142)
+    while (at < frame.size && at < first + 2000) {
+        server.write(frame.slice(at, at + 1))
+        val read = client.readFrame(1048576, 1)
+        if (read.available) got = read.frame.payload
+        at = at + 1
+    }
+    val spent = memoryHeapStat(142) - before
+    server.write(frame.slice(at, frame.size))
+    server.close()
+    if (got == "") got = client.readFrame(1048576, 2000).frame.payload
+    if (got != payload) fail("client: a message of $size came as ${got.size}")
+    client.close()
+    spent
+}
+
+fun check(what: string, small: int, large: int): void {
+    if (large > small + 4000000) fail("$what: 2,000 reads of a byte allocate $small bytes with 20 KB of the frame there and $large with 900 KB")
+    return
+}
+
+fun main: int {
+    check("event server", eventDrip(1000000, 20000), eventDrip(1000000, 900000))
+    check("client", clientDrip(100000, 20000), clientDrip(1000000, 900000))
+    for (size in [1, 125, 126, 1500]) {
+        eventDrip(size, 0)
+        clientDrip(size, 0)
+    }
+    eventDrip(70000, 0)
+    clientDrip(70000, 0)
+    if (failures == 0) println("websocket drip ok")
+    if (failures == 0) 0 else 1
+}

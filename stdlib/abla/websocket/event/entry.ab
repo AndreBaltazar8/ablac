@@ -7,6 +7,7 @@ import "abla/http"
 import "abla/net"
 import "abla/sys/linux/process"
 import "abla/websocket"
+import "../need.ab"
 
 // Calls on descriptors this module's values own: only trusted code passes a descriptor number to abla/sys (#1310).
 private trusted fun webSocketEventCloseDescriptor(descriptor: int): bool = linuxTcpCloseDescriptor(descriptor)
@@ -78,7 +79,10 @@ resource class WebSocketEventServer(
     val lastPinged: array<int> = [],
     // No timeout or ping is due before this time: until then no connection is looked at. It can be early (a connection sent something
     // since), never late.
-    var timersNext: int = WEB_SOCKET_EVENT_NEVER
+    var timersNext: int = WEB_SOCKET_EVENT_NEVER,
+    // Reads that cannot complete the frame at the start of `inputs[slot]`, not joined to it yet, and the bytes that frame needs (webSocketFrameNeed).
+    val tails: array<ByteBuffer> = [],
+    val needs: array<int> = []
 ) {
     /// Closes all active client sockets, the poller and the listener.
     fun drop(): void {
@@ -185,6 +189,8 @@ trusted fun WebSocketEventServer.allocateSlot(descriptor: int): int {
         slot = this.descriptors.size
         this.descriptors.append(descriptor)
         this.inputs.append("")
+        this.tails.append(byteBuffer())
+        this.needs.append(0)
         this.outputs.append("")
         this.outputOffsets.append(0)
         this.upgraded.append(false)
@@ -199,6 +205,8 @@ trusted fun WebSocketEventServer.allocateSlot(descriptor: int): int {
     } else {
         this.descriptors[slot] = descriptor
         this.inputs[slot] = ""
+        this.tails[slot] = byteBuffer()
+        this.needs[slot] = 0
         this.outputs[slot] = ""
         this.outputOffsets[slot] = 0
         this.upgraded[slot] = false
@@ -261,6 +269,8 @@ fun WebSocketEventServer.closeSlot(slot: int): void {
         webSocketEventCloseDescriptor(this.descriptors[slot])
         this.descriptors[slot] = -1
         this.inputs[slot] = ""
+        this.tails[slot] = byteBuffer()
+        this.needs[slot] = 0
         this.outputs[slot] = ""
         this.outputOffsets[slot] = 0
         this.upgraded[slot] = false
@@ -362,7 +372,10 @@ fun WebSocketEventServer.processFrames(slot: int): void {
             ))
             this.closing[slot] = true
             processing = false
-        } else if (!decoded.complete) processing = false
+        } else if (!decoded.complete) {
+            this.needs[slot] = webSocketFrameNeed(this.inputs[slot])
+            processing = false
+        }
         else {
             this.inputs[slot] = this.inputs[slot].slice(
                 decoded.consumed, this.inputs[slot].size
@@ -455,12 +468,18 @@ fun WebSocketEventServer.readReady(slot: int): void {
         if (incoming.hasData()) {
             // (what comes after the closing frame does not keep the connection)
             if (!this.closing[slot]) this.lastReceived[slot] = linuxMonotonicMilliseconds()
-            this.inputs[slot] = "${this.inputs[slot]}${incoming.bytes}"
-            if (this.inputs[slot].size >
+            val held = this.inputs[slot].size + this.tails[slot].size() + incoming.bytes.size
+            if (held >
                 this.options.maximumMessageBytes +
                 this.options.maximumHeaderBytes) this.closeSlot(slot)
-            else if (this.upgraded[slot]) this.processFrames(slot)
-            else this.processHandshake(slot)
+            else if (held < this.needs[slot]) this.tails[slot].appendText(incoming.bytes)
+            else {
+                this.inputs[slot] = webSocketHeldJoin(this.inputs[slot], this.tails[slot], incoming.bytes)
+                if (this.tails[slot].size() > 0) this.tails[slot] = byteBuffer()
+                this.needs[slot] = 0
+                if (this.upgraded[slot]) this.processFrames(slot)
+                else this.processHandshake(slot)
+            }
         } else if (incoming.reachedEof() ||
             (incoming.failed() && incoming.errorCode != 11)) {
             this.closeSlot(slot)

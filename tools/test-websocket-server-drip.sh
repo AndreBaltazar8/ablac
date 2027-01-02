@@ -4,6 +4,7 @@
 # framing fields, absolute form (framing.ab, with the event server's upgrade line). A request head sent a byte at a time does not outlast the
 # handshake timeout (slow-head.ab), and the event server closes silent clients (event-timeouts.ab).
 # A message in very many fragments costs both servers work and memory in proportion to it (tests/cases/websocket-fragments).
+# The event server and the blocking connection join a large frame that drips in once, not again for every read (drip.ab there).
 # Usage: tools/test-websocket-server-drip.sh [compiler]
 set -euo pipefail
 compiler=${1:-build/ablac}
@@ -32,4 +33,8 @@ echo "$result"
 "$compiler" build tests/cases/websocket-fragments/main.ab -o "$out/fragments" --no-cache
 result=$("$root/tools/run-limited.sh" "$out/fragments") || { echo "websocket-server-drip: fragments: $result" >&2; exit 1; }
 [[ $result == 'websocket fragments ok' ]] || { echo "websocket-server-drip: fragments: $result" >&2; exit 1; }
+echo "$result"
+"$compiler" build tests/cases/websocket-fragments/drip.ab -o "$out/frame-drip" --no-cache
+result=$("$root/tools/run-limited.sh" "$out/frame-drip") || { echo "websocket-server-drip: frame-drip: $result" >&2; exit 1; }
+[[ $result == 'websocket drip ok' ]] || { echo "websocket-server-drip: frame-drip: $result" >&2; exit 1; }
 echo "$result"

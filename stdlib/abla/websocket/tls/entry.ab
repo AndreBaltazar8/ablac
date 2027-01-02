@@ -1,8 +1,10 @@
 // WSS client built from the shared RFC 6455 codec and pure Abla TLS.
 
+import "abla/bytes"
 import "abla/random/hosted"
 import "abla/tls/pure"
 import "abla/websocket"
+import "../need.ab"
 import "abla/crypto"
 import "abla/http"
 import "abla/sys/linux/process"
@@ -18,7 +20,9 @@ resource class TlsWebSocketConnection(
     val writeTimeoutMilliseconds: int = 0,
     // Random bytes for the masking keys of the frames to come (RFC 6455 5.3: a fresh key per frame), drawn 256 at a time, and how many are used.
     var maskPool: string = "",
-    var maskUsed: int = 0
+    var maskUsed: int = 0,
+    // Reads that cannot complete the frame at the start of `buffered`, not joined to it yet (webSocketFrameNeed).
+    var tail: ByteBuffer = byteBuffer()
 )
 
 private fun webSocketTlsClientConfigured(
@@ -150,6 +154,7 @@ fun TlsWebSocketConnection.readFrame(
     timeoutMilliseconds: int = -1
 ): WebSocketReadResult {
     var decoded = webSocketDecodeFrame(this.buffered, maximumPayload, false)
+    var need = if (decoded.complete) 0 else webSocketFrameNeed(this.buffered)
     var eof = false
     var timedOut = false
     val limit = if (timeoutMilliseconds < 0) this.readTimeoutMilliseconds else timeoutMilliseconds
@@ -170,10 +175,15 @@ fun TlsWebSocketConnection.readFrame(
                 if (limit > 0 && tlsLastError() == "TLS read or write timed out") timedOut = true
                 else eof = true
             } else {
-                this.buffered = "${this.buffered}$chunk"
-                decoded = webSocketDecodeFrame(
-                    this.buffered, maximumPayload, false
-                )
+                if (this.buffered.size + this.tail.size() + chunk.size < need) this.tail.appendText(chunk)
+                else {
+                    this.buffered = webSocketHeldJoin(this.buffered, this.tail, chunk)
+                    if (this.tail.size() > 0) this.tail = byteBuffer()
+                    decoded = webSocketDecodeFrame(
+                        this.buffered, maximumPayload, false
+                    )
+                    need = if (decoded.complete) 0 else webSocketFrameNeed(this.buffered)
+                }
             }
         }
     }
