@@ -541,12 +541,14 @@ fun streamAt(s: H2Server, id: int): int {
 // What the connection counts is what its streams count, and a stream that holds a body counts at least its bytes.
 fun heldAddsUp(s: H2Server): bool {
     var total = 0
+    var came = 0
     for (stream in s.streams) {
         total = total + stream.buffered
+        came = came + stream.bodyBytes
         val body = stream.body
         if (body != null && !stream.requestDone && stream.buffered < body.size()) return false
     }
-    total == s.bufferedBytes
+    total == s.bufferedBytes && came == s.bodyBytes
 }
 
 // Bodies of random frames in random reads, some padded, some cut anywhere by the end of a read, with sizes around 4096 bytes and an eighth of the read. Streams end,
@@ -639,6 +641,75 @@ fun heldBodyRandom(seed: int): void {
 
 var randomWhole = 0
 
+// `count` uploads of 1 MiB at once on one connection, in frames of 16 KB that take turns (or come in random order), read 64 KB at a time by a client that keeps
+// to the windows it was given. How many are whole when nothing more can be sent; `held` is the most that was counted.
+class Uploads(var whole: int, var held: int)
+
+fun uploads(count: int, random: bool): Uploads {
+    val size = 1048576
+    val draw = Draw(count)
+    val result = Uploads(0, 0)
+    var s = h2ServerNew()
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    val left: array<int> = []
+    val windows: array<int> = []
+    for (k in 0 until count) {
+        s.feed(frame(1, 4, 2 * k + 1, block([hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/"), hf(":authority", "x")])), 0)
+        left.append(size)
+        windows.append(H2_INITIAL_WINDOW)
+    }
+    val piece = "0123456789abcdef".repeat(1024)
+    val body = piece.repeat(64)
+    // (the connection's window starts at 65,535 and the server's first output raises it)
+    var all = 65535
+    var rest = ""
+    var turn = 0
+    var moving = true
+    while (moving) {
+        for (seen in frames(s.takeOutput())) {
+            if (seen.kind != 8) continue
+            val more = (seen.payload[0] << 24) | (seen.payload[1] << 16) | (seen.payload[2] << 8) | seen.payload[3]
+            if (seen.stream == 0) all = all + more else windows[seen.stream / 2] = windows[seen.stream / 2] + more
+        }
+        val out = byteBuffer()
+        out.appendText(rest)
+        var tries = 0
+        while (out.size() < 65536 && tries < 200) {
+            tries = tries + 1
+            turn = if (random) draw.next(count) else (turn + 1) % count
+            if (left[turn] == 0 || windows[turn] < 16384 || all < 16384) continue
+            left[turn] = left[turn] - 16384
+            windows[turn] = windows[turn] - 16384
+            all = all - 16384
+            out.appendText(frame(0, if (left[turn] == 0) 1 else 0, 2 * turn + 1, piece))
+        }
+        val text = out.toText()
+        val end = if (text.size > 65536) 65536 else text.size
+        rest = text.slice(end, text.size)
+        moving = end > 0
+        if (moving) s.feed(text.slice(0, end), 0)
+        if (s.bufferedBytes > result.held) result.held = s.bufferedBytes
+        for (r in s.takeRequests()) {
+            if (r.request.body == body) result.whole = result.whole + 1
+            s.respond(r.stream, 200, [], "ok")
+        }
+    }
+    if (s.closed) fail("$count uploads at once: the connection ended: ${s.error}")
+    result
+}
+
+// Uploads that share a connection finish, as many as did when only their bytes were counted, and what is counted stays within twice the bytes.
+fun uploadsAtOnce(): void {
+    for (random in [false, true]) {
+        for (count in [1, 2, 4, 6, 7, 8]) {
+            val r = uploads(count, random)
+            if (r.whole != count) fail("$count uploads at once: ${r.whole} finished")
+            if (r.held > count * 2097152 + 1048576) fail("$count uploads at once: ${r.held} bytes counted")
+        }
+    }
+    return
+}
+
 fun main: int {
     requestRules()
     hpackPins()
@@ -658,6 +729,7 @@ fun main: int {
     heldBodyText()
     for (seed in 1 until 41) heldBodyRandom(seed)
     expect(randomWhole > 20, "random bodies: only $randomWhole were taken whole")
+    uploadsAtOnce()
     paddingAlone()
     bodyAfter413()
     deviations()

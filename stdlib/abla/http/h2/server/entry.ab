@@ -59,8 +59,8 @@ val H2_SERVER_STREAM_BODY_CAP = 262144
 class H2ServerStream(val id: int, var recvWindow: int = 0, var sendWindow: int = 0, var owed: int = 0, var method: string = "", var path: string = "", var query: string = "",
     var authority: string = "", var scheme: string = "", var headers: array<HttpHeader> = [], var body: ByteBuffer? = null, var received: int = 0, var contentLength: int = -1,
     var requestDone: bool = false, var sawHeaders: bool = false, var responding: bool = false, var responseBody: string = "", var responsePosition: int = 0, var head: bool = false,
-    // The memory that `body` is counted as: the bytes copied, and the reads kept (`keptRead`: the last one's number).
-    var buffered: int = 0, var keptRead: int = 0, var abandoned: bool = false,
+    // The memory that `body` is counted as (the bytes copied, and the reads kept), and the bytes that came for it.
+    var buffered: int = 0, var bodyBytes: int = 0, var abandoned: bool = false,
     // The decoded header bytes the stream holds (counted against H2_MAX_HELD_HEADER_BYTES).
     var headerBytes: int = 0,
     // A streaming route's exchange (streamRoute): `bodyLimit` bytes of request body (0: no limit), the response body written with writeResponse until endResponse (`bodyFinished`), `blocked` a writeResponse
@@ -123,6 +123,11 @@ class H2Server(
     // The reads taken by `feed`, and the size of the last one.
     var reads: int = 0,
     var readSize: int = 0,
+    // The last read a body kept, and its stream: no other stream keeps a piece of it.
+    var keptRead: int = 0,
+    var keptStream: int = 0,
+    // The body bytes that came for the requests not taken yet; `bufferedBytes` is the memory they are counted as.
+    var bodyBytes: int = 0,
     var overflow: bool = false,
     var events: array<H2ServerEvent> = [],
     var streamRoutes: array<string> = [],
@@ -280,9 +285,15 @@ fun H2Server.takeRequest(maximumHeldBytes: int): H2ServerRequest? {
 // A request's body counts as buffered until the request is taken.
 private fun H2Server.releaseBody(stream: int): void {
     val at = this.indexOf(stream)
-    if (at < 0) return
+    if (at >= 0) this.releaseBodyAt(at)
+    return
+}
+
+private fun H2Server.releaseBodyAt(at: int): void {
     this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
+    this.bodyBytes = this.bodyBytes - this.streams[at].bodyBytes
     this.streams[at].buffered = 0
+    this.streams[at].bodyBytes = 0
     return
 }
 
@@ -503,6 +514,7 @@ private fun H2Server.fail(code: int, reason: string): void {
     for (i in 0 until this.streams.size) this.resetEvent(i, code, reason)
     this.streams = []
     this.bufferedBytes = 0
+    this.bodyBytes = 0
     this.responseBytes = 0
     return
 }
@@ -586,8 +598,7 @@ fun H2Server.respond(stream: int, status: int, headers: array<HttpHeader>, body:
     // Answered before the request ended (413, an early answer): the rest of the request is dropped and never reaches a handler.
     if (!this.streams[at].requestDone) {
         this.streams[at].abandoned = true
-        this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
-        this.streams[at].buffered = 0
+        this.releaseBodyAt(at)
         this.streams[at].body = null
     }
     val fields: array<HpackField> = [HpackField(":status", h2StatusText(status), false)]
@@ -1176,10 +1187,18 @@ private fun H2Server.onData(flags: int, stream: int, payload: string, now: int):
     if (end > begin) {
         val body = this.streams[at].body ?? byteBuffer()
         this.streams[at].body = body
-        var held = end - begin
-        if (httpAppendPiece(body, payload.slice(begin, end), this.readSize)) {
-            held = if (this.streams[at].keptRead == this.reads) 0 else this.readSize
-            this.streams[at].keptRead = this.reads
+        val size = end - begin
+        this.streams[at].bodyBytes = this.streams[at].bodyBytes + size
+        this.bodyBytes = this.bodyBytes + size
+        // One stream keeps a read, counted whole; the pieces of other streams in it are copied, or uploads that take turns would each count it. And no
+        // piece is kept that would make the count pass twice the bytes that came (and a mebibyte to start with).
+        val keeps = this.keptRead == this.reads && this.keptStream == stream
+        val may = keeps || (this.keptRead != this.reads && this.bufferedBytes + this.readSize <= this.bodyBytes * 2 + 1048576)
+        var held = size
+        if (httpAppendPiece(body, payload.slice(begin, end), if (may) this.readSize else 9223372036854775807)) {
+            held = if (keeps) 0 else this.readSize
+            this.keptRead = this.reads
+            this.keptStream = stream
         }
         this.streams[at].buffered = this.streams[at].buffered + held
         this.bufferedBytes = this.bufferedBytes + held
@@ -1193,7 +1212,7 @@ private fun H2Server.onData(flags: int, stream: int, payload: string, now: int):
 private fun H2Server.credit(): void {
     // Request bodies no handler has taken are bounded per connection: past the budget the receive windows are not replenished, so the client cannot send more until handlers take bodies.
     // (Twice a raised body limit, or a body within that limit would stop here for good.)
-    if (this.budgetFull || (this.bufferedBytes >= H2_MAX_BUFFERED_BODY_BYTES && this.bufferedBytes / 2 >= this.maximumBodyBytes)) return
+    if (this.budgetFull || (this.bodyBytes >= H2_MAX_BUFFERED_BODY_BYTES && this.bodyBytes / 2 >= this.maximumBodyBytes)) return
     if (this.connectionOwed >= H2_CONNECTION_WINDOW / 4) {
         this.queueFrame(8, 0, 0, h2Be32(this.connectionOwed))
         this.connectionReceive = this.connectionReceive + this.connectionOwed
@@ -1218,7 +1237,7 @@ fun H2Server.budgetRelease(): void {
 
 /** Removes the stream at `at`, with the request body bytes it held. */
 private fun H2Server.dropAt(at: int): void {
-    this.bufferedBytes = this.bufferedBytes - this.streams[at].buffered
+    this.releaseBodyAt(at)
     if (!this.streams[at].streaming) this.responseBytes = this.responseBytes - (this.streams[at].responseBody.size - this.streams[at].responsePosition)
     // A request still waiting to be taken goes with its stream.
     val id = this.streams[at].id
