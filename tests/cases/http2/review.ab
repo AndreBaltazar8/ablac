@@ -727,6 +727,7 @@ fun heldBlocks(): void {
     val live = memoryLiveBytes() - before
     if (s.streams.size != 50 || live > 300000) fail("held blocks: ${s.streams.size} open requests keep $live bytes")
     // A large read that is mostly the block is kept, and counted whole, also when the block is nearly all table size updates and decodes to a few bytes.
+    s.tick(1)
     val counted = s.heldBytes()
     val large = " ".repeat(8000) + cryptoByteString([131, 135, 132, 65, 1, 120]) + value
     s.feed(frame(1, 4, 101, large), 0)
@@ -745,6 +746,58 @@ fun heldBlocks(): void {
     memoryCollect()
     val mine = memoryLiveBytes() - before
     if (kept.size < 50 || mine > 300000) fail("held blocks: ${kept.size} response heads keep $mine bytes in a client")
+    return
+}
+
+// A request's fields are the same after the read they came in is gone: one whose body is still to come, one that is whole and waits to be taken, and one
+// that was taken. What the three keep is counted, and small once the next read came.
+fun lateFields(): void {
+    var s = h2ServerNew()
+    s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+    val fields = [hf(":method", "POST"), hf(":scheme", "https"), hf(":path", "/a/b?c=d&e"), hf(":authority", "example.org"), hf("x-one", "first value"), hf("x-empty", "")]
+    val fill = frame(32, 0, 0, "z".repeat(15000)).repeat(4)
+    s.feed(frame(1, 5, 1, block(fields)) + fill, 0)
+    val taken = s.takeRequests()
+    s.feed(frame(1, 5, 3, block(fields)) + frame(1, 4, 5, block(fields)) + fill, 0)
+    if (s.heldBytes() < 60000 || s.heldBytes() > 62000) fail("late fields: ${s.heldBytes()} bytes counted while the read is there")
+    s.tick(1)
+    if (s.heldBytes() > 1000) fail("late fields: ${s.heldBytes()} bytes counted after the read")
+    s.feed(frame(0, 1, 5, "body") + frame(32, 0, 0, "y".repeat(16000)), 2)
+    val got = s.takeRequests()
+    if (taken.size != 1 || got.size != 2) { fail("late fields: ${taken.size} and ${got.size} requests"); return }
+    for (r in [taken[0], got[0], got[1]]) {
+        val q = r.request
+        if (q.method != "POST" || q.path != "/a/b" || q.query != "c=d&e" || q.header("x-one") != "first value" || q.header("host") != "example.org" ||
+            q.headers.size != 3 || q.headers[1].name != "x-empty" || q.headers[1].value != "" || q.body != (if (r.stream == 5) "body" else ""))
+            fail("late fields: stream ${r.stream} has ${q.method} ${q.path} ${q.query} and ${q.headers.size} headers")
+    }
+    return
+}
+
+// A caller that answers later keeps the requests it took, not the large reads they came in: 100 of them, taken one by one and all at once.
+fun takenAndKept(): void {
+    val fill = frame(32, 0, 0, "z".repeat(15000)).repeat(4)
+    val get = block([hf(":method", "GET"), hf(":scheme", "https"), hf(":path", "/kept?a=b"), hf(":authority", "x"), hf("x-one", "first value")])
+    for (single in [true, false]) {
+        var s = h2ServerNew()
+        s.feed(H2_PREFACE + frame(4, 0, 0, ""), 0)
+        val kept: array<H2ServerRequest> = []
+        memoryCollect()
+        val before = memoryLiveBytes()
+        for (k in 0 until 100) {
+            s.feed(frame(1, 5, 2 * k + 1, get) + fill, 0)
+            if (single) {
+                val r = s.takeRequest(1048576)
+                if (r != null) kept.append(r)
+            } else for (r in s.takeRequests()) kept.append(r)
+        }
+        memoryCollect()
+        val live = memoryLiveBytes() - before
+        if (kept.size != 100 || live > 600000) fail("taken and kept: ${kept.size} requests keep $live bytes")
+        var answered = 0
+        for (r in kept) if (r.request.path == "/kept" && r.request.query == "a=b" && r.request.header("x-one") == "first value" && s.respond(r.stream, 200, [], "ok")) answered = answered + 1
+        if (answered != 100) fail("taken and kept: $answered of 100 answered")
+    }
     return
 }
 
@@ -792,6 +845,8 @@ fun main: int {
     expect(randomWhole > 20, "random bodies: only $randomWhole were taken whole")
     uploadsAtOnce()
     heldBlocks()
+    lateFields()
+    takenAndKept()
     manyInOneRead()
     paddingAlone()
     bodyAfter413()

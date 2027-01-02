@@ -65,6 +65,8 @@ class H2ServerStream(val id: int, var recvWindow: int = 0, var sendWindow: int =
     var headerBytes: int = 0,
     // What the header block they were cut from keeps in memory beyond them (httpOwnPart).
     var headerKept: int = 0,
+    // Whether its header fields are still slices of the last read (see H2Server.ownHeaders).
+    var late: bool = false,
     // A streaming route's exchange (streamRoute): `bodyLimit` bytes of request body (0: no limit), the response body written with writeResponse until endResponse (`bodyFinished`), `blocked` a writeResponse
     // that took less than it was given, `endSent` the response's END_STREAM is out.
     var streaming: bool = false, var bodyLimit: int = 0, var bodyFinished: bool = true, var blocked: bool = false, var endSent: bool = false,
@@ -101,6 +103,11 @@ class H2Server(
     // The memory the block is counted as: its bytes, or the read of over 4 KB it is at least half of. (A smaller read can hold the blocks of many requests, and
     // counting it for each would fill the server's budget with memory nobody holds. What goes uncounted is under 4 KB a stream.)
     var blockKept: int = 0,
+    // The block is a small slice of a large read; and whether a stream may be `late`.
+    var blockLate: bool = false,
+    var late: bool = false,
+    // The caller answers each request before it goes on (HttpsEventServer). Any other may keep the ones it took, and gets them with fields of their own.
+    var answersAtOnce: bool = false,
     var blockBytes: int = 0,
     var blockCount: int = 0,
     var blockEndStream: bool = false,
@@ -193,8 +200,12 @@ private fun H2Server.framingSendable(response: HttpResponse, head: bool): bool {
 /** The request bytes this connection holds for streams whose handler has not run: the decoded header bytes of the open streams and what the bodies buffered for them keep in memory. */
 fun H2Server.heldBytes(): int {
     var total = this.bufferedBytes
-    for (open in this.streams) total = total + open.headerBytes + open.headerKept
-    total
+    var late = false
+    for (open in this.streams) {
+        total = total + open.headerBytes + open.headerKept
+        if (open.late) late = true
+    }
+    if (late) total + this.readSize else total
 }
 
 /** A connection with our SETTINGS queued; the peer's preface is expected first. `maximumBodyBytes` caps a request body, `maximumStreams` the concurrent streams. */
@@ -259,6 +270,7 @@ fun H2Server.wantsWrite(): bool = this.outputBytes > 0
 /// Drains and returns the queue of complete requests for non-streaming routes.
 fun H2Server.takeRequests(): array<H2ServerRequest> {
     val taken: array<H2ServerRequest> = []
+    if (!this.answersAtOnce) this.ownHeaders()
     for (r in this.requests) {
         this.releaseBody(r.stream)
         taken.append(r)
@@ -282,6 +294,7 @@ fun H2Server.takeRequest(maximumHeldBytes: int): H2ServerRequest? {
         this.credit()
         return null
     }
+    if (!this.answersAtOnce) this.ownHeaders()
     val request = this.requests.takeAt(0)
     this.releaseBody(request.stream)
     request
@@ -552,6 +565,7 @@ fun H2Server.finished(): bool = this.closed || (this.draining && this.streams.si
  *  `minimumBodyRate` is set, a request body that comes slower (its stream is reset). */
 fun H2Server.tick(now: int): void {
     if (this.closed) return
+    this.ownHeaders()
     if (this.settingsAckDeadline == -2) this.settingsAckDeadline = now + 10000
     if (this.settingsAckDeadline >= 0 && now >= this.settingsAckDeadline) this.fail(H2_SETTINGS_TIMEOUT, "the client did not acknowledge our settings")
     if (this.responseTimeout > 0 && !this.closed) {
@@ -721,6 +735,7 @@ private fun H2Server.pump(): void {
 fun H2Server.feed(data: string, now: int): void {
     if (this.closed) return
     this.now = now
+    this.ownHeaders()
     var buffer = this.input + data
     this.input = ""
     this.reads = this.reads + 1
@@ -763,6 +778,48 @@ fun H2Server.feed(data: string, now: int): void {
     }
     this.endOverflow()
     this.pump()
+    return
+}
+
+// Moves the header fields of the streams that outlive the read they came in into a string of their own, which the read would otherwise be kept for: before the
+// next read, with time, or when a caller that may keep it takes the request. An event server has answered most of them before that, and they cost no copy.
+private fun H2Server.ownHeaders(): void {
+    if (!this.late) return
+    this.late = false
+    for (i in 0 until this.streams.size) if (this.streams[i].late) this.ownHeadersAt(i)
+    return
+}
+
+private fun H2Server.ownHeadersAt(at: int): void {
+    this.streams[at].late = false
+    val parts = [this.streams[at].method, this.streams[at].scheme, this.streams[at].path, this.streams[at].query, this.streams[at].authority]
+    for (h in this.streams[at].headers) {
+        parts.append(h.name)
+        parts.append(h.value)
+    }
+    var joined = byteBuffer()
+    for (part in parts) httpAppendPiece(joined, part, 9223372036854775807)
+    val own = joined.toText()
+    var end = 0
+    for (i in 0 until parts.size) {
+        val begin = end
+        end = end + parts[i].size
+        parts[i] = own.slice(begin, end)
+    }
+    val headers: array<HttpHeader> = []
+    for (i in 0 until this.streams[at].headers.size) headers.append(HttpHeader(parts[5 + 2 * i], parts[6 + 2 * i]))
+    this.streams[at].method = parts[0]
+    this.streams[at].scheme = parts[1]
+    this.streams[at].path = parts[2]
+    this.streams[at].query = parts[3]
+    this.streams[at].authority = parts[4]
+    this.streams[at].headers = headers
+    if (!this.streams[at].requestDone) return
+    val id = this.streams[at].id
+    for (i in 0 until this.requests.size) {
+        if (this.requests[i].stream != id) continue
+        this.requests[i] = H2ServerRequest(id, HttpRequest(parts[0], parts[2], parts[3], headers, this.requests[i].request.body, [], [], this.peer))
+    }
     return
 }
 
@@ -949,7 +1006,9 @@ private fun H2Server.onHeaders(flags: int, stream: int, payload: string): void {
         this.streams[at].sawHeaders = true
     }
     this.blockStream = stream
-    this.blockFragments = httpOwnPart(payload.slice(begin, end), this.readSize)
+    // (trailers can go to a streaming route's handler, which may keep them)
+    this.blockLate = (flags & 4) != 0 && this.readSize > 4096 && end - begin < this.readSize / 2 && at < 0
+    this.blockFragments = if (this.blockLate) payload.slice(begin, end) else httpOwnPart(payload.slice(begin, end), this.readSize)
     this.blockKept = if (this.readSize > 4096 && end - begin >= this.readSize / 2) this.readSize else end - begin
     this.blockBytes = end - begin
     this.blockCount = 0
@@ -1103,6 +1162,11 @@ private fun H2Server.finishBlock(): void {
     this.streams[at].query = query
     this.streams[at].authority = authority
     this.streams[at].headers = headers
+    this.streams[at].late = this.blockLate
+    if (this.blockLate) {
+        this.late = true
+        this.streams[at].headerKept = 0
+    }
     this.streams[at].contentLength = contentLength
     this.streams[at].head = method == "HEAD"
     // A streaming route: the handler hears of the request now, its body follows as events.
@@ -1110,7 +1174,10 @@ private fun H2Server.finishBlock(): void {
     if (route >= 0) {
         this.streams[at].streaming = true
         this.streams[at].bodyLimit = this.streamLimits[route]
-        this.events.append(H2ServerEvent(H2_SERVER_EVENT_REQUEST, stream, request = HttpRequest(method, target, query, headers, "", [], [], this.peer)))
+        // (its handler can keep the request for as long as the body takes)
+        if (this.streams[at].late) this.ownHeadersAt(at)
+        this.events.append(H2ServerEvent(H2_SERVER_EVENT_REQUEST, stream,
+            request = HttpRequest(this.streams[at].method, this.streams[at].path, this.streams[at].query, this.streams[at].headers, "", [], [], this.peer)))
     }
     if (endStream) this.requestEnded(stream)
     return
