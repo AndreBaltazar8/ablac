@@ -340,6 +340,8 @@ It checks the zip's checksum, then exercises the installed compiler on
 `windows-latest` with only System32 on `PATH`. The smoke test builds and runs
 hello and a program that imports a project module, checks `--backtrace`, and
 repeats the checks after moving the toolchain to a path with a space.
+[Windows ARM64 toolchain smoke](../.github/workflows/windows-arm64-ci.yml) does the same for the ARM64 zip, on
+`windows-11-arm` with the [Windows ARM64 toolchain workflow](../.github/workflows/windows-arm64-toolchain.yml).
 Release runs the [native fixed point](bootstrap.md#windows-release-fixed-points)
 for each shipped Windows zip. `windows: fixpoint` exercises it on demand.
 
