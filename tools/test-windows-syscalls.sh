@@ -178,6 +178,17 @@ for name in mkdir mkdirat open group; do
     if [[ $name == mkdir* ]]; then [[ $others == *0 ]] || fail "others can enter $name, made with 0700 (the host's mode $others)"
     else [[ $others == *5 ]] || fail "$name, made with another mode, is not as a plain directory (the host's mode $others)"; fi
 done
+# A directory listed to its end is let go of (list-rename.ab): one search handle stayed open for each listing, and Windows then refuses to rename
+# the directory or one above it. Wine closes the handle itself, so here every search that FindFirstFileW starts must be given to FindClose;
+# tools/windows/test-syscalls.ps1 counts the handles and renames on Windows.
+"$compiler" build tests/cases/windows/list-rename.ab --target x86_64-windows -o "$out/list-rename.exe" --fast --no-cache > "$out/list-rename.log" 2>&1 ||
+    { cat "$out/list-rename.log" >&2; fail "list-rename.ab did not build for Windows"; }
+status=0
+(cd "$out" && ABLA_WINE_DEBUG=+relay timeout 120 ../../tools/windows/wine-run.sh "$PWD/list-rename.exe" few) > "$out/list-rename.out" 2> "$out/list-rename.trace" || status=$?
+[[ $status == 0 && "$(tr -d '\r' < "$out/list-rename.out")" == 'list-rename: ok' ]] || fail "list-rename.exe ($status): $(cat "$out/list-rename.out")"
+started=$(grep -a 'Ret  KERNEL32.FindFirstFileW' "$out/list-rename.trace" | grep -acv 'retval=ffffffffffffffff' || true)
+ended=$(grep -ac 'Call KERNEL32.FindClose' "$out/list-rename.trace" || true)
+[[ $started -gt 10 && $ended == "$started" ]] || fail "$started directory searches were started and $ended ended"
 if command -v clang-cl > /dev/null; then
     "$compiler" build tools/windows/implib.ab -o "$out/implib" --fast --no-cache > "$out/implib.log" 2>&1 || { cat "$out/implib.log" >&2; fail "implib.ab did not build"; }
     printf '%s\n' GetStdHandle WriteFile WideCharToMultiByte GetCommandLineW ExitProcess CreateFileW ReadFile > "$out/kernel32.txt"

@@ -6,7 +6,7 @@
 #   tools/windows/wine-run.sh <program.exe> [arguments...]
 #
 # ABLA_WINE names the wine binary (default: wine64, then wine, on PATH); ABLA_WINE_PREFIX the prefix directory (default:
-# build/wine-prefix under the repository). Exits 125 when there is no Wine, so a caller can skip.
+# build/wine-prefix under the repository), ABLA_WINE_DEBUG the trace channels (default: none). Exits 125 when there is no Wine, so a caller can skip.
 set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 wine=${ABLA_WINE:-}
@@ -16,7 +16,7 @@ wineserver=$(dirname "$wine")/wineserver
 [[ -x $wineserver ]] || wineserver=$(command -v wineserver || true)
 unset DISPLAY WAYLAND_DISPLAY
 export WINEPREFIX=${ABLA_WINE_PREFIX:-$root/build/wine-prefix}
-export WINEARCH=win64 WINEDEBUG=-all
+export WINEARCH=win64 WINEDEBUG=${ABLA_WINE_DEBUG:--all}
 export WINEDLLOVERRIDES='mscoree,mshtml='
 stop() { [[ -z $wineserver ]] || "$wineserver" -k > /dev/null 2>&1 9>&- || true; }
 # One run at a time per prefix: the suite runs several Wine tests at once, and a run that ended killed the shared

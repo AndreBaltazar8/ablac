@@ -45,6 +45,9 @@ New-Item -ItemType Directory -Path (Join-Path $private.FullName plain) | Out-Nul
 foreach ($name in 'open', 'group') {
     if ((Get-List $name) -cne (Get-List plain)) { $failures += "$name has the list $(Get-List $name), a plain directory $(Get-List plain)" }
 }
+# A directory listed to its end keeps no handle, and the one above it can be renamed (list-rename.ab).
+$listed = Invoke-TestProgram list-rename.exe
+if ($listed.Out -cne "list-rename: ok`n") { $failures += "list-rename: $($listed.Out) $($listed.Err)" }
 # removeTree (remove-tree.ab) removes junctions and links themselves, and read-only files as git leaves them; what the links lead to stays.
 $outside = New-Item -ItemType Directory -Path remove-tree-outside -Force
 Set-Content -LiteralPath (Join-Path $outside.FullName kept.txt) -Value kept

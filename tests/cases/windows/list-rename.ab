@@ -1,0 +1,38 @@
+// A directory that was listed to its end is let go of: each finished listing kept its search handle, and Windows refuses to rename a directory
+// while a handle to it or to anything below it is open (`package update` could not move a fetched package into its cache). Wine ends
+// the handle itself and allows the rename, so there tools/test-windows-syscalls.sh counts the calls (any argument: only a few listings).
+// (SetHandleInformation is the Windows runtime's own declaration, which a program that names the runtime shares.)
+import "abla/io"
+import "abla/fs"
+import "abla/runtime/platform/windows"
+import "abla/sys/linux/process"
+
+// How many handles this process has below 65536: SetHandleInformation with a mask of nothing changes nothing, and succeeds on one it has.
+trusted fun openHandles(): int {
+    var count = 0
+    for (n in 1 until 16384) {
+        if (SetHandleInformation(n * 4, 0, 0) != 0) count += 1
+    }
+    count
+}
+
+fun main: int {
+    val root = Path("list-rename.tmp")
+    root.removeTree()
+    val listed = root.child("stage/source/deep")
+    listed.createDirectories()
+    if (!listed.child("file").writeText("text")) return 2
+    // the first listing also makes what the runtime keeps
+    var names = listed.entries().size
+    val rounds = if (linuxArgumentCount() > 0) 10 else 2000
+    val before = openHandles()
+    for (n in 0 until rounds) names += listed.entries().size
+    val kept = openHandles() - before
+    val renamed = root.child("stage").moveTo(root.child("made"))
+    if (before == 0 || names != rounds + 1) println("list-rename: counted $before handles and $names names")
+    else if (kept > 20) println("list-rename: $rounds listings kept $kept handles")
+    else if (!renamed || root.child("made/source/deep/file").readText() != "text") println("list-rename: a directory above a listed one can't be renamed")
+    else println("list-rename: ok")
+    root.removeTree()
+    0
+}
