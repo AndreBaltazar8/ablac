@@ -80,6 +80,42 @@ grep -q '^name = "dep"' "$app/abla.lock" || fail 'the lock lacks the local depen
 
 echo "package git source: options, transports and revision expressions in a source or selector are refused; a local repository still resolves"
 
+# Every git command of update, install, vendor and an offline build gets core.longpaths (Git for Windows stops at 260 characters without it), and a
+# step that fails is named: a git on PATH that logs its arguments and can fail one command.
+real_git=$(command -v git)
+mkdir -p "$test_root/bin"
+cat > "$test_root/bin/git" <<FAKE
+#!/bin/sh
+printf '%s\n' "\$*" >> "$test_root/git-calls"
+if [ -n "\${FAIL_GIT:-}" ]; then case " \$* " in *" \$FAIL_GIT "*) exit 9 ;; esac; fi
+if [ -n "\${LOCK_CACHE:-}" ]; then case " \$* " in *" status --porcelain "*) chmod a-w "\$LOCK_CACHE" ;; esac; fi
+exec "$real_git" "\$@"
+FAKE
+chmod +x "$test_root/bin/git"
+with_fake() { PATH=$test_root/bin:$PATH ABLA_PACKAGE_CACHE=$test_root/$1 "$compiler" "${@:2}" > "$test_root/fake.log" 2>&1; }
+rm -f "$app/abla.lock"
+with_fake cache-fake package update --project "$app" || fail 'update through a logging git failed' "$test_root/fake.log"
+with_fake cache-fake-2 package install --project "$app" || fail 'install through a logging git failed' "$test_root/fake.log"
+with_fake cache-fake-2 package vendor --project "$app" || fail 'vendor through a logging git failed' "$test_root/fake.log"
+for command in ls-remote init remote fetch ls-tree checkout rev-parse status add write-tree; do
+    grep -qE "(^| )$command( |\$)" "$test_root/git-calls" || fail "no git $command was logged" "$test_root/git-calls"
+done
+if grep -v -e '-c core.longpaths=true ' "$test_root/git-calls" > "$test_root/short"; then fail 'a git command without core.longpaths' "$test_root/short"; fi
+rm -rf "$app/vendor"
+for step in init:'git init' remote:'git remote add' fetch:'git fetch' checkout:'git checkout' rev-parse:'the check that the checkout is at this revision'; do
+    rm -f "$app/abla.lock"
+    if FAIL_GIT=${step%%:*} with_fake "cache-fail-${step%%:*}" package update --project "$app"; then fail "update passed without git ${step%%:*}"; fi
+    grep -qF "could not be fetched and validated: ${step#*:} failed" "$test_root/fake.log" || fail "the failed step is not named '${step#*:}'" "$test_root/fake.log"
+done
+if [ "$(id -u)" != 0 ]; then
+    mkdir -p "$test_root/cache-locked/git/dep"
+    rm -f "$app/abla.lock"
+    if LOCK_CACHE=$test_root/cache-locked/git/dep with_fake cache-locked package update --project "$app"; then fail 'update passed with a cache it cannot write'; fi
+    chmod u+w "$test_root/cache-locked/git/dep"
+    grep -qE "E_PACKAGE_FETCH.*could not be renamed to .*\(errno 13\)" "$test_root/fake.log" || fail 'a refused rename is not reported with its error' "$test_root/fake.log"
+fi
+echo "package git source: every git command gets core.longpaths, and a failed step or rename is named"
+
 # Two parents requesting the same URL at different tags must explain
 # which requirements to align. Substitute a local repository even if a
 # regression tries to fetch the synthetic URL below.

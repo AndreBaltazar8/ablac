@@ -964,7 +964,8 @@ fun bootstrapPackageGit(): LinuxCommand {
     command.argument("-c")
     command.argument("core.fsmonitor=false")
     // What is read from a checkout is the blob the digest covers: no user setting or attribute rewrites line endings, expands $Id$ or runs a filter.
-    for (setting in ["core.autocrlf=false", "core.safecrlf=false", "core.attributesFile=/dev/null"]) {
+    // Git for Windows stops at 260 characters unless core.longpaths is set, and a pack file in the cache comes close to that; git elsewhere ignores it.
+    for (setting in ["core.autocrlf=false", "core.safecrlf=false", "core.attributesFile=/dev/null", "core.longpaths=true"]) {
         command.argument("-c")
         command.argument(setting)
     }
@@ -1211,6 +1212,13 @@ fun bootstrapPackageCopyRootOf(path: string): string {
     if (root == "") "" else root.slice(lead.size, root.size)
 }
 
+// Renames `from` to `to`, whose parent is there: 0 or a negative errno.
+private trusted fun bootstrapPackageRename(from: string, to: string): int =
+    linuxSyscall2(82, nativeCStringAddress(from), nativeCStringAddress(to))
+
+private fun bootstrapPackagePublishFailure(package: BootstrapLockedPackage, reason: string): BootstrapPackageResult =
+    BootstrapPackageResult(1, "error[E_PACKAGE_FETCH]: dependency '${package.name}', revision '${package.revision}' could not be put in the package cache: $reason\n")
+
 // Publishes the finished entry `temporary` as `root` (the cache path of `package`) by rename. An entry already there that is valid is another build's
 // identical one: it stays, and `temporary` is dropped (removing it first broke the build reading it, and made the loser of two parallel fills fail). One that
 // is not valid is moved aside, then removed. Group and others cannot write what is published, whatever the umask.
@@ -1222,7 +1230,7 @@ fun bootstrapPackagePublishEntry(temporary: string, root: string, package: Boots
         chmod.argument("--")
         chmod.argument("go-w")
         chmod.argument(temporary)
-        if (chmod.run() != 0) return BootstrapPackageResult(1, "")
+        if (chmod.run() != 0) return bootstrapPackagePublishFailure(package, "chmod failed on '$temporary'")
     }
     var aside = ""
     if (Path(root).exists()) {
@@ -1236,11 +1244,13 @@ fun bootstrapPackagePublishEntry(temporary: string, root: string, package: Boots
         bootstrapPackageRemoveTree(aside)
         if (!Path(root).moveTo(Path(aside))) aside = ""
     }
-    val moved = Path(temporary).moveTo(Path(root))
+    val renamed = bootstrapPackageRename(temporary, root)
+    val moved = renamed == 0
     val winner = if (moved) BootstrapPackageCheck(true) else bootstrapPackageCacheValid(package, root)
     if (!moved && winner.valid) bootstrapPackageRemoveTree(temporary)
     if (aside != "") bootstrapPackageRemoveTree(aside)
-    BootstrapPackageResult(if (winner.valid) 0 else 1, winner.diagnostic)
+    if (winner.valid || winner.diagnostic != "") return BootstrapPackageResult(if (winner.valid) 0 else 1, winner.diagnostic)
+    bootstrapPackagePublishFailure(package, "'$temporary' could not be renamed to '$root' (errno ${-renamed})")
 }
 
 // Whether the module at `path` is reached through a symbolic link of its dependency copy that leaves the package. An
@@ -1396,8 +1406,11 @@ fun bootstrapPackageFetch(
     bootstrapPackageRemoveTree(temporary)
     var status = 0
     var diagnostic = ""
+    // What was being done when it failed, for a failure with no diagnostic of its own.
+    var step = "making its directory"
     if (!Path(temporary).parent().createDirectories(0o755)) status = 1
     if (status == 0) {
+        step = "git init"
         val init = bootstrapPackageGit()
         init.argument("init")
         init.argument("--quiet")
@@ -1406,10 +1419,12 @@ fun bootstrapPackageFetch(
         if (init.run() != 0) status = 1
     }
     if (status == 0) {
+        step = "writing .git/info/attributes"
         // info/attributes outranks the tree's own .gitattributes: the checkout is the blobs as they are.
         if (!bootstrapPackageRawAttributes("$temporary/source/.git")) status = 1
     }
     if (status == 0) {
+        step = "git remote add"
         val remote = bootstrapPackageGit()
         remote.argument("-C")
         remote.argument("$temporary/source")
@@ -1421,6 +1436,7 @@ fun bootstrapPackageFetch(
         if (remote.run() != 0) status = 1
     }
     if (status == 0) {
+        step = "git fetch"
         val fetch = bootstrapPackageGit()
         fetch.argument("-C")
         fetch.argument("$temporary/source")
@@ -1460,6 +1476,7 @@ fun bootstrapPackageFetch(
         bootstrapPackageRemoveTree("$temporary/listing")
     }
     if (status == 0) {
+        step = "git checkout"
         val checkout = bootstrapPackageGit()
         checkout.argument("-C")
         checkout.argument("$temporary/source")
@@ -1471,6 +1488,7 @@ fun bootstrapPackageFetch(
     }
     var digest = ""
     if (status == 0) {
+        step = "the check that the checkout is at this revision"
         if (bootstrapPackageGitValue("$temporary/source", "HEAD") != revision) status = 1
         else digest = bootstrapPackageGitValue("$temporary/source", "HEAD^{tree}")
     }
@@ -1506,6 +1524,7 @@ fun bootstrapPackageFetch(
             "error[E_PACKAGE_SIZE]: dependency '${dependency.name}' at ${dependency.source} exceeds the 128 MiB checkout limit\n"
     }
     if (status == 0) {
+        step = "writing its cache records"
         var written = Path("$temporary/source-url").writeText(dependency.source)
         if (written) written = Path("$temporary/provider").writeText("git")
         if (written) written = Path("$temporary/identity").writeText(
@@ -1529,7 +1548,7 @@ fun bootstrapPackageFetch(
         if (diagnostic == "") {
             val missing = bootstrapPackageGitFailure("")
             diagnostic = if (missing != "") "error[E_PACKAGE_FETCH]: dependency '${dependency.name}', source '${dependency.source}': $missing\n"
-                else "error[E_PACKAGE_FETCH]: dependency '${dependency.name}', selector ${dependency.selectorKind}='${dependency.selector}', revision '$revision', source '${dependency.source}' could not be fetched and validated\n"
+                else "error[E_PACKAGE_FETCH]: dependency '${dependency.name}', selector ${dependency.selectorKind}='${dependency.selector}', revision '$revision', source '${dependency.source}' could not be fetched and validated: $step failed\n"
         }
     }
     BootstrapPackageResult(status, diagnostic)
