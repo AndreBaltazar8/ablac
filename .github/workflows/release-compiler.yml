@@ -1,7 +1,8 @@
 name: Release compiler
 
 # One platform's compiler build of a release (.github/workflows/release.yml calls it for Linux and, as a matrix, for both
-# Macs): a reusable workflow so that the static suite can wait for the Linux build alone. The inputs are the release
+# Macs): a reusable workflow so that the static suite can wait for the Linux build alone. On the Macs it also checks and packages the
+# compiler; on Linux it only builds the dynamic and the static compiler, and release-linux.yml does the rest beside the suite. The inputs are the release
 # workflow's own, passed through, and the platform the matrix used to give.
 on:
   workflow_call:
@@ -132,61 +133,23 @@ jobs:
       - if: matrix.platform == 'macos'
         name: Exercise native macOS functionality
         run: tools/test-macos-host.sh build/release/${{ matrix.asset }}
-      - name: Verify the foreign C ABI
-        run: |
-          if [[ '${{ matrix.platform }}' == linux ]]; then
-            nix-shell shell.nix --run 'tools/test-checked-export.sh build/release/${{ matrix.asset }}'
-          else
-            tools/test-checked-export.sh build/release/${{ matrix.asset }}
-          fi
-      - name: Verify cross-target build determinism
-        run: |
-          if [[ '${{ matrix.platform }}' == linux ]]; then
-            nix-shell shell.nix --run 'tools/test-build-same-process.sh build/release/${{ matrix.asset }}'
-          else
-            tools/test-build-same-process.sh build/release/${{ matrix.asset }}
-          fi
-      - name: Verify the compiler self-rebuild
+      - if: matrix.platform == 'macos'
+        name: Verify the foreign C ABI
+        run: tools/test-checked-export.sh build/release/${{ matrix.asset }}
+      - if: matrix.platform == 'macos'
+        name: Verify cross-target build determinism
+        run: tools/test-build-same-process.sh build/release/${{ matrix.asset }}
+      - if: matrix.platform == 'macos'
+        name: Verify the compiler self-rebuild
         run: |
           tools/test-pure-self-rebuild.sh build/release/${{ matrix.asset }}
+      - if: matrix.platform == 'macos'
+        name: Verify math has no libm dependency
+        run: tools/test-math-no-libm.sh build/release/${{ matrix.asset }}
+      # #806 step C: the statically linked compiler (no loader, no C library) is built by the dynamic one above. Its checks are release-linux.yml's:
+      # the static suite needs only this file and starts as soon as this job ends.
       - if: matrix.platform == 'linux'
-        name: Verify the compiler rebuilds byte for byte elsewhere
-        run: |
-          tools/test-reproducible-elsewhere.sh --self build/release/${{ matrix.asset }}
-      - name: Verify math has no libm dependency
-        run: |
-          if [[ '${{ matrix.platform }}' == linux ]]; then
-            nix-shell shell.nix --run 'tools/test-math-no-libm.sh build/release/${{ matrix.asset }}'
-          else
-            tools/test-math-no-libm.sh build/release/${{ matrix.asset }}
-          fi
-      - if: matrix.platform == 'linux'
-        name: Verify the Xtensa LLVM
-        run: |
-          nix-shell shell.nix --run 'tools/test-llvm-xtensa.sh build/release/${{ matrix.asset }}'
-      # The browser compiler (#1138): the compiler's front end as a wasm32 module, the standard library bundle and the page's host files in
-      # abla-playground-<version>.tar.gz, built by this release's compiler, byte for byte the same each time (tools/test-playground-build.sh).
-      # An optional extra asset like the static compilers; abla.dev unpacks it. tools/release-check.sh checks it (check 10).
-      - if: matrix.platform == 'linux'
-        name: Build and check the browser compiler (the abla-playground asset)
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          nix-shell shell.nix --run '
-            set -euo pipefail
-            tools/build-playground.sh build/release/${{ matrix.asset }} build/playground "${RELEASE_TAG#v}"
-            archive="build/playground/abla-playground-${RELEASE_TAG#v}.tar.gz"
-            rm -rf build/playground-check
-            mkdir -p build/playground-check
-            tar -xzf "$archive" -C build/playground-check
-            node tools/playground/package-check.mjs "build/playground-check/abla-playground-${RELEASE_TAG#v}"
-            cp "$archive" build/release/
-          '
-          (cd build/release && sha256sum "abla-playground-${RELEASE_TAG#v}.tar.gz" > "abla-playground-${RELEASE_TAG#v}.tar.gz.sha256")
-      # #806 step C: the statically linked compiler (no loader, no C library) is built and checked next to the dynamic one, which stays the
-      # default. It is an extra asset; tools/release-check.sh checks it (PT_INTERP, DT_NEEDED, smoke compile, fixpoint) when it is present.
-      - if: matrix.platform == 'linux'
-        name: Build and check the static compiler
+        name: Build the static compiler
         env:
           RELEASE_TAG: ${{ inputs.tag }}
           ABLA_NATIVE_JOBS: '4'
@@ -195,10 +158,8 @@ jobs:
           echo "static input compiler sha256: $(sha256sum build/release/${{ matrix.asset }} | cut -d' ' -f1)"
           tools/with-compiler-llvm.sh bash -c '
             set -euo pipefail
-            tools/test-live-runtime.sh build/release/${{ matrix.asset }} --dynamic
             tools/compiler-profile/runtime.sh build/release/${{ matrix.asset }} build/orc-profile
             tools/compiler-profile/build.sh build/release/${{ matrix.asset }} build/release/ablac-static-x86_64-linux
-            tools/test-static-artifact.sh build/release/ablac-static-x86_64-linux "${RELEASE_TAG#v}" --compiler-profile
             # Reproducibility log (#806: can a static cmp replace the dynamic stage 2 cmp?): which archives went in and what the Abla side
             # produced, so that a local build of the same tag can be compared piece by piece (the .o is Abla code, the archives are C++).
             echo "static-repro: store paths"
@@ -209,25 +170,6 @@ jobs:
             (cd build/release && sha256sum ablac-static-x86_64-linux*.o ablac-static-x86_64-linux*.abi.json ablac-static-x86_64-linux | sed "s/^/static-repro: /") || true
           '
           (cd build/release && sha256sum ablac-static-x86_64-linux > ablac-static-x86_64-linux.sha256)
-      # The same compiler for AArch64 Linux (ablac-static-aarch64-linux), cross-built by this release's compiler on the AArch64 LLVM archives, libstdc++.a,
-      # libz.a and libgcc.a of nixpkgs' native aarch64-linux packages (nix/aarch64-static-native-deps.nix: cache.nixos.org has them built, a download).
-      # It is checked under qemu-aarch64 (no PT_INTERP, no DT_NEEDED, --version, a smoke compile and run; no fixpoint under emulation) and shipped with
-      # its checksum.
-      - if: matrix.platform == 'linux'
-        name: Build and check the static compiler for AArch64 Linux
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-          ABLA_NATIVE_JOBS: '4'
-        run: |
-          nix-shell shell.nix --run '
-            set -euo pipefail
-            deps=$(nix-build --no-out-link nix/aarch64-static-native-deps.nix)
-            export ABLA_STATIC_LLVM_LIB="$deps/llvm" ABLA_STATIC_TARGET_LIBS="$deps/libs" ABLA_STATIC_TARGET=aarch64-linux
-            export ABLA_STATIC_LLD_LIB="$deps/lld" ABLA_STATIC_LLD_INCLUDE="$deps/include/lld-only" ABLA_STATIC_LLVM_INCLUDE="$deps/include/llvm" ABLA_STATIC_CXX=clang++ ABLA_STATIC_CXXFLAGS="$(cat "$deps/cxx-flags")"
-            tools/build-static-compiler.sh build/release/${{ matrix.asset }} build/release/ablac-static-aarch64-linux
-            tools/test-static-artifact.sh build/release/ablac-static-aarch64-linux "${RELEASE_TAG#v}"
-          '
-          (cd build/release && sha256sum ablac-static-aarch64-linux > ablac-static-aarch64-linux.sha256)
       - name: Verify and checksum
         env:
           RELEASE_TAG: ${{ inputs.tag }}
@@ -245,31 +187,6 @@ jobs:
           else
             (cd build/release && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
           fi
-      - if: matrix.platform == 'linux'
-        name: Package the dynamic Linux toolchain (an opt-in extra asset; the static package is the default)
-        run: |
-          # wasm-opt is the repo's nix pin's Binaryen (a static build, so it needs no loader or libraries in the package), the same
-          # version the gate and the Linux CI jobs run; not the container's apt one.
-          wasm_opt_root=$(nix-build --no-out-link nix/wasm-opt-static.nix)
-          "$wasm_opt_root/bin/wasm-opt" --version
-          docker run --rm \
-            -v "$PWD:/abla" \
-            -v "$wasm_opt_root:/wasm-opt:ro" \
-            ubuntu:22.04@sha256:3b06811b2afd352be909dd088a004166d665dc76d38b13eada33522a9d915c6f \
-            bash -ceu '
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                ca-certificates curl libzstd1 patchelf xz-utils zlib1g
-              /abla/tools/check-wasm-opt-version.sh /wasm-opt/bin/wasm-opt
-              llvm_root=$(/abla/tools/install-portable-linux-llvm.sh "$(mktemp -d)")
-              export ABLA_PORTABLE_LLVM_ROOT="$llvm_root"
-              export PATH="/wasm-opt/bin:$llvm_root/bin:$PATH" LD_LIBRARY_PATH="$llvm_root/lib"
-              /abla/tools/package-linux-toolchain.sh \
-                /abla/build/release/ablac-x86_64-linux \
-                /abla \
-                /abla/build/release/abla-toolchain-dynamic-x86_64-linux.tar.gz
-            '
       - if: matrix.platform == 'macos'
         name: Package the macOS toolchain
         run: |
@@ -278,43 +195,23 @@ jobs:
             'build/release/${{ matrix.asset }}' \
             . \
             'build/release/abla-toolchain-${{ matrix.architecture }}-macos.tar.gz'
-      - name: Exercise the packaged toolchain
+      - if: matrix.platform == 'macos'
+        name: Exercise the packaged toolchain
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           archive="build/release/abla-toolchain-${{ matrix.architecture }}-${{ matrix.platform }}.tar.gz"
-          # On Linux this step exercises the dynamic toolchain archive (the default archive is the static package, checked by its own steps).
-          if [[ '${{ matrix.platform }}' == linux ]]; then archive=build/release/abla-toolchain-dynamic-x86_64-linux.tar.gz; fi
           install_root="$RUNNER_TEMP/abla-toolchain"
           mkdir -p "$install_root" "$RUNNER_TEMP/abla-smoke"
           tar -xzf "$archive" -C "$install_root" --strip-components=1
-          if [[ '${{ matrix.platform }}' == linux ]]; then
-            dependencies=$(ldd "$install_root/libexec/ablac.bin")
-            printf '%s\n' "$dependencies"
-            if grep -q 'not found' <<< "$dependencies"; then exit 1; fi
-            grep -F "libLLVM.so.23.1 => $install_root/libexec/../lib/libLLVM.so.23.1" <<< "$dependencies"
-            tools/test-external-llvm-fdiv.sh "$install_root/bin"
-            # The check builds the compiler, which links -lLLVM. The archive carries only the library's run-time name,
-            # so the linker gets the link-time one from here.
-            mkdir -p "$RUNNER_TEMP/abla-llvm-link"
-            ln -s "$install_root/lib/libLLVM.so.23.1" "$RUNNER_TEMP/abla-llvm-link/libLLVM.so"
-            ABLA_REQUIRE_PACKAGED_PLANNER=1 LIBRARY_PATH="$RUNNER_TEMP/abla-llvm-link" \
-              tools/test-packaged-release-plan.sh "$install_root" src/orc_main.ab
-            # The packaged wasm-opt is the pinned Binaryen: its version, and the minimum, in the log.
-            tools/check-wasm-opt-version.sh "$install_root/bin/wasm-opt"
-            # No external LLVM tools: the archive must supply all of them.
-            export PATH="$install_root/bin:/usr/bin:/bin"
-          fi
-          if [[ '${{ matrix.platform }}' == macos ]]; then
-            dependencies=$(otool -L "$install_root/libexec/ablac.bin")
-            printf '%s\n' "$dependencies"
-            grep -E '@loader_path/../llvm/lib/libLLVM[^ ]*' <<< "$dependencies"
-            unset ABLA_LLVM ABLA_LLD ABLA_LLVM_TOOLS ABLA_MACOS_CLANG ABLA_MACOS_LLVM_LIB
-            # The launcher finds the LLVM its compiler links, so PATH holds no
-            # LLVM: only the system's tools and binaryen's.
-            wasm_opt=$(command -v wasm-opt)
-            export PATH="$install_root/bin:$(dirname "$wasm_opt"):/usr/bin:/bin"
-          fi
+          dependencies=$(otool -L "$install_root/libexec/ablac.bin")
+          printf '%s\n' "$dependencies"
+          grep -E '@loader_path/../llvm/lib/libLLVM[^ ]*' <<< "$dependencies"
+          unset ABLA_LLVM ABLA_LLD ABLA_LLVM_TOOLS ABLA_MACOS_CLANG ABLA_MACOS_LLVM_LIB
+          # The launcher finds the LLVM its compiler links, so PATH holds no
+          # LLVM: only the system's tools and binaryen's.
+          wasm_opt=$(command -v wasm-opt)
+          export PATH="$install_root/bin:$(dirname "$wasm_opt"):/usr/bin:/bin"
           test "$(ablac --version)" = "ablac ${RELEASE_TAG#v}"
           "$install_root/bin/abla-install-xtensa" --help
           printf 'fun main: int = 0\n' > "$RUNNER_TEMP/abla-smoke/main.ab"
@@ -326,29 +223,17 @@ jobs:
           (cd "$RUNNER_TEMP/abla-smoke" &&
             "$RUNNER_TEMP/abla-link/ablac" build main.ab -o linked-hello)
           "$RUNNER_TEMP/abla-smoke/linked-hello"
-          if [[ '${{ matrix.platform }}' == linux ]]; then
-            # On a machine with no C development files the archive alone builds a
-            # program that brings no C library (#806).
-            tools/test-toolchain-without-c-development.sh "$install_root"
-            # The runner's glibc is newer than the documented floor: read the archive's files, and run it in
-            # the oldest systems the README names (Ubuntu 22.04, AlmaLinux 9).
-            tools/test-linux-toolchain-portability.sh "$install_root"
-          fi
-      - name: Install the Xtensa companion into the packaged toolchain and build for Xtensa
+      - if: matrix.platform == 'macos'
+        name: Install the Xtensa companion into the packaged toolchain and build for Xtensa
         run: |
           # The release is what users install: its own installer must fetch the published companion, and the packaged
           # compiler must then build the same Xtensa objects as the reference (Nix) cohort. macOS has no Nix cohort.
           install_root="$RUNNER_TEMP/abla-toolchain"
           out="$RUNNER_TEMP/xtensa-release"
-          if [[ '${{ matrix.platform }}' == linux ]]; then
-            nix-shell shell.nix --run \
-              "tools/test-release-xtensa.sh '$install_root' \"\$ABLA_XTENSA_LLVM_ROOT\" '$out'"
-          else
-            tools/test-release-xtensa.sh "$install_root" '' "$out"
-          fi
+          tools/test-release-xtensa.sh "$install_root" '' "$out"
       # Decision #90 (A): the static compiler is the `ablac-x86_64-linux` asset, the dynamic one (the toolchain archive above is packaged from it,
       # with its libLLVM) `ablac-dynamic-x86_64-linux`, an opt-in asset (compile-time nativeLibraries/dlopen need it). Everything above judged the
-      # dynamic binary under its old name; the rename is last. tools/release-check.sh compares the dynamic asset with stage 2 and the default
+      # dynamic binary under its old name; the rename is last (release-linux.yml's checks use the old name too). tools/release-check.sh compares the dynamic asset with stage 2 and the default
       # asset with its static fixpoint.
       - if: matrix.platform == 'linux'
         name: The static compiler becomes the ablac-x86_64-linux asset
@@ -361,29 +246,15 @@ jobs:
           sha256sum ablac-dynamic-x86_64-linux > ablac-dynamic-x86_64-linux.sha256
           sha256sum ablac-x86_64-linux > ablac-x86_64-linux.sha256
           git rev-parse HEAD > static-suite-source.sha
-      # The same switch for the toolchain archive: `abla-toolchain-x86_64-linux` is the static package (the static compiler with lld in its process, its own
-      # code generation, the standard library, runtime and compiler-rt builtins, no libLLVM.so, no clang, no C library: tools/package-linux-static-toolchain.sh),
-      # the dynamic archive above (apt's LLVM in an Ubuntu 22.04 container, for its glibc floor) `abla-toolchain-dynamic-x86_64-linux`, an opt-in asset.
-      # tools/test-package-static.sh builds it from the default asset (build/package-static/package.tar.gz is the asset) and unpacks, builds, runs and rebuilds a program with an empty PATH; the Xtensa
-      # companion must install into it and build the reference objects too. tools/release-check.sh judges it (check 8).
+      # prepare and tools/release-check.sh take the files of a release from the artifacts named ablac-*.
       - if: matrix.platform == 'linux'
-        name: Package and check the static toolchain (the abla-toolchain-x86_64-linux asset)
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-          ABLA_PACKAGE_NAME: abla-toolchain-x86_64-linux
-        run: |
-          nix-shell shell.nix --run '
-            set -euo pipefail
-            tools/test-package-static.sh build/release/ablac-x86_64-linux
-            cp build/package-static/package.tar.gz build/release/abla-toolchain-x86_64-linux.tar.gz
-            (cd build/release && sha256sum abla-toolchain-x86_64-linux.tar.gz > abla-toolchain-x86_64-linux.tar.gz.sha256)
-            install_root="$RUNNER_TEMP/abla-toolchain-static"
-            mkdir -p "$install_root"
-            tar -xzf build/release/abla-toolchain-x86_64-linux.tar.gz -C "$install_root" --strip-components=1
-            test "$(env -i PATH=/nonexistent "$install_root/bin/ablac" --version)" = "ablac ${RELEASE_TAG#v}"
-            tools/test-toolchain-without-c-development.sh "$install_root"
-            tools/test-release-xtensa.sh "$install_root" "$ABLA_XTENSA_LLVM_ROOT" "$RUNNER_TEMP/xtensa-release-static"
-          '
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ablac-dynamic-x86_64-linux
+          path: |
+            build/release/ablac-dynamic-x86_64-linux
+            build/release/ablac-dynamic-x86_64-linux.sha256
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.asset }}
@@ -391,14 +262,6 @@ jobs:
             build/release/${{ matrix.asset }}
             build/release/${{ matrix.asset }}.sha256
             build/release/static-suite-source.sha
-            build/release/ablac-dynamic-x86_64-linux
-            build/release/ablac-dynamic-x86_64-linux.sha256
-            build/release/ablac-static-aarch64-linux
-            build/release/ablac-static-aarch64-linux.sha256
-            build/release/abla-toolchain-${{ matrix.architecture }}-${{ matrix.platform }}.tar.gz
-            build/release/abla-toolchain-${{ matrix.architecture }}-${{ matrix.platform }}.tar.gz.sha256
-            build/release/abla-toolchain-dynamic-x86_64-linux.tar.gz
-            build/release/abla-toolchain-dynamic-x86_64-linux.tar.gz.sha256
-            build/release/abla-playground-*.tar.gz
-            build/release/abla-playground-*.tar.gz.sha256
+            build/release/abla-toolchain-${{ matrix.architecture }}-macos.tar.gz
+            build/release/abla-toolchain-${{ matrix.architecture }}-macos.tar.gz.sha256
           if-no-files-found: error

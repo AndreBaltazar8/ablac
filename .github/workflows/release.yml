@@ -137,6 +137,55 @@ jobs:
       artifact: ablac-x86_64-linux
       release_mode: true
 
+  # The wasm-opt that the dynamic Linux toolchain ships, compiled from the pinned Binaryen source (nix/wasm-opt-static.nix): 8 to 13 minutes,
+  # so it starts with the run and not when the package needs it. Every run builds its own; the packaging job checks its sha256.
+  wasm-opt:
+    if: ${{ inputs.windows != 'only' && inputs.windows != 'fixpoint' && inputs.windows_arm64 != 'only' && inputs.windows_arm64 != 'fixpoint' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - name: Refuse source_ref when the release is published
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          if [[ "$PUBLISH_RELEASE" == true && -n "$SOURCE_REF" ]]; then
+            echo "source_ref is for testing the workflow: turn publish_release off, or release from the tag" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_ref || inputs.tag }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-nix
+      - name: Build the pinned Binaryen's wasm-opt
+        id: build
+        run: |
+          wasm_opt_root=$(nix-build --no-out-link nix/wasm-opt-static.nix)
+          mkdir -p build/wasm-opt
+          install -m 0755 "$wasm_opt_root/bin/wasm-opt" build/wasm-opt/wasm-opt
+          build/wasm-opt/wasm-opt --version
+          echo "sha256=$(sha256sum < build/wasm-opt/wasm-opt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # (Not named ablac-*: it is no asset of its own.)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wasm-opt-static
+          path: build/wasm-opt/wasm-opt
+          if-no-files-found: error
+          retention-days: 3
+
+  # The Linux checks and packages, beside the static suite.
+  linux:
+    if: ${{ !cancelled() && !failure() && inputs.windows != 'only' && inputs.windows != 'fixpoint' && inputs.windows_arm64 != 'only' && inputs.windows_arm64 != 'fixpoint' }}
+    needs: [compiler-linux, wasm-opt]
+    uses: ./.github/workflows/release-linux.yml
+    with:
+      tag: ${{ inputs.tag }}
+      source_ref: ${{ inputs.source_ref }}
+      publish_release: ${{ inputs.publish_release }}
+      wasm_opt_sha256: ${{ needs.wasm-opt.outputs.sha256 }}
+
   # The smoke test and Release build and exercise the same Windows toolchain zip.
   windows-toolchain:
     if: ${{ inputs.windows != 'off' && inputs.windows_arm64 != 'only' && inputs.windows_arm64 != 'fixpoint' }}
@@ -187,8 +236,8 @@ jobs:
 
   prepare:
     # A Windows-only mode or a failed or cancelled dependency blocks publication.
-    if: ${{ !cancelled() && !failure() && inputs.publish_release && inputs.windows != 'only' && inputs.windows != 'fixpoint' && inputs.windows_arm64 != 'only' && inputs.windows_arm64 != 'fixpoint' && needs.compiler-linux.result == 'success' && needs.compiler-macos.result == 'success' && needs.static-suite.result == 'success' && (inputs.windows != 'with' || needs.windows-fixpoint.result == 'success') && (inputs.windows_arm64 != 'with' || needs.windows-arm64.result == 'success') }}
-    needs: [compiler-linux, compiler-macos, static-suite, windows-toolchain, windows-fixpoint, windows-arm64]
+    if: ${{ !cancelled() && !failure() && inputs.publish_release && inputs.windows != 'only' && inputs.windows != 'fixpoint' && inputs.windows_arm64 != 'only' && inputs.windows_arm64 != 'fixpoint' && needs.compiler-linux.result == 'success' && needs.compiler-macos.result == 'success' && needs.static-suite.result == 'success' && needs.linux.result == 'success' && (inputs.windows != 'with' || needs.windows-fixpoint.result == 'success') && (inputs.windows_arm64 != 'with' || needs.windows-arm64.result == 'success') }}
+    needs: [compiler-linux, compiler-macos, static-suite, linux, windows-toolchain, windows-fixpoint, windows-arm64]
     runs-on: ubuntu-24.04
     # Checks the build and makes the bill of materials with the scripts of the tag's tree, holding nothing (contents: read, no
     # environment, no key), and passes the files on as the unsigned-release artifact. The tag's scripts run only here: in the

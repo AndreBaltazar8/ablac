@@ -15,13 +15,13 @@
 #      value is data, never shell code);
 #   8. no actions/cache, no `cache:` key of a setup action and no self-hosted runner (nothing a pull request could
 #      poison for a release to consume).
-#   9. release.yml's `prepare`, `sign` and `publish` jobs and release-compiler.yml's `compiler` job (release.yml calls it per platform) refuse `source_ref` (a branch or commit built to test the workflow) with
-#      `publish_release` on, as their first step: a published release is built from its tag only;
+#   9. release.yml's `wasm-opt`, `prepare`, `sign` and `publish` jobs, release-compiler.yml's `compiler` job (release.yml calls it per platform) and every job of release-linux.yml
+#      refuse `source_ref` (a branch or commit built to test the workflow) with `publish_release` on, as their first step: a published release is built from its tag only;
 #   3b. in release.yml only the bridge job (a draft release is visible to a push token only; it checks nothing out) and the publish job
 #      hold a write permission: the build jobs run the scripts of the tree they check out (the tag, or source_ref when testing);
-#  11. release.yml and release-compiler.yml download their artifacts without merge-multiple (a file name two artifacts share would be overwritten silently);
+#  11. release.yml, release-compiler.yml and release-linux.yml download their artifacts without merge-multiple (a file name two artifacts share would be overwritten silently);
 #  10. a Nix installer is fetched and checked against a pinned sha256 (the local action .github/actions/install-nix) in the
-#      workflows that build release assets (release.yml, release-compiler.yml, static-suite.yml, windows-x64-toolchain.yml, windows-arm64-toolchain.yml),
+#      workflows that build release assets (release.yml, release-compiler.yml, release-linux.yml, static-suite.yml, windows-x64-toolchain.yml, windows-arm64-toolchain.yml),
 #      never by cachix/install-nix-action alone.
 #  12. every job of release.yml after prepare (that needs it, directly or through another job) has an if: with !cancelled(),
 #      !failure() and needs.<job>.result == 'success' for each job it needs, as whole terms joined by && (no ||), with needs: and if:
@@ -169,6 +169,15 @@ if [[ ${1:-} == --controls ]]; then
     grep -q 'release-compiler.yml: job(s) compiler *do not refuse source_ref' "$work/out" || { cat "$work/out" >&2; echo "workflow security control 'release-compiler source_ref': wrong refusal" >&2; exit 1; }
     sed -i 's/run: true/run: test -z "$SOURCE_REF"/' "$work/w/release-compiler.yml"
     "$0" "$work/w" > "$work/out" 2>&1 || { cat "$work/out" >&2; echo "workflow security: a release-compiler.yml that refuses source_ref is refused" >&2; exit 1; }
+    cp "$work/w/release-compiler.yml" "$work/linux-one.yml"
+    # release-linux.yml: every job, whatever its name. One that refuses source_ref doesn't speak for the next.
+    rm -rf "$work/w"; mkdir "$work/w"
+    sed -e 's/^  compiler:/  checks:/' "$work/linux-one.yml" > "$work/w/release-linux.yml"
+    sed -n '/^  compiler:/,$p' "$work/linux-one.yml" | sed -e 's/^  compiler:/  package:/' -e 's/run: test -z .*/run: true/' >> "$work/w/release-linux.yml"
+    if "$0" "$work/w" > "$work/out" 2>&1; then echo "workflow security control 'release-linux source_ref': accepted" >&2; exit 1; fi
+    grep -q 'release-linux.yml: job(s) package *do not refuse source_ref' "$work/out" || { cat "$work/out" >&2; echo "workflow security control 'release-linux source_ref': wrong refusal" >&2; exit 1; }
+    sed -i 's/run: true/run: test -z "$SOURCE_REF"/' "$work/w/release-linux.yml"
+    "$0" "$work/w" > "$work/out" 2>&1 || { cat "$work/out" >&2; echo "workflow security: a release-linux.yml whose jobs refuse source_ref is refused" >&2; exit 1; }
     # Rule 12: the jobs after prepare carry an explicit if with !cancelled(), !failure() and their needs' results (checked through
     # sign to a publish that needs it). source_job is a job whose first step refuses source_ref (rule 9).
     source_job() { # name needs-line if-line
@@ -354,12 +363,15 @@ for file in "${files[@]}"; do
         done
     fi
     # 9. a published release is built from its tag, never from source_ref (the build jobs run the checked-out tree's scripts)
-    # (release-compiler.yml is release.yml's compiler job, called once per platform.)
-    if [[ $name == release.yml || $name == release-compiler.yml ]]; then
-        unchecked=$(awk '
+    # (release-compiler.yml is release.yml's compiler job, called once per platform; release-linux.yml builds and checks assets in every job.)
+    if [[ $name == release.yml || $name == release-compiler.yml || $name == release-linux.yml ]]; then
+        unchecked=$(awk -v every="$([[ $name != release-linux.yml ]] || echo 1)" '
+            /^jobs:/ { in_jobs = 1; next }
+            !in_jobs { next }
             /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); seen[job] = 1; next }
             /test -z "\$SOURCE_REF"|-n "\$SOURCE_REF"/ { checked[job] = 1 }
-            END { n = split("compiler prepare sign publish", want, " "); for (i = 1; i <= n; i++) if ((want[i] in seen) && !(want[i] in checked)) printf "%s ", want[i] }
+            END { if (every) { for (job in seen) if (!(job in checked)) printf "%s ", job; exit }
+                  n = split("compiler wasm-opt prepare sign publish", want, " "); for (i = 1; i <= n; i++) if ((want[i] in seen) && !(want[i] in checked)) printf "%s ", want[i] }
         ' "$file")
         [[ -z $unchecked ]] || fail "$name: job(s) $unchecked do not refuse source_ref with publish_release on"
     fi
@@ -438,12 +450,12 @@ for file in "${files[@]}"; do
         unset job_needs job_if job_form after
     fi
     # 11. no merge-multiple in release.yml
-    if [[ $name == release.yml || $name == release-compiler.yml ]] && grep -n -E '^[[:space:]]+merge-multiple:' "$file" > /dev/null; then
+    if [[ $name == release.yml || $name == release-compiler.yml || $name == release-linux.yml ]] && grep -n -E '^[[:space:]]+merge-multiple:' "$file" > /dev/null; then
         fail "$name: merge-multiple hides a file name that two artifacts share"
     fi
     # 10. the workflows that build release assets install Nix through the hash-pinned local action
     case $name in
-        release.yml|release-compiler.yml|static-suite.yml|windows-x64-toolchain.yml|windows-arm64-toolchain.yml)
+        release.yml|release-compiler.yml|release-linux.yml|static-suite.yml|windows-x64-toolchain.yml|windows-arm64-toolchain.yml)
             if grep -n 'uses:[[:space:]]*cachix/install-nix-action' "$file" > /dev/null; then
                 fail "$name: cachix/install-nix-action used directly; use ./.github/actions/install-nix (the Nix installer is hash-pinned there)"
             fi ;;
