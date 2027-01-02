@@ -18974,7 +18974,8 @@ class BootstrapAnalyzer(
     fun validateOwnershipTransfer(
         expected: string,
         expression: BootstrapExpression,
-        context: string
+        context: string,
+        inLiteral: bool = false
     ): void {
         if (this.typeIsAffine(expected)) {
             if (expression.kind == "identifier") {
@@ -18984,9 +18985,24 @@ class BootstrapAnalyzer(
                     local = local - 1
                 }
             }
-            val returning = context == "return" || context == "lambda" ||
+            // (A local named in a returned array literal is not the result itself: the literal takes it, as anywhere else.)
+            // A block's own local in the literal that ends it: its scope is closed by now, so it is known by name only.
+            if (inLiteral && expression.kind == "identifier" && !this.hasMovableLocal(expression.text)) {
+                var outer = this.transferLocalStart - 1
+                while (outer >= 0 && this.transferLocalNames[outer] != expression.text) outer = outer - 1
+                if (outer >= 0) {
+                    if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
+                        bootstrapSharingMoveHelp(expression.text, expected)
+                    val name = bootstrapShortDiagnosticCode(bootstrapUserNamesInCode(expression.text))
+                    this.headline("This operation takes ownership of `$name`. Pass `move($name)` to give it up.",
+                        bootstrapSemanticHelp("ownership.move-required"))
+                    this.fail("ownership.move-required:$context:${expression.text}")
+                    return
+                }
+            }
+            val returning = !inLiteral && (context == "return" || context == "lambda" ||
                 (context.size >= 9 && context.slice(0, 9) == "function.") ||
-                (context.size >= 7 && context.slice(0, 7) == "method.")
+                (context.size >= 7 && context.slice(0, 7) == "method."))
             if (expression.kind == "identifier" &&
                 this.hasMovableLocal(expression.text) && !returning) {
                 if (bootstrapPendingTypedHelp == "") bootstrapPendingTypedHelp =
@@ -19025,13 +19041,15 @@ class BootstrapAnalyzer(
                 this.validateOwnershipTransfer(
                     expected,
                     expression.children[1],
-                    context
+                    context,
+                    inLiteral
                 )
                 if (expression.children[2].kind != "missing") {
                     this.validateOwnershipTransfer(
                         expected,
                         expression.children[2],
-                        context
+                        context,
+                        inLiteral
                     )
                 }
             }
@@ -19040,7 +19058,7 @@ class BootstrapAnalyzer(
             if (expression.kind == "when" && expression.children.size >= 3) {
                 var arm = 2
                 while (arm < expression.children.size) {
-                    this.validateOwnershipTransfer(expected, expression.children[arm], context)
+                    this.validateOwnershipTransfer(expected, expression.children[arm], context, inLiteral)
                     arm = arm + 2
                 }
             }
@@ -19058,7 +19076,8 @@ class BootstrapAnalyzer(
                 this.validateOwnershipTransfer(
                     expected,
                     expression.children[expression.children.size - 1],
-                    context
+                    context,
+                    inLiteral
                 )
                 this.transferLocalNames.truncate(mark)
             }
@@ -19076,7 +19095,8 @@ class BootstrapAnalyzer(
                     this.validateOwnershipTransfer(
                         elementType,
                         expression.children[element],
-                        context
+                        context,
+                        true
                     )
                     element = element + 1
                 }
